@@ -38,7 +38,7 @@ use iaam_store::broker_snapshot::{
 
 use crate::AppServices;
 use crate::error::AppError;
-use crate::ports::{PortfolioSnapshot, Principal};
+use crate::ports::{PortfolioSnapshot, Principal, StoreTx};
 
 /// Whose answer is being kept, for which account and broker, and the interval
 /// the sync read.
@@ -60,13 +60,30 @@ pub struct SnapshotTarget<'a> {
 /// a snapshot shown without its time is exactly what the acceptance criteria
 /// refuse. The positions are the channel's own observations, never its
 /// claims — see [`crate::ports::PortfolioPositionObservation`].
-pub async fn keep_broker_snapshot(
-    services: &AppServices,
+/// Keep the broker's portfolio answer inside the caller's transaction.
+///
+/// A sync's portfolio answer belongs to the transaction that writes the facts
+/// it describes (ADR 0042 point 1): a kill leaves the answer, its arrival
+/// history and the journal together or leaves none of them.
+pub fn keep_broker_snapshot_within(
+    tx: &mut dyn StoreTx,
     target: SnapshotTarget<'_>,
     snapshot: &PortfolioSnapshot,
     channel: &SourceChannel,
     arrivals: &[BrokerBlockedArrivalRecord],
 ) -> Result<(), AppError> {
+    let (header, positions) = snapshot_records(&target, snapshot, channel);
+    tx.record_broker_portfolio_snapshot(header, positions, arrivals.to_vec())
+}
+
+fn snapshot_records(
+    target: &SnapshotTarget<'_>,
+    snapshot: &PortfolioSnapshot,
+    channel: &SourceChannel,
+) -> (
+    BrokerPortfolioSnapshotRecord,
+    Vec<BrokerPortfolioPositionRecord>,
+) {
     let observed_at = snapshot.observed_at.unwrap_or_else(SystemTime::now);
     let observed_at_ns = observed_at
         .duration_since(UNIX_EPOCH)
@@ -111,10 +128,7 @@ pub async fn keep_broker_snapshot(
             accrued_coupon_currency: position.accrued_coupon.map(|coupon| coupon.currency()),
         })
         .collect();
-    services
-        .store
-        .record_broker_portfolio_snapshot(header, positions, arrivals.to_vec())
-        .await
+    (header, positions)
 }
 
 /// The broker's latest answer for one account, beside the journal.

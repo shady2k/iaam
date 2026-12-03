@@ -20,6 +20,7 @@ use iaam_broker::credentials::{Key, open, seal};
 use iaam_broker::environment::Environment;
 use iaam_broker::operation_kind::{OperationKindDictionary, seed_for};
 use iaam_broker::tinkoff::TinkoffClient;
+use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
 use iaam_core::custody::CustodyOrigin;
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
 use iaam_core::event::kind::EventKind;
@@ -28,9 +29,11 @@ use iaam_core::event::{Confidence, Event, Relation};
 use iaam_core::ids::{AccountId, CustodyId, EventId, InstrumentId, OwnerId, SourceId};
 use iaam_core::money::{CurrencyCode, PostedMinor};
 use iaam_core::numeric::decimal::Dec;
+use iaam_core::projection::{ProjectionContext, project};
 use iaam_core::reconciliation::Dimension;
 use iaam_core::reconciliation::claim::{AssertionPeriod, BalancePoint, ControlClaim};
 use iaam_core::reconciliation::evidence::SourceChannel;
+use iaam_core::rules::{LotRuleVersion, RuleRegistry};
 use iaam_http::gateway::{BUDGETS, Clock as GatewayClock, Sleeper, Transport};
 use iaam_http::{Gateway, HttpError, HttpRequest, HttpResponse, RequestAllowance};
 use iaam_ingest::dedup::DedupLevel;
@@ -55,6 +58,11 @@ struct FakeBroker {
     identity_scope: IdentityScope,
     operations: Result<ParsedOperations, BrokerError>,
     portfolio: Result<PortfolioSnapshot, BrokerError>,
+    /// Whether this double states that its identical rows keep one order inside
+    /// a day. `false` everywhere but the tests that speak for such a channel:
+    /// both channels this repository ships name every row, so a keyless row is a
+    /// statement about the channel that only the channel can make.
+    same_day_rows_keep_their_order: bool,
     /// The account numbers the access sees. Empty is empty: the access sees
     /// none, and a sync that asks is refused rather than left to guess.
     accounts: Vec<String>,
@@ -116,6 +124,10 @@ impl BrokerChannel for FakeBroker {
 
     fn identity_scope(&self) -> IdentityScope {
         self.identity_scope
+    }
+
+    fn same_day_rows_keep_their_order(&self) -> bool {
+        self.same_day_rows_keep_their_order
     }
 }
 
@@ -533,6 +545,7 @@ fn api_with_claims(
     claims: Vec<ControlClaim>,
 ) -> FakeBroker {
     FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -650,6 +663,7 @@ async fn a_position_with_no_trade_in_the_interval_registers_no_custody() {
     });
 
     let broker = FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -717,6 +731,7 @@ async fn account_scope_sync_records_same_source_identifier_for_two_accounts() {
     let first_operation = trade_without_custody(first_account, instrument);
     let second_operation = trade_without_custody(second_account, instrument);
     let make_broker = |operation| FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -1127,6 +1142,241 @@ async fn repeating_refused_sync_appends_one_coverage_gap() {
             .count(),
         1
     );
+}
+
+/// A sync whose every row is refused and whose portfolio is withheld writes one
+/// coverage gap and nothing else, so the account's data-coverage dates — the
+/// global bounds and the per-account ones — do not move: a gap says an attempt
+/// refused rows, which is the opposite of a day the account's data covers
+/// (iaam-y07x).
+#[tokio::test]
+async fn a_gap_only_sync_does_not_move_the_coverage_dates() {
+    let owner = OwnerId::new_random();
+    let covered = AccountId::new_random();
+    let gap_only = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    // A day past the interval: the channel reports its present portfolio, so
+    // the answer describes another day, is withheld, and only the gap is
+    // written.
+    let services = services_with(date!(2026 - 04 - 01), |store| {
+        seed_account(store, owner, covered, "Main");
+        seed_account(store, owner, gap_only, "Savings");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+
+    let covered_broker = api(
+        covered,
+        SourceId::new_random(),
+        trade_without_custody(covered, instrument),
+    );
+    sync_broker(
+        &services,
+        &principal(owner),
+        &covered_broker,
+        covered,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("covered account sync: {error}"));
+
+    let mut refused_broker = api(
+        gap_only,
+        SourceId::new_random(),
+        trade_without_custody(gap_only, instrument),
+    );
+    refused_broker.operations = Ok(ParsedOperations {
+        duplicates: Vec::new(),
+        has_out_of_interval_trade: false,
+        journal: Vec::new(),
+        pending_redemptions: Vec::new(),
+        accepted: Vec::new(),
+        quarantined: vec![iaam_app::ports::Quarantined {
+            raw: serde_json::json!({"operationId": "invented-1", "payment": {"units": "1", "nano": 5}}),
+            reason: "payment has a fraction below the currency's smallest unit".to_owned(),
+            dimensions: dimensions(&[Dimension::Cash]),
+        }],
+    });
+    let gap_sync = sync_broker(
+        &services,
+        &principal(owner),
+        &refused_broker,
+        gap_only,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("refused account sync: {error}"));
+    assert_eq!(gap_sync.assertions, 0);
+    assert_eq!(
+        gap_sync.assertions_withheld,
+        Some(AssertionsWithheld::PortfolioDescribesAnotherDay {
+            as_of: date!(2026 - 04 - 01)
+        })
+    );
+
+    let events = load_all(&services, owner).await;
+    let trade_day = events
+        .iter()
+        .find_map(|event| match event.kind {
+            EventKind::Trade { .. } => event.dates.effective_date(),
+            _ => None,
+        })
+        .expect("the covered account's trade");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. }))
+            .count(),
+        1,
+        "the attempt left one gap"
+    );
+
+    let rules = RuleRegistry::with_defaults();
+    let contour = ContourDefinition::new(
+        ContourId::new_random(),
+        ContourVersion(1),
+        [covered, gap_only],
+    );
+    let context = ProjectionContext {
+        contour: &contour,
+        rules: &rules,
+        lot_rule: LotRuleVersion(1),
+    };
+    let projection =
+        project(&events, &context).unwrap_or_else(|error| panic!("projection: {error}"));
+    let coverage = projection.state().coverage();
+    assert_eq!(coverage.first_event(), Some(trade_day));
+    assert_eq!(
+        coverage.last_event(),
+        Some(trade_day),
+        "a refused attempt is not a day the journal's data reaches"
+    );
+    assert_eq!(coverage.first_event_for(covered), Some(trade_day));
+    assert_eq!(
+        coverage.first_event_for(gap_only),
+        None,
+        "an account whose only event is a gap covers no day"
+    );
+
+    // The store's own account bounds already answer this way; the projection is
+    // what a report reads, and it must agree.
+    let activity = services
+        .store
+        .list_account_activity(owner)
+        .await
+        .unwrap_or_else(|error| panic!("account activity: {error}"));
+    let refused = activity
+        .iter()
+        .find(|row| row.account == gap_only)
+        .expect("the account whose attempt refused every row");
+    assert!(!refused.has_business_fact);
+    assert_eq!(refused.first_effective_date, None);
+    assert_eq!(refused.last_effective_date, None);
+}
+
+/// A sync that records **only a control assertion** moves no data-coverage
+/// date, for the same reason a gap does not: an assertion is a claim about a
+/// point, not a day the account's data reaches (iaam-y07x). Two separate cases
+/// and not one: the gap was already excluded, and the projection used to count
+/// the assertion the store's own bounds leave out, so a report started from the
+/// last day of a period whose rows had all been refused.
+#[tokio::test]
+async fn an_assertion_only_sync_does_not_move_the_coverage_dates() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+    });
+
+    let mut broker = api(
+        account,
+        SourceId::new_random(),
+        trade_without_custody(account, InstrumentId::new_random()),
+    );
+    // No operations at all, and a portfolio that answers: the attempt writes
+    // its control assertions and nothing else.
+    broker.operations = Ok(ParsedOperations {
+        duplicates: Vec::new(),
+        has_out_of_interval_trade: false,
+        journal: Vec::new(),
+        pending_redemptions: Vec::new(),
+        accepted: Vec::new(),
+        quarantined: Vec::new(),
+    });
+    broker.portfolio = Ok(PortfolioSnapshot {
+        as_of: PortfolioAsOf::Current,
+        claims: vec![cash_opening_claim()],
+        refused: Vec::new(),
+        positions: Vec::new(),
+        observed_at: None,
+        observed_on: None,
+    });
+
+    let outcome = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("assertion-only sync: {error}"));
+    assert_eq!(outcome.assertions, 1, "the attempt states one assertion");
+
+    let events = load_all(&services, owner).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::ControlAssertion { .. }))
+            .count(),
+        1,
+        "the assertion the test is about is in the journal"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. })),
+        "and the attempt refused no rows, so there is no gap beside it"
+    );
+
+    let rules = RuleRegistry::with_defaults();
+    let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+    let context = ProjectionContext {
+        contour: &contour,
+        rules: &rules,
+        lot_rule: LotRuleVersion(1),
+    };
+    let projection =
+        project(&events, &context).unwrap_or_else(|error| panic!("projection: {error}"));
+    let coverage = projection.state().coverage();
+    assert_eq!(
+        coverage.first_event(),
+        None,
+        "an assertion is not a day the journal's data reaches"
+    );
+    assert_eq!(coverage.last_event(), None);
+    assert_eq!(
+        coverage.first_event_for(account),
+        None,
+        "nor a day this account's data reaches"
+    );
+
+    // The store's bounds answer the same way, which is what the projection is
+    // being kept in step with.
+    let activity = services
+        .store
+        .list_account_activity(owner)
+        .await
+        .unwrap_or_else(|error| panic!("account activity: {error}"));
+    let stated = activity
+        .iter()
+        .find(|row| row.account == account)
+        .expect("the account the assertion was about");
+    assert!(!stated.has_business_fact);
+    assert_eq!(stated.first_effective_date, None);
+    assert_eq!(stated.last_effective_date, None);
 }
 
 /// A T-Invest that answers each RPC from the path in the request URL: the
@@ -1733,7 +1983,7 @@ async fn a_later_refusal_widens_the_existing_gap_for_reconciliation() {
 }
 
 #[tokio::test]
-async fn a_fingerprint_match_is_recorded_as_a_possible_duplicate() {
+async fn a_keyless_fingerprint_match_is_set_aside_rather_than_written() {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
@@ -1768,22 +2018,33 @@ async fn a_fingerprint_match_is_recorded_as_a_possible_duplicate() {
     .await
     .unwrap_or_else(|error| panic!("sync: {error}"));
 
-    assert_eq!(outcome.possible_duplicates, 1);
-    let Verdict::PossibleDuplicate { event, of, level } = &outcome.recorded[0] else {
+    assert_eq!(outcome.possible_duplicates, 0);
+    // The row names no identity of its own and the channel states no order for
+    // identical rows, so the fingerprint match is a hint and not an identity:
+    // it is refused with its reason, which is what asks the owner to settle it
+    // (ADR 0042 point 4). Writing it would have recorded one line twice.
+    let Verdict::Quarantined { reason } = &outcome.recorded[0] else {
         panic!(
-            "expected possible duplicate verdict: {:?}",
+            "a keyless ambiguous row is set aside, not written: {:?}",
             outcome.recorded[0]
         );
     };
-    assert_ne!(*event, existing.id);
-    assert_eq!(*of, existing.id);
-    assert_eq!(*level, DedupLevel::Probabilistic);
     assert!(
-        load(&services, owner)
-            .await
+        reason.contains("no identity of its own"),
+        "the refusal says why the row could not be placed: {reason}"
+    );
+    let events = load(&services, owner).await;
+    assert!(
+        events
             .iter()
-            .any(|record| record.id == *event),
-        "possible duplicate event must be recorded"
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. })),
+        "the set-aside row is disclosed as a gap beside the refusal"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::Trade { .. }) && event.id != existing.id),
+        "no second copy of the line enters the journal"
     );
 }
 
@@ -1927,7 +2188,9 @@ async fn mixed_sync_counts_possible_duplicates_separately_from_duplicates() {
         .unwrap_or_else(|error| panic!("seed report: {error}"));
 
     let mut possible = duplicate.clone();
-    possible.source_operation_id = None;
+    // A **keyed** row: the renumbering is an identity, and the fingerprint
+    // match against a fact from an independent source stays a hint beside it.
+    possible.source_operation_id = Some("RENUMBERED-1".to_owned());
     let mut fresh = trade_without_custody(account, fresh_instrument);
     fresh.source_operation_id = Some("FRESH-1".to_owned());
     let mut broker = api(account, SourceId::new_random(), possible.clone());
@@ -1966,6 +2229,230 @@ async fn mixed_sync_counts_possible_duplicates_separately_from_duplicates() {
         Some(Verdict::Provisional { .. })
     ));
     assert_eq!(load(&services, owner).await.len(), 4);
+}
+
+/// A row that names neither a source identifier nor a key of its own has no
+/// identity to be recognised by, so a repeat of the answer that carried it used
+/// to record it again. Where the channel states that its identical rows keep one
+/// order inside a day, the row is given the occurrence key that order implies,
+/// and the repeat answers `duplicate` (ADR 0042 point 4, iaam-mkbfh.2).
+#[tokio::test]
+async fn a_keyless_row_of_a_channel_that_states_its_order_is_recorded_once_by_a_repeat() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+
+    let mut operation = trade_without_custody(account, instrument);
+    operation.source_operation_id = None;
+    operation.idempotency_key = None;
+    let mut broker = api(account, SourceId::new_random(), operation);
+    broker.same_day_rows_keep_their_order = true;
+
+    let first = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("first sync: {error}"));
+    let recorded = match first.recorded.first() {
+        Some(Verdict::Provisional { event }) => *event,
+        other => panic!("the keyless row is recorded the first time: {other:?}"),
+    };
+    assert_eq!(first.duplicates, 0);
+    assert_eq!(first.possible_duplicates, 0);
+
+    let second = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("repeat sync: {error}"));
+
+    assert_eq!(
+        second.possible_duplicates, 0,
+        "the repeat is recognised, not left as a hint: {:?}",
+        second.recorded
+    );
+    assert!(
+        second
+            .recorded
+            .contains(&Verdict::Duplicate { existing: recorded }),
+        "the repeat answers with the row the first sync recorded: {:?}",
+        second.recorded
+    );
+    let trades: Vec<_> = load_all(&services, owner)
+        .await
+        .into_iter()
+        .filter(|event| matches!(event.kind, EventKind::Trade { .. }))
+        .collect();
+    assert_eq!(trades.len(), 1, "the row is recorded once: {trades:?}");
+}
+
+/// Two identical rows of one statement are two operations, not one: the second
+/// occurrence has its own key, so both are kept and a repeat of the statement
+/// recognises both rather than guessing between them (ADR 0042 point 4).
+#[tokio::test]
+async fn two_identical_keyless_rows_of_one_statement_are_both_kept() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+
+    let mut operation = trade_without_custody(account, instrument);
+    operation.source_operation_id = None;
+    operation.idempotency_key = None;
+    let mut broker = api(account, SourceId::new_random(), operation.clone());
+    broker.same_day_rows_keep_their_order = true;
+    broker.operations = Ok(ParsedOperations {
+        duplicates: Vec::new(),
+        has_out_of_interval_trade: false,
+        journal: Vec::new(),
+        pending_redemptions: Vec::new(),
+        accepted: vec![operation.clone(), operation],
+        quarantined: Vec::new(),
+    });
+
+    let first = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("first sync: {error}"));
+    assert_eq!(
+        first.possible_duplicates, 0,
+        "two occurrences of one row are not each other's hint: {:?}",
+        first.recorded
+    );
+    let trades: Vec<EventId> = load_all(&services, owner)
+        .await
+        .into_iter()
+        .filter(|event| matches!(event.kind, EventKind::Trade { .. }))
+        .map(|event| event.id)
+        .collect();
+    assert_eq!(trades.len(), 2, "both identical rows are kept: {trades:?}");
+
+    let second = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("repeat sync: {error}"));
+    assert_eq!(second.possible_duplicates, 0, "{:?}", second.recorded);
+    for trade in &trades {
+        assert!(
+            second
+                .recorded
+                .contains(&Verdict::Duplicate { existing: *trade }),
+            "the repeat recognises the row it recorded: {trade:?} {:?}",
+            second.recorded
+        );
+    }
+    assert_eq!(
+        load_all(&services, owner)
+            .await
+            .into_iter()
+            .filter(|event| matches!(event.kind, EventKind::Trade { .. }))
+            .count(),
+        2,
+        "the repeat keeps the two rows and writes no third"
+    );
+}
+
+/// A channel that states no order leaves its keyless row exactly as §10.6 has
+/// it: the repeat is a hint the owner settles, never a key this system guessed.
+/// This is the guard on the derivation above — it must stay conditional.
+#[tokio::test]
+async fn a_keyless_row_of_a_channel_without_a_stated_order_stays_a_hint() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+
+    let mut operation = trade_without_custody(account, instrument);
+    operation.source_operation_id = None;
+    operation.idempotency_key = None;
+    let broker = api(account, SourceId::new_random(), operation);
+
+    sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("first sync: {error}"));
+    let second = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("repeat sync: {error}"));
+
+    assert_eq!(
+        second.possible_duplicates, 0,
+        "the ambiguity is not written as a fact: {:?}",
+        second.recorded
+    );
+    // ADR 0042 point 4: the row names no identity and the channel states no
+    // order, so the second answer's identical row is a hint and not an identity.
+    // It is set aside with its reason — the owner is told, and the line is not
+    // recorded twice — instead of entering the journal as a second fact wearing
+    // a `possible_duplicate` verdict.
+    assert!(
+        matches!(
+            second.recorded.first(),
+            Some(Verdict::Quarantined { reason }) if reason.contains("no identity of its own")
+        ),
+        "the repeat is set aside with its reason: {:?}",
+        second.recorded
+    );
+    let events = load_all(&services, owner).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::Trade { .. }))
+            .count(),
+        1,
+        "the repeat does not record the line a second time"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. })),
+        "and the set-aside row is disclosed as a gap"
+    );
 }
 
 #[tokio::test]
@@ -3895,6 +4382,7 @@ async fn one_broker_failure_does_not_poison_another_sync() {
     });
 
     let failed = FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -4482,6 +4970,7 @@ async fn a_failed_sync_releases_its_account() {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let failing = FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -4901,6 +5390,7 @@ async fn a_broker_that_stays_throttled_is_unreachable_for_the_minimum_pause() {
 /// A broker whose operations request always fails with `error`.
 fn failing_broker(error: BrokerError) -> FakeBroker {
     FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -5028,11 +5518,86 @@ async fn a_broker_whose_portfolio_fails_leaves_the_journal_unchanged() {
     assert!(load_all(&services, owner).await.is_empty());
 }
 
+/// iaam-ge08: a sync whose portfolio fetch fails after rows were refused
+/// leaves no coverage gap behind, and no question either. The gap is not a fact
+/// about the attempt that may outlive it: it and the assertions land together
+/// or not at all (ADR 0042 point 1).
+#[tokio::test]
+async fn a_portfolio_that_fails_after_rows_were_refused_leaves_no_gap() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let source = SourceId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+    let mut broker = api(account, source, trade_without_custody(account, instrument));
+    broker.operations = Ok(ParsedOperations {
+        duplicates: Vec::new(),
+        has_out_of_interval_trade: false,
+        accepted: vec![trade_without_custody(account, instrument)],
+        journal: Vec::new(),
+        pending_redemptions: Vec::new(),
+        quarantined: vec![iaam_app::ports::Quarantined {
+            raw: serde_json::json!({ "symbol": "FIXT@MISX" }),
+            reason: "symbol FIXT@MISX is not resolved to an instrument".to_owned(),
+            dimensions: dimensions(&[Dimension::Positions]),
+        }],
+    });
+    broker.portfolio = Err(BrokerError::Unreachable {
+        broker: "test".to_owned(),
+        detail: "offline".to_owned(),
+        retry_after: None,
+    });
+
+    let error = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .expect_err("the portfolio request fails");
+    assert!(
+        matches!(error, AppError::SourceUnreachable { .. }),
+        "{error:?}"
+    );
+
+    let events = load_all(&services, owner).await;
+    assert!(
+        events.is_empty(),
+        "a refused row without the assertions of its attempt leaves no fact and no gap: {:?}",
+        events
+            .iter()
+            .map(|event| event.kind.discriminant())
+            .collect::<Vec<_>>()
+    );
+    let open = services
+        .store
+        .list_open_sync_refusals(
+            owner,
+            account,
+            &source.inner().to_string(),
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("list refusals: {error}"));
+    assert!(
+        open.is_empty(),
+        "and no question the attempt did not live to keep: {open:?}"
+    );
+}
+
 // --- iaam-xzz5.3.2: a sync reaches the broker's own account --------------
 
 /// A channel with nothing to say but an access that sees `accounts`.
 fn quiet_broker(accounts: Vec<String>) -> FakeBroker {
     FakeBroker {
+        same_day_rows_keep_their_order: false,
         source: held_channel(),
         identity_scope: IdentityScope::Account,
         operations: Ok(empty_operations()),

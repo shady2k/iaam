@@ -64,7 +64,77 @@ pub const CHAIN_STEP_BACK_SQL: &str =
 pub const CHAIN_STEP_FORWARD_SQL: &str =
     "SELECT id, recorded_at FROM events WHERE owner = ?1 AND relation_target = ?2";
 
+/// What corrections did to one fact, without loading the journal to find out.
+///
+/// A duplicate write asks this of the event its key is held by: a fact that was
+/// withdrawn or superseded is not an ordinary duplicate but something the caller
+/// may replace, and the answer used to be computed by loading **every** event of
+/// the owner's journal and scanning it — once per duplicate row of a batch. The
+/// question is about one identifier, and the index the forward chain step uses
+/// (`events_by_relation_target`) answers it in one statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// A reversal names it.
+    Withdrawn,
+    /// A replacement names it.
+    Superseded,
+    /// Both, from two corrections.
+    WithdrawnAndSuperseded,
+}
+
+impl Removal {
+    /// The sentence a verdict reads out, unchanged from the days the answer came
+    /// from a whole journal scan: callers quote it to the owner.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Withdrawn => "withdrawn",
+            Self::Superseded => "superseded",
+            Self::WithdrawnAndSuperseded => "withdrawn and superseded",
+        }
+    }
+}
+
+/// Every relation naming one fact as its target.
+///
+/// Published for the same reason the chain steps are: a test can prove the
+/// planner answers **this** statement out of `events_by_relation_target`, and a
+/// copy of the SQL in the test would prove only that the copy is indexed.
+pub const RELATIONS_TO_TARGET_SQL: &str =
+    "SELECT relation_kind FROM events WHERE owner = ?1 AND relation_target = ?2";
+
 impl SqliteStore {
+    /// How the owner's corrections left one fact: `None` while it still stands.
+    ///
+    /// One targeted statement instead of the whole journal, because the caller
+    /// asks this per duplicate row and the journal is not the subject: the
+    /// identifiers pointing at one event are.
+    pub fn removal_of(
+        &self,
+        owner: OwnerId,
+        event: EventId,
+    ) -> Result<Option<Removal>, StoreError> {
+        let mut statement = self.conn.prepare(RELATIONS_TO_TARGET_SQL)?;
+        let mut rows = statement.query(params![
+            owner.inner().to_string(),
+            event.inner().to_string()
+        ])?;
+        let (mut withdrawn, mut superseded) = (false, false);
+        while let Some(row) = rows.next()? {
+            match row.get::<_, String>(0)?.as_str() {
+                "reversal" => withdrawn = true,
+                "replacement" => superseded = true,
+                _ => {}
+            }
+        }
+        Ok(match (withdrawn, superseded) {
+            (true, true) => Some(Removal::WithdrawnAndSuperseded),
+            (true, false) => Some(Removal::Withdrawn),
+            (false, true) => Some(Removal::Superseded),
+            (false, false) => None,
+        })
+    }
+
     /// Every fact of one operation's correction chain, oldest first.
     ///
     /// **Any identifier in it answers with the same run** — the original, the

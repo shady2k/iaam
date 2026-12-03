@@ -163,12 +163,28 @@ impl SqliteStore {
         arrivals: &[BrokerBlockedArrivalRecord],
     ) -> Result<(), StoreError> {
         self.with_immediate_transaction(std::convert::identity, |store| {
-            store.replace_broker_portfolio_if_current(snapshot, positions)?;
-            if arrivals.is_empty() {
-                return Ok(());
-            }
-            store.record_broker_blocked_arrivals(snapshot, arrivals)
+            store.record_broker_portfolio_snapshot_within(snapshot, positions, arrivals)
         })
+    }
+
+    /// The same write inside the caller's transaction.
+    ///
+    /// A broker sync keeps its answer with the facts that answer describes, so
+    /// the freshness check and the write run on the caller's transaction rather
+    /// than opening one of their own (ADR 0042 points 1 and 2). The public
+    /// method above is this one wrapped in its own immediate transaction; there
+    /// is one implementation behind both.
+    pub fn record_broker_portfolio_snapshot_within(
+        &self,
+        snapshot: &BrokerPortfolioSnapshotRecord,
+        positions: &[BrokerPortfolioPositionRecord],
+        arrivals: &[BrokerBlockedArrivalRecord],
+    ) -> Result<(), StoreError> {
+        self.replace_broker_portfolio_if_current(snapshot, positions)?;
+        if arrivals.is_empty() {
+            return Ok(());
+        }
+        self.record_broker_blocked_arrivals(snapshot, arrivals)
     }
 
     fn replace_broker_portfolio_if_current(

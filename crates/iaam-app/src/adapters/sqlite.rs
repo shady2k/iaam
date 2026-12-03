@@ -17,10 +17,11 @@ use crate::ports::{
     BrokerPortfolioSnapshotRecord, BrokerVault, CategoryGroupView, CategoryRuleUpsert,
     CategoryRuleView, CategoryStore, CategoryView, ClassificationRuleStore, ClassificationRuleView,
     ContourView, ControlAssertionView, CustodyUpsert, CustodyView, DecisionQuery, DecisionRecord,
-    Declared, DeclinedAccountNameView, DocumentToKeep, ImportObservationView, ImportQuestionView,
-    ImportSessionState, ImportSessionSummaryView, ImportSessionView, InstrumentDirectory,
-    InstrumentUpsert, InstrumentView, IssuedToken, JournalQuery, JournalSourceCategoryQuery,
-    NewImportQuestion, Principal, Recorded, RecordedEvent, Scope, SoleOwner, Store, StoreTx,
+    Declared, DeclinedAccountNameView, DocumentToKeep, HeldImportRow, ImportCommitReceipt,
+    ImportObservationView, ImportPlanReads, ImportQuestionView, ImportSessionState,
+    ImportSessionSummaryView, ImportSessionView, InstrumentDirectory, InstrumentUpsert,
+    InstrumentView, IssuedToken, JournalQuery, JournalSourceCategoryQuery, NewImportQuestion,
+    Principal, Recorded, RecordedEvent, Removal, Scope, SoleOwner, Store, StoreTx,
     SyncRefusalFilter, SyncRefusalRecord, TokenAdmin, TokenView, TransactionalWork, TxResult,
     UnresolvedAccountSourceView, UnresolvedAccountView,
 };
@@ -60,8 +61,8 @@ use iaam_store::documents::{
     ReportFormat as StoredReportFormat,
 };
 use iaam_store::import_session::{
-    NewQuestion as StoredNewQuestion, SessionState as StoredSessionState, StoredControlFigures,
-    StoredObservation, StoredQuestion, StoredSession, StoredSessionSummary,
+    NewQuestion as StoredNewQuestion, SessionState as StoredSessionState, StoredCommitReceipt,
+    StoredControlFigures, StoredObservation, StoredQuestion, StoredSession, StoredSessionSummary,
 };
 use iaam_store::journal::{
     AccountActivityRecord, Appended, ControlAssertionRecord, JournalCursor as StoredJournalCursor,
@@ -250,6 +251,329 @@ impl StoreTx for TransactionHandle<'_> {
         self.store
             .load_events_through(owner, through)
             .map_err(store_error)
+    }
+
+    fn removal_of(
+        &mut self,
+        owner: OwnerId,
+        event: iaam_core::ids::EventId,
+    ) -> Result<Option<Removal>, AppError> {
+        self.store.removal_of(owner, event).map_err(store_error)
+    }
+
+    fn instrument(&mut self, id: InstrumentId) -> Result<Option<InstrumentView>, AppError> {
+        self.store
+            .instrument(id)
+            .map(|found| found.map(instrument_view))
+            .map_err(store_error)
+    }
+
+    fn blocked_instrument_handles(&mut self, id: InstrumentId) -> Result<Vec<String>, AppError> {
+        self.store
+            .blocked_instrument_handles(id)
+            .map_err(store_error)
+    }
+
+    fn list_aliases(&mut self) -> Result<Vec<AliasView>, AppError> {
+        self.store
+            .list_aliases()
+            .map(|rows| rows.into_iter().map(alias_view).collect())
+            .map_err(store_error)
+    }
+
+    fn record_broker_account_binding(
+        &mut self,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &BrokerCode,
+        broker_account: String,
+    ) -> Result<(), AppError> {
+        self.store
+            .record_broker_account_binding_within(owner, account, broker, &broker_account)
+            .map_err(binding_error)
+    }
+
+    fn broker_account_binding(
+        &mut self,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &BrokerCode,
+    ) -> Result<Option<String>, AppError> {
+        self.store
+            .broker_account_binding(owner, account, broker)
+            .map_err(binding_error)
+    }
+
+    fn upsert_sync_refusal(&mut self, record: SyncRefusalRecord) -> Result<(), AppError> {
+        self.store
+            .upsert_sync_refusal_within(&record)
+            .map_err(store_error)
+    }
+
+    fn settle_sync_refusals_besides(
+        &mut self,
+        filter: SyncRefusalFilter,
+        row_keys: &[String],
+    ) -> Result<(), AppError> {
+        self.store
+            .settle_sync_refusals_within(&filter, row_keys)
+            .map(|_settled| ())
+            .map_err(store_error)
+    }
+
+    fn record_broker_portfolio_snapshot(
+        &mut self,
+        snapshot: BrokerPortfolioSnapshotRecord,
+        positions: Vec<BrokerPortfolioPositionRecord>,
+        arrivals: Vec<BrokerBlockedArrivalRecord>,
+    ) -> Result<(), AppError> {
+        self.store
+            .record_broker_portfolio_snapshot_within(&snapshot, &positions, &arrivals)
+            .map_err(store_error)
+    }
+
+    fn import_plan_reads(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Option<ImportPlanReads>, AppError> {
+        import_plan_reads_of(self.store, owner, session)
+    }
+
+    fn import_commit_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Option<ImportCommitReceipt>, AppError> {
+        self.store
+            .import_commit_receipt(owner, session)
+            .map(|found| {
+                found.map(
+                    |StoredCommitReceipt { revision, receipt }| ImportCommitReceipt {
+                        revision,
+                        answer: receipt,
+                    },
+                )
+            })
+            .map_err(store_error)
+    }
+
+    fn commit_import_session(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        revision: &str,
+        answer: &str,
+    ) -> Result<(), AppError> {
+        self.store
+            .commit_import_session_within(owner, session, revision, answer)
+            .map(|_closed| ())
+            .map_err(import_session_error)
+    }
+
+    fn load_import_session(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Option<ImportSessionView>, AppError> {
+        self.store
+            .load_import_session(owner, session)
+            .map(|found| found.map(import_session_view))
+            .map_err(store_error)
+    }
+
+    fn list_import_observations(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Vec<ImportObservationView>, AppError> {
+        self.store
+            .load_import_session(owner, session)
+            .map_err(store_error)?
+            .ok_or(AppError::NotFound {
+                what: "an import session",
+                id: session.inner().to_string(),
+            })?;
+        self.store
+            .list_import_observations(session)
+            .map(|rows| rows.into_iter().map(import_observation_view).collect())
+            .map_err(store_error)
+    }
+
+    fn list_import_questions(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Vec<ImportQuestionView>, AppError> {
+        self.store
+            .load_import_session(owner, session)
+            .map_err(store_error)?
+            .ok_or(AppError::NotFound {
+                what: "an import session",
+                id: session.inner().to_string(),
+            })?;
+        self.store
+            .list_import_questions(session)
+            .map(|rows| rows.into_iter().map(import_question_view).collect())
+            .map_err(store_error)
+    }
+
+    fn list_account_details(&mut self, owner: OwnerId) -> Result<Vec<AccountDetailView>, AppError> {
+        self.store
+            .list_account_details(owner)
+            .map(|accounts| accounts.into_iter().map(account_detail_view).collect())
+            .map_err(store_error)
+    }
+
+    fn list_account_transfer_statements(
+        &mut self,
+        owner: OwnerId,
+    ) -> Result<Vec<AccountTransferStatementView>, AppError> {
+        self.store
+            .list_account_transfer_statements(owner)
+            .map(|statements| {
+                statements
+                    .into_iter()
+                    .map(
+                        |record: AccountTransferStatementRecord| AccountTransferStatementView {
+                            account: record.account,
+                            partners: record.partners,
+                        },
+                    )
+                    .collect()
+            })
+            .map_err(store_error)
+    }
+
+    fn list_classification_rules(
+        &mut self,
+        owner: OwnerId,
+    ) -> Result<Vec<ClassificationRuleView>, AppError> {
+        let rules = self.store.rule_history(owner).map_err(store_error)?;
+        rules.into_iter().map(classification_rule_view).collect()
+    }
+
+    fn hold_import_row(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        row_key: Option<String>,
+        concluded: bool,
+        payload: String,
+    ) -> Result<HeldImportRow, AppError> {
+        self.store
+            .hold_import_row_within(owner, session, row_key.as_deref(), concluded, &payload)
+            .map(|held| HeldImportRow {
+                row: import_observation_view(held.observation),
+                receipt: held.receipt,
+            })
+            .map_err(import_session_error)
+    }
+
+    fn record_import_question(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        row: u32,
+        asking: NewImportQuestion,
+    ) -> Result<ImportQuestionView, AppError> {
+        let asking = StoredNewQuestion {
+            question: asking.question,
+            alternatives: asking.alternatives,
+            prompt: asking.prompt,
+        };
+        self.store
+            .record_import_question_within(owner, session, row, &asking)
+            .map(import_question_view)
+            .map_err(import_session_error)
+    }
+
+    fn record_intake_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        row: u32,
+        receipt: &str,
+    ) -> Result<(), AppError> {
+        self.store
+            .record_intake_receipt_within(owner, session, row, receipt)
+            .map_err(import_session_error)
+    }
+
+    fn answer_import_question(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        answer: String,
+    ) -> Result<ImportQuestionView, AppError> {
+        self.store
+            .answer_import_question_within(owner, session, question, &answer)
+            .map(import_question_view)
+            .map_err(import_session_error)
+    }
+
+    fn attach_import_question_rule(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        rule: String,
+    ) -> Result<ImportQuestionView, AppError> {
+        self.store
+            .attach_import_question_rule_within(owner, session, question, &rule)
+            .map(import_question_view)
+            .map_err(import_session_error)
+    }
+
+    fn attach_import_answer_rule(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        rows: &[u32],
+        rule: ClassificationRuleId,
+        version: u32,
+    ) -> Result<(), AppError> {
+        self.store
+            .attach_import_answer_rule_within(owner, session, rows, rule, version)
+            .map_err(import_session_error)
+    }
+
+    fn create_classification_rule(
+        &mut self,
+        owner: OwnerId,
+        matcher: iaam_ingest::classification::RuleMatcher,
+        outcome: iaam_ingest::classification::Classification,
+    ) -> Result<ClassificationRuleView, AppError> {
+        let rule = new_rule_from_domain(&matcher, outcome);
+        let stored = self
+            .store
+            .insert_rule_within(owner, rule)
+            .map_err(rule_error(None))?;
+        classification_rule_view(stored)
+    }
+
+    fn import_answer_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+    ) -> Result<Option<String>, AppError> {
+        self.store
+            .import_answer_receipt(owner, session, question)
+            .map_err(store_error)
+    }
+
+    fn record_answer_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        receipt: &str,
+    ) -> Result<(), AppError> {
+        self.store
+            .record_answer_receipt_within(owner, session, question, receipt)
+            .map_err(import_session_error)
     }
 
     fn record_prices(
@@ -447,6 +771,130 @@ fn control_figures_view(record: StoredControlFigures) -> Result<ControlSection, 
 /// A closed session and a missing one are one `NotFound` here as they are in the
 /// store: distinguishing them would tell a caller holding a stranger's
 /// identifier that the session exists.
+/// One session's plan reads, on whichever connection the caller holds
+/// (ADR 0042 point 2).
+///
+/// The one list of reads a plan is computed from ([`ImportPlanReads`]). The
+/// assessment route reaches it through the port's `blocking`, the commit through
+/// the transaction handle, and both go through here so that the plan a caller
+/// approves and the plan a commit writes cannot be computed from different
+/// readings — a second list would be a second answer to «what does this plan
+/// depend on».
+///
+/// The owner is checked by the first read: a session identifier is not an access
+/// right (§14), and the rows, questions and figures carry no owner of their own.
+fn import_plan_reads_of(
+    store: &mut SqliteStore,
+    owner: OwnerId,
+    session: ImportSessionId,
+) -> Result<Option<ImportPlanReads>, AppError> {
+    let Some(found) = store
+        .load_import_session(owner, session)
+        .map_err(store_error)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ImportPlanReads {
+        session: import_session_view(found),
+        observations: store
+            .list_import_observations(session)
+            .map_err(store_error)?
+            .into_iter()
+            .map(import_observation_view)
+            .collect(),
+        questions: store
+            .list_import_questions(session)
+            .map_err(store_error)?
+            .into_iter()
+            .map(import_question_view)
+            .collect(),
+        control_figures: store
+            .list_import_control_figures(session)
+            .map_err(store_error)?
+            .into_iter()
+            .map(control_figures_view)
+            .collect::<Result<Vec<_>, _>>()?,
+        contours: contour_views(store, owner)?,
+        exclusions: store
+            .list_account_scope_exclusions(owner)
+            .map_err(store_error)?
+            .into_iter()
+            .map(
+                |record: AccountScopeExclusionRecord| AccountScopeExclusionView {
+                    account: record.account,
+                    reason: record.reason,
+                },
+            )
+            .collect(),
+        unresolved: store
+            .list_unresolved_accounts(owner)
+            .map_err(store_error)?
+            .into_iter()
+            .map(|record| UnresolvedAccountView {
+                session: ImportSessionId(record.import_session),
+                document_hash: record.document_hash.as_str().to_owned(),
+                printed: record.printed,
+                records: record.records,
+            })
+            .collect(),
+        accounts: store
+            .list_account_details(owner)
+            .map_err(store_error)?
+            .into_iter()
+            .map(account_detail_view)
+            .collect(),
+        transfer_statements: store
+            .list_account_transfer_statements(owner)
+            .map_err(store_error)?
+            .into_iter()
+            .map(
+                |record: AccountTransferStatementRecord| AccountTransferStatementView {
+                    account: record.account,
+                    partners: record.partners,
+                },
+            )
+            .collect(),
+        classification_rules: store
+            .rule_history(owner)
+            .map_err(store_error)?
+            .into_iter()
+            .map(classification_rule_view)
+            .collect::<Result<Vec<_>, _>>()?,
+        journal: store
+            .load_events_through(owner, time::Date::MAX)
+            .map_err(store_error)?,
+    }))
+}
+
+/// The owner's contours, each with the accounts of its current version.
+///
+/// One function because the assessment route and the plan's own read list both
+/// need it, and two loops over the same listing would be two answers to «which
+/// accounts does this contour hold».
+fn contour_views(store: &SqliteStore, owner: OwnerId) -> Result<Vec<ContourView>, AppError> {
+    let contours = store.list_contours(owner).map_err(store_error)?;
+    let mut views = Vec::with_capacity(contours.len());
+    for record in contours {
+        let record: ContourRecord = record;
+        // `load_contour` returns `None` for a version with no members
+        // and for a version that does not exist; the identity came from
+        // the listing, so here only the first reading is possible and an
+        // empty composition is the honest answer.
+        let accounts = store
+            .load_contour(owner, record.id, record.version)
+            .map_err(store_error)?
+            .map(|definition| definition.accounts().collect())
+            .unwrap_or_default();
+        views.push(ContourView {
+            id: record.id,
+            version: record.version,
+            title: record.title,
+            accounts,
+        });
+    }
+    Ok(views)
+}
+
 fn import_session_error(error: iaam_store::StoreError) -> AppError {
     match error {
         iaam_store::StoreError::NotFound { what, id } => AppError::NotFound { what, id },
@@ -498,6 +946,19 @@ fn store_error(error: iaam_store::StoreError) -> AppError {
             .unwrap_or_default(),
         },
         other => AppError::Store(other.to_string()),
+    }
+}
+
+/// The binding's one typed refusal beyond [`store_error`]'s arms: the account
+/// it names is not this owner's.
+///
+/// Unreachable behind a route that checks ownership first, but the sync
+/// resolves the account straight from the request, so the not-found refusal
+/// reaches the caller typed rather than as a fault.
+fn binding_error(error: iaam_store::StoreError) -> AppError {
+    match error {
+        iaam_store::StoreError::NotFound { what, id } => AppError::NotFound { what, id },
+        other => store_error(other),
     }
 }
 
@@ -646,6 +1107,15 @@ impl Store for SqliteAdapter {
                 .map_err(store_error)
         })
         .await
+    }
+
+    async fn removal_of(
+        &self,
+        owner: OwnerId,
+        event: iaam_core::ids::EventId,
+    ) -> Result<Option<Removal>, AppError> {
+        self.blocking(move |store| store.removal_of(owner, event).map_err(store_error))
+            .await
     }
 
     async fn list_journal_events(
@@ -935,30 +1405,8 @@ impl Store for SqliteAdapter {
     }
 
     async fn list_contours(&self, owner: OwnerId) -> Result<Vec<ContourView>, AppError> {
-        self.blocking(move |store| {
-            let contours = store.list_contours(owner).map_err(store_error)?;
-            let mut views = Vec::with_capacity(contours.len());
-            for record in contours {
-                let record: ContourRecord = record;
-                // `load_contour` returns `None` for a version with no members
-                // and for a version that does not exist; the identity came from
-                // the listing, so here only the first reading is possible and an
-                // empty composition is the honest answer.
-                let accounts = store
-                    .load_contour(owner, record.id, record.version)
-                    .map_err(store_error)?
-                    .map(|definition| definition.accounts().collect())
-                    .unwrap_or_default();
-                views.push(ContourView {
-                    id: record.id,
-                    version: record.version,
-                    title: record.title,
-                    accounts,
-                });
-            }
-            Ok(views)
-        })
-        .await
+        self.blocking(move |store| contour_views(store, owner))
+            .await
     }
 
     async fn report_default_contour(&self, owner: OwnerId) -> Result<Option<ContourId>, AppError> {
@@ -1017,24 +1465,9 @@ impl Store for SqliteAdapter {
         self.blocking(move |store| {
             store
                 .record_broker_account_binding(owner, account, &broker, &broker_account)
-                .map_err(|error| match error {
-                    // The binding named an account this owner does not hold.
-                    // Unreachable behind a route that checks ownership first,
-                    // but the sync resolves the account straight from the
-                    // request, so the not-found refusal reaches the caller
-                    // typed rather than as a fault.
-                    iaam_store::StoreError::NotFound { what, id } => {
-                        AppError::NotFound { what, id }
-                    }
-                    other => store_error(other),
-                })
+                .map_err(binding_error)
         })
         .await
-    }
-
-    async fn upsert_sync_refusal(&self, record: SyncRefusalRecord) -> Result<(), AppError> {
-        self.blocking(move |store| store.upsert_sync_refusal(&record).map_err(store_error))
-            .await
     }
 
     async fn list_open_sync_refusals(
@@ -1063,20 +1496,6 @@ impl Store for SqliteAdapter {
         self.blocking(move |store| {
             store
                 .settle_sync_refusals_besides(&filter, &row_keys)
-                .map_err(store_error)
-        })
-        .await
-    }
-
-    async fn record_broker_portfolio_snapshot(
-        &self,
-        snapshot: BrokerPortfolioSnapshotRecord,
-        positions: Vec<BrokerPortfolioPositionRecord>,
-        arrivals: Vec<BrokerBlockedArrivalRecord>,
-    ) -> Result<(), AppError> {
-        self.blocking(move |store| {
-            store
-                .record_broker_portfolio_snapshot(&snapshot, &positions, &arrivals)
                 .map_err(store_error)
         })
         .await
@@ -1593,6 +2012,15 @@ impl Store for SqliteAdapter {
                 .map_err(store_error)
         })
         .await
+    }
+
+    async fn import_plan_reads(
+        &self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Option<ImportPlanReads>, AppError> {
+        self.blocking(move |store| import_plan_reads_of(store, owner, session))
+            .await
     }
 
     async fn list_import_sessions(
@@ -2407,6 +2835,23 @@ fn classification_rule_view(
 /// The classifier's own [`RuleMatcher`](iaam_ingest::classification::RuleMatcher)
 /// and [`Classification`](iaam_ingest::classification::Classification), spelled
 /// as `iaam-store`'s typed columns.
+/// The store's answers when a rule write is refused, in this layer's words.
+///
+/// One mapping for the route's write and the one an answer makes inside its
+/// transaction: two would eventually word one refusal two ways.
+fn rule_error(replaces: Option<Uuid>) -> impl FnOnce(iaam_store::StoreError) -> AppError {
+    move |error| match error {
+        iaam_store::StoreError::NotFound { .. } => AppError::NotFound {
+            what: "an active classification rule",
+            id: replaces.map_or_else(String::new, |id| id.to_string()),
+        },
+        iaam_store::StoreError::AlreadyExists { what } => AppError::Conflict {
+            what: what.to_owned(),
+        },
+        other => store_error(other),
+    }
+}
+
 fn new_rule_from_domain(
     matcher: &iaam_ingest::classification::RuleMatcher,
     outcome: iaam_ingest::classification::Classification,
@@ -2456,16 +2901,7 @@ impl ClassificationRuleStore for SqliteAdapter {
                 Some(previous) => store.amend_rule(owner, ClassificationRuleId(previous), rule),
                 None => store.insert_rule(owner, rule),
             }
-            .map_err(|error| match error {
-                iaam_store::StoreError::NotFound { .. } => AppError::NotFound {
-                    what: "an active classification rule",
-                    id: replaces.map_or_else(String::new, |id| id.to_string()),
-                },
-                iaam_store::StoreError::AlreadyExists { what } => AppError::Conflict {
-                    what: what.to_owned(),
-                },
-                other => store_error(other),
-            })?;
+            .map_err(rule_error(replaces))?;
             classification_rule_view(stored)
         })
         .await

@@ -196,26 +196,9 @@ impl FinamClient {
     ) -> Result<String, FinamError> {
         validate_account_id(account_id)?;
         let transactions = self
-            .paginated_interval(account_id, "/transactions", "transactions", from, to, allowance)
+            .transactions_interval(account_id, from, to, allowance)
             .await?;
         Ok(serde_json::json!({ "transactions": transactions }).to_string())
-    }
-
-    /// Return the raw body of the account's executed trades for a whole
-    /// interval (`GET /v1/accounts/{account_id}/trades`), using the same
-    /// interval-splitting completeness proof as [`Self::get_transactions`].
-    pub async fn get_trades(
-        &self,
-        account_id: &str,
-        from: Date,
-        to: Date,
-        allowance: &RequestAllowance,
-    ) -> Result<String, FinamError> {
-        validate_account_id(account_id)?;
-        let trades = self
-            .paginated_interval(account_id, "/trades", "trades", from, to, allowance)
-            .await?;
-        Ok(serde_json::json!({ "trades": trades }).to_string())
     }
 
     /// Return the raw body of the asset's description (`GET
@@ -260,11 +243,9 @@ impl FinamClient {
     /// half's end instant equals the right half's start — the halves
     /// cover every instant of the whole interval exactly once between
     /// them, the middle day included.
-    fn paginated_interval<'a>(
+    fn transactions_interval<'a>(
         &'a self,
         account_id: &'a str,
-        suffix: &'static str,
-        array_field: &'static str,
         from: Date,
         to: Date,
         allowance: &'a RequestAllowance,
@@ -273,12 +254,12 @@ impl FinamClient {
             if from > to {
                 return Ok(Vec::new());
             }
-            let items = self
-                .paginated_page(account_id, suffix, array_field, from, to, allowance)
+            let transactions = self
+                .transactions_page(account_id, from, to, allowance)
                 .await?;
             let limit = usize::try_from(self.transactions_limit).unwrap_or(usize::MAX);
-            if items.len() < limit {
-                return Ok(items);
+            if transactions.len() < limit {
+                return Ok(transactions);
             }
             let whole_days = (to - from).whole_days();
             if whole_days == 0 {
@@ -286,18 +267,11 @@ impl FinamClient {
             }
             let middle = from + time::Duration::days(whole_days / 2);
             let mut merged = self
-                .paginated_interval(account_id, suffix, array_field, from, middle, allowance)
+                .transactions_interval(account_id, from, middle, allowance)
                 .await?;
             let after_middle = middle.next_day().ok_or(FinamError::PartialResponse)?;
             let rest = self
-                .paginated_interval(
-                    account_id,
-                    suffix,
-                    array_field,
-                    after_middle,
-                    to,
-                    allowance,
-                )
+                .transactions_interval(account_id, after_middle, to, allowance)
                 .await?;
             merged.extend(rest);
             Ok(merged)
@@ -305,16 +279,14 @@ impl FinamClient {
     }
 
     /// One request of the interval fetch: the page the contract answers
-    /// with, its items as the wire printed them. iaam's inclusive
+    /// with, its transactions as the wire printed them. iaam's inclusive
     /// [from, to] goes on the wire as the half-open instant range
     /// [from 00:00, (to + 1 day) 00:00), because Finam's
     /// `interval.end_time` is exclusive — an end at midnight of `to`
     /// itself would leave the whole `to` day outside the request.
-    async fn paginated_page(
+    async fn transactions_page(
         &self,
         account_id: &str,
-        suffix: &'static str,
-        array_field: &'static str,
         from: Date,
         to: Date,
         allowance: &RequestAllowance,
@@ -328,15 +300,15 @@ impl FinamClient {
             ("limit", self.transactions_limit.to_string()),
         ];
         let (body, _) = self
-            .get_account(account_id, suffix, &query, allowance)
+            .get_account(account_id, "/transactions", &query, allowance)
             .await?;
         let value: Value =
             serde_json::from_str(&body).map_err(|_| FinamError::MalformedResponse)?;
-        let items = value
-            .get(array_field)
+        let transactions = value
+            .get("transactions")
             .and_then(Value::as_array)
             .ok_or(FinamError::MalformedResponse)?;
-        Ok(items.clone())
+        Ok(transactions.clone())
     }
 
     /// The account ids the access sees, from `POST /v1/sessions/details`.

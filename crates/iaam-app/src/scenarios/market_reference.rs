@@ -162,23 +162,25 @@ pub async fn list_market_fx(
     query: MarketFxQuery,
 ) -> Result<MarketSeries<MarketFxView>, AppError> {
     validate_range(query.from, query.to)?;
-    let knowledge_as_of = format_timestamp(query.knowledge_as_of)?;
+    let knowledge_as_of = format_timestamp(query.knowledge_as_of.to_offset(time::UtcOffset::UTC))?;
     let base_code = query.base.code().to_owned();
     let quote_code = query.quote.code().to_owned();
-    let series = SeriesKey {
-        source_id: "cbr".to_owned(),
-        dataset: "fx".to_owned(),
-        series_key: format!("{base_code}:{quote_code}"),
-    };
     let from = query.from.to_string();
     let to = query.to.to_string();
     let store = services.market_store.lock().await;
     let complete_through = store
-        .complete_through_at_or_before(&series, &knowledge_as_of)
+        .fx_complete_through_at_or_before(
+            "cbr",
+            "fx",
+            (&base_code, &quote_code),
+            query.from,
+            &knowledge_as_of,
+        )
         .map_err(store_error)?;
     let rows = store
         .fx_between(
-            &series,
+            "cbr",
+            "fx",
             &base_code,
             &quote_code,
             MarketWindow {
@@ -189,7 +191,11 @@ pub async fn list_market_fx(
         )
         .map_err(store_error)?;
     Ok(MarketSeries {
-        rows: rows.into_iter().map(fx_view).collect::<Result<_, _>>()?,
+        rows: dedupe_repeated_rates(
+            rows.into_iter()
+                .map(fx_view)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
         complete_through,
     })
 }
@@ -286,6 +292,19 @@ fn fx_view(row: FxRow) -> Result<MarketFxView, AppError> {
         observed_at: canonical_timestamp(&row.observed_at)?,
         quality: "official".to_owned(),
     })
+}
+
+/// Keep the first observation of each successive value on a date.
+/// The query orders observations by date and knowledge time.
+fn dedupe_repeated_rates(rows: Vec<MarketFxView>) -> Vec<MarketFxView> {
+    let mut rows = rows;
+    rows.dedup_by(|current, previous| {
+        current.date == previous.date
+            && current.nominal == previous.nominal
+            && current.value == previous.value
+            && current.unit_rate == previous.unit_rate
+    });
+    rows
 }
 
 fn key_rate_observation(row: &KeyRateRow) -> Result<KeyRateObservation, AppError> {

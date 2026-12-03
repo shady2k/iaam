@@ -244,8 +244,12 @@ fn refuses_a_partial_operations_page() {
 
 #[test]
 fn parses_portfolio_into_cash_and_position_claims() -> Result<(), Box<dyn Error>> {
-    let body = include_str!("../../../tests/fixtures/api/tinkoff-portfolio.json");
-    let parsed = parse_portfolio(body)?;
+    let mut portfolio: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/api/tinkoff-portfolio.json"
+    ))?;
+    // The adapter adds the currency after resolving the position with CurrencyBy.
+    portfolio["positions"][0]["currency"] = serde_json::json!("rub");
+    let parsed = parse_portfolio(&portfolio.to_string())?;
 
     assert!(parsed.refused.is_empty(), "{:?}", parsed.refused);
     assert_eq!(parsed.claims.len(), 2);
@@ -284,11 +288,13 @@ fn maps_each_currency_position_without_aggregate_totals() -> Result<(), Box<dyn 
             "positions": [
                 {
                     "instrumentType": "currency",
+                    "currency": "rub",
                     "quantity": {"units": "199729", "nano": 730000000},
                     "currentPrice": {"currency": "rub", "units": "1", "nano": 0}
                 },
                 {
                     "instrumentType": "currency",
+                    "currency": "usd",
                     "quantity": {"units": "10", "nano": 500000000},
                     "averagePositionPrice": {"currency": "usd", "units": "1", "nano": 0}
                 }

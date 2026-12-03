@@ -1065,22 +1065,23 @@ impl BrokerChannel for TinkoffChannel {
                     .and_then(serde_json::Value::as_str)
                     == Some("currency")
                 {
-                    let identity = position
-                        .get("instrumentUid")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|id| !id.is_empty())
-                        .map(|id| (id.to_owned(), InstrumentIdType::Uid))
-                        .or_else(|| {
-                            position
-                                .get("figi")
-                                .and_then(serde_json::Value::as_str)
-                                .filter(|id| !id.is_empty())
-                                .map(|id| (id.to_owned(), InstrumentIdType::Figi))
-                        });
-                    if let Some((id, id_type)) = identity {
-                        match self
-                            .resolve_description(
-                                (&id, id_type),
+                    let identity = [
+                        ("instrumentUid", InstrumentIdType::Uid),
+                        ("figi", InstrumentIdType::Figi),
+                        ("positionUid", InstrumentIdType::PositionUid),
+                    ]
+                    .into_iter()
+                    .find_map(|(field, id_type)| {
+                        position
+                            .get(field)
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|id| !id.trim().is_empty())
+                            .map(|id| (id, id_type))
+                    });
+                    let description = match identity {
+                        Some(identity) => {
+                            self.resolve_description(
+                                identity,
                                 &position,
                                 context,
                                 &mut currency_cache,
@@ -1091,23 +1092,24 @@ impl BrokerChannel for TinkoffChannel {
                             )
                             .await?
                             .description
-                        {
-                            Ok(description) => {
-                                position["currency"] = serde_json::json!(
-                                    description.nominal.currency().code()
-                                );
-                            }
-                            Err(reason) => {
-                                refused.push(Quarantined {
-                                    reason: format!("currency portfolio row refused: {reason}"),
-                                    raw: position,
-                                    dimensions: [Dimension::Cash].into_iter().collect(),
-                                });
-                                continue;
-                            }
                         }
+                        None => Err(
+                            "CurrencyBy requires an instrument UID, position UID or FIGI"
+                                .to_owned(),
+                        ),
+                    };
+                    match description {
+                        Ok(description) => {
+                            position["currency"] =
+                                serde_json::json!(description.nominal.currency().code());
+                            accepted_positions.push(position);
+                        }
+                        Err(reason) => refused.push(Quarantined {
+                            reason: format!("currency portfolio row refused: {reason}"),
+                            raw: position,
+                            dimensions: [Dimension::Cash].into_iter().collect(),
+                        }),
                     }
-                    accepted_positions.push(position);
                     continue;
                 }
                 if position
@@ -5865,11 +5867,12 @@ mod tests {
     }
     #[test]
     fn t_invest_portfolio_answers_with_current_date_semantics() {
-        let snapshot = adapt_portfolio(
-            include_str!("../../../../tests/fixtures/api/tinkoff-portfolio.json"),
-            None,
-        )
-        .expect("portfolio adaptation");
+        let mut portfolio: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/api/tinkoff-portfolio.json"
+        ))
+        .expect("portfolio fixture");
+        portfolio["positions"][0]["currency"] = serde_json::json!("rub");
+        let snapshot = adapt_portfolio(&portfolio.to_string(), None).expect("portfolio adaptation");
 
         assert_eq!(snapshot.as_of, PortfolioAsOf::Current);
         assert!(snapshot.refused.is_empty());
@@ -6002,6 +6005,7 @@ mod tests {
             "positions": [
                 {
                     "instrumentType": "currency",
+                    "currency": "rub",
                     "quantity": {"units": "0", "nano": 0},
                     "positionUid": "aaaaaaaa-0000-0000-0000-0000000000c1",
                     "instrumentUid": "bbbbbbbb-0000-0000-0000-0000000000c2",
@@ -6010,6 +6014,7 @@ mod tests {
                 },
                 {
                     "instrumentType": "currency",
+                    "currency": "rub",
                     "quantity": {"nano": 500000000},
                     "positionUid": "aaaaaaaa-0000-0000-0000-0000000000c3",
                     "instrumentUid": "bbbbbbbb-0000-0000-0000-0000000000c4",
@@ -7064,6 +7069,69 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn currency_positions_use_position_uid_and_quarantine_an_unidentified_balance() {
+        let position_uid = "aaaaaaaa-0000-0000-0000-000000000001";
+        let position = serde_json::json!({
+            "instrumentType": "currency",
+            "quantity": {"units": "12", "nano": 340_000_000},
+            "currentPrice": {"units": "90", "nano": 0, "currency": "rub"}
+        });
+        let mut identified = position.clone();
+        identified["positionUid"] = serde_json::json!(position_uid);
+        let (gateway, log, _) = fake::gateway(
+            vec![
+                Answer::status(
+                    200,
+                    &serde_json::json!({
+                        "positions": [identified, position.clone()]
+                    })
+                    .to_string(),
+                ),
+                Answer::status(
+                    200,
+                    &serde_json::json!({
+                        "instrument": {
+                            "isoCurrencyName": "usd", "currency": "rub", "lot": 1,
+                            "nominal": {"currency": "usd", "units": "1", "nano": 0}
+                        }
+                    })
+                    .to_string(),
+                ),
+            ],
+            None,
+        );
+        let snapshot = channel(gateway)
+            .fetch_portfolio(
+                AccountId::new_random(),
+                "invented-account",
+                time::macros::date!(2026 - 08 - 31),
+                broker_context(None),
+            )
+            .await
+            .expect("read both positions");
+
+        assert_eq!(snapshot.claims.len(), 1);
+        assert!(matches!(
+            snapshot.claims[0],
+            ControlClaim::CashBalance {
+                currency: iaam_core::money::CurrencyCode::Usd, amount, ..
+            } if amount.raw() == 1_234
+        ));
+        assert_eq!(snapshot.refused.len(), 1);
+        assert_eq!(snapshot.refused[0].raw, position);
+        assert_eq!(
+            snapshot.refused[0].dimensions,
+            [Dimension::Cash].into_iter().collect()
+        );
+        assert!(snapshot.refused[0].reason.contains("CurrencyBy requires"));
+        let log = log.lock().expect("request log");
+        assert_eq!(log.len(), 2);
+        let lookup: serde_json::Value = serde_json::from_str(&log[1]).expect("lookup");
+        assert_eq!(lookup["idType"], "INSTRUMENT_ID_TYPE_POSITION_UID");
+        assert_eq!(lookup["id"], position_uid);
     }
 
     #[tokio::test]

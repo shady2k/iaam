@@ -729,7 +729,11 @@ fn currency_claim(position: &RawPortfolioPosition) -> Result<ControlClaim, Parse
         .quantity
         .as_ref()
         .ok_or(ParseError::MissingField { field: "quantity" })?;
-    let currency = position_currency(position)?;
+    let currency = position
+        .currency
+        .as_deref()
+        .ok_or(ParseError::MissingField { field: "currency" })
+        .and_then(parse_currency)?;
     let money = parse_money(
         &RawMoneyValue {
             units: quantity.units.clone(),
@@ -953,28 +957,6 @@ fn parse_portfolio_position_row(
         blocked_lots,
         class_code: position.class_code.clone(),
     })
-}
-
-fn position_currency(position: &RawPortfolioPosition) -> Result<CurrencyCode, ParseError> {
-    let currency = position
-        .currency
-        .as_deref()
-        .or_else(|| {
-            position
-                .current_price
-                .as_ref()
-                .and_then(|price| price.currency.as_deref())
-        })
-        .or_else(|| {
-            position
-                .average_position_price
-                .as_ref()
-                .and_then(|price| price.currency.as_deref())
-        })
-        .ok_or(ParseError::MissingField {
-            field: "currentPrice.currency",
-        })?;
-    parse_currency(currency)
 }
 
 fn parse_operation(item: RawOperation, raw: Value) -> ChannelOperation {
@@ -1531,10 +1513,6 @@ struct RawPortfolioPosition {
     /// Resolved ISO currency code for a `currency` position (set by the adapter
     /// from `CurrencyBy`, since `currentPrice.currency` is the quote currency).
     currency: Option<String>,
-    #[serde(rename = "currentPrice")]
-    current_price: Option<RawMoneyValue>,
-    #[serde(rename = "averagePositionPrice")]
-    average_position_price: Option<RawMoneyValue>,
     /// Whether the broker reports any part of the position blocked.
     blocked: Option<bool>,
     #[serde(rename = "blockedLots")]
@@ -2076,6 +2054,24 @@ mod tests {
                 at: super::BalancePoint::Closing,
             }
         );
+    }
+
+    #[test]
+    fn a_currency_position_with_only_a_quote_reports_no_cash_balance() {
+        let parsed = super::parse_portfolio(
+            r#"{"positions":[{
+                "instrumentType":"currency",
+                "quantity":{"units":"12","nano":340000000},
+                "currentPrice":{"units":"90","currency":"rub"}
+            }]}"#,
+        )
+        .expect("parse portfolio");
+        assert!(parsed.claims.is_empty());
+        assert_eq!(parsed.refused.len(), 1);
+        assert!(matches!(
+            parsed.refused[0].reason,
+            ParseError::MissingField { field: "currency" }
+        ));
     }
 
     #[test]

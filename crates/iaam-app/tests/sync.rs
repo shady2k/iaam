@@ -301,6 +301,25 @@ fn invented_description(request: &HttpRequest) -> String {
     .to_string()
 }
 
+/// `InstrumentsService/CurrencyBy` (`CurrencyResponse` in the published
+/// contract): the currency instrument itself, whose `isoCurrencyName` and
+/// `nominal` name the currency the position holds — not the currency its
+/// quote is printed in. An invented rouble instrument answers for every
+/// handle, so a scripted portfolio needs one more answer per currency
+/// handle rather than a bank of them.
+fn invented_currency_description(request: &HttpRequest) -> String {
+    let body: serde_json::Value =
+        serde_json::from_str(request.body().expect("currency request body").payload())
+            .expect("currency request JSON");
+    let uid = body["id"].as_str().expect("currency handle");
+    serde_json::json!({"instrument":{
+        "uid": uid, "figi":"", "ticker":"RUB", "classCode":"CURRENCY",
+        "isin":"", "lot":1, "currency":"rub", "isoCurrencyName":"RUB",
+        "name":"Invented rouble", "nominal":{"currency":"rub","units":"1","nano":0}
+    }})
+    .to_string()
+}
+
 fn trade(account: AccountId, instrument: InstrumentId, custody: CustodyId) -> SubmittedOperation {
     SubmittedOperation {
         account,
@@ -1134,6 +1153,9 @@ impl Transport for ScriptedTinvest {
         let description;
         let body = if url.ends_with("InstrumentsService/GetInstrumentBy") {
             description = invented_description(request);
+            description.as_str()
+        } else if url.ends_with("InstrumentsService/CurrencyBy") {
+            description = invented_currency_description(request);
             description.as_str()
         } else if url.ends_with("UsersService/GetAccounts") {
             self.accounts

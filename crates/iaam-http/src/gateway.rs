@@ -196,13 +196,6 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         destination: Destination::FinamApi,
-        scope: MethodScope::Named("AccountsService.Trades"),
-        documented: Some(200),
-        used: 100,
-        window: MINUTE,
-    },
-    Budget {
-        destination: Destination::FinamApi,
         scope: MethodScope::Named("AssetsService.GetAsset"),
         documented: Some(200),
         used: 100,
@@ -1174,10 +1167,6 @@ fn broker_budget_key(destination: Destination, path: &str) -> Option<&'static st
             if let Some(account) = account_path.strip_suffix("/transactions") {
                 return (!account.is_empty() && !account.contains('/'))
                     .then_some("AccountsService.Transactions");
-            }
-            if let Some(account) = account_path.strip_suffix("/trades") {
-                return (!account.is_empty() && !account.contains('/'))
-                    .then_some("AccountsService.Trades");
             }
             (!account_path.is_empty() && !account_path.contains('/'))
                 .then_some("AccountsService.GetAccount")

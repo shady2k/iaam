@@ -696,10 +696,17 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
-    /// Return published exchange-rate observations within the range as of the time of knowledge.
+    /// Return published exchange-rate observations for one pair within the range, as of the time of
+    /// knowledge.
+    ///
+    /// The pair names its rows: `fx_observations` carries both codes, while the run they belong to
+    /// names the request that fetched them. The CBR daily file publishes every pair at once, so the
+    /// run's series key does not decide which rows are the pair's and is not read here.
+    /// Dropping the UTC suffix orders a whole second before its fractional observations.
     pub fn fx_between(
         &self,
-        series: &SeriesKey,
+        source_id: &str,
+        dataset: &str,
         from_code: &str,
         to_code: &str,
         window: MarketWindow<'_>,
@@ -712,19 +719,18 @@ impl SqliteStore {
              WHERE f.source_id = ?1
                AND r.source_id = ?1
                AND r.dataset = ?2
-               AND r.series_key = ?3
-               AND f.from_code = ?4
-               AND f.to_code = ?5
-               AND f.trade_date BETWEEN ?6 AND ?7
-               AND f.observed_at <= ?8
+               AND f.from_code = ?3
+               AND f.to_code = ?4
+               AND f.trade_date BETWEEN ?5 AND ?6
+               AND rtrim(f.observed_at, 'Z') <= rtrim(?7, 'Z')
                AND r.status = 'succeeded'
-             ORDER BY f.trade_date, f.observed_at",
+               AND (r.source_id <> 'cbr' OR f.to_code = 'RUB')
+             ORDER BY f.trade_date, rtrim(f.observed_at, 'Z')",
         )?;
         let rows = statement.query_map(
             params![
-                &series.source_id,
-                &series.dataset,
-                &series.series_key,
+                source_id,
+                dataset,
                 from_code,
                 to_code,
                 window.from,
@@ -745,6 +751,64 @@ impl SqliteStore {
         )?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// Return the contiguous FX coverage starting at the requested date, as of the time of
+    /// knowledge. Each successful run must have published the pair itself.
+    /// A CBR daily observation proves its own date, even if the run recorded a wider request.
+    pub fn fx_complete_through_at_or_before(
+        &self,
+        source_id: &str,
+        dataset: &str,
+        pair: (&str, &str),
+        from: Date,
+        knowledge_as_of: &str,
+    ) -> Result<Option<Date>, StoreError> {
+        let (from_code, to_code) = pair;
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT
+                 CASE WHEN r.source_id = 'cbr' AND r.series_key = 'daily'
+                      THEN f.trade_date ELSE r.covered_from END AS first_day,
+                 CASE WHEN r.source_id = 'cbr' AND r.series_key = 'daily'
+                      THEN f.trade_date ELSE r.covered_to END AS last_day
+             FROM fx_observations AS f
+             JOIN sync_runs AS r ON r.id = f.sync_run_id
+             WHERE f.source_id = ?1 AND r.source_id = ?1 AND r.dataset = ?2
+               AND f.from_code = ?3 AND f.to_code = ?4
+               AND rtrim(f.observed_at, 'Z') <= rtrim(?5, 'Z')
+               AND rtrim(r.finished_at, 'Z') <= rtrim(?5, 'Z')
+               AND r.status = 'succeeded'
+               AND (r.source_id <> 'cbr' OR f.to_code = 'RUB')
+               AND f.trade_date BETWEEN r.covered_from AND r.covered_to
+               AND last_day >= ?6
+             ORDER BY first_day, last_day",
+        )?;
+        let mut intervals = statement.query(params![
+            source_id,
+            dataset,
+            from_code,
+            to_code,
+            knowledge_as_of,
+            format_date(from),
+        ])?;
+        let mut next_uncovered = from;
+        let mut complete_through = None;
+        while let Some(interval) = intervals.next()? {
+            let first: String = interval.get(0)?;
+            if parse_date(&first)? > next_uncovered {
+                break;
+            }
+            let last: String = interval.get(1)?;
+            let last = parse_date(&last)?;
+            if last >= next_uncovered {
+                complete_through = Some(last);
+                let Some(next_day) = last.next_day() else {
+                    break;
+                };
+                next_uncovered = next_day;
+            }
+        }
+        Ok(complete_through)
     }
 
     /// Return published key-rate observations within the range.

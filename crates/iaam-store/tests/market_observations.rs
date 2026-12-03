@@ -1272,7 +1272,8 @@ fn fx_rates_are_returned_only_within_window_and_at_knowledge_time() {
 
     let found = store
         .fx_between(
-            &series,
+            &series.source_id,
+            &series.dataset,
             "USD",
             "RUB",
             iaam_store::market::MarketWindow {
@@ -1284,6 +1285,237 @@ fn fx_rates_are_returned_only_within_window_and_at_knowledge_time() {
         .expect("read rates");
 
     assert_eq!(found, rows[..2].to_vec());
+}
+
+/// The CBR daily file publishes every pair in one run, so a pair's rows are named by
+/// their two codes and the boundary belongs to the run that brought them. Reading the
+/// pair back through a series name no write used is exactly what made synced rates
+/// invisible (iaam-gteu6).
+#[test]
+fn a_daily_files_rates_are_read_back_by_their_pair_and_their_run_sets_the_boundary() {
+    let (mut store, _) = store_with_instrument();
+    let file = SeriesKey {
+        source_id: "cbr".to_owned(),
+        dataset: "fx".to_owned(),
+        series_key: "daily".to_owned(),
+    };
+    let run = store
+        .begin_run(file, date!(2026 - 08 - 26), date!(2026 - 08 - 26), lease())
+        .expect("daily run started");
+    store
+        .record_fx(
+            &run,
+            "raw-daily",
+            &[
+                FxRow {
+                    from_code: "USD".to_owned(),
+                    to_code: "RUB".to_owned(),
+                    trade_date: "2026-08-26".to_owned(),
+                    observed_at: "2026-08-26T12:00:00Z".to_owned(),
+                    nominal: 1,
+                    value: "80.50".to_owned(),
+                    unit_rate: "80.50".to_owned(),
+                },
+                FxRow {
+                    from_code: "EUR".to_owned(),
+                    to_code: "RUB".to_owned(),
+                    trade_date: "2026-08-26".to_owned(),
+                    observed_at: "2026-08-26T12:00:00Z".to_owned(),
+                    nominal: 1,
+                    value: "94.50".to_owned(),
+                    unit_rate: "94.50".to_owned(),
+                },
+            ],
+        )
+        .expect("rates recorded");
+    store
+        .finish_run(&run, RunOutcome::Succeeded, None)
+        .expect("rates published");
+
+    let window = |knowledge_as_of: &'static str| iaam_store::market::MarketWindow {
+        from: "2026-08-26",
+        to: "2026-08-26",
+        knowledge_as_of,
+    };
+    let usd = store
+        .fx_between("cbr", "fx", "USD", "RUB", window("2099-01-01T00:00:00Z"))
+        .expect("read rates");
+    assert_eq!(usd.len(), 1, "the pair is what names its rows");
+    assert_eq!(usd[0].from_code, "USD");
+    assert_eq!(
+        store
+            .fx_between("cbr", "fx", "USD", "RUB", window("2020-01-01T00:00:00Z"))
+            .expect("read before the answer was known"),
+        Vec::new()
+    );
+
+    let pair = SeriesKey {
+        source_id: "cbr".to_owned(),
+        dataset: "fx".to_owned(),
+        series_key: "USD:RUB".to_owned(),
+    };
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                &pair.source_id,
+                &pair.dataset,
+                ("USD", "RUB"),
+                date!(2026 - 08 - 26),
+                "2099-01-01T00:00:00Z",
+            )
+            .expect("pair boundary"),
+        Some(date!(2026 - 08 - 26)),
+        "the daily run's own boundary speaks for the pair it published"
+    );
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                &pair.source_id,
+                &pair.dataset,
+                ("USD", "RUB"),
+                date!(2026 - 08 - 26),
+                "2020-01-01T00:00:00Z",
+            )
+            .expect("pair boundary before publication"),
+        None
+    );
+
+    let unpublished = SeriesKey {
+        source_id: "cbr".to_owned(),
+        dataset: "fx".to_owned(),
+        series_key: "USD:EUR".to_owned(),
+    };
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                &unpublished.source_id,
+                &unpublished.dataset,
+                ("USD", "EUR"),
+                date!(2026 - 08 - 26),
+                "2099-01-01T00:00:00Z",
+            )
+            .expect("no boundary"),
+        None,
+        "a pair nothing published has no boundary"
+    );
+}
+
+#[test]
+fn daily_fx_coverage_is_per_pair_and_uses_published_days_only() {
+    let (mut store, _) = store_with_instrument();
+    for (key, base, quote, day, finished_at) in [
+        (
+            "daily",
+            "USD",
+            "RUB",
+            date!(2026 - 08 - 26),
+            "2026-08-26T13:00:00Z",
+        ),
+        (
+            "daily",
+            "EUR",
+            "RUB",
+            date!(2026 - 08 - 27),
+            "2026-08-27T13:00:00Z",
+        ),
+        (
+            "R01235:EUR",
+            "USD",
+            "EUR",
+            date!(2026 - 08 - 27),
+            "2026-08-27T13:00:00Z",
+        ),
+        (
+            "daily",
+            "USD",
+            "RUB",
+            date!(2026 - 08 - 27),
+            "2026-08-28T13:00:00Z",
+        ),
+    ] {
+        let run = store
+            .begin_run(
+                SeriesKey {
+                    source_id: "cbr".to_owned(),
+                    ..series_with_dataset("fx", key)
+                },
+                date!(2026 - 08 - 20),
+                day,
+                lease(),
+            )
+            .expect("start");
+        store
+            .record_fx(
+                &run,
+                "invented",
+                &[FxRow {
+                    from_code: base.to_owned(),
+                    to_code: quote.to_owned(),
+                    trade_date: day.to_string(),
+                    observed_at: format!("{day}T12:00:00Z"),
+                    nominal: 1,
+                    value: "80".to_owned(),
+                    unit_rate: "80".to_owned(),
+                }],
+            )
+            .expect("record");
+        store
+            .finish_run(&run, RunOutcome::Succeeded, None)
+            .expect("publish");
+        store
+            .connection()
+            .execute(
+                "UPDATE sync_runs SET finished_at = ?1 WHERE id = ?2",
+                rusqlite::params![finished_at, run.id],
+            )
+            .expect("set the historical publication time");
+    }
+
+    let through = |base, quote, from, knowledge| {
+        store
+            .fx_complete_through_at_or_before("cbr", "fx", (base, quote), from, knowledge)
+            .expect("read coverage")
+    };
+    let after_first = "2026-08-27T14:00:00Z";
+    let after_second = "2026-08-28T14:00:00Z";
+    assert_eq!(
+        through("USD", "RUB", date!(2026 - 08 - 20), after_second),
+        None
+    );
+    assert_eq!(
+        through("USD", "RUB", date!(2026 - 08 - 27), after_first),
+        None
+    );
+    assert_eq!(
+        through("EUR", "RUB", date!(2026 - 08 - 27), after_first),
+        Some(date!(2026 - 08 - 27))
+    );
+    assert_eq!(
+        through("USD", "RUB", date!(2026 - 08 - 26), after_first),
+        Some(date!(2026 - 08 - 26))
+    );
+    assert_eq!(
+        through("USD", "RUB", date!(2026 - 08 - 26), after_second),
+        Some(date!(2026 - 08 - 27))
+    );
+    assert_eq!(
+        through("USD", "EUR", date!(2026 - 08 - 27), after_second),
+        None
+    );
+    let mislabeled = store
+        .fx_between(
+            "cbr",
+            "fx",
+            "USD",
+            "EUR",
+            iaam_store::market::MarketWindow {
+                from: "2026-08-20",
+                to: "2026-08-27",
+                knowledge_as_of: after_second,
+            },
+        )
+        .expect("read legacy rates");
+    assert!(mislabeled.is_empty());
 }
 
 #[test]

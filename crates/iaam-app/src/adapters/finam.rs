@@ -16,13 +16,11 @@ use async_trait::async_trait;
 use iaam_broker::finam::{
     ChannelMoney, ChannelOperation, ChannelOperationKind, FINAM_PARSER_VERSION, FinamClient,
     FinamError, ParseError, parse_asset_description, parse_operations, parse_portfolio,
-    parse_trades,
 };
 use iaam_broker::operation_kind::OperationKindDictionary;
 use iaam_core::event::kind::{FeeOrigin, IncomeKind, TaxOrigin};
 use iaam_core::event::provenance::ParserVersion;
 use iaam_core::ids::{AccountId, InstrumentId, SourceId};
-use iaam_core::instrument::InstrumentKind;
 #[cfg(test)]
 use iaam_core::instrument::AliasNamespace;
 use iaam_core::money::CurrencyCode;
@@ -158,15 +156,7 @@ impl BrokerChannel for FinamChannel {
                 .get_transactions(broker_account, from, to, allowance),
         )
         .await?;
-        let mut operations = parse_operations(&body).map_err(parse_error)?;
-        let trades_body = bounded(
-            deadline,
-            "the Finam trades request",
-            self.client.get_trades(broker_account, from, to, allowance),
-        )
-        .await?;
-        let trades = parse_trades(&trades_body).map_err(parse_error)?;
-        operations.extend(trades);
+        let operations = parse_operations(&body).map_err(parse_error)?;
         let symbols = Symbols {
             channel: self,
             context,
@@ -885,60 +875,20 @@ async fn trade_operation(
     }
     // The gross is the money Finam itself states for the trade:
     // `change_original`, the change in the instrument's own currency.
-    // For rows from `GET /v1/accounts/{id}/trades` (`AccountTrade`), Finam
-    // omits `change_original` and reports `price`, `size`, and `currency`
-    // instead. For non-bond instruments (shares, ETFs, funds, currencies)
-    // `price` is per unit in `currency`, so exact `price * size` in minor
-    // units is unambiguous. Bonds (and instruments of unknown kind) are
-    // quarantined when `change_original` is absent, because bond prices may
-    // be quoted as a percentage of face value which `AccountTrade` omits.
-    let (instrument, currency, gross_minor) = if let Some(money) = operation.change_original {
-        let currency = money.currency;
-        let gross_minor = money_amount(money, "change_original")?;
-        let instrument = symbols.required(&operation).await?;
-        (instrument, currency, gross_minor)
-    } else if let (Some(price), Some(currency)) = (operation.price, operation.price_currency) {
-        let symbol = operation
-            .symbol
-            .as_deref()
-            .ok_or_else(|| row_unparsable("operation does not contain symbol"))?;
-        let instrument = symbols.required(&operation).await?;
-        let description = symbols
-            .channel
-            .description_of(symbol, symbols.broker_account, symbols.context)
-            .await
-            .map_err(|error| match error {
-                BrokerError::Unparsable { detail, .. } | BrokerError::Refused { detail, .. } => {
-                    row_unparsable(detail)
-                }
-                other => RowRefusal::Fatal(other),
-            })?;
-        match description.kind {
-            Some(
-                InstrumentKind::Share
-                | InstrumentKind::Etf
-                | InstrumentKind::MutualFund
-                | InstrumentKind::Currency,
-            ) => {
-                let gross_minor = exact_gross_minor(price, quantity, currency)?;
-                (instrument, currency, gross_minor)
-            }
-            Some(InstrumentKind::Bond) => {
-                return Err(row_unparsable(
-                    "bond trade from /trades does not contain change_original or face value: \
-                     cannot compute gross_minor without assuming price basis",
-                ));
-            }
-            None | Some(_) => {
-                return Err(row_unparsable(
-                    "trade from /trades does not contain change_original and instrument kind \
-                     does not establish a per-unit price basis",
-                ));
-            }
-        }
-    } else {
-        return Err(row_unparsable("trade does not contain change_original"));
-    };
+    // Computing a gross from the price would have to assume the price's
+    // basis (a bond's price is a percentage of its face value), its
+    // currency and the face value — none of which the transactions answer
+    // carries — so a trade whose money Finam does not state is refused,
+    // never computed by assumption. `change` folds every instrument into
+    // rubles and is not the trade's money in its own terms.
+    let money = operation
+        .change_original
+        .ok_or_else(|| row_unparsable("trade does not contain change_original"))?;
+    let currency = money.currency;
+    let gross_minor = money_amount(money, "change_original")?;
+    // The instrument resolves only after the row's own facts stand: a row
+    // this channel could not record anyway spends no asset read.
+    let instrument = symbols.required(&operation).await?;
     // The commission arrives as its own COMMISSION/FEE row and becomes a Fee;
     // a fee inside the trade as well would charge the account twice. The
     // interest-bearing trades were refused above, so the recorded fact
@@ -990,33 +940,6 @@ async fn trade_operation(
         description: operation.transaction_name,
         counterparty: None,
     })
-}
-
-fn exact_gross_minor(price: Dec, quantity: Dec, currency: CurrencyCode) -> Result<i64, RowRefusal> {
-    let gross = price
-        .inner()
-        .checked_mul(quantity.inner())
-        .ok_or_else(|| row_unparsable("trade price * quantity overflow"))?;
-    let scale = 10_i64
-        .checked_pow(currency.minor_units())
-        .ok_or_else(|| row_unparsable("currency minor_units overflow"))?;
-    let scaled = gross
-        .checked_mul(scale.into())
-        .ok_or_else(|| row_unparsable("trade gross minor units overflow"))?;
-    if !scaled.fract().is_zero() {
-        return Err(row_unparsable(format!(
-            "trade gross {} cannot be represented in currency minor units {:?}",
-            gross, currency
-        )));
-    }
-    let minor: i64 = scaled
-        .trunc()
-        .try_into()
-        .map_err(|_| row_unparsable("trade gross minor units out of i64 range"))?;
-    if minor <= 0 {
-        return Err(row_unparsable("trade gross must be positive"));
-    }
-    Ok(minor)
 }
 
 /// A non-trade row becomes exactly the fact its kind names, or a refusal
@@ -1359,10 +1282,6 @@ mod tests {
         Answer::status(200, r#"{"token":"invented-finam-session-token"}"#)
     }
 
-    fn empty_trades() -> Answer {
-        Answer::status(200, r#"{"trades":[]}"#)
-    }
-
     /// The ISIN the invented instrument carries, and the asset description
     /// that names it. One answer per distinct symbol serves a whole sync:
     /// a second wire read of the same symbol would exhaust the script.
@@ -1459,7 +1378,7 @@ mod tests {
         let (instruments, expected) = directory(&[ISIN]).await;
         let channel = channel(
             fake::gateway(
-                vec![session_answer(), page(&transactions_page()), empty_trades(), asset_answer()],
+                vec![session_answer(), page(&transactions_page()), asset_answer()],
                 None,
             )
             .0,
@@ -1567,7 +1486,7 @@ mod tests {
         .to_string();
         let (instruments, expected) = directory(&[ISIN]).await;
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades(), asset_answer()], None).0,
+            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
             instruments,
         );
         let parsed = channel
@@ -1611,7 +1530,7 @@ mod tests {
         .to_string();
         let (instruments, expected) = directory(&[ISIN]).await;
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades(), asset_answer()], None).0,
+            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
             instruments,
         );
         let parsed = channel
@@ -1671,7 +1590,7 @@ mod tests {
         // invented description cannot establish the instrument's identity.
         let channel = channel(
             fake::gateway(
-                vec![session_answer(), page(&body), empty_trades(), asset_with_isin("")],
+                vec![session_answer(), page(&body), asset_with_isin("")],
                 None,
             )
             .0,
@@ -1717,7 +1636,7 @@ mod tests {
         });
         let body = json!({"transactions": [row]}).to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades()], None).0,
+            fake::gateway(vec![session_answer(), page(&body)], None).0,
             directory(&[]).await.0,
         );
         let parsed = channel
@@ -1768,7 +1687,7 @@ mod tests {
         let body = json!({"transactions": rows}).to_string();
         // No asset answer: refused names and absent symbols need no catalogue read.
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades()], None).0,
+            fake::gateway(vec![session_answer(), page(&body)], None).0,
             directory(&[]).await.0,
         );
         let parsed = channel
@@ -1820,7 +1739,7 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades(), asset_answer()], None).0,
+            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
             directory(&[ISIN]).await.0,
         );
 
@@ -1860,7 +1779,7 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades(), asset_answer()], None).0,
+            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
             directory(&[ISIN]).await.0,
         );
 
@@ -1924,7 +1843,7 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades(), asset_answer()], None).0,
+            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
             directory(&[ISIN]).await.0,
         );
 
@@ -1987,7 +1906,7 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades(), asset_answer()], None).0,
+            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
             directory(&[ISIN]).await.0,
         );
 
@@ -2056,7 +1975,7 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades(), asset_answer()], None).0,
+            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
             directory(&[ISIN]).await.0,
         );
 
@@ -2145,7 +2064,7 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades(), asset_answer()], None).0,
+            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
             directory(&[ISIN]).await.0,
         );
 
@@ -2196,7 +2115,7 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades(), asset_answer()], None).0,
+            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
             directory(&[ISIN]).await.0,
         );
 
@@ -2241,7 +2160,7 @@ mod tests {
     async fn an_empty_page_over_an_empty_dictionary_is_an_empty_sync() {
         let body = json!({ "transactions": [] }).to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), empty_trades()], None).0,
+            fake::gateway(vec![session_answer(), page(&body)], None).0,
             directory(&[ISIN]).await.0,
         );
 
@@ -2295,7 +2214,7 @@ mod tests {
         let channel = FinamChannel::new(
             FinamClient::new(
                 token(),
-                fake::gateway(vec![session_answer(), page(&body), empty_trades()], None).0,
+                fake::gateway(vec![session_answer(), page(&body)], None).0,
             ),
             SourceId::new_random(),
             dictionary,
@@ -2612,7 +2531,7 @@ mod tests {
             fake::gateway(
                 vec![
                     session_answer(),
-                    page(&operations), empty_trades(),
+                    page(&operations),
                     asset_with_isin(FIXT_ISIN),
                     asset_with_isin(OTHR_ISIN),
                     page(&portfolio),
@@ -2732,7 +2651,7 @@ mod tests {
             fake::gateway(
                 vec![
                     session_answer(),
-                    page(&operations), empty_trades(),
+                    page(&operations),
                     asset_with_isin(GOOD_ISIN),
                     page(&portfolio),
                 ],
@@ -2827,7 +2746,7 @@ mod tests {
             fake::gateway(
                 vec![
                     session_answer(),
-                    page(&operations), empty_trades(),
+                    page(&operations),
                     asset_with_isin(GOOD_ISIN),
                 ],
                 None,
@@ -3045,7 +2964,7 @@ mod tests {
             fake::gateway(
                 vec![
                     session_answer(),
-                    page(&operations), empty_trades(),
+                    page(&operations),
                     Answer::status(403, "forbidden"),
                 ],
                 None,
@@ -3071,99 +2990,6 @@ mod tests {
             "symbol FIXT@MISX is not resolved to an instrument: Finam refused its asset \
              description: Finam token is invalid — record the instrument with the ISIN \
              it actually carries, then sync this range again"
-        );
-    }
-
-    #[tokio::test]
-    async fn trades_endpoint_imports_equity_and_quarantines_bond_without_change_original() {
-        let bond_isin = "RU000ABOND01";
-        let (instruments, ids) = directory(&[ISIN, bond_isin]).await;
-        let equity_id = ids[0];
-        let transactions_body = json!({ "transactions": [] }).to_string();
-        let trades_body = json!({
-            "trades": [
-                {
-                    "trade_id": "tr-equity-1",
-                    "symbol": SYMBOL,
-                    "price": { "value": "150.5" },
-                    "size": { "value": "2" },
-                    "side": "SIDE_BUY",
-                    "timestamp": "2025-06-11T10:00:00Z",
-                    "currency": "RUB",
-                    "commission": { "value": { "value": "1.5" }, "currency": "RUB" }
-                },
-                {
-                    "trade_id": "tr-bond-1",
-                    "symbol": "BOND@MISX",
-                    "price": { "value": "98.5" },
-                    "size": { "value": "1" },
-                    "side": "SIDE_BUY",
-                    "timestamp": "2025-06-11T10:05:00Z",
-                    "currency": "RUB"
-                }
-            ]
-        })
-        .to_string();
-        let bond_asset = Answer::status(
-            200,
-            &json!({
-                "isin": bond_isin,
-                "ticker": "BOND",
-                "name": "Fixture Bond",
-                "type": "BOND",
-                "quote_currency": "RUB"
-            })
-            .to_string(),
-        );
-        let channel = channel(
-            fake::gateway(
-                vec![
-                    session_answer(),
-                    page(&transactions_body),
-                    page(&trades_body),
-                    asset_answer(),
-                    bond_asset,
-                ],
-                None,
-            )
-            .0,
-            instruments,
-        );
-        let outcome = channel
-            .fetch_operations(
-                account(),
-                "Main",
-                date!(2025 - 06 - 01),
-                date!(2025 - 06 - 30),
-                broker_context(None),
-            )
-            .await
-            .expect("trades sync completes");
-
-        assert_eq!(outcome.accepted.len(), 1, "{:?}", outcome.accepted);
-        assert_eq!(
-            outcome.accepted[0].idempotency_key.as_deref(),
-            Some("trade:tr-equity-1")
-        );
-        assert!(matches!(
-            outcome.accepted[0].kind,
-            OperationKind::Buy {
-                instrument,
-                gross_minor: 30_100,
-                fee_minor: None,
-                accrued_interest_minor: None,
-                currency: CurrencyCode::Rub,
-                ..
-            } if instrument == equity_id
-        ));
-
-        assert_eq!(outcome.quarantined.len(), 1, "{:?}", outcome.quarantined);
-        assert!(
-            outcome.quarantined[0]
-                .reason
-                .contains("bond trade from /trades"),
-            "{}",
-            outcome.quarantined[0].reason
         );
     }
 }

@@ -21,6 +21,7 @@ use crate::event::Event;
 use crate::event::allocation::BasisAllocation;
 use crate::event::corporate_action::{BasisTransferRule, CorporateAction};
 use crate::event::kind::{DateCertainty, EventKind, IncomeKind, TradeSide};
+use crate::event::leg::Leg;
 use crate::event::offer::OfferExerciseAction;
 use crate::ids::{AccountId, EventId, InstrumentId};
 use crate::money::{Money, MoneyError, Quantity};
@@ -45,18 +46,33 @@ pub struct LotKey {
 pub enum LotError {
     #[error("the registry has no disposal rule for version {version:?}")]
     UnknownRule { version: LotRuleVersion },
-    #[error("sale {event:?} without a preceding position in instrument {instrument:?}")]
+    #[error("event {event:?} requests {requested:?} without a preceding position for {key:?}")]
     SaleWithoutPosition {
+        key: LotKey,
         event: EventId,
-        instrument: InstrumentId,
+        requested: Quantity,
+    },
+    #[error(
+        "event {event:?} for {key:?}: insufficient quantity: requested {requested:?}, available {available:?}"
+    )]
+    InsufficientQuantity {
+        key: LotKey,
+        event: EventId,
+        requested: Quantity,
+        available: Quantity,
     },
     #[error("the registry has no amortisation rule for version {version:?}")]
     UnknownAmortisationRule { version: AmortisationRuleVersion },
     #[error(
-        "the event declares quantity {declared:?}, but the account holds {held:?} of this security: \
+        "event {event:?} for {key:?} declares quantity {declared:?}, but the account holds {held:?}: \
          the corporate action applies to the entire position, and the discrepancy is a source defect"
     )]
-    QuantityMismatch { held: Quantity, declared: Quantity },
+    QuantityMismatch {
+        key: LotKey,
+        event: EventId,
+        held: Quantity,
+        declared: Quantity,
+    },
     #[error(transparent)]
     Amortisation(#[from] AmortisationError),
     #[error(transparent)]
@@ -65,6 +81,107 @@ pub enum LotError {
     Money(#[from] MoneyError),
     #[error(transparent)]
     Numeric(#[from] NumericError),
+}
+
+/// The first event that prevented reconstructing a position's lots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnprojectedPosition {
+    pub key: LotKey,
+    pub event: EventId,
+    pub reason: PositionFailure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PositionFailure {
+    InsufficientQuantity {
+        requested: Quantity,
+        available: Quantity,
+    },
+    SaleWithoutPosition {
+        requested: Quantity,
+    },
+    QuantityMismatch {
+        requested: Quantity,
+        available: Quantity,
+    },
+    ConversionDependsOnUnprojectedPosition {
+        instrument: InstrumentId,
+    },
+}
+
+impl PositionFailure {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InsufficientQuantity { .. } => "insufficient_quantity",
+            Self::SaleWithoutPosition { .. } => "sale_without_position",
+            Self::QuantityMismatch { .. } => "quantity_mismatch",
+            Self::ConversionDependsOnUnprojectedPosition { .. } => {
+                "conversion_depends_on_unprojected_position"
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn quantities(self) -> Option<(Quantity, Quantity)> {
+        match self {
+            Self::InsufficientQuantity {
+                requested,
+                available,
+            }
+            | Self::QuantityMismatch {
+                requested,
+                available,
+            } => Some((requested, available)),
+            Self::SaleWithoutPosition { requested } => Some((requested, Quantity::zero())),
+            Self::ConversionDependsOnUnprojectedPosition { .. } => None,
+        }
+    }
+}
+
+impl LotError {
+    #[must_use]
+    pub const fn unprojected_position(&self) -> Option<UnprojectedPosition> {
+        let (key, event, reason) = match *self {
+            Self::InsufficientQuantity {
+                key,
+                event,
+                requested,
+                available,
+            } => (
+                key,
+                event,
+                PositionFailure::InsufficientQuantity {
+                    requested,
+                    available,
+                },
+            ),
+            Self::SaleWithoutPosition {
+                key,
+                event,
+                requested,
+            } => (
+                key,
+                event,
+                PositionFailure::SaleWithoutPosition { requested },
+            ),
+            Self::QuantityMismatch {
+                key,
+                event,
+                held,
+                declared,
+            } => (
+                key,
+                event,
+                PositionFailure::QuantityMismatch {
+                    requested: declared,
+                    available: held,
+                },
+            ),
+            _ => return None,
+        };
+        Some(UnprojectedPosition { key, event, reason })
+    }
 }
 
 /// Why the realised result for the instrument cannot be computed.
@@ -221,6 +338,24 @@ impl Default for InstrumentLots {
 }
 
 impl InstrumentLots {
+    fn require_available(
+        &self,
+        key: LotKey,
+        event: EventId,
+        requested: Quantity,
+    ) -> Result<(), LotError> {
+        let available = self.quantity()?;
+        if available.0 < requested.0 {
+            return Err(LotError::InsufficientQuantity {
+                key,
+                event,
+                requested,
+                available,
+            });
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn lots(&self) -> &[Lot] {
         &self.lots
@@ -561,6 +696,8 @@ struct DisposalFacts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LotBook {
     entries: BTreeMap<LotKey, InstrumentLots>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unprojected: BTreeMap<LotKey, UnprojectedPosition>,
     rule_version: LotRuleVersion,
     applied_rule: Option<RuleId>,
     /// Amortisation rule version. Separate from the disposal version:
@@ -587,6 +724,7 @@ impl LotBook {
     pub fn new(rule_version: LotRuleVersion) -> Self {
         Self {
             entries: BTreeMap::new(),
+            unprojected: BTreeMap::new(),
             rule_version,
             applied_rule: None,
             amortisation_version: default_amortisation_version(),
@@ -631,6 +769,89 @@ impl LotBook {
 
     pub fn iter(&self) -> impl Iterator<Item = (&LotKey, &InstrumentLots)> {
         self.entries.iter()
+    }
+
+    pub fn unprojected(&self) -> impl Iterator<Item = &UnprojectedPosition> {
+        self.unprojected.values()
+    }
+
+    #[must_use]
+    pub fn is_unprojected(&self, key: &LotKey) -> bool {
+        self.unprojected.contains_key(key)
+    }
+
+    /// Exclude failed positions from the returns report's lot calculations while
+    /// leaving cash and income reading to the other journal projections.
+    pub(super) fn apply_for_returns(
+        &mut self,
+        event: &Event,
+        rules: &RuleRegistry,
+    ) -> Result<(), LotError> {
+        let key = |instrument| LotKey {
+            account: event.account,
+            instrument,
+        };
+        let conversion = match &event.kind {
+            EventKind::CorporateAction {
+                action:
+                    CorporateAction::Conversion {
+                        predecessor,
+                        successor,
+                        ..
+                    },
+            } => Some((key(*predecessor), key(*successor))),
+            _ => None,
+        };
+        if let Some((from, to)) = conversion {
+            if self.is_unprojected(&from) || self.is_unprojected(&to) {
+                self.exclude_conversion_pair(event.id, from, to);
+                return Ok(());
+            }
+        }
+        let leg_key = |leg: &Leg| {
+            leg.instrument.map(|instrument| LotKey {
+                account: leg.account,
+                instrument,
+            })
+        };
+        if event
+            .legs
+            .iter()
+            .filter_map(leg_key)
+            .any(|key| self.is_unprojected(&key))
+            || matches!(&event.kind, EventKind::Income { instrument: Some(instrument), .. }
+                if self.is_unprojected(&key(*instrument)))
+        {
+            return Ok(());
+        }
+
+        if let Err(error) = self.apply(event, rules) {
+            let Some(failure) = error.unprojected_position() else {
+                return Err(error);
+            };
+            self.exclude(failure);
+            if let Some((from, to)) = conversion {
+                self.exclude_conversion_pair(event.id, from, to);
+            }
+        }
+        Ok(())
+    }
+
+    fn exclude(&mut self, failure: UnprojectedPosition) {
+        self.entries.remove(&failure.key);
+        self.unprojected.entry(failure.key).or_insert(failure);
+    }
+
+    fn exclude_conversion_pair(&mut self, event: EventId, from: LotKey, to: LotKey) {
+        for (key, other) in [(from, to), (to, from)] {
+            self.exclude(UnprojectedPosition {
+                key,
+                event,
+                reason: PositionFailure::ConversionDependsOnUnprojectedPosition {
+                    instrument: other.instrument,
+                },
+            });
+        }
     }
 
     /// Applying an event to the lot book.
@@ -999,8 +1220,9 @@ impl LotBook {
             .entries
             .get(&key)
             .ok_or(LotError::SaleWithoutPosition {
+                key,
                 event: event.id,
-                instrument: facts.instrument,
+                requested: facts.quantity,
             })?;
 
         // Compute using a copy and replace the whole value: otherwise failure on the second
@@ -1052,8 +1274,9 @@ impl LotBook {
             .entries
             .get(&from)
             .ok_or(LotError::SaleWithoutPosition {
+                key: from,
                 event: event.id,
-                instrument: facts.predecessor,
+                requested: facts.quantity_in,
             })?
             .clone();
 
@@ -1138,14 +1361,20 @@ impl LotBook {
             .entries
             .get(&key)
             .ok_or(LotError::SaleWithoutPosition {
+                key,
                 event: event.id,
-                instrument: key.instrument,
+                requested: declared,
             })?;
         let held = entry.quantity()?;
         if held == declared {
             Ok(())
         } else {
-            Err(LotError::QuantityMismatch { held, declared })
+            Err(LotError::QuantityMismatch {
+                key,
+                event: event.id,
+                held,
+                declared,
+            })
         }
     }
 
@@ -1225,9 +1454,11 @@ impl LotBook {
             .entries
             .get_mut(&key)
             .ok_or(LotError::SaleWithoutPosition {
+                key,
                 event: event.id,
-                instrument,
+                requested: quantity,
             })?;
+        entry.require_available(key, event.id, quantity)?;
         let from_unpriced = entry.unpriced.0.min(quantity.0);
         let left = quantity.0.checked_sub(from_unpriced)?;
         // Compute before mutating: an oversized transfer must not consume lots.
@@ -1273,9 +1504,11 @@ impl LotBook {
             .entries
             .get_mut(&key)
             .ok_or(LotError::SaleWithoutPosition {
+                key,
                 event: event.id,
-                instrument: key.instrument,
+                requested: quantity,
             })?;
+        entry.require_available(key, event.id, quantity)?;
 
         // The reconstructed quantity is disposed of first: it was acquired
         // before everything else the system observed. It has no cost,

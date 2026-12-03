@@ -1856,6 +1856,123 @@ async fn instrument_post_retains_broker_metadata_in_its_get_view() {
 }
 
 #[tokio::test]
+async fn returns_keeps_cash_flows_when_a_sale_exceeds_the_recorded_lots() {
+    let (harness, path) = harness_on_disk().await;
+    seed_instrument(&path, &harness);
+    seed_custody(&path, &harness).await;
+    let (status, contour) = call(
+        &harness.router,
+        post(
+            "/v1/contours",
+            &harness.owner_token,
+            &json!({ "title": "Incomplete lot history", "accounts": [harness.account.inner()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{contour}");
+    let contour =
+        ContourId(Uuid::parse_str(contour["contour"].as_str().expect("contour ID")).unwrap());
+    let account = harness.account.inner();
+    let instrument = harness.instrument.inner();
+    let custody = harness.custody.inner();
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source_label": "incomplete lot history",
+                "operations": [
+                    {
+                        "account": account, "type": "deposit", "amount": "1000.00", "currency": "RUB",
+                        "dates": { "cash_posted": "2025-12-01" }
+                    },
+                    {
+                        "account": account, "type": "buy", "amount": "300.00", "currency": "RUB",
+                        "instrument": instrument, "custody": custody, "quantity": "3",
+                        "dates": { "trade": "2025-12-02", "cash_posted": "2025-12-02" }
+                    },
+                    {
+                        "account": account, "type": "sell", "amount": "500.00", "currency": "RUB",
+                        "instrument": instrument, "custody": custody, "quantity": "5",
+                        "dates": { "trade": "2025-12-03", "cash_posted": "2025-12-03" }
+                    },
+                    {
+                        "account": account, "type": "income", "amount": "12.00", "currency": "RUB",
+                        "instrument": instrument, "kind": "dividend",
+                        "dates": { "cash_posted": "2025-12-04" }
+                    },
+                    {
+                        "account": account, "type": "withdrawal", "amount": "50.00", "currency": "RUB",
+                        "dates": { "cash_posted": "2025-12-05" }
+                    }
+                ]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+    assert!(
+        verdicts
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["verdict"] == "provisional"),
+        "{verdicts}"
+    );
+    let sale = verdicts[2]["event_id"].as_str().expect("recorded sale");
+
+    let (status, report) = call(
+        &harness.router,
+        get(
+            &format!("/v1/reports/returns?contour={}&currency=RUB", contour.0),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["contributed"]["value"], "1000.00");
+    assert_eq!(report["withdrawn"]["value"], "50.00");
+    assert_eq!(
+        report["income_by_kind"]["value"],
+        json!([
+            { "kind": "dividend", "amount": { "amount": "12.00", "currency": "RUB" } }
+        ])
+    );
+    assert_eq!(
+        report["unprojected_positions"],
+        json!([{
+            "account": account,
+            "instrument": instrument,
+            "event": sale,
+            "code": "insufficient_quantity",
+            "requested": "5",
+            "available": "3"
+        }])
+    );
+    assert_eq!(
+        report["terminal_value"]["not_computable"],
+        "position_not_projected"
+    );
+    assert_eq!(
+        report["xirr_pre_tax"]["not_computable"],
+        "position_not_projected"
+    );
+    assert_eq!(
+        report["liquidation_value_before_exit_costs_and_tax"]["value_before_exit_costs_and_tax"]["not_computable"],
+        "position_not_projected"
+    );
+    assert_eq!(report["data_quality"]["status"], "incomplete");
+    assert!(
+        SqliteStore::open(&path)
+            .unwrap()
+            .load_snapshot(harness.owner, contour, ContourVersion(1), LotRuleVersion(1))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn returns_report_serializes_bond_metrics_and_all_nested_dto_branches() {
     let (harness, path) = harness_on_disk().await;
     let (status, instrument_response) = call(
@@ -2913,6 +3030,7 @@ async fn the_openapi_document_enumerates_and_explains_every_refusal() {
     assert_eq!(
         published_vocabulary(&spec, "NotComputableCodeDto"),
         vec![
+            "position_not_projected",
             "missing_price",
             "missing_fx_rate",
             "quotation_basis_contradicts_evidence",

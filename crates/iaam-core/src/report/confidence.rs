@@ -596,6 +596,14 @@ pub fn returns_confidence(
 ) -> ReportConfidence {
     let mut caveats = population.caveats();
     for uncovered in &report.data_quality.position_coverage.uncovered {
+        if matches!(
+            uncovered.reason,
+            crate::returns::UncoveredReason::NotComputable {
+                reason: crate::returns::NotComputable::PositionNotProjected { .. }
+            }
+        ) {
+            continue;
+        }
         caveats.push(Caveat::new(
             CaveatKind::UnpricedPosition,
             CaveatSubject::Instrument(uncovered.instrument),

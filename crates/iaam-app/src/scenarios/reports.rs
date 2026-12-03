@@ -16,10 +16,14 @@ use iaam_core::perimeter::{
     NegativeCashSpan, PerimeterAssessment, PerimeterPolicy, assess, assess_effective,
 };
 use iaam_core::projection::balances::Balances;
+use iaam_core::projection::lots::LotKey;
 use iaam_core::projection::money_flow::{DateWindow, MoneyFlow};
 use iaam_core::projection::offers::OfferBook;
+use iaam_core::projection::state::LedgerState;
 use iaam_core::projection::stated_securities::StatedSecuritiesLedger;
-use iaam_core::projection::{Projection, ProjectionContext, ProjectionError, advance, project};
+use iaam_core::projection::{
+    Projection, ProjectionContext, ProjectionError, advance, project, project_for_returns,
+};
 use iaam_core::reconciliation::claim::AssertionPeriod;
 use iaam_core::reconciliation::{OpeningAnchors, ReconciliationLedger};
 use iaam_core::report::assets;
@@ -1248,19 +1252,53 @@ pub async fn returns(
         lot_rule: query.lot_rule,
     };
 
-    let projection = build_projection(
+    let complete;
+    let partial;
+    let (state, snapshot) = match build_projection(
         services,
         principal.owner,
         &projection_events,
         &context,
         held.is_empty(),
     )
-    .await?;
-    let instruments: BTreeSet<InstrumentId> = projection
-        .state()
+    .await
+    {
+        Ok(projection) => {
+            complete = projection;
+            (complete.state(), Some(complete.snapshot()))
+        }
+        Err(AppError::Projection(ProjectionError::Lot(error)))
+            if error.unprojected_position().is_some() =>
+        {
+            partial = project_for_returns(&projection_events, &context)
+                .map_err(AppError::from_projection)?;
+            for failure in partial.book().unprojected() {
+                let quantities = failure.reason.quantities();
+                tracing::warn!(
+                    contour = %definition.id().0,
+                    account = %failure.key.account.inner(),
+                    instrument = %failure.key.instrument.inner(),
+                    event = %failure.event.inner(),
+                    code = failure.reason.code(),
+                    requested = ?quantities.map(|(requested, _)| requested.0.inner()),
+                    available = ?quantities.map(|(_, available)| available.0.inner()),
+                    "position lots could not be projected for returns"
+                );
+            }
+            (&partial, None)
+        }
+        Err(error) => return Err(error),
+    };
+    let instruments: BTreeSet<InstrumentId> = state
         .balances()
         .iter_positions()
         .filter(|(key, quantity)| definition.contains(key.account) && !quantity.0.is_zero())
+        .filter(|(key, _)| {
+            !state.book().is_unprojected(&LotKey {
+                account: key.account,
+                instrument: key.instrument,
+            })
+        })
         .map(|(key, _)| key.instrument)
         .collect();
     let market_inputs =
@@ -1273,10 +1311,13 @@ pub async fn returns(
     // being asked to. The held rows also carry freshly minted identifiers that
     // differ on the next call, so such a snapshot could not even be recognised
     // again. Decision 0018 §5.
-    if held.is_empty() && snapshot_may_be_saved(as_of, today) {
+    if let Some(snapshot) = snapshot
+        && held.is_empty()
+        && snapshot_may_be_saved(as_of, today)
+    {
         services
             .store
-            .save_snapshot(principal.owner, projection.snapshot().clone())
+            .save_snapshot(principal.owner, snapshot.clone())
             .await?;
     }
 
@@ -1291,8 +1332,8 @@ pub async fn returns(
     // as a journal row received later does.
     reconciliation_events.extend(held.through(Date::MAX));
 
-    let report = report_from_projection(
-        &projection,
+    let report = report_from_state(
+        state,
         query,
         ReportInputs {
             fx: &fx,
@@ -1624,8 +1665,8 @@ fn offer_book_through(
     Ok(book)
 }
 
-fn report_from_projection(
-    projection: &Projection,
+fn report_from_state(
+    state: &LedgerState,
     query: &ReturnsQuery,
     inputs: ReportInputs<'_>,
     definition: &ContourDefinition,
@@ -1637,7 +1678,7 @@ fn report_from_projection(
     let offer_book = offer_book_through(reconciliation_events, as_of)?;
 
     Ok(returns_report_with_bond_inputs(
-        projection.state(),
+        state,
         &ReturnsRequest {
             contour: definition,
             coordinate: KnowledgeCoordinate {
@@ -1856,8 +1897,8 @@ mod tests {
             lot_rule: LotRuleVersion(1),
             held: HeldScope::None,
         };
-        let report = report_from_projection(
-            &projection,
+        let report = report_from_state(
+            projection.state(),
             &query,
             ReportInputs {
                 fx: &query.fx,

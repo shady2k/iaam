@@ -1269,6 +1269,15 @@ fn fx_rates_are_returned_only_within_window_and_at_knowledge_time() {
     store
         .finish_run(&run, RunOutcome::Succeeded, None)
         .expect("rates published");
+    // The run published before the slice below is asked for: a rate is known from the
+    // moment its run finished, which is later than the moment the answer was observed.
+    store
+        .connection()
+        .execute(
+            "UPDATE sync_runs SET finished_at = '2026-08-04T12:00:00Z' WHERE id = ?1",
+            rusqlite::params![run.id],
+        )
+        .expect("publication moment recorded");
 
     let found = store
         .fx_between(
@@ -1285,6 +1294,76 @@ fn fx_rates_are_returned_only_within_window_and_at_knowledge_time() {
         .expect("read rates");
 
     assert_eq!(found, rows[..2].to_vec());
+}
+
+/// A historical slice asks what was known at its own moment, and a rate the source
+/// published afterwards was not. The row read applies the run's publication time the
+/// way the completeness read already did: otherwise `/v1/market/fx` and the annual
+/// report answer a past date with a rate that did not exist yet.
+#[test]
+fn a_rate_observed_before_the_slice_is_unknown_until_its_run_finishes() {
+    let (mut store, _) = store_with_instrument();
+    let series = series_with_dataset("fx", "USD/RUB");
+    let run = store
+        .begin_run(
+            series.clone(),
+            date!(2026 - 08 - 27),
+            date!(2026 - 08 - 27),
+            lease(),
+        )
+        .expect("rates started");
+    store
+        .record_fx(
+            &run,
+            "raw-late",
+            &[FxRow {
+                from_code: "USD".to_owned(),
+                to_code: "RUB".to_owned(),
+                trade_date: "2026-08-27".to_owned(),
+                // 15:00 MSK on the 27th, published at 16:00 MSK on the 28th.
+                observed_at: "2026-08-27T12:00:00Z".to_owned(),
+                nominal: 1,
+                value: "80".to_owned(),
+                unit_rate: "80".to_owned(),
+            }],
+        )
+        .expect("rate recorded");
+    store
+        .finish_run(&run, RunOutcome::Succeeded, None)
+        .expect("rates published");
+    store
+        .connection()
+        .execute(
+            "UPDATE sync_runs SET finished_at = '2026-08-28T13:00:00Z' WHERE id = ?1",
+            rusqlite::params![run.id],
+        )
+        .expect("publication moment recorded");
+
+    let slice = |knowledge_as_of: &'static str| {
+        store
+            .fx_between(
+                &series.source_id,
+                &series.dataset,
+                "USD",
+                "RUB",
+                iaam_store::market::MarketWindow {
+                    from: "2026-08-27",
+                    to: "2026-08-27",
+                    knowledge_as_of,
+                },
+            )
+            .expect("read rates")
+    };
+
+    assert!(
+        slice("2026-08-27T14:00:00Z").is_empty(),
+        "17:00 MSK on the 27th is before the run that published the rate finished"
+    );
+    assert_eq!(
+        slice("2026-08-28T14:00:00Z").len(),
+        1,
+        "the rate appears once its run has finished"
+    );
 }
 
 /// The CBR daily file publishes every pair in one run, so a pair's rows are named by

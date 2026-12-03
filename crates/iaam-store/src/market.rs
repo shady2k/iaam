@@ -703,6 +703,11 @@ impl SqliteStore {
     /// names the request that fetched them. The CBR daily file publishes every pair at once, so the
     /// run's series key does not decide which rows are the pair's and is not read here.
     /// Dropping the UTC suffix orders a whole second before its fractional observations.
+    ///
+    /// A rate is known once the run that fetched it finished, so the boundary is the run's own
+    /// `finished_at`, not the moment its answer was observed: a slice of the past must not answer
+    /// with a rate the source had not published yet, and [`Self::fx_complete_through_at_or_before`]
+    /// reads the same boundary.
     pub fn fx_between(
         &self,
         source_id: &str,
@@ -723,6 +728,7 @@ impl SqliteStore {
                AND f.to_code = ?4
                AND f.trade_date BETWEEN ?5 AND ?6
                AND rtrim(f.observed_at, 'Z') <= rtrim(?7, 'Z')
+               AND rtrim(r.finished_at, 'Z') <= rtrim(?7, 'Z')
                AND r.status = 'succeeded'
                AND (r.source_id <> 'cbr' OR f.to_code = 'RUB')
              ORDER BY f.trade_date, rtrim(f.observed_at, 'Z')",

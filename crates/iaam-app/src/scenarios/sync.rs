@@ -7,8 +7,8 @@ use crate::AppServices;
 use crate::actions::row_name_text;
 use crate::error::AppError;
 use crate::ports::{
-    BrokerChannel, BrokerRequestContext, PortfolioAsOf, Principal, Recorded, Store, StoreTx,
-    SyncRefusalFilter, TxResult,
+    BrokerChannel, BrokerRequestContext, PendingFullRedemption, PortfolioAsOf, Principal, Recorded,
+    Store, StoreTx, SyncRefusalFilter, TxResult,
 };
 use crate::scenarios::coverage_gap;
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
@@ -28,6 +28,7 @@ use iaam_market::moex::{HistoryQuery, history_request};
 use iaam_market::{
     AccruedInterestObservation, FxObservation, KeyRateObservation, PriceKind, PriceObservation,
 };
+use iaam_store::broker_snapshot::{BlockedArrivalOutcome, BrokerBlockedArrivalRecord};
 use iaam_store::documents::BrokerCode;
 use iaam_store::market::{
     AccruedInterestRow, Coverage, FxRow, KeyRateRow, PriceRow, RunHandle, RunOutcome, SeriesKey,
@@ -423,6 +424,7 @@ pub async fn sync_broker(
     };
     let mut refusals: Vec<RefusedRow> = Vec::new();
     let mut refusal_records: Vec<SyncRefusalRecord> = Vec::new();
+    let mut blocked_arrivals: Vec<BrokerBlockedArrivalRecord> = Vec::new();
     let quarantined = parsed.quarantined.iter().chain(
         snapshot
             .as_ref()
@@ -692,6 +694,22 @@ pub async fn sync_broker(
                     &decision,
                     rule,
                 );
+                // A previous attempt may have reached the journal before
+                // reaching the snapshot write. Recover its outcome on replay.
+                let arrival_exists = pending.withdrawal_operation_id.as_ref().is_some_and(|id| {
+                    let identity = blocked_arrival_identity(id);
+                    known.iter().any(|record| {
+                        record.account == pending.account
+                            && record.source == channel.source
+                            && record.source_operation_id.as_deref() == Some(identity.as_str())
+                    })
+                });
+                if arrival_exists {
+                    blocked_arrivals.push(arrival_record(
+                        &pending,
+                        BlockedArrivalOutcome::AlreadyRecorded,
+                    ));
+                }
                 if let DedupDecision::Duplicate { existing, .. } = decision {
                     duplicates += 1;
                     recorded.push(Verdict::Duplicate { existing });
@@ -699,47 +717,81 @@ pub async fn sync_broker(
                 }
                 let mut resolved =
                     resolve_full_redemption(services, principal.owner, &pending).await?;
-                if resolved.as_ref().is_err_and(|refusal| refusal.zero_holding)
-                    && let Some(bound) = pending.withdrawal_date
-                    && let Some(event) =
-                        derived_blocked_arrival(services, principal, &channel, &pending, bound)
+                if !arrival_exists
+                    && resolved.as_ref().is_err_and(|refusal| refusal.zero_holding)
+                    && (pending.withdrawal_operation_id.is_some()
+                        || pending.blocked_tca_flag
+                        || services
+                            .directory
+                            .as_ref()
+                            .instrument(pending.instrument)
                             .await?
+                            .is_some_and(|instrument| instrument.blocked_tca_flag))
                 {
-                    let key = event
-                        .provenance
-                        .source_operation_id()
-                        .map(|id| dedup::DedupKey::SourceOperationId(id.to_owned()));
-                    let (decision, _) = dedup::assess_with_rule(
-                        key.as_ref(),
-                        event.provenance.raw_hash(),
-                        &context,
-                        &known,
-                    );
-                    if !matches!(decision, DedupDecision::Duplicate { .. }) {
-                        let result = crate::scenarios::ingest::append_checked(
-                            services,
-                            vec![event.clone()],
-                            broker.identity_scope(),
-                        )
-                        .await?;
-                        let verdict = verdict_from_recorded(&result, &mut duplicates);
-                        if let Some(event_id) = event_id_from_verdict(&verdict) {
-                            known.push(known_record(&event, event_id));
-                            tracing::info!(
-                                instrument = %pending.instrument.inner(),
-                                withdrawal_operation_id = ?pending.withdrawal_operation_id,
-                                redemption_operation_id = %pending.source_operation_id,
-                                "blocked-asset units arrival derived from withdrawal"
-                            );
-                            tracing::debug!(
-                                instrument = %pending.instrument.inner(),
-                                withdrawal_bound = %bound,
-                                "derived arrival date is a withdrawal bound, not the true arrival date"
-                            );
+                    match derived_blocked_arrival(services, principal, &channel, &pending).await? {
+                        BlockedArrivalDerivation::Withheld { code, detail } => {
+                            blocked_arrivals.push(BrokerBlockedArrivalRecord {
+                                code: Some(code.to_owned()),
+                                detail: Some(detail),
+                                ..arrival_record(&pending, BlockedArrivalOutcome::SetAside)
+                            });
                         }
-                        recorded.push(verdict);
+                        BlockedArrivalDerivation::Derived(event) => {
+                            let event = *event;
+                            let key = event
+                                .provenance
+                                .source_operation_id()
+                                .map(|id| dedup::DedupKey::SourceOperationId(id.to_owned()));
+                            let (decision, _) = dedup::assess_with_rule(
+                                key.as_ref(),
+                                event.provenance.raw_hash(),
+                                &context,
+                                &known,
+                            );
+                            if matches!(decision, DedupDecision::Duplicate { .. }) {
+                                blocked_arrivals.push(arrival_record(
+                                    &pending,
+                                    BlockedArrivalOutcome::AlreadyRecorded,
+                                ));
+                            } else {
+                                let result = crate::scenarios::ingest::append_checked(
+                                    services,
+                                    vec![event.clone()],
+                                    broker.identity_scope(),
+                                )
+                                .await?;
+                                let verdict = verdict_from_recorded(&result, &mut duplicates);
+                                let outcome = if let Some(event_id) =
+                                    event_id_from_verdict(&verdict)
+                                {
+                                    known.push(known_record(&event, event_id));
+                                    tracing::info!(
+                                        instrument = %pending.instrument.inner(),
+                                        withdrawal_operation_id = ?pending.withdrawal_operation_id,
+                                        redemption_operation_id = %pending.source_operation_id,
+                                        "blocked-asset units arrival derived from withdrawal"
+                                    );
+                                    tracing::debug!(
+                                        instrument = %pending.instrument.inner(),
+                                        withdrawal_bound = ?pending.withdrawal_date,
+                                        "derived arrival date is a withdrawal bound, not the true arrival date"
+                                    );
+                                    BlockedArrivalOutcome::Recorded
+                                } else if matches!(verdict, Verdict::Duplicate { .. }) {
+                                    BlockedArrivalOutcome::AlreadyRecorded
+                                } else {
+                                    return Err(AppError::Store(
+                                        "blocked arrival append returned no recording result"
+                                            .to_owned(),
+                                    ));
+                                };
+                                blocked_arrivals.push(arrival_record(&pending, outcome));
+                                recorded.push(verdict);
+                            }
+                            resolved = resolve_full_redemption(services, principal.owner, &pending)
+                                .await?;
+                        }
                     }
-                    resolved = resolve_full_redemption(services, principal.owner, &pending).await?;
                 }
                 match resolved {
                     Ok(submitted) => submitted,
@@ -1004,6 +1056,27 @@ pub async fn sync_broker(
             .map_or(0, |snapshot| snapshot.claims.len()),
         "broker sync phase"
     );
+    // The portfolio answer is stored beside the journal here: every append
+    // above succeeded, and the snapshot is the broker's own reading of the
+    // account, independent of whether this sync's assertions stand. It is
+    // written once per sync, and an answer older than the one already kept is
+    // ignored by the store (`iaam-xzz5.8`).
+    if let Some(fetched) = snapshot.as_ref() {
+        crate::scenarios::broker_snapshot::keep_broker_snapshot(
+            services,
+            crate::scenarios::broker_snapshot::SnapshotTarget {
+                owner: principal.owner,
+                account,
+                broker: broker_code.as_str(),
+                from,
+                to,
+            },
+            fetched,
+            &channel,
+            &blocked_arrivals,
+        )
+        .await?;
+    }
     // An out-of-interval trade remains its own early-return condition, which is
     // why no portfolio was fetched for it; refusals only add the coverage gap
     // above and do not suppress the portfolio answer.
@@ -1571,20 +1644,33 @@ async fn derived_blocked_arrival(
     services: &AppServices,
     principal: &Principal,
     channel: &SourceChannel,
-    pending: &crate::ports::PendingFullRedemption,
-    bound: Date,
-) -> Result<Option<Event>, AppError> {
+    pending: &PendingFullRedemption,
+) -> Result<BlockedArrivalDerivation, AppError> {
     use iaam_ingest::operation::{OperationDates, OperationKind, SubmittedOperation};
 
-    let (Some(quantity), Some(withdrawal_id), Some(_)) = (
+    let (Some(quantity), Some(withdrawal_id), Some(bound)) = (
         pending.withdrawn_quantity,
         pending.withdrawal_operation_id.as_ref(),
         pending.withdrawal_date,
     ) else {
-        return Ok(None);
+        return Ok(BlockedArrivalDerivation::Withheld {
+            code: "no_paired_withdrawal",
+            detail: format!(
+                "redemption {} names no paired withdrawal with a date and a quantity, so nothing \
+                 bounds the missing history",
+                pending.source_operation_id
+            ),
+        });
     };
     if !quantity.0.is_positive() {
-        return Ok(None);
+        return Ok(BlockedArrivalDerivation::Withheld {
+            code: "non_positive_withdrawn_quantity",
+            detail: format!(
+                "the paired withdrawal of redemption {} retired no units, so there is no \
+                 quantity to restore",
+                pending.source_operation_id
+            ),
+        });
     }
     let instrument = services
         .directory
@@ -1592,7 +1678,14 @@ async fn derived_blocked_arrival(
         .instrument(pending.instrument)
         .await?;
     if !instrument.is_some_and(|instrument| instrument.blocked_tca_flag) {
-        return Ok(None);
+        return Ok(BlockedArrivalDerivation::Withheld {
+            code: "instrument_not_blocked",
+            detail: format!(
+                "instrument {} is not under the blocked flag in this system's catalogue, so an \
+                 arrival is not restored from a withdrawal",
+                pending.instrument.inner()
+            ),
+        });
     }
     if !pending.blocked_tca_flag && tracing::enabled!(tracing::Level::DEBUG) {
         let blocking_handles = services
@@ -1635,9 +1728,16 @@ async fn derived_blocked_arrival(
             reason = "recorded_arrival_exists",
             "blocked-asset arrival not derived from a zero balance after recorded arrivals"
         );
-        return Ok(None);
+        return Ok(BlockedArrivalDerivation::Withheld {
+            code: "recorded_arrival_exists",
+            detail: format!(
+                "instrument {} has a recorded arrival that is not itself derived, so a zero \
+                 balance is not from a missing arrival",
+                pending.instrument.inner()
+            ),
+        });
     }
-    let identity = format!("derived-blocked-arrival/withdrawal/{withdrawal_id}");
+    let identity = blocked_arrival_identity(withdrawal_id);
     let operation = SubmittedOperation {
         account: pending.account,
         kind: OperationKind::OpeningPosition {
@@ -1696,7 +1796,37 @@ async fn derived_blocked_arrival(
             actual: rejection.actual,
         });
     }
-    Ok(Some(event))
+    Ok(BlockedArrivalDerivation::Derived(Box::new(event)))
+}
+
+/// What the blocked-asset derivation produced, or why it produced nothing.
+///
+/// The reason used to exist only as a debug line; the diagnostic read
+/// (`iaam-xzz5.11`) needs it as a code, so it travels with the decision.
+enum BlockedArrivalDerivation {
+    // Boxed: the event is the large half of this type, and the withheld reason
+    // is small; the derivation happens once per paired withdrawal, so the
+    // indirection costs nothing on the path that matters.
+    Derived(Box<Event>),
+    Withheld { code: &'static str, detail: String },
+}
+
+fn blocked_arrival_identity(withdrawal_id: &str) -> String {
+    format!("derived-blocked-arrival/withdrawal/{withdrawal_id}")
+}
+
+fn arrival_record(
+    pending: &PendingFullRedemption,
+    outcome: BlockedArrivalOutcome,
+) -> BrokerBlockedArrivalRecord {
+    BrokerBlockedArrivalRecord {
+        instrument: pending.instrument,
+        withdrawal_operation_id: pending.withdrawal_operation_id.clone(),
+        redemption_operation_id: Some(pending.source_operation_id.clone()),
+        outcome,
+        code: None,
+        detail: None,
+    }
 }
 
 async fn resolve_full_redemption(
@@ -1767,7 +1897,8 @@ async fn resolve_full_redemption(
                 pending.effective_date
             ),
             missing_fund_units: false,
-            zero_holding: false,
+            zero_holding: held
+                .is_none_or(|quantity| quantity == iaam_core::money::Quantity::zero()),
         }));
     };
     Ok(Ok(iaam_ingest::SubmittedJournalEvent {
@@ -2111,14 +2242,7 @@ pub async fn sync_market(
         Ok(parsed) => parsed,
         Err(error) => return partial(store, &handle, error.to_string()).await,
     };
-    let coverage = Coverage {
-        from: if matches!(request.source, MarketSource::CbrDaily) {
-            request.to
-        } else {
-            request.from
-        },
-        to: request.to,
-    };
+    let coverage = coverage_for(&request, &parsed);
     let publication = match parsed {
         ParsedObservations::Prices { prices, accrued } => Publication::Prices {
             prices: prices.iter().map(price_row).collect(),
@@ -2154,6 +2278,33 @@ enum Publication {
     },
     Fx(Vec<FxRow>),
     KeyRates(Vec<KeyRateRow>),
+}
+
+/// The days a run's answer proves, written into the run's own coverage.
+///
+/// A CBR answer names the days it published, one record per day, and the requested
+/// span says nothing about them: the source lags by a day, skips weekends and skips
+/// holidays. Recording the requested end would let `/v1/market/fx` call a period
+/// complete that no rate reached — one published row was enough for the whole
+/// requested boundary.
+fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Coverage {
+    let published_through = match (&request.source, parsed) {
+        (MarketSource::CbrDynamic { .. }, ParsedObservations::Fx(observations)) => observations
+            .iter()
+            .map(|observation| observation.trade_date.0)
+            .max()
+            .map(|last| last.min(request.to)),
+        _ => None,
+    };
+    let to = published_through.unwrap_or(request.to);
+    Coverage {
+        from: if matches!(request.source, MarketSource::CbrDaily) {
+            to
+        } else {
+            request.from
+        },
+        to,
+    }
 }
 
 /// Publish one response: its pages and the run's completion in one
@@ -2847,6 +2998,68 @@ mod market_tests {
                 )
                 .expect("pair boundary"),
             Some(date!(2026 - 08 - 26))
+        );
+    }
+
+    /// The CBR dynamics answer may end before the requested day, and the published rows
+    /// alone must not turn the whole request into a covered period (ALX-2683).
+    #[tokio::test]
+    async fn a_short_cbr_answer_does_not_claim_the_requested_period() {
+        let disk = Disk::new();
+        let transport = FixtureTransport {
+            body: include_bytes!("../../../../tests/fixtures/market/cbr-xml-dynamic-usd.xml")
+                .to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDynamic {
+                    cbr_currency_id: "R01235".to_owned(),
+                    to: iaam_core::money::CurrencyCode::Rub,
+                },
+                from: date!(2026 - 08 - 03),
+                to: date!(2026 - 08 - 31),
+            },
+        )
+        .await
+        .expect("synchronisation");
+
+        assert_eq!(result.status(), "succeeded");
+        assert_eq!(
+            result.covered,
+            Some(Coverage {
+                from: date!(2026 - 08 - 03),
+                to: date!(2026 - 08 - 26),
+            }),
+            "the run covers the days its answer published, not the requested span"
+        );
+        assert_eq!(
+            disk.reader()
+                .fx_complete_through_at_or_before(
+                    "cbr",
+                    "fx",
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 03),
+                    "2099-01-01T00:00:00Z",
+                )
+                .expect("pair boundary"),
+            Some(date!(2026 - 08 - 26)),
+            "the requested 31st is not claimed"
+        );
+        assert_eq!(
+            disk.reader()
+                .fx_complete_through_at_or_before(
+                    "cbr",
+                    "fx",
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 27),
+                    "2099-01-01T00:00:00Z",
+                )
+                .expect("absence is stated, not invented"),
+            None,
+            "nothing is published for the days after the answer's own end"
         );
     }
 

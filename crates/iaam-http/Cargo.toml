@@ -50,6 +50,10 @@ rustix = { version = "1", features = ["fs", "time"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 # Captures the gateway's events in a test, to prove what they carry.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+# A loopback TLS server for the trust policy: the crate is a client only, and a
+# test proving which chains the pinned client accepts needs the other end of the
+# handshake. Server side only; the library never links it.
+rustls = "0.23"
 # Self dependency so integration tests compile the same feature-gated loopback
 # harness that downstream acceptance tests reuse.
 iaam-http = { path = ".", version = "0.1.0", features = ["test-support"] }

@@ -1572,7 +1572,8 @@ impl LotBook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::kind::EventKind;
+    use crate::event::corporate_action::FractionalTreatment;
+    use crate::event::kind::{EventKind, OpeningAssertions};
     use crate::event::leg::Leg;
     use crate::event::test_support::event_with;
     use crate::ids::CustodyId;
@@ -3017,6 +3018,321 @@ mod tests {
                 .unwrap()
                 .cohorts(),
             Err(CohortGap::InconsistentOptionalMoneyOverflow)
+        );
+    }
+
+    // --- returns mode: a position whose lots cannot be reconstructed is left out ---
+
+    /// A conversion at 1:1, which is all the lot book reads from the fact.
+    fn conversion_event(
+        account: AccountId,
+        day: Date,
+        sequence: u32,
+        predecessor: InstrumentId,
+        successor: InstrumentId,
+        quantity_in: i64,
+    ) -> Event {
+        event_with(
+            account,
+            day,
+            sequence,
+            EventKind::CorporateAction {
+                action: CorporateAction::Conversion {
+                    predecessor,
+                    successor,
+                    custody: CustodyId::new_random(),
+                    ratio: dec("1"),
+                    quantity_in: qty(quantity_in),
+                    quantity_out: qty(quantity_in),
+                    fractional: FractionalTreatment::NotApplicable,
+                    compensation: None,
+                    effective_date: day,
+                    record_date: None,
+                    grounds: None,
+                    basis_transfer: BasisTransferRule::CarryOver,
+                },
+            },
+            vec![
+                Leg::security(
+                    account,
+                    CustodyId::new_random(),
+                    predecessor,
+                    qty(-quantity_in),
+                ),
+                Leg::security(
+                    account,
+                    CustodyId::new_random(),
+                    successor,
+                    qty(quantity_in),
+                ),
+            ],
+        )
+    }
+
+    fn search_reason(book: &LotBook, instrument: InstrumentId) -> Option<PositionFailure> {
+        book.unprojected()
+            .find(|failure| failure.key.instrument == instrument)
+            .map(|failure| failure.reason)
+    }
+
+    #[test]
+    fn a_quantity_mismatch_names_the_declared_and_held_quantities() {
+        let key = LotKey {
+            account: AccountId::new_random(),
+            instrument: InstrumentId::new_random(),
+        };
+        let event = EventId::new_random();
+        let error = LotError::QuantityMismatch {
+            key,
+            event,
+            held: qty(10),
+            declared: qty(12),
+        };
+        let failure = error
+            .unprojected_position()
+            .expect("a quantity mismatch is a position failure");
+        assert_eq!(
+            failure,
+            UnprojectedPosition {
+                key,
+                event,
+                reason: PositionFailure::QuantityMismatch {
+                    requested: qty(12),
+                    available: qty(10),
+                },
+            }
+        );
+        // The API reports the units the fact declared and the units held before it.
+        assert_eq!(failure.reason.quantities(), Some((qty(12), qty(10))));
+        assert_eq!(failure.reason.code(), "quantity_mismatch");
+        assert_eq!(
+            LotError::UnknownRule {
+                version: LotRuleVersion(99)
+            }
+            .unprojected_position(),
+            None,
+            "an error unrelated to the position must not be reported as one"
+        );
+    }
+
+    #[test]
+    fn a_conversion_failure_names_the_related_instrument_and_no_quantities() {
+        let instrument = InstrumentId::new_random();
+        let failure = PositionFailure::ConversionDependsOnUnprojectedPosition { instrument };
+        // The gap is in the other instrument's history: there is no pair of units to report.
+        assert_eq!(failure.quantities(), None);
+        assert_eq!(
+            failure.code(),
+            "conversion_depends_on_unprojected_position"
+        );
+    }
+
+    #[test]
+    fn a_conversion_in_returns_mode_moves_the_lots_to_the_successor() {
+        let trade = sample_trade();
+        let rules = RuleRegistry::with_defaults();
+        let mut book = LotBook::new(LotRuleVersion(1));
+        book.apply_for_returns(&buy(&trade, 1), &rules).unwrap();
+
+        let successor = InstrumentId::new_random();
+        let event = conversion_event(
+            trade.account,
+            trade.day,
+            2,
+            trade.instrument,
+            successor,
+            trade.units,
+        );
+        book.apply_for_returns(&event, &rules).unwrap();
+
+        assert!(
+            book.unprojected().next().is_none(),
+            "a conversion the journal supports is not a failure"
+        );
+        let predecessor = book
+            .entry(&LotKey {
+                account: trade.account,
+                instrument: trade.instrument,
+            })
+            .expect("the predecessor keeps its (now empty) entry");
+        assert!(predecessor.lots().is_empty());
+        let successor_entry = book
+            .entry(&LotKey {
+                account: trade.account,
+                instrument: successor,
+            })
+            .expect("the successor receives the lots");
+        assert_eq!(successor_entry.lots().len(), 1);
+        assert_eq!(successor_entry.lots()[0].quantity, qty(trade.units));
+    }
+
+    #[test]
+    fn a_conversion_with_an_unprojected_leg_leaves_both_legs_out() {
+        let trade = sample_trade();
+        let rules = RuleRegistry::with_defaults();
+        let mut book = LotBook::new(LotRuleVersion(1));
+        // A sale the journal cannot support excludes the pair before the conversion arrives.
+        book.apply_for_returns(&sell(&trade, 1), &rules).unwrap();
+        let successor = InstrumentId::new_random();
+        let event = conversion_event(
+            trade.account,
+            trade.day,
+            2,
+            trade.instrument,
+            successor,
+            trade.units,
+        );
+        book.apply_for_returns(&event, &rules).unwrap();
+
+        assert_eq!(
+            search_reason(&book, trade.instrument),
+            Some(PositionFailure::MissingPosition {
+                requested: qty(trade.units)
+            }),
+            "the first failure of the predecessor is kept"
+        );
+        assert_eq!(
+            search_reason(&book, successor),
+            Some(PositionFailure::ConversionDependsOnUnprojectedPosition {
+                instrument: trade.instrument
+            }),
+            "the successor cannot be reconstructed through an excluded predecessor either"
+        );
+        assert!(
+            book.entry(&LotKey {
+                account: trade.account,
+                instrument: successor
+            })
+            .is_none(),
+            "no lots are invented for the excluded successor"
+        );
+    }
+
+    #[test]
+    fn a_conversion_that_cannot_be_reconciled_excludes_both_legs() {
+        let trade = sample_trade();
+        let rules = RuleRegistry::with_defaults();
+        let mut book = LotBook::new(LotRuleVersion(1));
+        book.apply_for_returns(&buy(&trade, 1), &rules).unwrap();
+        let successor = InstrumentId::new_random();
+        // The fact claims one unit more than the journal holds: a source defect to report.
+        let event = conversion_event(
+            trade.account,
+            trade.day,
+            2,
+            trade.instrument,
+            successor,
+            trade.units + 1,
+        );
+        book.apply_for_returns(&event, &rules).unwrap();
+
+        assert_eq!(
+            search_reason(&book, trade.instrument),
+            Some(PositionFailure::QuantityMismatch {
+                requested: qty(trade.units + 1),
+                available: qty(trade.units),
+            })
+        );
+        assert_eq!(
+            search_reason(&book, successor),
+            Some(PositionFailure::ConversionDependsOnUnprojectedPosition {
+                instrument: trade.instrument
+            })
+        );
+        assert!(book.entry(&LotKey {
+            account: trade.account,
+            instrument: successor
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn an_excluded_position_ignores_later_events_that_need_its_lots() {
+        let bond = Bond::new();
+        let rules = RuleRegistry::with_defaults();
+        let mut book = book_with_lots(&bond, vec![bond_lot(&bond, 10, 1_000_000)]);
+        // The partial redemption claims a face value the journal does not hold.
+        book.apply_for_returns(&bond.amortisation(11, "100", 0), &rules)
+            .unwrap();
+        assert_eq!(book.unprojected().count(), 1);
+        assert!(
+            book.entry(&bond.key()).is_none(),
+            "the excluded position is removed from the entries"
+        );
+
+        let day = date!(2026 - 06 - 15);
+        let events = [
+            // Amortisation: the checks that can still run do, then the lot work is skipped.
+            bond.amortisation(10, "100", 0),
+            // A reconstruction of the same pair.
+            event_with(
+                bond.account,
+                day,
+                6,
+                EventKind::OpeningPosition {
+                    instrument: bond.instrument,
+                    quantity: qty(10),
+                    cost_basis: Some(rub(1_000_000)),
+                    assertions: OpeningAssertions::default(),
+                },
+                vec![Leg::security(
+                    bond.account,
+                    bond.custody,
+                    bond.instrument,
+                    qty(10),
+                )],
+            ),
+            // The securities leave the custody place.
+            event_with(
+                bond.account,
+                day,
+                7,
+                EventKind::SecuritiesTransferOut {
+                    instrument: bond.instrument,
+                    quantity: qty(10),
+                },
+                vec![Leg::security(
+                    bond.account,
+                    bond.custody,
+                    bond.instrument,
+                    qty(-10),
+                )],
+            ),
+            // Redemption disposes of the entire position.
+            event_with(
+                bond.account,
+                day,
+                8,
+                EventKind::CorporateAction {
+                    action: CorporateAction::Redemption {
+                        instrument: bond.instrument,
+                        custody: Some(bond.custody),
+                        quantity: qty(10),
+                        principal_returned_per_unit: crate::money::ReturnedPrincipal::PerUnit(
+                            per_unit("100"),
+                        ),
+                        compensation: rub(1_000),
+                        effective_date: day,
+                        record_date: None,
+                        grounds: None,
+                    },
+                },
+                vec![Leg::principal(bond.account, bond.instrument, rub(1_000))],
+            ),
+        ];
+        for event in &events {
+            book.apply_for_returns(event, &rules)
+                .expect("an excluded position must not abort the returns projection");
+        }
+
+        assert_eq!(
+            book.unprojected().count(),
+            1,
+            "later events must not add failures to an already excluded position"
+        );
+        assert!(
+            book.entry(&bond.key()).is_none(),
+            "none of the later events may recreate the excluded position"
         );
     }
 }

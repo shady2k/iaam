@@ -7194,6 +7194,43 @@ mod tests {
         }
     }
 
+    /// A conversion failure names the other instrument instead of a pair of
+    /// quantities: the client must be able to tell «this leg lost its history
+    /// through a conversion» from «the journal holds too few units».
+    #[test]
+    fn an_unprojected_conversion_names_the_related_instrument() {
+        use iaam_core::projection::lots::{LotKey, PositionFailure, UnprojectedPosition};
+
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let related = InstrumentId::new_random();
+        let failure = UnprojectedPosition {
+            key: LotKey {
+                account,
+                instrument,
+            },
+            event: EventId::new_random(),
+            reason: PositionFailure::ConversionDependsOnUnprojectedPosition {
+                instrument: related,
+            },
+        };
+        let dto = UnprojectedPositionDto::from_domain(&failure);
+        assert_eq!(dto.account, account.inner());
+        assert_eq!(dto.instrument, instrument.inner());
+        assert_eq!(dto.related_instrument, Some(related.inner()));
+        assert_eq!(dto.requested, None);
+        assert_eq!(dto.available, None);
+        let serialized = serde_json::to_value(&dto).expect("the failure serializes");
+        assert_eq!(
+            serialized["code"],
+            "conversion_depends_on_unprojected_position"
+        );
+        assert_eq!(
+            serialized["related_instrument"],
+            serde_json::json!(related.inner())
+        );
+    }
+
     /// The reason a position remains unpriced is what
     /// its owner will see instead of an amount. Replacing it with an empty string
     /// means showing «no price» without explaining why.
@@ -7263,6 +7300,12 @@ mod tests {
             UncoveredReason::TooOld,
             UncoveredReason::AmbiguousVenue,
             UncoveredReason::AmbiguousCandidate,
+            UncoveredReason::NotComputable {
+                reason: NotComputable::PositionNotProjected {
+                    account,
+                    instrument,
+                },
+            },
             UncoveredReason::NotComputable {
                 reason: NotComputable::MissingPrice { instrument },
             },

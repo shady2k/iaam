@@ -12,11 +12,12 @@ use crate::ports::{
     AccountActivityView, AccountAliasView, AccountCreated, AccountDeclarations,
     AccountDeclarationsRecorded, AccountDetailView, AccountIdentityView, AccountRetirementsView,
     AccountScopeExclusionView, AccountTransferStatementView, AccountView, AliasUpsert, AliasView,
-    AnswerRule, BrokerAccessView, BrokerChannel, BrokerChannelFactory, BrokerEnvironment,
-    BrokerVault, CategoryGroupView, CategoryRuleUpsert, CategoryRuleView, CategoryStore,
-    CategoryView, ClassificationRuleStore, ClassificationRuleView, ContourView,
-    ControlAssertionView, CustodyUpsert, CustodyView, DecisionQuery, DecisionRecord, Declared,
-    DeclinedAccountNameView, DocumentToKeep, ImportObservationView, ImportQuestionView,
+    AnswerRule, BrokerAccessView, BrokerBlockedArrivalRecord, BrokerChannel, BrokerChannelFactory,
+    BrokerEnvironment, BrokerPortfolioPositionRecord, BrokerPortfolioSnapshot,
+    BrokerPortfolioSnapshotRecord, BrokerVault, CategoryGroupView, CategoryRuleUpsert,
+    CategoryRuleView, CategoryStore, CategoryView, ClassificationRuleStore, ClassificationRuleView,
+    ContourView, ControlAssertionView, CustodyUpsert, CustodyView, DecisionQuery, DecisionRecord,
+    Declared, DeclinedAccountNameView, DocumentToKeep, ImportObservationView, ImportQuestionView,
     ImportSessionState, ImportSessionSummaryView, ImportSessionView, InstrumentDirectory,
     InstrumentUpsert, InstrumentView, IssuedToken, JournalQuery, JournalSourceCategoryQuery,
     NewImportQuestion, Principal, Recorded, RecordedEvent, Scope, SoleOwner, Store, StoreTx,
@@ -1062,6 +1063,51 @@ impl Store for SqliteAdapter {
         self.blocking(move |store| {
             store
                 .settle_sync_refusals_besides(&filter, &row_keys)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn record_broker_portfolio_snapshot(
+        &self,
+        snapshot: BrokerPortfolioSnapshotRecord,
+        positions: Vec<BrokerPortfolioPositionRecord>,
+        arrivals: Vec<BrokerBlockedArrivalRecord>,
+    ) -> Result<(), AppError> {
+        self.blocking(move |store| {
+            store
+                .record_broker_portfolio_snapshot(&snapshot, &positions, &arrivals)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn latest_broker_portfolio_snapshot(
+        &self,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &str,
+    ) -> Result<Option<BrokerPortfolioSnapshot>, AppError> {
+        let broker = broker.to_owned();
+        self.blocking(move |store| {
+            store
+                .latest_broker_portfolio_snapshot(owner, account, &broker)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn broker_blocked_arrivals(
+        &self,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &str,
+        instrument: InstrumentId,
+    ) -> Result<Vec<BrokerBlockedArrivalRecord>, AppError> {
+        let broker = broker.to_owned();
+        self.blocking(move |store| {
+            store
+                .broker_blocked_arrivals(owner, account, &broker, instrument)
                 .map_err(store_error)
         })
         .await

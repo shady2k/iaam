@@ -602,6 +602,10 @@ impl ApiFailure {
             // a scope and a date, and neither of them can make two currencies
             // meet inside one figure.
             | AppError::AssetSnapshot(_)
+            // The broker snapshot's own fold would not add up: the broker's
+            // answer was read and it is the summation over its rows that did
+            // not fit. Our defect, not the request's, like the two above.
+            | AppError::BrokerSnapshot(_)
             // A batch whose rows will not add is the same case one fold along:
             // the caller sent amounts the currency admits, and their sum does
             // not fit. Nothing it could send instead would help.

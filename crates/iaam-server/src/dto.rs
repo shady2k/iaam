@@ -5868,6 +5868,385 @@ pub struct BrokerAccountBindingRequest {
     pub broker_account: String,
 }
 
+/// Which day the broker's portfolio answer describes.
+///
+/// `requested` — the channel answered for the date the sync asked about.
+/// `current` — the channel reports its present holdings whatever was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PortfolioAsOfDto {
+    Requested,
+    Current,
+}
+
+/// A decimal amount with its currency, exactly as one of the two sources
+/// stated it: the broker's price for one instrument, or its accrued coupon.
+///
+/// A string rather than a number because the answer's precision is part of
+/// what was said: a bond price may carry more decimals than a currency's
+/// minor unit, and rounding it here would silently change the broker's own
+/// figure.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct QuotedAmountDto {
+    pub value: String,
+    pub currency: CurrencyDto,
+}
+
+impl QuotedAmountDto {
+    fn from_domain(value: &iaam_core::money::PerUnitAmount) -> Self {
+        Self {
+            value: value.value().inner().to_string(),
+            currency: CurrencyDto::from_domain(value.currency()),
+        }
+    }
+}
+
+/// One position as the broker reported it, beside the journal's quantity.
+///
+/// The broker's figures and the journal's are kept apart on purpose. `value`
+/// is the only derived number here, and it is present only where the broker's
+/// price is money per unit; `value_withheld` names the reason where it is not
+/// (a bond's price is a percentage of its nominal, a fund's is its net asset
+/// value). A zero never stands in for an unknown.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BrokerSnapshotPositionDto {
+    pub instrument: Uuid,
+    /// `instrumentType` as the broker named it, uninterpreted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instrument_type: Option<String>,
+    /// The broker's quantity in instrument units.
+    pub quantity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantity_lots: Option<String>,
+    /// The broker's blocked flag (`blocked`); absent when the answer stated
+    /// none. This is not `blockedLots`: the flag marks the position blocked
+    /// at the exchange, the lots count the part encumbered by open orders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<bool>,
+    /// `blockedLots`, in lots — the broker's own unit for the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_lots: Option<String>,
+    /// This position's quantity when the broker did not report it blocked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_quantity: Option<String>,
+    /// This position's quantity when the broker reported it blocked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_quantity: Option<String>,
+    /// The broker's own current price for one instrument.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_price: Option<QuotedAmountDto>,
+    /// The broker's accrued coupon per instrument.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accrued_coupon: Option<QuotedAmountDto>,
+    /// `quantity × current price`, where the price is money per unit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<CalcMoneyDto>,
+    /// The code naming why `value` is absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_withheld: Option<String>,
+    /// The code's sentence, naming what the answer does not carry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_withheld_detail: Option<String>,
+    /// The quantity the journal reconstructs for this account and instrument.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_quantity: Option<String>,
+    /// `journal − broker`, when the journal holds a row for the instrument.
+    /// Absent — not zero — when it does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub difference: Option<String>,
+}
+
+/// One side of the blocked/available split, with its definition.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BrokerSnapshotSideDto {
+    /// What this side counts, so the two totals cannot be read as a partition
+    /// of values they do not partition.
+    pub definition: String,
+    pub positions: usize,
+    /// Summed in instrument units.
+    pub quantity: String,
+    /// The values this side's positions carried, summed per currency. This
+    /// answer never converts between currencies.
+    pub value: Vec<CalcMoneyDto>,
+}
+
+/// One position whose value this answer does not carry.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct NotValuedPositionDto {
+    pub instrument: Uuid,
+    pub reason: String,
+}
+
+/// The broker's latest portfolio answer beside the journal's positions
+/// (`iaam-xzz5.8`).
+///
+/// Read-only and already fetched: this answer opens no broker channel and
+/// writes nothing. `observed_at` is the moment the transport first saw the
+/// answer, so a snapshot served from the transport's cache is visibly older
+/// than the request. The journal's valuation remains the price board's; the
+/// broker's price is published as the broker's price and never substituted.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BrokerSnapshotDto {
+    pub account: Uuid,
+    pub broker: String,
+    /// The channel's source identity, as the sync recorded it.
+    pub source: String,
+    pub as_of: PortfolioAsOfDto,
+    /// The answer's own UTC day, when the transport gave one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_on: Option<String>,
+    /// The instant the transport first saw the answer (RFC 3339, UTC).
+    pub observed_at: String,
+    /// The interval the sync that stored this answer covered.
+    pub range_from: String,
+    pub range_to: String,
+    /// The date the journal's quantities beside the broker's were folded at.
+    pub journal_as_of: String,
+    pub positions: Vec<BrokerSnapshotPositionDto>,
+    pub blocked: BrokerSnapshotSideDto,
+    pub available: BrokerSnapshotSideDto,
+    /// The broker's blocked lots, summed; absent when no position named one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_lots: Option<String>,
+    pub not_valued: Vec<NotValuedPositionDto>,
+}
+
+/// What became of one blocked-asset arrival a sync derived or withheld
+/// (`iaam-xzz5.11`).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BlockedArrivalDto {
+    /// Present when the sync found a withdrawal paired to the redemption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withdrawal_operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redemption_operation_id: Option<String>,
+    /// `recorded` — the derived arrival was appended in that sync;
+    /// `already_recorded` — it was already in the journal;
+    /// `set_aside` — nothing was derived, and `code` says why.
+    pub outcome: String,
+    /// The reason code for a set-aside arrival.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// What the last sync saw and did for one instrument under the blocked flag
+/// (`iaam-xzz5.11`).
+///
+/// Nothing here opens a broker channel: the flag is the last stored answer's,
+/// the catalogue figure is the description refresh's, and each arrival's fate
+/// was recorded by the sync that looked at it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BlockedInstrumentDto {
+    pub account: Uuid,
+    pub broker: String,
+    pub source: String,
+    pub as_of: PortfolioAsOfDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_on: Option<String>,
+    pub observed_at: String,
+    pub instrument: Uuid,
+    /// Whether the instrument was in the last stored answer at all. A flag the
+    /// answer never stated and a position it never listed are different
+    /// findings.
+    pub in_last_snapshot: bool,
+    /// The broker's blocked flag as that answer stated it; absent when the
+    /// answer stated none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_stated: Option<bool>,
+    /// The broker's quantity in that answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<String>,
+    /// The catalogue's last-write-wins blocked flag, with no time of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalogue_blocked: Option<bool>,
+    /// The catalogue handles that report it blocked.
+    pub blocking_handles: Vec<String>,
+    pub arrivals: Vec<BlockedArrivalDto>,
+    /// The definition of the blocked/available totals this answer's sibling
+    /// route publishes, so a caller reads one definition wherever it reads the
+    /// figures.
+    pub blocked_definition: String,
+    pub available_definition: String,
+}
+
+impl BrokerSnapshotDto {
+    pub(crate) fn from_domain(
+        outcome: &iaam_app::scenarios::broker_snapshot::BrokerSnapshotOutcome,
+    ) -> Self {
+        use iaam_core::report::broker_snapshot::{AVAILABLE_DEFINITION, BLOCKED_DEFINITION};
+        let positions = outcome
+            .report
+            .positions
+            .iter()
+            .map(|line| BrokerSnapshotPositionDto {
+                instrument: line.instrument.inner(),
+                instrument_type: line.instrument_type.clone(),
+                quantity: line.quantity.0.inner().to_string(),
+                quantity_lots: line
+                    .quantity_lots
+                    .map(|quantity| quantity.0.inner().to_string()),
+                blocked: line.blocked,
+                blocked_lots: line
+                    .blocked_lots
+                    .map(|quantity| quantity.0.inner().to_string()),
+                available_quantity: line
+                    .available_quantity
+                    .map(|quantity| quantity.0.inner().to_string()),
+                blocked_quantity: line
+                    .blocked_quantity
+                    .map(|quantity| quantity.0.inner().to_string()),
+                current_price: line
+                    .current_price
+                    .as_ref()
+                    .map(QuotedAmountDto::from_domain),
+                accrued_coupon: line
+                    .accrued_coupon
+                    .as_ref()
+                    .map(QuotedAmountDto::from_domain),
+                value: line.value.as_ref().map(CalcMoneyDto::from_domain),
+                value_withheld: line.value_withheld.map(|reason| reason.code().to_owned()),
+                value_withheld_detail: line.value_withheld.map(withheld_detail),
+                journal_quantity: line
+                    .journal_quantity
+                    .map(|quantity| quantity.0.inner().to_string()),
+                difference: line
+                    .difference
+                    .map(|quantity| quantity.0.inner().to_string()),
+            })
+            .collect();
+        Self {
+            account: outcome.account.inner(),
+            broker: outcome.broker.clone(),
+            source: outcome.source.clone(),
+            as_of: as_of_dto(outcome.as_of),
+            observed_on: outcome.observed_on.map(|day| {
+                day.format(&time::format_description::well_known::Iso8601::DATE)
+                    .unwrap_or_default()
+            }),
+            observed_at: format_timestamp(Some(outcome.observed_at)).unwrap_or_default(),
+            range_from: outcome
+                .range_from
+                .format(&time::format_description::well_known::Iso8601::DATE)
+                .unwrap_or_default(),
+            range_to: outcome
+                .range_to
+                .format(&time::format_description::well_known::Iso8601::DATE)
+                .unwrap_or_default(),
+            journal_as_of: outcome
+                .journal_as_of
+                .format(&time::format_description::well_known::Iso8601::DATE)
+                .unwrap_or_default(),
+            positions,
+            blocked: BrokerSnapshotSideDto {
+                definition: BLOCKED_DEFINITION.to_owned(),
+                positions: outcome.report.blocked.positions,
+                quantity: outcome.report.blocked.quantity.0.inner().to_string(),
+                value: outcome
+                    .report
+                    .blocked
+                    .value
+                    .iter()
+                    .map(CalcMoneyDto::from_domain)
+                    .collect(),
+            },
+            available: BrokerSnapshotSideDto {
+                definition: AVAILABLE_DEFINITION.to_owned(),
+                positions: outcome.report.available.positions,
+                quantity: outcome.report.available.quantity.0.inner().to_string(),
+                value: outcome
+                    .report
+                    .available
+                    .value
+                    .iter()
+                    .map(CalcMoneyDto::from_domain)
+                    .collect(),
+            },
+            blocked_lots: outcome
+                .report
+                .blocked_lots
+                .map(|quantity| quantity.0.inner().to_string()),
+            not_valued: outcome
+                .report
+                .not_valued
+                .iter()
+                .map(|row| NotValuedPositionDto {
+                    instrument: row.instrument.inner(),
+                    reason: row.reason.code().to_owned(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl BlockedInstrumentDto {
+    pub(crate) fn from_domain(
+        outcome: &iaam_app::scenarios::broker_snapshot::BlockedInstrumentOutcome,
+    ) -> Self {
+        use iaam_core::report::broker_snapshot::{AVAILABLE_DEFINITION, BLOCKED_DEFINITION};
+        Self {
+            account: outcome.account.inner(),
+            broker: outcome.broker.clone(),
+            source: outcome.source.clone(),
+            as_of: as_of_dto(outcome.as_of),
+            observed_on: outcome.observed_on.map(|day| {
+                day.format(&time::format_description::well_known::Iso8601::DATE)
+                    .unwrap_or_default()
+            }),
+            observed_at: format_timestamp(Some(outcome.observed_at)).unwrap_or_default(),
+            instrument: outcome.instrument.inner(),
+            in_last_snapshot: outcome.in_last_snapshot,
+            blocked_stated: outcome.blocked_stated,
+            quantity: outcome
+                .quantity
+                .map(|quantity| quantity.0.inner().to_string()),
+            catalogue_blocked: outcome.catalogue_blocked,
+            blocking_handles: outcome.blocking_handles.clone(),
+            arrivals: outcome
+                .arrivals
+                .iter()
+                .map(|arrival| BlockedArrivalDto {
+                    withdrawal_operation_id: arrival.withdrawal_operation_id.clone(),
+                    redemption_operation_id: arrival.redemption_operation_id.clone(),
+                    outcome: arrival.outcome.code().to_owned(),
+                    code: arrival.code.clone(),
+                    detail: arrival.detail.clone(),
+                })
+                .collect(),
+            blocked_definition: BLOCKED_DEFINITION.to_owned(),
+            available_definition: AVAILABLE_DEFINITION.to_owned(),
+        }
+    }
+}
+
+fn as_of_dto(as_of: iaam_app::ports::SnapshotAsOf) -> PortfolioAsOfDto {
+    match as_of {
+        iaam_app::ports::SnapshotAsOf::Requested => PortfolioAsOfDto::Requested,
+        iaam_app::ports::SnapshotAsOf::Current => PortfolioAsOfDto::Current,
+    }
+}
+
+fn withheld_detail(reason: iaam_core::report::broker_snapshot::ValueWithheld) -> String {
+    use iaam_core::report::broker_snapshot::ValueWithheld;
+    match reason {
+        ValueWithheld::NoPrice => {
+            "the broker's answer carried no current price for this position".to_owned()
+        }
+        ValueWithheld::InstrumentKindUnknown => {
+            "this system does not know the instrument's kind, so the price's own convention \
+             cannot be named"
+                .to_owned()
+        }
+        ValueWithheld::PriceBasisNotMoneyPerUnit => {
+            "the price is not money per instrument: a bond's price is a percentage of its \
+             nominal and a fund's is its net asset value, and this answer carries no way to \
+             turn either into a position's value"
+                .to_owned()
+        }
+    }
+}
+
 /// What a name a document printed turned out to be.
 ///
 /// **Three values, and the first is refused by the route** — the same shape

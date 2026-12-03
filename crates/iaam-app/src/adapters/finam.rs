@@ -5,7 +5,7 @@
 //! division as the T-Invest channel (`adapters/tinkoff.rs`), which is this
 //! module's model.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -193,6 +193,7 @@ impl BrokerChannel for FinamChannel {
             &body,
             at,
             observed_on,
+            observed_at,
             &Symbols {
                 channel: self,
                 context,
@@ -622,10 +623,15 @@ async fn adapt_portfolio(
     body: &str,
     at: Date,
     observed_on: Option<Date>,
+    observed_at: Option<std::time::SystemTime>,
     symbols: &Symbols<'_>,
 ) -> Result<PortfolioSnapshot, BrokerError> {
     let parsed = parse_portfolio(body).map_err(parse_error)?;
     let mut claims = parsed.claims;
+    // Finam's holdings answer names a quantity and a symbol, nothing else the
+    // broker states (no price, coupon or blocked field in this contract), so a
+    // stored snapshot carries the quantity and withholds the rest.
+    let mut observations = Vec::new();
     let mut refused: Vec<Quarantined> = parsed
         .refused
         .into_iter()
@@ -637,6 +643,9 @@ async fn adapt_portfolio(
             dimensions: [Dimension::Positions].into_iter().collect(),
         })
         .collect();
+    let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
+    let mut duplicated = HashSet::new();
     for row in parsed.unresolved {
         // A row whose symbol cannot become an instrument is one position's
         // problem, not the whole holdings': what cannot be read is that
@@ -648,11 +657,10 @@ async fn adapt_portfolio(
         // classification.
         match symbols.instrument(&row.symbol, at).await {
             Ok(Resolution::Resolved(instrument)) => {
-                claims.push(ControlClaim::PositionQuantity {
-                    instrument,
-                    quantity: row.quantity,
-                    at: BalancePoint::Closing,
-                });
+                if !seen.insert(instrument) {
+                    duplicated.insert(instrument);
+                }
+                resolved.push((instrument, row));
             }
             Ok(Resolution::Unresolved(reason)) => refused.push(Quarantined {
                 raw: row.raw,
@@ -689,11 +697,41 @@ async fn adapt_portfolio(
             ) => return Err(error),
         }
     }
+    for (instrument, row) in resolved {
+        if duplicated.contains(&instrument) {
+            refused.push(Quarantined {
+                raw: row.raw,
+                reason: format!(
+                    "multiple Finam portfolio rows resolve to instrument {}",
+                    instrument.inner()
+                ),
+                dimensions: [Dimension::Positions].into_iter().collect(),
+            });
+            continue;
+        }
+        claims.push(ControlClaim::PositionQuantity {
+            instrument,
+            quantity: row.quantity,
+            at: BalancePoint::Closing,
+        });
+        observations.push(crate::ports::PortfolioPositionObservation {
+            instrument,
+            instrument_type: None,
+            quantity: row.quantity,
+            quantity_lots: None,
+            blocked: None,
+            blocked_lots: None,
+            current_price: None,
+            accrued_coupon: None,
+        });
+    }
     Ok(PortfolioSnapshot {
         as_of: PortfolioAsOf::Current,
         claims,
         refused,
+        positions: observations,
         observed_on,
+        observed_at,
     })
 }
 
@@ -2383,6 +2421,63 @@ mod tests {
                 if *instrument == expected[0]
                     && quantity.0.inner().to_string() == "7"
         )));
+    }
+
+    #[tokio::test]
+    async fn portfolio_symbols_resolving_to_the_same_instrument_are_all_refused() {
+        const OTHER_ISIN: &str = "RU000AGOOD07";
+        let portfolio = json!({
+            "cash": [{ "units": "100", "nanos": 0, "currencyCode": "rub" }],
+            "positions": [
+                { "symbol": SYMBOL, "quantity": { "value": "7" } },
+                { "symbol": "ALIAS@MISX", "quantity": { "value": "3" } },
+                { "symbol": "OTHER@MISX", "quantity": { "value": "2" } },
+            ],
+        });
+        let (instruments, expected) = directory(&[ISIN, OTHER_ISIN]).await;
+        let channel = channel(
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&portfolio.to_string()),
+                    asset_answer(),
+                    asset_answer(),
+                    asset_with_isin(OTHER_ISIN),
+                ],
+                None,
+            )
+            .0,
+            instruments,
+        );
+        let snapshot = channel
+            .fetch_portfolio(
+                account(),
+                account().inner().to_string().as_str(),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("the other holdings are usable");
+        assert_eq!(snapshot.refused.len(), 2);
+        for (refusal, raw) in snapshot
+            .refused
+            .iter()
+            .zip(portfolio["positions"].as_array().unwrap())
+        {
+            assert_eq!(&refusal.raw, raw);
+            assert!(refusal.reason.contains("multiple Finam portfolio rows"));
+            assert_eq!(
+                refusal.dimensions,
+                [Dimension::Positions].into_iter().collect()
+            );
+        }
+        assert_eq!(snapshot.positions.len(), 1);
+        assert_eq!(snapshot.positions[0].instrument, expected[1]);
+        assert!(matches!(
+            snapshot.claims.as_slice(),
+            [ControlClaim::CashBalance { .. }, ControlClaim::PositionQuantity { instrument, .. }]
+                if *instrument == expected[1]
+        ));
     }
 
     /// A symbol the asset description does not name an ISIN for stays set

@@ -957,9 +957,14 @@ fn parse_portfolio_position_row(
 
 fn position_currency(position: &RawPortfolioPosition) -> Result<CurrencyCode, ParseError> {
     let currency = position
-        .current_price
-        .as_ref()
-        .and_then(|price| price.currency.as_deref())
+        .currency
+        .as_deref()
+        .or_else(|| {
+            position
+                .current_price
+                .as_ref()
+                .and_then(|price| price.currency.as_deref())
+        })
         .or_else(|| {
             position
                 .average_position_price
@@ -1523,6 +1528,9 @@ struct RawPortfolioPosition {
     instrument_uid: Option<String>,
     #[serde(rename = "instrumentType")]
     instrument_type: Option<String>,
+    /// Resolved ISO currency code for a `currency` position (set by the adapter
+    /// from `CurrencyBy`, since `currentPrice.currency` is the quote currency).
+    currency: Option<String>,
     #[serde(rename = "currentPrice")]
     current_price: Option<RawMoneyValue>,
     #[serde(rename = "averagePositionPrice")]
@@ -2042,6 +2050,32 @@ mod tests {
             .pop()
             .expect("one operation");
         assert_eq!(operation.accrued_interest, None);
+    }
+
+    #[test]
+    fn currency_position_uses_resolved_currency_instead_of_quote_currency() {
+        let body = serde_json::json!({
+            "positions": [
+                {
+                    "instrumentType": "currency",
+                    "currency": "USD",
+                    "quantity": { "units": "12", "nano": 340_000_000 },
+                    "currentPrice": { "currency": "rub", "units": "90", "nano": 0 }
+                }
+            ]
+        })
+        .to_string();
+        let parsed = super::parse_portfolio(&body).expect("portfolio parses");
+        assert!(parsed.refused.is_empty(), "{:?}", parsed.refused);
+        assert_eq!(parsed.claims.len(), 1);
+        assert_eq!(
+            parsed.claims[0],
+            super::ControlClaim::CashBalance {
+                currency: super::CurrencyCode::Usd,
+                amount: super::PostedMinor::new(1_234),
+                at: super::BalancePoint::Closing,
+            }
+        );
     }
 
     #[test]

@@ -59,12 +59,12 @@ impl Destination {
     #[must_use]
     pub const fn anchors(self) -> Anchors {
         match self {
-            // Both gateway environments use one certificate authority.
-            Self::TinkoffProd | Self::TinkoffSandbox => {
+            // Both T-Invest gateway environments and MOEX ISS use the Ministry
+            // of Digital Development root certificate.
+            Self::TinkoffProd | Self::TinkoffSandbox | Self::MoexIss => {
                 Anchors::Pinned(RUSSIAN_TRUSTED_ROOT_CA_PEM)
             }
             Self::FinamApi
-            | Self::MoexIss
             | Self::CbrScripts
             | Self::CbrDailyInfo
             // The contract is hosted elsewhere, and the gateway's embedded
@@ -133,7 +133,12 @@ mod tests {
             client_anchors(Destination::TinkoffProd),
             Anchors::Pinned(RUSSIAN_TRUSTED_ROOT_CA_PEM)
         );
-        assert_eq!(client_anchors(Destination::MoexIss), Anchors::WebRoots);
+        assert_eq!(
+            client_anchors(Destination::MoexIss),
+            Anchors::Pinned(RUSSIAN_TRUSTED_ROOT_CA_PEM)
+        );
+        assert_eq!(client_anchors(Destination::CbrScripts), Anchors::WebRoots);
+        assert_eq!(client_anchors(Destination::CbrDailyInfo), Anchors::WebRoots);
     }
 
     #[tokio::test]

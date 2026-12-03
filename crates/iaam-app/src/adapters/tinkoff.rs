@@ -1058,7 +1058,58 @@ impl BrokerChannel for TinkoffChannel {
                 strategy = "broker_description_isin",
                 "resolving portfolio instruments"
             );
+            let mut currency_cache = HashMap::new();
             for mut position in std::mem::take(positions) {
+                if position
+                    .get("instrumentType")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("currency")
+                {
+                    let identity = position
+                        .get("instrumentUid")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(|id| (id.to_owned(), InstrumentIdType::Uid))
+                        .or_else(|| {
+                            position
+                                .get("figi")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|id| !id.is_empty())
+                                .map(|id| (id.to_owned(), InstrumentIdType::Figi))
+                        });
+                    if let Some((id, id_type)) = identity {
+                        match self
+                            .resolve_description(
+                                (&id, id_type),
+                                &position,
+                                context,
+                                &mut currency_cache,
+                                (DescriptionMethod::Currency, |body| {
+                                    iaam_broker::tinkoff::parse::parse_currency_description(body)
+                                        .map_err(|error| error.to_string())
+                                }),
+                            )
+                            .await?
+                            .description
+                        {
+                            Ok(description) => {
+                                position["currency"] = serde_json::json!(
+                                    description.nominal.currency().code()
+                                );
+                            }
+                            Err(reason) => {
+                                refused.push(Quarantined {
+                                    reason: format!("currency portfolio row refused: {reason}"),
+                                    raw: position,
+                                    dimensions: [Dimension::Cash].into_iter().collect(),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    accepted_positions.push(position);
+                    continue;
+                }
                 if position
                     .get("instrumentType")
                     .and_then(serde_json::Value::as_str)

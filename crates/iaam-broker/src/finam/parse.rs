@@ -15,7 +15,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime};
 
 /// Finam Trade API response parser version.
-pub const FINAM_PARSER_VERSION: &str = "finam-api/4";
+pub const FINAM_PARSER_VERSION: &str = "finam-api/5";
 
 /// Error while parsing a Finam response.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -66,6 +66,8 @@ pub struct ChannelOperation {
     /// in the contract): the trade's gross, as Finam states it.
     pub change_original: Option<ChannelMoney>,
     pub price: Option<Dec>,
+    /// The price currency reported by `AccountsService/Trades` (`AccountTrade.currency`).
+    pub price_currency: Option<CurrencyCode>,
     pub accrued_interest: Option<Dec>,
     /// The transaction's own grouping, verbatim, when the wire printed one.
     ///
@@ -84,6 +86,89 @@ impl ChannelOperation {
     #[must_use]
     pub fn quantity_as_decimal(&self) -> Option<String> {
         self.quantity.map(|quantity| quantity.0.inner().to_string())
+    }
+}
+
+/// Parse a trades answer (`GET /v1/accounts/{account_id}/trades`) without
+/// network access. Each `AccountTrade` becomes a `ChannelOperation` with
+/// `source_kind` mapped from `side` (`TRADE_BUY` / `TRADE_SELL`) and a
+/// `trade:`-prefixed deduplication key so it never collides with transaction IDs.
+pub fn parse_trades(body: &str) -> Result<Vec<ChannelOperation>, ParseError> {
+    let response: RawTradesResponse = parse_json(body)?;
+    let trades = response.trades.ok_or(ParseError::MissingField {
+        field: "trades",
+    })?;
+    Ok(trades
+        .into_iter()
+        .map(
+            |raw| match serde_json::from_value::<RawAccountTrade>(raw.clone()) {
+                Ok(item) => parse_trade(item, raw),
+                Err(error) => rejected_operation(raw, ParseError::Json(error.to_string())),
+            },
+        )
+        .collect())
+}
+
+fn parse_trade(item: RawAccountTrade, raw: Value) -> ChannelOperation {
+    let mut rejection = None;
+    let trade_id = required_or_reject(item.trade_id, "trade_id", &mut rejection);
+    let timestamp = date_or_reject(item.timestamp, "timestamp", &mut rejection);
+    let side = required_or_reject(item.side, "side", &mut rejection);
+    let source_kind = match side.trim().to_ascii_uppercase().as_str() {
+        "SIDE_BUY" | "BUY" => "TRADE_BUY".to_owned(),
+        "SIDE_SELL" | "SELL" => "TRADE_SELL".to_owned(),
+        other => other.to_owned(),
+    };
+    let quantity = keep_or_reject(
+        item.size
+            .as_ref()
+            .map(|value| parse_quantity(value, "size"))
+            .transpose(),
+        &mut rejection,
+    );
+    let price = keep_or_reject(
+        item.price
+            .as_ref()
+            .map(|value| parse_decimal(value, "price"))
+            .transpose(),
+        &mut rejection,
+    );
+    let price_currency = keep_or_reject(
+        nonempty(item.currency)
+            .as_deref()
+            .map(parse_currency)
+            .transpose(),
+        &mut rejection,
+    );
+    let accrued_interest = keep_or_reject(
+        item.accrued_interest
+            .as_ref()
+            .map(|value| parse_decimal(value, "accrued_interest"))
+            .transpose(),
+        &mut rejection,
+    );
+    let deduplication_key = if trade_id.is_empty() {
+        String::new()
+    } else {
+        format!("trade:{trade_id}")
+    };
+    ChannelOperation {
+        date: timestamp,
+        operation_id: trade_id,
+        source_kind,
+        symbol: nonempty(item.symbol),
+        quantity,
+        payment: None,
+        change_original: None,
+        price,
+        price_currency,
+        accrued_interest,
+        transaction_category: None,
+        transaction_name: None,
+        deduplication_key,
+        parser_version: ParserVersion(FINAM_PARSER_VERSION.to_owned()),
+        raw,
+        rejection,
     }
 }
 
@@ -372,6 +457,7 @@ fn parse_operation(item: RawTransaction, raw: Value) -> ChannelOperation {
         payment,
         change_original,
         price,
+        price_currency: None,
         accrued_interest,
         transaction_category: nonempty(item.transaction_category),
         transaction_name: nonempty(item.transaction_name),
@@ -392,6 +478,7 @@ fn rejected_operation(raw: Value, reason: ParseError) -> ChannelOperation {
         payment: None,
         change_original: None,
         price: None,
+        price_currency: None,
         accrued_interest: None,
         transaction_category: None,
         transaction_name: None,
@@ -532,6 +619,25 @@ fn parse_json<T: DeserializeOwned>(body: &str) -> Result<T, ParseError> {
 #[derive(Debug, Deserialize)]
 struct RawTransactionsResponse {
     transactions: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTradesResponse {
+    trades: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAccountTrade {
+    #[serde(alias = "tradeId")]
+    trade_id: Option<String>,
+    symbol: Option<String>,
+    price: Option<RawQuotation>,
+    size: Option<RawQuotation>,
+    side: Option<String>,
+    timestamp: Option<String>,
+    #[serde(alias = "accruedInterest")]
+    accrued_interest: Option<RawQuotation>,
+    currency: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -23,7 +23,6 @@ use iaam_core::event::provenance::ParserVersion;
 use iaam_core::ids::{AccountId, InstrumentId, SourceId};
 #[cfg(test)]
 use iaam_core::instrument::AliasNamespace;
-use iaam_core::instrument::InstrumentKind;
 use iaam_core::money::CurrencyCode;
 use iaam_core::numeric::decimal::Dec;
 use iaam_core::reconciliation::Dimension;

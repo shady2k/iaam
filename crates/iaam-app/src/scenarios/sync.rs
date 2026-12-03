@@ -1052,11 +1052,13 @@ pub async fn sync_broker(
     if let Some(fetched) = snapshot.as_ref() {
         crate::scenarios::broker_snapshot::keep_broker_snapshot(
             services,
-            principal.owner,
-            account,
-            broker_code.as_str(),
-            from,
-            to,
+            crate::scenarios::broker_snapshot::SnapshotTarget {
+                owner: principal.owner,
+                account,
+                broker: broker_code.as_str(),
+                from,
+                to,
+            },
             fetched,
             &channel,
             &blocked_arrivals,

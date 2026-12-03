@@ -40,6 +40,20 @@ use crate::AppServices;
 use crate::error::AppError;
 use crate::ports::{PortfolioSnapshot, Principal};
 
+/// Whose answer is being kept, for which account and broker, and the interval
+/// the sync read.
+///
+/// A struct rather than five consecutive arguments: the owner and the account
+/// are different things of the same kind, and the two interval dates can be
+/// swapped unnoticed.
+pub struct SnapshotTarget<'a> {
+    pub owner: OwnerId,
+    pub account: AccountId,
+    pub broker: &'a str,
+    pub from: Date,
+    pub to: Date,
+}
+
 /// What a sync stores beside its journal writes.
 ///
 /// The moment the transport gave, or the moment of writing when it gave none:
@@ -48,11 +62,7 @@ use crate::ports::{PortfolioSnapshot, Principal};
 /// claims — see [`crate::ports::PortfolioPositionObservation`].
 pub async fn keep_broker_snapshot(
     services: &AppServices,
-    owner: OwnerId,
-    account: AccountId,
-    broker: &str,
-    from: Date,
-    to: Date,
+    target: SnapshotTarget<'_>,
     snapshot: &PortfolioSnapshot,
     channel: &SourceChannel,
     arrivals: &[BrokerBlockedArrivalRecord],
@@ -64,9 +74,9 @@ pub async fn keep_broker_snapshot(
         .unwrap_or(0);
     let header = BrokerPortfolioSnapshotRecord {
         id: uuid::Uuid::new_v4(),
-        owner,
-        account,
-        broker: broker.to_owned(),
+        owner: target.owner,
+        account: target.account,
+        broker: target.broker.to_owned(),
         source: channel.source.inner().to_string(),
         as_of: match snapshot.as_of {
             crate::ports::PortfolioAsOf::Requested => SnapshotAsOf::Requested,
@@ -74,8 +84,8 @@ pub async fn keep_broker_snapshot(
         },
         observed_on: snapshot.observed_on,
         observed_at_ns,
-        range_from: from,
-        range_to: to,
+        range_from: target.from,
+        range_to: target.to,
     };
     let positions: Vec<BrokerPortfolioPositionRecord> = snapshot
         .positions

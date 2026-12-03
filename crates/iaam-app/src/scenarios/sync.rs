@@ -2196,6 +2196,15 @@ pub async fn sync_market(
             actual: request.to.to_string(),
         });
     }
+    if let MarketSource::CbrDynamic { to, .. } = &request.source
+        && *to != iaam_core::money::CurrencyCode::Rub
+    {
+        return Err(AppError::Invalid {
+            field: "source.to".to_owned(),
+            expected: "RUB for official CBR rates".to_owned(),
+            actual: to.code().to_owned(),
+        });
+    }
 
     let series = series_for(&request.source);
     let handle = store
@@ -2233,10 +2242,7 @@ pub async fn sync_market(
         Ok(parsed) => parsed,
         Err(error) => return partial(store, &handle, error.to_string()).await,
     };
-    let coverage = Coverage {
-        from: request.from,
-        to: request.to,
-    };
+    let coverage = coverage_for(&request, &parsed);
     let publication = match parsed {
         ParsedObservations::Prices { prices, accrued } => Publication::Prices {
             prices: prices.iter().map(price_row).collect(),
@@ -2272,6 +2278,33 @@ enum Publication {
     },
     Fx(Vec<FxRow>),
     KeyRates(Vec<KeyRateRow>),
+}
+
+/// The days a run's answer proves, written into the run's own coverage.
+///
+/// A CBR answer names the days it published, one record per day, and the requested
+/// span says nothing about them: the source lags by a day, skips weekends and skips
+/// holidays. Recording the requested end would let `/v1/market/fx` call a period
+/// complete that no rate reached — one published row was enough for the whole
+/// requested boundary.
+fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Coverage {
+    let published_through = match (&request.source, parsed) {
+        (MarketSource::CbrDynamic { .. }, ParsedObservations::Fx(observations)) => observations
+            .iter()
+            .map(|observation| observation.trade_date.0)
+            .max()
+            .map(|last| last.min(request.to)),
+        _ => None,
+    };
+    let to = published_through.unwrap_or(request.to);
+    Coverage {
+        from: if matches!(request.source, MarketSource::CbrDaily) {
+            to
+        } else {
+            request.from
+        },
+        to,
+    }
 }
 
 /// Publish one response: its pages and the run's completion in one
@@ -2386,9 +2419,11 @@ fn parse_response(
                 .map(ParsedObservations::Fx)
                 .map_err(|error| AppError::Store(error.to_string()))
         }
-        MarketSource::CbrDynamic { to, .. } => {
+        MarketSource::CbrDynamic {
+            cbr_currency_id, ..
+        } => {
             let body = iaam_market::cbr::fx::decode_cp1251(body);
-            iaam_market::cbr::fx::parse_dynamic(&body, *to, observed_at)
+            iaam_market::cbr::fx::parse_dynamic(&body, cbr_currency_id, observed_at)
                 .map(ParsedObservations::Fx)
                 .map_err(|error| AppError::Store(error.to_string()))
         }
@@ -2415,7 +2450,7 @@ fn series_for(source: &MarketSource) -> SeriesKey {
         MarketSource::CbrDaily => SeriesKey {
             source_id: "cbr".to_owned(),
             dataset: "fx".to_owned(),
-            series_key: "daily".to_owned(),
+            series_key: iaam_market::cbr::fx::CBR_DAILY_SERIES.to_owned(),
         },
         MarketSource::CbrDynamic {
             cbr_currency_id,
@@ -2424,7 +2459,13 @@ fn series_for(source: &MarketSource) -> SeriesKey {
         } => SeriesKey {
             source_id: "cbr".to_owned(),
             dataset: "fx".to_owned(),
-            series_key: format!("{cbr_currency_id}:{}", to.code()),
+            // The run fetched one pair, so the pair names it. An identifier the
+            // CBR dictionary does not map keeps the request's own spelling: its
+            // records are skipped by the parser, so the run publishes no rows.
+            series_key: iaam_market::cbr::fx::currency_for_cbr_id(cbr_currency_id).map_or_else(
+                || format!("{cbr_currency_id}:{}", to.code()),
+                |from| iaam_market::cbr::fx::fx_series_key(from, *to),
+            ),
         },
         MarketSource::CbrKeyRate => SeriesKey {
             source_id: "cbr".to_owned(),
@@ -2851,6 +2892,13 @@ mod market_tests {
 
         assert_eq!(result.status(), "succeeded");
         assert!(result.rows > 0, "the invented page carries rates");
+        assert_eq!(
+            result.covered,
+            Some(Coverage {
+                from: date!(2026 - 08 - 26),
+                to: date!(2026 - 08 - 26),
+            })
+        );
         let written: i64 = disk
             .reader()
             .connection()
@@ -2867,6 +2915,183 @@ mod market_tests {
                 .expect("boundary"),
             Some(date!(2026 - 08 - 26))
         );
+        // The reader's question, asked the way `GET /v1/market/fx` asks it: the pair
+        // the page carried, not the file's own name. This is the read that returned
+        // nothing while the rates sat in the store (iaam-gteu6).
+        assert_eq!(
+            disk.reader()
+                .fx_complete_through_at_or_before(
+                    "cbr",
+                    "fx",
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 26),
+                    "2099-01-01T00:00:00Z",
+                )
+                .expect("pair boundary"),
+            Some(date!(2026 - 08 - 26))
+        );
+        let pair_rows = disk
+            .reader()
+            .fx_between(
+                "cbr",
+                "fx",
+                "USD",
+                "RUB",
+                iaam_store::market::MarketWindow {
+                    from: "2026-08-26",
+                    to: "2026-08-26",
+                    knowledge_as_of: "2099-01-01T00:00:00Z",
+                },
+            )
+            .expect("pair rows");
+        assert_eq!(pair_rows.len(), 1, "the day's dollar rate is readable");
+    }
+
+    /// A dynamic CBR request fetches one pair, so the pair names the run: the same
+    /// derivation the read uses, rather than the source's own identifier.
+    #[tokio::test]
+    async fn a_dynamic_fx_response_is_published_under_its_pair() {
+        let disk = Disk::new();
+        let transport = FixtureTransport {
+            body: include_bytes!("../../../../tests/fixtures/market/cbr-xml-dynamic-usd.xml")
+                .to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDynamic {
+                    cbr_currency_id: "R01235".to_owned(),
+                    to: iaam_core::money::CurrencyCode::Rub,
+                },
+                from: date!(2026 - 08 - 03),
+                to: date!(2026 - 08 - 26),
+            },
+        )
+        .await
+        .expect("synchronisation");
+
+        assert_eq!(result.status(), "succeeded");
+        assert!(result.rows > 0, "the invented series carries rates");
+        let pair = SeriesKey {
+            source_id: "cbr".to_owned(),
+            dataset: "fx".to_owned(),
+            series_key: iaam_market::cbr::fx::fx_series_key(
+                iaam_core::money::CurrencyCode::Usd,
+                iaam_core::money::CurrencyCode::Rub,
+            ),
+        };
+        assert_eq!(
+            disk.reader().complete_through(&pair).expect("boundary"),
+            Some(date!(2026 - 08 - 26)),
+            "the run is named by the pair it fetched"
+        );
+        assert_eq!(
+            disk.reader()
+                .fx_complete_through_at_or_before(
+                    "cbr",
+                    "fx",
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 03),
+                    "2099-01-01T00:00:00Z",
+                )
+                .expect("pair boundary"),
+            Some(date!(2026 - 08 - 26))
+        );
+    }
+
+    /// The CBR dynamics answer may end before the requested day, and the published rows
+    /// alone must not turn the whole request into a covered period (ALX-2683).
+    #[tokio::test]
+    async fn a_short_cbr_answer_does_not_claim_the_requested_period() {
+        let disk = Disk::new();
+        let transport = FixtureTransport {
+            body: include_bytes!("../../../../tests/fixtures/market/cbr-xml-dynamic-usd.xml")
+                .to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDynamic {
+                    cbr_currency_id: "R01235".to_owned(),
+                    to: iaam_core::money::CurrencyCode::Rub,
+                },
+                from: date!(2026 - 08 - 03),
+                to: date!(2026 - 08 - 31),
+            },
+        )
+        .await
+        .expect("synchronisation");
+
+        assert_eq!(result.status(), "succeeded");
+        assert_eq!(
+            result.covered,
+            Some(Coverage {
+                from: date!(2026 - 08 - 03),
+                to: date!(2026 - 08 - 26),
+            }),
+            "the run covers the days its answer published, not the requested span"
+        );
+        assert_eq!(
+            disk.reader()
+                .fx_complete_through_at_or_before(
+                    "cbr",
+                    "fx",
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 03),
+                    "2099-01-01T00:00:00Z",
+                )
+                .expect("pair boundary"),
+            Some(date!(2026 - 08 - 26)),
+            "the requested 31st is not claimed"
+        );
+        assert_eq!(
+            disk.reader()
+                .fx_complete_through_at_or_before(
+                    "cbr",
+                    "fx",
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 27),
+                    "2099-01-01T00:00:00Z",
+                )
+                .expect("absence is stated, not invented"),
+            None,
+            "nothing is published for the days after the answer's own end"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dynamic_cbr_request_cannot_publish_a_non_ruble_quote() {
+        let disk = Disk::new();
+        let transport = FixtureTransport {
+            body: include_bytes!("../../../../tests/fixtures/market/cbr-xml-dynamic-usd.xml")
+                .to_vec(),
+            status: 200,
+        };
+        let error = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDynamic {
+                    cbr_currency_id: "R01235".to_owned(),
+                    to: CurrencyCode::Eur,
+                },
+                from: date!(2026 - 08 - 03),
+                to: date!(2026 - 08 - 26),
+            },
+        )
+        .await
+        .expect_err("CBR supplies rubles per dollar");
+        assert!(matches!(error, AppError::Invalid { field, .. } if field == "source.to"));
+        let runs: i64 = disk
+            .reader()
+            .connection()
+            .query_row("SELECT COUNT(*) FROM sync_runs", [], |row| row.get(0))
+            .expect("runs");
+        assert_eq!(runs, 0);
     }
 
     /// The key rate travels its own dataset, and the run's coverage is what the

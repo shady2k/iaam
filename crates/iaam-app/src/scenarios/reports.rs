@@ -31,7 +31,6 @@ use iaam_core::valuation::{
     FxSource, FxTable, PriceBoard, PriceCandidate, QuotationBasis, Venue as CoreVenue,
 };
 use iaam_market::{Executability, ObservedAt, PriceKind, PriceObservation, TradeDate, Venue};
-use iaam_store::market::SeriesKey;
 use iaam_store::market::{MarketWindow, PriceRow, PriceVenue};
 use rust_decimal::Decimal;
 use time::format_description::well_known::{Iso8601, Rfc3339};
@@ -1532,6 +1531,7 @@ async fn official_fx_table(
     knowledge_as_of: OffsetDateTime,
 ) -> Result<FxTable, AppError> {
     let knowledge_as_of = knowledge_as_of
+        .to_offset(time::UtcOffset::UTC)
         .format(&Rfc3339)
         .map_err(|error| AppError::Store(error.to_string()))?;
     let from_date = Date::MIN.to_string();
@@ -1551,14 +1551,10 @@ async fn official_fx_table(
         }
         let from_code = from.code();
         let to_code = report_currency.code();
-        let series = SeriesKey {
-            source_id: "cbr".to_owned(),
-            dataset: "fx".to_owned(),
-            series_key: format!("{from_code}:{to_code}"),
-        };
         let rows = store
             .fx_between(
-                &series,
+                "cbr",
+                "fx",
                 from_code,
                 to_code,
                 MarketWindow {

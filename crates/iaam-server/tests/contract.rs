@@ -263,6 +263,28 @@ async fn harness_on_disk() -> (Harness, std::path::PathBuf) {
     (harness_with(store).await, path)
 }
 
+/// The file-backed harness with an injected market transport: a route that writes a
+/// fetched quote is checked through a second connection to the same database.
+async fn harness_on_disk_with_http(http: Arc<dyn OutboundHttp>) -> (Harness, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!("iaam-contract-{}.db", Uuid::new_v4()));
+    let store = SqliteStore::open(&path).expect("file-backed database");
+    let harness = harness_with_everything(
+        store,
+        HarnessSetup {
+            channel_factory: None,
+            provisioned: true,
+            with_account: true,
+            with_broker_access: false,
+            broker_access_broker: None,
+            rate_limit: GENEROUS_RATE_LIMIT,
+            http,
+            broker_gateway: None,
+        },
+    )
+    .await;
+    (harness, path)
+}
+
 /// Registers `harness.instrument` and `harness.custody` in the main
 /// journal's own reference tables (`instruments`, `custody_places`) —
 /// not `harness.market_store`, a wholly separate database for pricing
@@ -36035,6 +36057,56 @@ impl OutboundHttp for FailingMarket {
     }
 }
 
+/// The CBR key-rate sample, handed to one sync: the route parses and records what a
+/// real source would have answered, without leaving the process.
+struct CbrKeyRateFixture;
+
+#[async_trait::async_trait]
+impl OutboundHttp for CbrKeyRateFixture {
+    async fn send(&self, _request: iaam_http::HttpRequest) -> Result<OutboundResponse, AppError> {
+        Ok(OutboundResponse {
+            status: 200,
+            body: include_bytes!("../../../tests/fixtures/market/cbr-keyrate-soap.xml").to_vec(),
+            raw_hash: "a".repeat(64),
+        })
+    }
+}
+
+/// A synchronisation asked for through the route writes the quote it fetched: the
+/// fetch, the parse, the write and the reply are one call, and a second connection
+/// sees the row it counted.
+#[tokio::test]
+async fn a_market_sync_through_the_route_records_the_quote_it_fetched() {
+    let (harness, path) = harness_on_disk_with_http(Arc::new(CbrKeyRateFixture)).await;
+    let body = json!({
+        "source": { "source": "cbr_key_rate" },
+        "from": "2026-04-20",
+        "to": "2026-04-30"
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/market/sync", &harness.owner_token, &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "succeeded", "{response}");
+    let counted = response["row_count"].as_u64().expect("a row count");
+    assert!(counted > 0, "the fetched quote is counted: {response}");
+    let reader = SqliteStore::open(&path).expect("second connection");
+    let written: i64 = reader
+        .connection()
+        .query_row("SELECT COUNT(*) FROM key_rate_observations", [], |row| {
+            row.get(0)
+        })
+        .expect("rate rows");
+    assert_eq!(
+        u64::try_from(written).expect("a non-negative count"),
+        counted,
+        "the answer's count is what the table holds"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Sync the CBR key rate through a market source that fails with `error`.
 async fn market_sync_through_failing_source(error: AppError) -> (StatusCode, HeaderMap, Value) {
     let harness = harness_with_http(Arc::new(FailingMarket { error })).await;
@@ -36157,6 +36229,143 @@ async fn a_second_sync_of_one_series_answers_409_naming_when_the_lease_ends() {
         StatusCode::SERVICE_UNAVAILABLE,
         "the first sync reports the source it was released from"
     );
+}
+
+/// The rows a CBR sync writes: a run named after the daily file, and rows named by
+/// their pair. The sync side of the chain is proven through the doubles in
+/// `iaam-app`; this harness's market store is a separate database from the journal's,
+/// so the sync is not run twice here — what the read must resolve is seeded as the
+/// sync leaves it.
+async fn seed_daily_cbr_rate(harness: &Harness) {
+    let mut store = harness.market_store.lock().await;
+    let lease_expires_at = OffsetDateTime::now_utc() + TimeDuration::days(1);
+    let file = SeriesKey {
+        source_id: "cbr".into(),
+        dataset: "fx".into(),
+        series_key: "daily".into(),
+    };
+    let run = store
+        .begin_run(
+            file,
+            date!(2026 - 08 - 26),
+            date!(2026 - 08 - 26),
+            lease_expires_at,
+        )
+        .expect("daily run");
+    store
+        .record_fx(
+            &run,
+            &"c".repeat(64),
+            &[FxRow {
+                from_code: "USD".into(),
+                to_code: "RUB".into(),
+                trade_date: "2026-08-26".into(),
+                observed_at: "2026-08-26T12:00:00Z".into(),
+                nominal: 1,
+                value: "84.4635".into(),
+                unit_rate: "84.4635".into(),
+            }],
+        )
+        .expect("rate row");
+    store
+        .finish_run(
+            &run,
+            RunOutcome::Succeeded,
+            Some(Coverage {
+                from: date!(2026 - 08 - 26),
+                to: date!(2026 - 08 - 26),
+            }),
+        )
+        .expect("rate publication");
+}
+
+/// A rate the market sync recorded is a rate the FX read answers with. The sync named
+/// the daily file's run `daily` while the read asked for `USD:RUB`, so the read
+/// answered nothing while the rate sat in the store (iaam-gteu6).
+#[tokio::test]
+async fn a_daily_cbr_rate_is_read_back_through_the_fx_route() {
+    let harness = harness().await;
+    seed_daily_cbr_rate(&harness).await;
+
+    let path = "/v1/market/fx?base=USD&quote=RUB&from=2026-08-26&to=2026-08-26&knowledge_as_of=2099-01-01T00:00:00Z";
+    let (status, series) = call(&harness.router, get(path, Some(&harness.owner_token))).await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(
+        series["complete_through"], "2026-08-26",
+        "the answered row is backed by a boundary: {series}"
+    );
+    let rows = series["rows"].as_array().expect("rate rows");
+    assert_eq!(
+        rows.len(),
+        1,
+        "the day's dollar rate is read once: {series}"
+    );
+    assert_eq!(rows[0]["value"], "84.4635");
+    assert_eq!(rows[0]["date"], "2026-08-26");
+    assert_eq!(rows[0]["source"], "cbr");
+}
+
+/// A daily observation and a dynamic observation carrying the same value only
+/// repeat it. A subsequent correction and a return to the original are published.
+#[tokio::test]
+async fn a_pair_named_cbr_run_publishes_successive_changes_including_a_return() {
+    let harness = harness().await;
+    seed_daily_cbr_rate(&harness).await;
+    {
+        let mut store = harness.market_store.lock().await;
+        let lease_expires_at = OffsetDateTime::now_utc() + TimeDuration::days(1);
+        let pair = SeriesKey {
+            source_id: "cbr".into(),
+            dataset: "fx".into(),
+            series_key: "USD:RUB".into(),
+        };
+        for (moment, value) in [
+            ("12:00:00.1", "84.4635"),
+            ("12:00:00.2", "81"),
+            ("12:00:00.3", "84.4635"),
+            ("12:00:00.4", "84.4635"),
+        ] {
+            let run = store
+                .begin_run(
+                    pair.clone(),
+                    date!(2026 - 08 - 26),
+                    date!(2026 - 08 - 26),
+                    lease_expires_at,
+                )
+                .expect("pair run");
+            store
+                .record_fx(
+                    &run,
+                    &"d".repeat(64),
+                    &[FxRow {
+                        from_code: "USD".into(),
+                        to_code: "RUB".into(),
+                        trade_date: "2026-08-26".into(),
+                        observed_at: format!("2026-08-26T{moment}Z"),
+                        nominal: 1,
+                        value: value.into(),
+                        unit_rate: value.into(),
+                    }],
+                )
+                .expect("rate row");
+            store
+                .finish_run(&run, RunOutcome::Succeeded, None)
+                .expect("rate publication");
+        }
+    }
+
+    let path = "/v1/market/fx?base=USD&quote=RUB&from=2026-08-26&to=2026-08-26&knowledge_as_of=2099-01-01T00:00:00Z";
+    let (status, series) = call(&harness.router, get(path, Some(&harness.owner_token))).await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(series["complete_through"], "2026-08-26", "{series}");
+    let rows = series["rows"].as_array().expect("FX rows");
+    let values: Vec<_> = rows
+        .iter()
+        .map(|row| row["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["84.4635", "81", "84.4635"], "{series}");
+    assert_eq!(rows[0]["observed_at"], "2026-08-26T12:00:00Z");
+    assert_eq!(rows[2]["observed_at"], "2026-08-26T12:00:00.3Z");
 }
 
 #[tokio::test]

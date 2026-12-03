@@ -40,6 +40,39 @@ pub fn decode_cp1251(bytes: &[u8]) -> String {
     text.into_owned()
 }
 
+/// The series a pair of CBR rates belongs to, such as `USD:RUB`.
+///
+/// One derivation, shared by everything that names the pair: the run a dynamic
+/// sync records under, the report that reads the pair back, and the market read
+/// that publishes it. A run is the request that fetched the rates, not the pair
+/// itself — the CBR daily file publishes every pair at once — so the pair's name
+/// is derived here rather than from whatever the run was called.
+#[must_use]
+pub fn fx_series_key(from: CurrencyCode, to: CurrencyCode) -> String {
+    format!("{}:{}", from.code(), to.code())
+}
+
+/// The series key of the CBR daily file, which publishes every pair at once.
+///
+/// A file is not a pair, so its run keeps this name while its rows name their
+/// own pair; the read resolves a pair's rates through the runs that published
+/// them, not through this key.
+pub const CBR_DAILY_SERIES: &str = "daily";
+
+/// The currency a CBR identifier names (`R01235` is the US dollar).
+///
+/// A dynamic response carries only the identifier, so a run that fetches one
+/// pair is named from it before the answer is read.
+#[must_use]
+pub fn currency_for_cbr_id(id: &str) -> Option<CurrencyCode> {
+    match id {
+        "R01235" => Some(CurrencyCode::Usd),
+        "R01239" => Some(CurrencyCode::Eur),
+        "R01375" => Some(CurrencyCode::Cny),
+        _ => None,
+    }
+}
+
 /// Number in the CBR convention: decimal comma.
 ///
 /// A dot is rejected intentionally. Accepting both separators would mean
@@ -106,13 +139,18 @@ pub fn parse_daily(xml: &str, observed_at: ObservedAt) -> Result<Vec<FxObservati
         .collect())
 }
 
-/// Parse one currency series, dropping weekends.
+/// Parse the requested currency's official rates against the ruble, dropping weekends.
 pub fn parse_dynamic(
     xml: &str,
-    to: CurrencyCode,
+    cbr_currency_id: &str,
     observed_at: ObservedAt,
 ) -> Result<Vec<FxObservation>, MarketError> {
     let raw = parse_rates(xml, RateContainer::Dynamic)?;
+    if raw.iter().any(|rate| rate.char_code != cbr_currency_id) {
+        return Err(MarketError::Malformed(format!(
+            "CBR dynamic response contains a record for a currency other than {cbr_currency_id}"
+        )));
+    }
     Ok(raw
         .into_iter()
         .filter(|rate| !matches!(rate.date.weekday(), Weekday::Saturday | Weekday::Sunday))
@@ -120,9 +158,9 @@ pub fn parse_dynamic(
             // XML_dynamic records contain only a CBR ID. Known
             // identifiers map to core’s exhaustive enum;
             // the remaining records, like unknown CharCode values, are skipped.
-            currency_from_cbr_id(&rate.char_code).map(|from| FxObservation {
+            currency_for_cbr_id(&rate.char_code).map(|from| FxObservation {
                 from,
-                to,
+                to: CurrencyCode::Rub,
                 trade_date: TradeDate(rate.date),
                 observed_at,
                 nominal: rate.nominal,
@@ -328,15 +366,6 @@ fn currency_from_iso(code: &str) -> Option<CurrencyCode> {
     }
 }
 
-fn currency_from_cbr_id(id: &str) -> Option<CurrencyCode> {
-    match id {
-        "R01235" => Some(CurrencyCode::Usd),
-        "R01239" => Some(CurrencyCode::Eur),
-        "R01375" => Some(CurrencyCode::Cny),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +394,25 @@ mod tests {
             text.contains("Австралийский доллар"),
             "decoding produced no Cyrillic text"
         );
+    }
+
+    #[test]
+    fn a_pair_names_one_series_and_the_identifier_names_its_currency() {
+        assert_eq!(
+            fx_series_key(CurrencyCode::Usd, CurrencyCode::Rub),
+            "USD:RUB"
+        );
+        assert_eq!(
+            fx_series_key(CurrencyCode::Xau, CurrencyCode::Rub),
+            "XAU:RUB"
+        );
+        assert_eq!(
+            currency_for_cbr_id("R01235"),
+            Some(CurrencyCode::Usd),
+            "the dynamic run is named from the identifier"
+        );
+        assert_eq!(currency_for_cbr_id("R99999"), None);
+        assert_eq!(CBR_DAILY_SERIES, "daily");
     }
 
     #[test]
@@ -505,7 +553,7 @@ mod tests {
 
         for (source, expected) in cases {
             assert_eq!(
-                currency_from_cbr_id(source),
+                currency_for_cbr_id(source),
                 Some(expected),
                 "CBR identifier {source} must be known to core"
             );
@@ -514,13 +562,14 @@ mod tests {
 
     #[test]
     fn an_unknown_cbr_id_is_not_mapped() {
-        assert_eq!(currency_from_cbr_id("R99999"), None);
+        assert_eq!(currency_for_cbr_id("R99999"), None);
     }
 
     #[test]
     fn the_series_covers_business_days_only() {
         let text = decode_cp1251(DYNAMIC);
-        let series = parse_dynamic(&text, CurrencyCode::Rub, observed()).expect("parsing");
+        let series = parse_dynamic(&text, "R01235", observed()).expect("parsing");
+        assert!(parse_dynamic(&text, "R01239", observed()).is_err());
         assert!(!series.is_empty());
         let has_weekend = series.iter().any(|o| {
             matches!(

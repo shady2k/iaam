@@ -77,7 +77,9 @@ type DescriptionParser<T> = fn(&str) -> Result<T, String>;
 struct CachedDescription<T = BrokerInstrumentDescription> {
     read_at: Instant,
     description: Result<T, String>,
-    uid_not_found: bool,
+    /// The first handle asked was not known to the broker, so the row's other
+    /// handles are still worth asking.
+    first_probe_not_found: bool,
     probes: HashSet<String>,
     broker_instrument_type: Option<String>,
     request_handle: String,
@@ -192,11 +194,15 @@ impl TinkoffChannel {
                     .as_str()
                     .map(str::to_owned)
             });
-            let uid_not_found = id_type == InstrumentIdType::Uid
-                && matches!(
-                    &response,
-                    Err(TinkoffError::UnexpectedStatus { status: 404, .. })
-                );
+            // A `CurrencyBy` or `InstrumentBy` answer of 404 says this handle is unknown to
+            // the broker, and any other handle the row carries may still be right: a
+            // portfolio row may name a FIGI and a `positionUid` with an empty
+            // `instrumentUid`, and the FIGI alone must not send a cash position to
+            // quarantine while `positionUid` would answer.
+            let first_probe_not_found = matches!(
+                &response,
+                Err(TinkoffError::UnexpectedStatus { status: 404, .. })
+            );
             let description = match response.map_err(tinkoff_error) {
                 Ok(body) => parse(&body),
                 Err(
@@ -216,15 +222,16 @@ impl TinkoffChannel {
                 CachedDescription {
                     read_at: Instant::now(),
                     description,
-                    uid_not_found,
-                    probes: HashSet::new(),
+                    first_probe_not_found,
+                    // The handle just asked is not asked twice by the fallback loop.
+                    probes: HashSet::from([format!("{id_type:?}:{id}")]),
                     broker_instrument_type,
                     request_handle: key.clone(),
                 },
             );
         }
         let cached = descriptions.get_mut(&key).expect("description inserted");
-        if cached.uid_not_found {
+        if cached.first_probe_not_found {
             let field = |name: &str| {
                 raw.get(name)
                     .and_then(serde_json::Value::as_str)
@@ -263,7 +270,7 @@ impl TinkoffChannel {
                                 });
                         cached.request_handle = description_handle(identifier, fallback_type);
                         cached.description = parse(&body);
-                        cached.uid_not_found = false;
+                        cached.first_probe_not_found = false;
                         tracing::info!(
                             phase = "resolve_instruments",
                             lookup_identifier = identifier,
@@ -279,7 +286,7 @@ impl TinkoffChannel {
                         | BrokerError::Unparsable { detail, .. },
                     ) => {
                         cached.description = Err(detail);
-                        cached.uid_not_found = false;
+                        cached.first_probe_not_found = false;
                         break;
                     }
                     Err(error) => {
@@ -291,7 +298,7 @@ impl TinkoffChannel {
                     }
                 }
             }
-            if cached.uid_not_found && matches!(method, DescriptionMethod::Instrument) {
+            if cached.first_probe_not_found && matches!(method, DescriptionMethod::Instrument) {
                 for identifier in [Some(id), field("figi")].into_iter().flatten() {
                     if cached.probes.insert(format!("search:{identifier}")) {
                         self.probe_instrument(identifier, None, raw, context).await;
@@ -352,14 +359,14 @@ impl TinkoffChannel {
             .await?;
         let request_handle = cached.request_handle;
         let description = cached.description;
-        let uid_not_found = cached.uid_not_found;
+        let first_probe_not_found = cached.first_probe_not_found;
         let broker_instrument_type = cached.broker_instrument_type;
         drop(descriptions);
         let description = match description {
             Ok(description) => description,
             Err(reason) => {
-                if uid_not_found {
-                    trace_instrument_miss(raw, id, id_type, "uid_not_found", None, None);
+                if first_probe_not_found {
+                    trace_instrument_miss(raw, id, id_type, "description_not_found", None, None);
                 }
                 return Ok(Err(format!(
                     "instrument {id} description refused or unreadable: {reason}"
@@ -1058,7 +1065,60 @@ impl BrokerChannel for TinkoffChannel {
                 strategy = "broker_description_isin",
                 "resolving portfolio instruments"
             );
+            let mut currency_cache = HashMap::new();
             for mut position in std::mem::take(positions) {
+                if position
+                    .get("instrumentType")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("currency")
+                {
+                    let identity = [
+                        ("instrumentUid", InstrumentIdType::Uid),
+                        ("figi", InstrumentIdType::Figi),
+                        ("positionUid", InstrumentIdType::PositionUid),
+                    ]
+                    .into_iter()
+                    .find_map(|(field, id_type)| {
+                        position
+                            .get(field)
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|id| !id.trim().is_empty())
+                            .map(|id| (id, id_type))
+                    });
+                    let description = match identity {
+                        Some(identity) => {
+                            self.resolve_description(
+                                identity,
+                                &position,
+                                context,
+                                &mut currency_cache,
+                                (DescriptionMethod::Currency, |body| {
+                                    iaam_broker::tinkoff::parse::parse_currency_description(body)
+                                        .map_err(|error| error.to_string())
+                                }),
+                            )
+                            .await?
+                            .description
+                        }
+                        None => Err(
+                            "CurrencyBy requires an instrument UID, position UID or FIGI"
+                                .to_owned(),
+                        ),
+                    };
+                    match description {
+                        Ok(description) => {
+                            position["currency"] =
+                                serde_json::json!(description.nominal.currency().code());
+                            accepted_positions.push(position);
+                        }
+                        Err(reason) => refused.push(Quarantined {
+                            reason: format!("currency portfolio row refused: {reason}"),
+                            raw: position,
+                            dimensions: [Dimension::Cash].into_iter().collect(),
+                        }),
+                    }
+                    continue;
+                }
                 if position
                     .get("instrumentType")
                     .and_then(serde_json::Value::as_str)
@@ -3857,6 +3917,68 @@ mod tests {
         }
     }
 
+    /// A row that names a FIGI and a `positionUid` but no `instrumentUid` must not send
+    /// its cash to quarantine when the FIGI is unknown: `CurrencyBy` by `positionUid`
+    /// answers it (ALX-2683).
+    #[tokio::test]
+    async fn a_cash_row_falls_back_from_an_unknown_figi_to_its_position_uid() {
+        let description = serde_json::json!({"instrument":{
+            "isoCurrencyName":"usd", "currency":"rub", "lot":1,
+            "nominal":{"currency":"usd","units":"1","nano":0}
+        }})
+        .to_string();
+        let (gateway, requests, _) = fake::gateway_with_instruments(
+            vec![Answer::status(404, "{}"), Answer::status(200, &description)],
+            None,
+            true,
+        );
+        let channel = channel(gateway);
+        let mut cache = std::collections::HashMap::new();
+        let row = serde_json::json!({
+            "instrumentType":"currency", "figi":"INVENTEDFIGI", "positionUid":"invented-position"
+        });
+        let resolved = channel
+            .resolve_description(
+                ("INVENTEDFIGI", iaam_broker::tinkoff::InstrumentIdType::Figi),
+                &row,
+                broker_context(None),
+                &mut cache,
+                (super::DescriptionMethod::Currency, |body| {
+                    iaam_broker::tinkoff::parse::parse_currency_description(body)
+                        .map_err(|error| error.to_string())
+                }),
+            )
+            .await
+            .expect("row-local lookup");
+        let description = resolved
+            .description
+            .expect("the row's own positionUid answers the currency");
+        assert_eq!(
+            description.nominal.currency(),
+            iaam_core::money::CurrencyCode::Usd
+        );
+        let requests = requests.lock().unwrap();
+        let asked: Vec<String> = requests
+            .iter()
+            .map(|request| {
+                let call: serde_json::Value = serde_json::from_str(request).unwrap();
+                format!(
+                    "{}:{}",
+                    call["id"].as_str().unwrap(),
+                    call["idType"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            vec![
+                "INVENTEDFIGI:INSTRUMENT_ID_TYPE_FIGI".to_owned(),
+                "invented-position:INSTRUMENT_ID_TYPE_POSITION_UID".to_owned(),
+            ],
+            "the FIGI is asked once, then the row's own positionUid"
+        );
+    }
+
     #[test]
     fn report_admission_previews_the_emitted_row_and_does_not_admit_refusals() {
         use iaam_core::event::provenance::RawHash;
@@ -5843,12 +5965,13 @@ mod tests {
     }
     #[test]
     fn t_invest_portfolio_answers_with_current_date_semantics() {
-        let snapshot = adapt_portfolio(
-            include_str!("../../../../tests/fixtures/api/tinkoff-portfolio.json"),
-            None,
-            None,
-        )
-        .expect("portfolio adaptation");
+        let mut portfolio: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/api/tinkoff-portfolio.json"
+        ))
+        .expect("portfolio fixture");
+        portfolio["positions"][0]["currency"] = serde_json::json!("rub");
+        let snapshot =
+            adapt_portfolio(&portfolio.to_string(), None, None).expect("portfolio adaptation");
 
         assert_eq!(snapshot.as_of, PortfolioAsOf::Current);
         assert!(snapshot.refused.is_empty());
@@ -5981,6 +6104,7 @@ mod tests {
             "positions": [
                 {
                     "instrumentType": "currency",
+                    "currency": "rub",
                     "quantity": {"units": "0", "nano": 0},
                     "positionUid": "aaaaaaaa-0000-0000-0000-0000000000c1",
                     "instrumentUid": "bbbbbbbb-0000-0000-0000-0000000000c2",
@@ -5989,6 +6113,7 @@ mod tests {
                 },
                 {
                     "instrumentType": "currency",
+                    "currency": "rub",
                     "quantity": {"nano": 500000000},
                     "positionUid": "aaaaaaaa-0000-0000-0000-0000000000c3",
                     "instrumentUid": "bbbbbbbb-0000-0000-0000-0000000000c4",
@@ -7043,6 +7168,69 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn currency_positions_use_position_uid_and_quarantine_an_unidentified_balance() {
+        let position_uid = "aaaaaaaa-0000-0000-0000-000000000001";
+        let position = serde_json::json!({
+            "instrumentType": "currency",
+            "quantity": {"units": "12", "nano": 340_000_000},
+            "currentPrice": {"units": "90", "nano": 0, "currency": "rub"}
+        });
+        let mut identified = position.clone();
+        identified["positionUid"] = serde_json::json!(position_uid);
+        let (gateway, log, _) = fake::gateway(
+            vec![
+                Answer::status(
+                    200,
+                    &serde_json::json!({
+                        "positions": [identified, position.clone()]
+                    })
+                    .to_string(),
+                ),
+                Answer::status(
+                    200,
+                    &serde_json::json!({
+                        "instrument": {
+                            "isoCurrencyName": "usd", "currency": "rub", "lot": 1,
+                            "nominal": {"currency": "usd", "units": "1", "nano": 0}
+                        }
+                    })
+                    .to_string(),
+                ),
+            ],
+            None,
+        );
+        let snapshot = channel(gateway)
+            .fetch_portfolio(
+                AccountId::new_random(),
+                "invented-account",
+                time::macros::date!(2026 - 08 - 31),
+                broker_context(None),
+            )
+            .await
+            .expect("read both positions");
+
+        assert_eq!(snapshot.claims.len(), 1);
+        assert!(matches!(
+            snapshot.claims[0],
+            ControlClaim::CashBalance {
+                currency: iaam_core::money::CurrencyCode::Usd, amount, ..
+            } if amount.raw() == 1_234
+        ));
+        assert_eq!(snapshot.refused.len(), 1);
+        assert_eq!(snapshot.refused[0].raw, position);
+        assert_eq!(
+            snapshot.refused[0].dimensions,
+            [Dimension::Cash].into_iter().collect()
+        );
+        assert!(snapshot.refused[0].reason.contains("CurrencyBy requires"));
+        let log = log.lock().expect("request log");
+        assert_eq!(log.len(), 2);
+        let lookup: serde_json::Value = serde_json::from_str(&log[1]).expect("lookup");
+        assert_eq!(lookup["idType"], "INSTRUMENT_ID_TYPE_POSITION_UID");
+        assert_eq!(lookup["id"], position_uid);
     }
 
     #[tokio::test]

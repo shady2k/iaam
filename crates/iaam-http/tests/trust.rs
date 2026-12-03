@@ -32,7 +32,11 @@ fn only_the_root_is_embedded() {
 
 #[test]
 fn a_pinned_anchor_is_used_only_for_the_gateways_that_need_it() {
-    for pinned in [Destination::TinkoffProd, Destination::TinkoffSandbox] {
+    for pinned in [
+        Destination::TinkoffProd,
+        Destination::TinkoffSandbox,
+        Destination::MoexIss,
+    ] {
         assert!(
             matches!(pinned.anchors(), Anchors::Pinned(_)),
             "{pinned:?} must use the embedded root: the Ministry root is absent from public stores"
@@ -40,7 +44,6 @@ fn a_pinned_anchor_is_used_only_for_the_gateways_that_need_it() {
     }
     for public in [
         Destination::FinamApi,
-        Destination::MoexIss,
         Destination::CbrScripts,
         Destination::CbrDailyInfo,
     ] {

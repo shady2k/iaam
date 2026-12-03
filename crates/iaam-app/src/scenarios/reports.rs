@@ -16,10 +16,14 @@ use iaam_core::perimeter::{
     NegativeCashSpan, PerimeterAssessment, PerimeterPolicy, assess, assess_effective,
 };
 use iaam_core::projection::balances::Balances;
+use iaam_core::projection::lots::LotKey;
 use iaam_core::projection::money_flow::{DateWindow, MoneyFlow};
 use iaam_core::projection::offers::OfferBook;
+use iaam_core::projection::state::LedgerState;
 use iaam_core::projection::stated_securities::StatedSecuritiesLedger;
-use iaam_core::projection::{Projection, ProjectionContext, ProjectionError, advance, project};
+use iaam_core::projection::{
+    Projection, ProjectionContext, ProjectionError, advance, project, project_for_returns,
+};
 use iaam_core::reconciliation::claim::AssertionPeriod;
 use iaam_core::reconciliation::{OpeningAnchors, ReconciliationLedger};
 use iaam_core::report::assets;
@@ -1247,19 +1251,53 @@ pub async fn returns(
         lot_rule: query.lot_rule,
     };
 
-    let projection = build_projection(
+    let complete;
+    let partial;
+    let (state, snapshot) = match build_projection(
         services,
         principal.owner,
         &projection_events,
         &context,
         held.is_empty(),
     )
-    .await?;
-    let instruments: BTreeSet<InstrumentId> = projection
-        .state()
+    .await
+    {
+        Ok(projection) => {
+            complete = projection;
+            (complete.state(), Some(complete.snapshot()))
+        }
+        Err(AppError::Projection(ProjectionError::Lot(error)))
+            if error.unprojected_position().is_some() =>
+        {
+            partial = project_for_returns(&projection_events, &context)
+                .map_err(AppError::from_projection)?;
+            for failure in partial.book().unprojected() {
+                let quantities = failure.reason.quantities();
+                tracing::warn!(
+                    contour = %definition.id().0,
+                    account = %failure.key.account.inner(),
+                    instrument = %failure.key.instrument.inner(),
+                    event = %failure.event.inner(),
+                    code = failure.reason.code(),
+                    requested = ?quantities.map(|(requested, _)| requested.0.inner()),
+                    available = ?quantities.map(|(_, available)| available.0.inner()),
+                    "position lots could not be projected for returns"
+                );
+            }
+            (&partial, None)
+        }
+        Err(error) => return Err(error),
+    };
+    let instruments: BTreeSet<InstrumentId> = state
         .balances()
         .iter_positions()
         .filter(|(key, quantity)| definition.contains(key.account) && !quantity.0.is_zero())
+        .filter(|(key, _)| {
+            !state.book().is_unprojected(&LotKey {
+                account: key.account,
+                instrument: key.instrument,
+            })
+        })
         .map(|(key, _)| key.instrument)
         .collect();
     let market_inputs =
@@ -1272,10 +1310,13 @@ pub async fn returns(
     // being asked to. The held rows also carry freshly minted identifiers that
     // differ on the next call, so such a snapshot could not even be recognised
     // again. Decision 0018 §5.
-    if held.is_empty() && snapshot_may_be_saved(as_of, today) {
+    if let Some(snapshot) = snapshot
+        && held.is_empty()
+        && snapshot_may_be_saved(as_of, today)
+    {
         services
             .store
-            .save_snapshot(principal.owner, projection.snapshot().clone())
+            .save_snapshot(principal.owner, snapshot.clone())
             .await?;
     }
 
@@ -1290,8 +1331,8 @@ pub async fn returns(
     // as a journal row received later does.
     reconciliation_events.extend(held.through(Date::MAX));
 
-    let report = report_from_projection(
-        &projection,
+    let report = report_from_state(
+        state,
         query,
         ReportInputs {
             fx: &fx,
@@ -1620,8 +1661,8 @@ fn offer_book_through(
     Ok(book)
 }
 
-fn report_from_projection(
-    projection: &Projection,
+fn report_from_state(
+    state: &LedgerState,
     query: &ReturnsQuery,
     inputs: ReportInputs<'_>,
     definition: &ContourDefinition,
@@ -1633,7 +1674,7 @@ fn report_from_projection(
     let offer_book = offer_book_through(reconciliation_events, as_of)?;
 
     Ok(returns_report_with_bond_inputs(
-        projection.state(),
+        state,
         &ReturnsRequest {
             contour: definition,
             coordinate: KnowledgeCoordinate {
@@ -1656,13 +1697,13 @@ fn report_from_projection(
 }
 /// Whether to recompute the entire journal after `advance` fails.
 ///
-/// A snapshot is a cache, and being unusable is not an operational error: almost
-/// any failure is a legitimate reason to recompute. Except one: an invariant
-/// violation will not be fixed by recomputation; it will produce exactly the same result, so we avoid
-/// doing the work twice and propagate the failure with a correlation ID
-/// (§15.2).
+/// An unusable snapshot can be replaced by a full recomputation. Invariants
+/// propagate with a correlation ID (§15.2). A position failure is found after
+/// validating the snapshot and its prefix, so the caller can go straight to
+/// the partial returns projection.
 fn recompute_is_worth_it(error: &ProjectionError) -> bool {
     !error.is_invariant_violation()
+        && !matches!(error, ProjectionError::Lot(error) if error.unprojected_position().is_some())
 }
 
 /// Building the projection: advancing the snapshot if applicable,
@@ -1673,10 +1714,8 @@ fn recompute_is_worth_it(error: &ProjectionError) -> bool {
 /// new» — an event arriving later with a date before the snapshot boundary would,
 /// under such filtering, silently disappear from the calculation.
 ///
-/// Any `advance` failure is a legitimate reason to recompute the entire journal:
-/// the snapshot is a cache, and being unusable is not an operational error.
-/// An invariant violation will not go away — it
-/// will also occur during full recomputation.
+/// A failed snapshot or prefix check requires a full recomputation. A known
+/// lot-history gap goes directly to the caller's partial returns path.
 async fn build_projection(
     services: &AppServices,
     owner: iaam_core::ids::OwnerId,
@@ -1715,9 +1754,6 @@ async fn build_projection(
         match advance(&snapshot, events, context) {
             Ok(projection) => return Ok(projection),
             Err(error) if !recompute_is_worth_it(&error) => {
-                // An invariant violation is no reason to recompute: a full
-                // recomputation will produce the same result. We propagate it so that
-                // it is logged with a correlation ID (§15.2).
                 return Err(AppError::from_projection(error));
             }
             Err(error) => tracing::info!(
@@ -1852,8 +1888,8 @@ mod tests {
             lot_rule: LotRuleVersion(1),
             held: HeldScope::None,
         };
-        let report = report_from_projection(
-            &projection,
+        let report = report_from_state(
+            projection.state(),
             &query,
             ReportInputs {
                 fx: &query.fx,
@@ -2215,10 +2251,11 @@ mod tests {
     }
 
     #[test]
-    fn every_failure_except_a_broken_invariant_is_worth_a_full_recompute() {
-        // An unusable snapshot is routine: recalculate. A violated
-        // invariant will be reproduced verbatim by recalculation, so propagate it
-        // immediately.
+    fn strict_recompute_skips_invariants_and_lot_history_gaps() {
+        use iaam_core::ids::{AccountId, EventId, InstrumentId};
+        use iaam_core::money::{MoneyError, Quantity};
+        use iaam_core::projection::lots::LotError;
+
         assert!(recompute_is_worth_it(
             &ProjectionError::SnapshotFingerprintMismatch
         ));
@@ -2230,8 +2267,21 @@ mod tests {
         ));
         assert!(!recompute_is_worth_it(&ProjectionError::Invariant(
             InvariantViolation::ZeroExternalFlow {
-                event: iaam_core::ids::EventId::new_random(),
+                event: EventId::new_random(),
             }
+        )));
+        assert!(!recompute_is_worth_it(&ProjectionError::Lot(
+            LotError::MissingPosition {
+                key: LotKey {
+                    account: AccountId::new_random(),
+                    instrument: InstrumentId::new_random(),
+                },
+                event: EventId::new_random(),
+                requested: Quantity::zero(),
+            }
+        )));
+        assert!(recompute_is_worth_it(&ProjectionError::Lot(
+            LotError::Money(MoneyError::Overflow)
         )));
     }
 }

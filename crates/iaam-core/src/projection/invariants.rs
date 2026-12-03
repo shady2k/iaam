@@ -25,7 +25,7 @@ pub enum CheckedInvariant {
     /// The structure of each event matches its type.
     EventStructure { events: usize },
     /// The total lot quantity equals the position for each instrument.
-    LotsMatchPositions { pairs: usize },
+    LotsMatchPositions { pairs: usize, unprojected: usize },
     /// Acquired = remaining + released, exactly, in minor units.
     BasisConserved { pairs: usize },
     /// No external flow has a zero amount.
@@ -128,6 +128,9 @@ pub fn check(
         }))
         .collect();
     for key in keys {
+        if state.book().is_unprojected(&key) {
+            continue;
+        }
         let entry = state.book().entry(&key);
         let lots = entry
             .map(|entry| entry.quantity())
@@ -176,7 +179,10 @@ pub fn check(
             }
         }
     }
-    checked.push(CheckedInvariant::LotsMatchPositions { pairs });
+    checked.push(CheckedInvariant::LotsMatchPositions {
+        pairs,
+        unprojected: state.book().unprojected().count(),
+    });
     checked.push(CheckedInvariant::BasisConserved { pairs: basis_pairs });
 
     for flow in state.flows().external() {
@@ -266,7 +272,10 @@ mod tests {
             report.checked(),
             &[
                 CheckedInvariant::EventStructure { events: 2 },
-                CheckedInvariant::LotsMatchPositions { pairs: 1 },
+                CheckedInvariant::LotsMatchPositions {
+                    pairs: 1,
+                    unprojected: 0
+                },
                 CheckedInvariant::BasisConserved { pairs: 1 },
                 CheckedInvariant::FlowsNonZero { flows: 1 },
             ]
@@ -380,7 +389,10 @@ mod tests {
             projection.invariants().checked(),
             &[
                 CheckedInvariant::EventStructure { events: 0 },
-                CheckedInvariant::LotsMatchPositions { pairs: 0 },
+                CheckedInvariant::LotsMatchPositions {
+                    pairs: 0,
+                    unprojected: 0
+                },
                 CheckedInvariant::BasisConserved { pairs: 0 },
                 CheckedInvariant::FlowsNonZero { flows: 0 },
             ]

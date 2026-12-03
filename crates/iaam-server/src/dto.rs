@@ -122,8 +122,9 @@ use utoipa::{IntoParams, PartialSchema, ToSchema};
 use uuid::Uuid;
 
 use crate::vocabulary::{
-    DataQualityStatusDto, NegativeCashClassificationDto, NotComputableCodeDto, ProvidedByDto,
-    ReconciliationOutcomeDto, ReconciliationReasonDto, VerdictCodeDto, described_vocabulary,
+    DataQualityStatusDto, NegativeCashClassificationDto, NotComputableCodeDto,
+    PositionFailureCodeDto, ProvidedByDto, ReconciliationOutcomeDto, ReconciliationReasonDto,
+    VerdictCodeDto, described_vocabulary,
 };
 
 // Custom date format: the standard serialisation of `time::Date` is not
@@ -1899,6 +1900,14 @@ impl ComputedDto {
 
 fn describe(reason: &NotComputable) -> String {
     match reason {
+        NotComputable::PositionNotProjected {
+            account,
+            instrument,
+        } => format!(
+            "lot history for instrument {} in account {} could not be reconstructed",
+            instrument.inner(),
+            account.inner()
+        ),
         NotComputable::MissingPrice { instrument } => {
             format!("no price for instrument {}", instrument.inner())
         }
@@ -2863,6 +2872,13 @@ fn posting_kind(value: iaam_core::rules::PostingKind) -> &'static str {
 
 fn issue(value: &MaterialIssue) -> String {
     match value {
+        MaterialIssue::PositionNotProjected {
+            account,
+            instrument,
+        } => describe(&NotComputable::PositionNotProjected {
+            account: *account,
+            instrument: *instrument,
+        }),
         MaterialIssue::RestoredWithoutBasis { account } => format!(
             "account {} was reconstructed without a documented value",
             account.inner()
@@ -4767,6 +4783,46 @@ impl ComputedIncomeByKindDto {
     }
 }
 
+/// A position omitted from valuation because its lots could not be reconstructed.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UnprojectedPositionDto {
+    pub account: Uuid,
+    pub instrument: Uuid,
+    pub event: Uuid,
+    /// Machine-readable reason for the first failure affecting this position.
+    pub code: PositionFailureCodeDto,
+    /// Units stated by the event, when the failure is about quantity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested: Option<String>,
+    /// Units held just before the event, when the failure is about quantity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available: Option<String>,
+    /// The other instrument in a conversion that could not be projected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related_instrument: Option<Uuid>,
+}
+
+impl UnprojectedPositionDto {
+    fn from_domain(failure: &iaam_core::projection::lots::UnprojectedPosition) -> Self {
+        let quantities = failure.reason.quantities();
+        let related_instrument = match failure.reason {
+            iaam_core::projection::lots::PositionFailure::ConversionDependsOnUnprojectedPosition {
+                instrument,
+            } => Some(instrument.inner()),
+            _ => None,
+        };
+        Self {
+            account: failure.key.account.inner(),
+            instrument: failure.key.instrument.inner(),
+            event: failure.event.inner(),
+            code: PositionFailureCodeDto::from_domain(&failure.reason),
+            requested: quantities.map(|(requested, _)| requested.0.inner().to_string()),
+            available: quantities.map(|(_, available)| available.0.inner().to_string()),
+            related_instrument,
+        }
+    }
+}
+
 /// Return report.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReturnsReportDto {
@@ -4794,6 +4850,8 @@ pub struct ReturnsReportDto {
     pub contributed: ComputedDto,
     pub withdrawn: ComputedDto,
     pub terminal_value: ComputedDto,
+    #[serde(default)]
+    pub unprojected_positions: Vec<UnprojectedPositionDto>,
     /// Recorded income grouped by kind and native currency over the history
     /// through `as_of`. These sums are not converted to `report_currency`.
     pub income_by_kind: ComputedIncomeByKindDto,
@@ -4895,6 +4953,11 @@ impl ReturnsReportDto {
             contributed: ComputedDto::from_dec(&report.contributed),
             withdrawn: ComputedDto::from_dec(&report.withdrawn),
             terminal_value: ComputedDto::from_dec(&report.terminal_value),
+            unprojected_positions: report
+                .unprojected_positions
+                .iter()
+                .map(UnprojectedPositionDto::from_domain)
+                .collect(),
             income_by_kind: ComputedIncomeByKindDto::from_domain(&report.income_by_kind),
             liquidation_value_before_exit_costs_and_tax: LiquidationEstimateDto::from_domain(
                 &report.liquidation_value_before_exit_costs_and_tax,
@@ -7510,6 +7573,43 @@ mod tests {
         }
     }
 
+    /// A conversion failure names the other instrument instead of a pair of
+    /// quantities: the client must be able to tell «this leg lost its history
+    /// through a conversion» from «the journal holds too few units».
+    #[test]
+    fn an_unprojected_conversion_names_the_related_instrument() {
+        use iaam_core::projection::lots::{LotKey, PositionFailure, UnprojectedPosition};
+
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let related = InstrumentId::new_random();
+        let failure = UnprojectedPosition {
+            key: LotKey {
+                account,
+                instrument,
+            },
+            event: EventId::new_random(),
+            reason: PositionFailure::ConversionDependsOnUnprojectedPosition {
+                instrument: related,
+            },
+        };
+        let dto = UnprojectedPositionDto::from_domain(&failure);
+        assert_eq!(dto.account, account.inner());
+        assert_eq!(dto.instrument, instrument.inner());
+        assert_eq!(dto.related_instrument, Some(related.inner()));
+        assert_eq!(dto.requested, None);
+        assert_eq!(dto.available, None);
+        let serialized = serde_json::to_value(&dto).expect("the failure serializes");
+        assert_eq!(
+            serialized["code"],
+            "conversion_depends_on_unprojected_position"
+        );
+        assert_eq!(
+            serialized["related_instrument"],
+            serde_json::json!(related.inner())
+        );
+    }
+
     /// The reason a position remains unpriced is what
     /// its owner will see instead of an amount. Replacing it with an empty string
     /// means showing «no price» without explaining why.
@@ -7532,6 +7632,7 @@ mod tests {
                 UncoveredReason::AmbiguousVenue => "ambiguous_venue",
                 UncoveredReason::AmbiguousCandidate => "ambiguous_candidate",
                 UncoveredReason::NotComputable { reason } => match reason {
+                    NotComputable::PositionNotProjected { .. } => "position_not_projected",
                     NotComputable::MissingPrice { .. } => "missing_price",
                     NotComputable::MissingFxRate { .. } => "missing_fx_rate",
                     NotComputable::QuotationBasisUnknown { .. } => "quotation_basis_unknown",
@@ -7578,6 +7679,12 @@ mod tests {
             UncoveredReason::TooOld,
             UncoveredReason::AmbiguousVenue,
             UncoveredReason::AmbiguousCandidate,
+            UncoveredReason::NotComputable {
+                reason: NotComputable::PositionNotProjected {
+                    account,
+                    instrument,
+                },
+            },
             UncoveredReason::NotComputable {
                 reason: NotComputable::MissingPrice { instrument },
             },

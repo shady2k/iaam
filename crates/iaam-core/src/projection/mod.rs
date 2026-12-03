@@ -271,6 +271,19 @@ pub fn project(events: &[Event], ctx: &ProjectionContext) -> Result<Projection, 
     fold(state, &[], &effective, ctx)
 }
 
+/// Replays the journal for a returns report with incomplete lot history.
+/// The result can carry position failures and has no persistable snapshot.
+pub fn project_for_returns(
+    events: &[Event],
+    ctx: &ProjectionContext,
+) -> Result<LedgerState, ProjectionError> {
+    let effective = resolve(events)?;
+    let mut state = LedgerState::new(LotBook::new(ctx.lot_rule));
+    apply_events(&mut state, &effective, ctx, LotBook::apply_for_returns)?;
+    invariants::check(&state, &effective)?;
+    Ok(state)
+}
+
 /// Advances a snapshot using a **full log slice**.
 ///
 /// Takes the same slice as [`project`], not a “batch of new events”.
@@ -345,21 +358,7 @@ fn fold(
     effective: &[&Event],
     ctx: &ProjectionContext,
 ) -> Result<Projection, ProjectionError> {
-    let mut through = already_applied.last().map(|event| event.order);
-    for event in effective {
-        {
-            let (balances, book, flows) = state.parts_mut();
-            balances.apply(event)?;
-            book.apply(event, ctx.rules)?;
-            flows.apply(event, ctx.contour)?;
-        }
-        state.income_mut().apply(event)?;
-        // The one definition of «this event carries a price», shared with the
-        // asset snapshot, which needs a board without needing a projection.
-        state.prices_mut().observe(event);
-        state.observe(event);
-        through = Some(event.order);
-    }
+    apply_events(&mut state, effective, ctx, LotBook::apply)?;
 
     // Invariants are checked against the entire active set, not only
     // the advanced portion: the state is shared, and the violation may have come
@@ -378,13 +377,32 @@ fn fold(
             contour: ctx.contour.id(),
             contour_version: ctx.contour.version(),
             lot_rule: ctx.lot_rule,
-            through,
+            through: all.last().map(|event| event.order),
             state,
             fingerprint,
             prefix_digest,
         },
         invariants,
     })
+}
+
+fn apply_events(
+    state: &mut LedgerState,
+    effective: &[&Event],
+    ctx: &ProjectionContext,
+    apply_lots: fn(&mut LotBook, &Event, &RuleRegistry) -> Result<(), LotError>,
+) -> Result<(), ProjectionError> {
+    for event in effective {
+        let (balances, book, flows) = state.parts_mut();
+        balances.apply(event)?;
+        apply_lots(book, event, ctx.rules)?;
+        flows.apply(event, ctx.contour)?;
+        state.income_mut().apply(event)?;
+        // The asset snapshot uses the same price board without a lot projection.
+        state.prices_mut().observe(event);
+        state.observe(event);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -731,6 +749,200 @@ mod tests {
         assert!(error.is_invariant_violation(), "{error}");
         assert_eq!(error.code(), "invariant");
     }
+    #[test]
+    fn partial_returns_excludes_only_the_failed_account_and_instrument_pair() {
+        use lots::{LotKey, PositionFailure, UnprojectedPosition};
+
+        let account = AccountId::new_random();
+        let other = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let day = date!(2025 - 04 - 01);
+        let contour =
+            ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account, other]);
+        let rules = RuleRegistry::with_defaults();
+        let context = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let trade = |account, sequence, signed_units: i64, cash_minor| {
+            event_with(
+                account,
+                day,
+                sequence,
+                EventKind::Trade {
+                    side: if signed_units > 0 {
+                        TradeSide::Buy
+                    } else {
+                        TradeSide::Sell
+                    },
+                    instrument,
+                    quantity: qty(signed_units.abs()),
+                    gross: rub(i64::abs(cash_minor)),
+                    fee: None,
+                    accrued_interest: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                },
+                vec![
+                    Leg::cash(account, rub(cash_minor)),
+                    Leg::security_without_custody(account, instrument, qty(signed_units)),
+                ],
+            )
+        };
+        let events = [
+            trade(account, 1, 3, -300),
+            trade(other, 2, 4, -400),
+            trade(account, 3, -5, 500),
+            trade(account, 4, 2, -200),
+        ];
+        assert!(matches!(
+            project(&events, &context),
+            Err(ProjectionError::Lot(LotError::InsufficientQuantity { .. }))
+        ));
+        let result = project_for_returns(&events, &context).unwrap();
+        let key = LotKey {
+            account,
+            instrument,
+        };
+        assert_eq!(
+            result.book().unprojected().copied().collect::<Vec<_>>(),
+            vec![UnprojectedPosition {
+                key,
+                event: events[2].id,
+                reason: PositionFailure::InsufficientQuantity {
+                    requested: qty(5),
+                    available: qty(3)
+                },
+            }]
+        );
+        assert!(result.book().entry(&key).is_none());
+        let other_key = LotKey {
+            account: other,
+            instrument,
+        };
+        assert_eq!(
+            result.book().entry(&other_key).unwrap().quantity().unwrap(),
+            qty(4)
+        );
+
+        let unknown_rule = ProjectionContext {
+            lot_rule: LotRuleVersion(u32::MAX),
+            ..context
+        };
+        assert!(matches!(
+            project_for_returns(&events, &unknown_rule),
+            Err(ProjectionError::Lot(LotError::UnknownRule { .. }))
+        ));
+    }
+
+    #[test]
+    fn partial_returns_checks_trade_basis_after_a_position_fails() {
+        use crate::money::{CalcMoney, MoneyError};
+
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let day = date!(2025 - 04 - 01);
+        let contour = contour_of(account);
+        let rules = RuleRegistry::with_defaults();
+        let context = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let sale = event_with(
+            account,
+            day,
+            1,
+            EventKind::Trade {
+                side: TradeSide::Sell,
+                instrument,
+                quantity: qty(1),
+                gross: rub(100),
+                fee: None,
+                accrued_interest: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+            },
+            vec![
+                Leg::cash(account, rub(100)),
+                Leg::security_without_custody(account, instrument, qty(-1)),
+            ],
+        );
+        let purchase = event_with(
+            account,
+            day,
+            2,
+            EventKind::Trade {
+                side: TradeSide::Buy,
+                instrument,
+                quantity: qty(2),
+                gross: rub(i64::MAX),
+                fee: None,
+                accrued_interest: None,
+                basis_fee: Some(rub(1)),
+                basis_fee_exact: Some(CalcMoney::new(
+                    Dec::new(Decimal::new(1, 2)),
+                    CurrencyCode::Rub,
+                )),
+            },
+            vec![
+                Leg::cash(account, rub(-i64::MAX)),
+                Leg::security_without_custody(account, instrument, qty(2)),
+            ],
+        );
+        assert!(purchase.validate_structure().is_ok());
+        assert!(matches!(
+            project(std::slice::from_ref(&sale), &context),
+            Err(ProjectionError::Lot(LotError::MissingPosition { .. }))
+        ));
+        assert_eq!(
+            project_for_returns(&[sale, purchase], &context),
+            Err(ProjectionError::Lot(LotError::Money(MoneyError::Overflow)))
+        );
+    }
+
+    #[test]
+    fn partial_returns_names_the_missing_position_for_an_outgoing_transfer() {
+        use lots::{LotKey, PositionFailure, UnprojectedPosition};
+
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let contour = contour_of(account);
+        let rules = RuleRegistry::with_defaults();
+        let context = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let transfer = event_with(
+            account,
+            date!(2025 - 04 - 01),
+            1,
+            EventKind::SecuritiesTransferOut {
+                instrument,
+                quantity: qty(2),
+            },
+            vec![Leg::security_without_custody(account, instrument, qty(-2))],
+        );
+        let event = transfer.id;
+        let projection = project_for_returns(&[transfer], &context).unwrap();
+        let failure = projection.book().unprojected().next().unwrap();
+        assert_eq!(
+            *failure,
+            UnprojectedPosition {
+                key: LotKey {
+                    account,
+                    instrument,
+                },
+                event,
+                reason: PositionFailure::MissingPosition { requested: qty(2) },
+            }
+        );
+        assert_eq!(failure.reason.code(), "missing_position");
+        assert_eq!(failure.reason.quantities(), Some((qty(2), qty(0))));
+    }
+
     #[test]
     fn mixed_day_projection_is_reproducible() {
         let account = AccountId::new_random();

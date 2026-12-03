@@ -5948,11 +5948,13 @@ pub struct BrokerSnapshotDto {
     pub not_valued: Vec<NotValuedPositionDto>,
 }
 
-/// What became of one blocked-asset arrival the last sync derived or withheld
+/// What became of one blocked-asset arrival a sync derived or withheld
 /// (`iaam-xzz5.11`).
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct BlockedArrivalDto {
-    pub withdrawal_operation_id: String,
+    /// Present when the sync found a withdrawal paired to the redemption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withdrawal_operation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redemption_operation_id: Option<String>,
     /// `recorded` — the derived arrival was appended in that sync;

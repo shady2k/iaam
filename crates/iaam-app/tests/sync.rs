@@ -6314,7 +6314,8 @@ async fn missing_fund_units_diagnostics_only_cover_missing_paired_redemptions() 
 
 #[tokio::test]
 async fn blocked_fund_redemption_derives_unknown_cost_arrival_once_at_withdrawal_bound() {
-    use iaam_app::ports::PendingFullRedemption;
+    use iaam_app::ports::{BlockedArrivalOutcome, PendingFullRedemption};
+    use iaam_app::scenarios::broker_snapshot::{blocked_instrument, broker_portfolio_snapshot};
     use iaam_core::event::corporate_action::CorporateAction;
     use iaam_core::projection::lots::{BasisGap, LotBook, LotKey};
     let owner = OwnerId::new_random();
@@ -6333,28 +6334,72 @@ async fn blocked_fund_redemption_derives_unknown_cost_arrival_once_at_withdrawal
         trade_without_custody(account, instrument),
         vec![],
     );
-    broker.operations.as_mut().unwrap().accepted.clear();
-    broker
-        .operations
-        .as_mut()
-        .unwrap()
-        .pending_redemptions
-        .push(PendingFullRedemption {
-            blocked_tca_flag: true,
-            withdrawn_quantity: Some(quantity),
-            withdrawal_operation_id: Some("invented-blocked-withdrawal".to_owned()),
-            withdrawal_date: Some(date!(2026 - 03 - 10)),
+    let observed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_787_000_000);
+    let mut snapshot = observed_portfolio(instrument, observed_at);
+    snapshot.claims.clear();
+    broker.portfolio = Ok(snapshot);
+    let broker_name = broker_code();
+    let principal = principal(owner);
+    let operations = broker.operations.as_mut().unwrap();
+    operations.accepted.clear();
+    operations.pending_redemptions.push(PendingFullRedemption {
+        // For an unpaired operation the adapter has no withdrawal handle.
+        blocked_tca_flag: false,
+        withdrawn_quantity: None,
+        withdrawal_operation_id: None,
+        withdrawal_date: None,
+        account,
+        instrument,
+        compensation: iaam_core::money::Money::new(PostedMinor::new(20_000), CurrencyCode::Rub),
+        effective_date: date!(2026 - 03 - 15),
+        idempotency_key: "invented-blocked-redemption".to_owned(),
+        source_operation_id: "invented-blocked-redemption".to_owned(),
+        raw: "{}".to_owned(),
+    });
+    let diagnostic = || {
+        blocked_instrument(
+            &services,
+            &principal,
             account,
+            broker_name.as_str(),
             instrument,
-            compensation: iaam_core::money::Money::new(PostedMinor::new(20_000), CurrencyCode::Rub),
-            effective_date: date!(2026 - 03 - 15),
-            idempotency_key: "invented-blocked-redemption".to_owned(),
-            source_operation_id: "invented-blocked-redemption".to_owned(),
-            raw: "{}".to_owned(),
-        });
+        )
+    };
+    let unpaired = sync_broker(
+        &services,
+        &principal,
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unpaired.set_aside, 1);
+    let unpaired = diagnostic().await.unwrap();
+    assert_eq!(unpaired.arrivals.len(), 1);
+    assert_eq!(unpaired.arrivals[0].withdrawal_operation_id, None);
+    assert_eq!(
+        unpaired.arrivals[0].outcome,
+        BlockedArrivalOutcome::SetAside
+    );
+    assert_eq!(
+        unpaired.arrivals[0].code.as_deref(),
+        Some("no_paired_withdrawal")
+    );
+    assert_eq!(
+        unpaired.arrivals[0].redemption_operation_id.as_deref(),
+        Some("invented-blocked-redemption")
+    );
+
+    let pending = &mut broker.operations.as_mut().unwrap().pending_redemptions[0];
+    pending.blocked_tca_flag = true;
+    pending.withdrawn_quantity = Some(quantity);
+    pending.withdrawal_operation_id = Some("invented-blocked-withdrawal".to_owned());
+    pending.withdrawal_date = Some(date!(2026 - 03 - 10));
     let first = sync_broker(
         &services,
-        &principal(owner),
+        &principal,
         &broker,
         account,
         date!(2026 - 03 - 01),
@@ -6363,6 +6408,14 @@ async fn blocked_fund_redemption_derives_unknown_cost_arrival_once_at_withdrawal
     .await
     .unwrap();
     assert_eq!(first.set_aside, 0, "{:?}", first.recorded);
+    let paired = diagnostic().await.unwrap();
+    assert_eq!(paired.arrivals.len(), 1);
+    assert_eq!(paired.arrivals[0].outcome, BlockedArrivalOutcome::Recorded);
+    assert_eq!(
+        paired.arrivals[0].withdrawal_operation_id.as_deref(),
+        Some("invented-blocked-withdrawal")
+    );
+    assert_eq!(paired.arrivals[0].code, None);
     let events = load_all(&services, owner).await;
     let arrivals: Vec<_> = events.iter().filter(|event| matches!(event.kind, EventKind::OpeningPosition { instrument: id, .. } if id == instrument)).collect();
     assert_eq!(arrivals.len(), 1);
@@ -6392,7 +6445,7 @@ async fn blocked_fund_redemption_derives_unknown_cost_arrival_once_at_withdrawal
     let count = events.len();
     let again = sync_broker(
         &services,
-        &principal(owner),
+        &principal,
         &broker,
         account,
         date!(2026 - 03 - 01),
@@ -6401,9 +6454,43 @@ async fn blocked_fund_redemption_derives_unknown_cost_arrival_once_at_withdrawal
     .await
     .unwrap();
     assert_eq!(again.set_aside, 0);
+    assert_eq!(diagnostic().await.unwrap().arrivals, paired.arrivals);
     let after = load_all(&services, owner).await;
     assert_eq!(after.len(), count);
     assert_eq!(after.iter().filter(|event| matches!(event.kind, EventKind::OpeningPosition { instrument: id, .. } if id == instrument)).count(), 1);
+
+    broker
+        .operations
+        .as_mut()
+        .unwrap()
+        .pending_redemptions
+        .clear();
+    let portfolio = broker.portfolio.as_mut().unwrap();
+    portfolio.observed_at = Some(observed_at + Duration::from_secs(1));
+    portfolio.positions[0].blocked = Some(false);
+    sync_broker(
+        &services,
+        &principal,
+        &broker,
+        account,
+        date!(2026 - 03 - 20),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap();
+    let latest = diagnostic().await.unwrap();
+    assert_eq!(latest.blocked_stated, Some(false));
+    assert_eq!(latest.arrivals, paired.arrivals);
+
+    let snapshot = broker_portfolio_snapshot(&services, &principal, account, broker_name.as_str())
+        .await
+        .unwrap();
+    let line = &snapshot.report.positions[0];
+    assert_eq!(
+        line.journal_quantity,
+        Some(iaam_core::money::Quantity::zero())
+    );
+    assert_eq!(line.difference.unwrap().0.inner().to_string(), "-10");
 }
 
 #[tokio::test]

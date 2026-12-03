@@ -1256,8 +1256,8 @@ pub trait Store: Send + Sync {
 
     /// Keep the broker's portfolio answer beside the journal, with the blocked
     /// arrivals the same sync derived or withheld (`iaam-xzz5.8`,
-    /// `iaam-xzz5.11`). One row per account and broker; an answer older than
-    /// the one already kept is ignored.
+    /// `iaam-xzz5.11`). A portfolio answer older than the one already kept
+    /// does not replace it. Arrival outcomes persist across portfolio answers.
     async fn record_broker_portfolio_snapshot(
         &self,
         snapshot: BrokerPortfolioSnapshotRecord,
@@ -1274,11 +1274,12 @@ pub trait Store: Send + Sync {
         broker: &str,
     ) -> Result<Option<BrokerPortfolioSnapshot>, AppError>;
 
-    /// What became of each blocked-asset arrival of one instrument in one
-    /// stored snapshot.
+    /// The retained blocked-arrival outcomes for one instrument at a broker.
     async fn broker_blocked_arrivals(
         &self,
-        snapshot: Uuid,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &str,
         instrument: InstrumentId,
     ) -> Result<Vec<BrokerBlockedArrivalRecord>, AppError>;
 

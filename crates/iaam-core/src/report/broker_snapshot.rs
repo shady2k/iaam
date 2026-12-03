@@ -45,11 +45,6 @@ pub const BLOCKED_DEFINITION: &str = "Positions the broker reported under its bl
 pub const AVAILABLE_DEFINITION: &str = "Positions the broker did not report under its blocked \
     flag: their quantities are the broker's position, summed, in instrument units. Blocked \
     lots are not subtracted: they are stated in lots, a unit this answer does not convert.";
-/// What the published answer states about the blocked-lots total.
-pub const BLOCKED_LOTS_DEFINITION: &str = "The broker's `blockedLots`, summed over positions \
-    that named one, in lots — the broker's own unit for the field. Never added to, or \
-    subtracted from, a quantity in instrument units.";
-
 /// Why a position's value was not derived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueWithheld {

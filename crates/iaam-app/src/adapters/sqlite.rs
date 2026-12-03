@@ -1099,12 +1099,15 @@ impl Store for SqliteAdapter {
 
     async fn broker_blocked_arrivals(
         &self,
-        snapshot: Uuid,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &str,
         instrument: InstrumentId,
     ) -> Result<Vec<BrokerBlockedArrivalRecord>, AppError> {
+        let broker = broker.to_owned();
         self.blocking(move |store| {
             store
-                .broker_blocked_arrivals(snapshot, instrument)
+                .broker_blocked_arrivals(owner, account, &broker, instrument)
                 .map_err(store_error)
         })
         .await

@@ -80,8 +80,8 @@ fn version_nineteen_gains_the_broker_portfolio_snapshot_tables() {
     }
     conn.execute_batch("PRAGMA user_version = 19;").unwrap();
     migrate(&conn).unwrap();
-    // The answer, its positions and the blocked arrivals hang off it: a
-    // database that predates all three gains each of them.
+    // A database that predates the snapshot, positions and arrival history
+    // gains all three.
     conn.execute_batch(
         "INSERT INTO broker_portfolio_snapshots
              (id, owner, account, broker, source, as_of, observed_on,
@@ -93,10 +93,59 @@ fn version_nineteen_gains_the_broker_portfolio_snapshot_tables() {
               current_price, current_price_currency)
          VALUES ('s', 'i', '10', 1, '4', '125.5', 'RUB');
          INSERT INTO broker_blocked_arrivals
-             (snapshot, instrument, withdrawal_operation_id, outcome, code, recorded_at)
-         VALUES ('s', 'i', 'w', 'set_aside', 'instrument_not_blocked', '2026-12-03T00:00:00Z');",
+             (owner, account, broker, instrument, operation_key, withdrawal_operation_id,
+              outcome, code, recorded_at)
+         VALUES ('o', 'a', 'tinkoff', 'i', 'withdrawal/w', 'w', 'set_aside',
+                 'instrument_not_blocked', '2026-12-03T00:00:00Z');",
     )
     .expect("the gained tables accept the answer they exist for");
+}
+
+#[test]
+fn version_twenty_preserves_arrivals_when_their_original_snapshot_is_deleted() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for (version, sql) in iaam_store::schema::MIGRATIONS {
+        if version <= 20 {
+            conn.execute_batch(sql).unwrap();
+        }
+    }
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO broker_portfolio_snapshots
+             (id, owner, account, broker, source, as_of, observed_at, recorded_at, range_from, range_to)
+         VALUES ('s', 'o', 'a', 'tinkoff', 'src', 'current', 1,
+                 '2026-12-03T00:00:00Z', '2026-12-01', '2026-12-03');
+         INSERT INTO broker_blocked_arrivals
+             (snapshot, instrument, withdrawal_operation_id, redemption_operation_id,
+              outcome, recorded_at)
+         VALUES ('s', 'i', 'w', 'r', 'recorded', '2026-12-03T00:00:00Z');
+         PRAGMA user_version = 20;",
+    ).unwrap();
+    migrate(&conn).unwrap();
+    conn.execute("DELETE FROM broker_portfolio_snapshots WHERE id = 's'", [])
+        .unwrap();
+    let kept = conn
+        .query_row(
+            "SELECT operation_key, withdrawal_operation_id, outcome FROM broker_blocked_arrivals
+         WHERE owner = 'o' AND account = 'a' AND broker = 'tinkoff' AND instrument = 'i'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        kept,
+        (
+            "redemption/r".to_owned(),
+            "w".to_owned(),
+            "recorded".to_owned()
+        )
+    );
 }
 
 #[test]

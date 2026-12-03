@@ -32,8 +32,8 @@ use iaam_core::report::broker_snapshot::{
     BrokerPositionInput, BrokerSnapshotReport, broker_snapshot, decimal_from_text,
 };
 use iaam_store::broker_snapshot::{
-    BlockedArrivalOutcome, BrokerBlockedArrivalRecord, BrokerPortfolioPositionRecord,
-    BrokerPortfolioSnapshotRecord, SnapshotAsOf,
+    BrokerBlockedArrivalRecord, BrokerPortfolioPositionRecord, BrokerPortfolioSnapshotRecord,
+    SnapshotAsOf,
 };
 
 use crate::AppServices;
@@ -242,7 +242,7 @@ pub struct BlockedInstrumentOutcome {
     pub catalogue_blocked: Option<bool>,
     /// The catalogue handles that report it blocked.
     pub blocking_handles: Vec<String>,
-    /// Each paired withdrawal the sync looked at, with its outcome and code.
+    /// The retained outcome and reason for each evaluated blocked arrival.
     pub arrivals: Vec<BrokerBlockedArrivalRecord>,
 }
 
@@ -281,7 +281,7 @@ pub async fn blocked_instrument(
     };
     let arrivals = services
         .store
-        .broker_blocked_arrivals(stored.snapshot.id, instrument)
+        .broker_blocked_arrivals(principal.owner, account, broker, instrument)
         .await?;
     Ok(BlockedInstrumentOutcome {
         account,
@@ -329,9 +329,6 @@ async fn journal_quantities(
         .iter_positions()
         .filter(|(key, _)| key.account == account)
         .map(|(key, quantity)| (key.instrument, quantity))
-        .collect::<BTreeMap<_, _>>()
-        .into_iter()
-        .filter(|(_, quantity)| !quantity.0.is_zero())
         .collect())
 }
 
@@ -346,51 +343,4 @@ fn money(amount: Option<&str>, currency: Option<CurrencyCode>) -> Option<PerUnit
 fn moment(nanoseconds: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanoseconds))
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
-}
-
-/// The outcome a sync records for a blocked arrival it appended.
-#[must_use]
-pub fn recorded_arrival(
-    instrument: InstrumentId,
-    withdrawal_operation_id: String,
-    redemption_operation_id: Option<String>,
-) -> BrokerBlockedArrivalRecord {
-    BrokerBlockedArrivalRecord {
-        instrument,
-        withdrawal_operation_id,
-        redemption_operation_id,
-        outcome: BlockedArrivalOutcome::Recorded,
-        code: None,
-        detail: None,
-    }
-}
-
-/// The outcome a sync records for an arrival already in the journal.
-#[must_use]
-pub fn already_recorded_arrival(
-    instrument: InstrumentId,
-    withdrawal_operation_id: String,
-    redemption_operation_id: Option<String>,
-) -> BrokerBlockedArrivalRecord {
-    BrokerBlockedArrivalRecord {
-        outcome: BlockedArrivalOutcome::AlreadyRecorded,
-        ..recorded_arrival(instrument, withdrawal_operation_id, redemption_operation_id)
-    }
-}
-
-/// The outcome a sync records for an arrival it did not derive.
-#[must_use]
-pub fn set_aside_arrival(
-    instrument: InstrumentId,
-    withdrawal_operation_id: String,
-    redemption_operation_id: Option<String>,
-    code: &str,
-    detail: String,
-) -> BrokerBlockedArrivalRecord {
-    BrokerBlockedArrivalRecord {
-        outcome: BlockedArrivalOutcome::SetAside,
-        code: Some(code.to_owned()),
-        detail: Some(detail),
-        ..recorded_arrival(instrument, withdrawal_operation_id, redemption_operation_id)
-    }
 }

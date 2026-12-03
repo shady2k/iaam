@@ -50,8 +50,8 @@ fn position(instrument: InstrumentId, quantity: &str) -> BrokerPortfolioPosition
 fn arrival(instrument: InstrumentId, withdrawal: &str) -> BrokerBlockedArrivalRecord {
     BrokerBlockedArrivalRecord {
         instrument,
-        withdrawal_operation_id: withdrawal.to_owned(),
-        redemption_operation_id: Some("redemption-1".to_owned()),
+        withdrawal_operation_id: Some(withdrawal.to_owned()),
+        redemption_operation_id: Some(format!("redemption-for-{withdrawal}")),
         outcome: BlockedArrivalOutcome::Recorded,
         code: None,
         detail: None,
@@ -60,7 +60,7 @@ fn arrival(instrument: InstrumentId, withdrawal: &str) -> BrokerBlockedArrivalRe
 
 #[test]
 fn the_answer_round_trips_with_its_positions_and_arrivals() {
-    let store = SqliteStore::open_in_memory().expect("memory store");
+    let mut store = SqliteStore::open_in_memory().expect("memory store");
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
@@ -96,16 +96,19 @@ fn the_answer_round_trips_with_its_positions_and_arrivals() {
     assert_eq!(line.accrued_coupon.as_deref(), Some("0.42"));
 
     let arrivals = store
-        .broker_blocked_arrivals(header.id, instrument)
+        .broker_blocked_arrivals(owner, account, "tinkoff", instrument)
         .expect("read");
     assert_eq!(arrivals.len(), 1);
-    assert_eq!(arrivals[0].withdrawal_operation_id, "withdrawal-1");
+    assert_eq!(
+        arrivals[0].withdrawal_operation_id.as_deref(),
+        Some("withdrawal-1")
+    );
     assert_eq!(arrivals[0].outcome, BlockedArrivalOutcome::Recorded);
 }
 
 #[test]
 fn an_older_answer_does_not_displace_the_newer_one() {
-    let store = SqliteStore::open_in_memory().expect("memory store");
+    let mut store = SqliteStore::open_in_memory().expect("memory store");
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
@@ -126,7 +129,7 @@ fn an_older_answer_does_not_displace_the_newer_one() {
             &[position(instrument, "7")],
             &[arrival(instrument, "withdrawal-old")],
         )
-        .expect("ignored");
+        .expect("only the operation diagnostics are stored");
 
     let stored = store
         .latest_broker_portfolio_snapshot(owner, account, "tinkoff")
@@ -135,15 +138,20 @@ fn an_older_answer_does_not_displace_the_newer_one() {
     assert_eq!(stored.snapshot.id, newer.id);
     assert_eq!(stored.positions[0].quantity, "10");
     let arrivals = store
-        .broker_blocked_arrivals(newer.id, instrument)
+        .broker_blocked_arrivals(owner, account, "tinkoff", instrument)
         .expect("read");
-    assert_eq!(arrivals.len(), 1);
-    assert_eq!(arrivals[0].withdrawal_operation_id, "withdrawal-new");
+    assert_eq!(
+        arrivals,
+        vec![
+            arrival(instrument, "withdrawal-new"),
+            arrival(instrument, "withdrawal-old")
+        ]
+    );
 }
 
 #[test]
 fn a_newer_answer_replaces_the_previous_one_whole() {
-    let store = SqliteStore::open_in_memory().expect("memory store");
+    let mut store = SqliteStore::open_in_memory().expect("memory store");
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let first_instrument = InstrumentId::new_random();
@@ -169,18 +177,17 @@ fn a_newer_answer_replaces_the_previous_one_whole() {
     assert_eq!(stored.snapshot.as_of, SnapshotAsOf::Requested);
     assert_eq!(stored.positions.len(), 1);
     assert_eq!(stored.positions[0].instrument, second_instrument);
-    // The replaced answer's arrivals went with its positions, not into the new answer.
-    assert!(
+    assert_eq!(
         store
-            .broker_blocked_arrivals(second.id, first_instrument)
-            .expect("read")
-            .is_empty()
+            .broker_blocked_arrivals(owner, account, "tinkoff", first_instrument)
+            .expect("read"),
+        vec![arrival(first_instrument, "withdrawal-1")]
     );
 }
 
 #[test]
 fn an_answer_is_invisible_to_another_owner() {
-    let store = SqliteStore::open_in_memory().expect("memory store");
+    let mut store = SqliteStore::open_in_memory().expect("memory store");
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let header = snapshot(owner, account, 1_000, SnapshotAsOf::Current);
@@ -198,7 +205,7 @@ fn an_answer_is_invisible_to_another_owner() {
 #[test]
 fn a_snapshot_is_read_only_until_the_next_sync() {
     // Nothing writes on the read path: two reads in a row see the same answer.
-    let store = SqliteStore::open_in_memory().expect("memory store");
+    let mut store = SqliteStore::open_in_memory().expect("memory store");
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let header = snapshot(owner, account, 1_000, SnapshotAsOf::Current);
@@ -212,4 +219,74 @@ fn a_snapshot_is_read_only_until_the_next_sync() {
         .latest_broker_portfolio_snapshot(owner, account, "tinkoff")
         .expect("read");
     assert_eq!(first, second);
+}
+
+#[test]
+fn a_concurrent_older_writer_checks_freshness_after_the_newer_writer_commits() {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    use std::time::Duration;
+
+    // SQLite calls this when the second connection tries to take the write
+    // lock. Release the first writer precisely then, regardless of scheduling.
+    static WAITING: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+    static COMMITTED: OnceLock<Mutex<mpsc::Receiver<()>>> = OnceLock::new();
+    let (waiting, wait_for_old_writer) = mpsc::channel();
+    let (release_old_writer, committed) = mpsc::channel();
+    WAITING.set(waiting).unwrap();
+    COMMITTED.set(Mutex::new(committed)).unwrap();
+
+    struct TempDirectory(std::path::PathBuf);
+    impl Drop for TempDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDirectory(std::env::temp_dir().join(format!("iaam-snapshot-{}", Uuid::new_v4())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("snapshot.db");
+    let mut newer = SqliteStore::open(&path).unwrap();
+    let mut older = SqliteStore::open(&path).unwrap();
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let initial = snapshot(owner, account, 1_000, SnapshotAsOf::Current);
+    newer
+        .record_broker_portfolio_snapshot(&initial, &[], &[])
+        .unwrap();
+    older
+        .connection_mut()
+        .busy_handler(Some(|_| {
+            WAITING.get().unwrap().send(()).is_ok()
+                && COMMITTED
+                    .get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .is_ok()
+        }))
+        .unwrap();
+
+    newer
+        .connection()
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+         UPDATE broker_portfolio_snapshots SET observed_at = 3000;",
+        )
+        .unwrap();
+    let old_reply = snapshot(owner, account, 2_000, SnapshotAsOf::Current);
+    let old_write =
+        std::thread::spawn(move || older.record_broker_portfolio_snapshot(&old_reply, &[], &[]));
+    wait_for_old_writer
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    newer.connection().execute_batch("COMMIT").unwrap();
+    release_old_writer.send(()).unwrap();
+    old_write.join().unwrap().unwrap();
+
+    let stored = newer
+        .latest_broker_portfolio_snapshot(owner, account, "tinkoff")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.snapshot.observed_at_ns, 3_000);
+    assert_eq!(stored.snapshot.id, initial.id);
 }

@@ -137,11 +137,11 @@ impl BlockedArrivalOutcome {
     }
 }
 
-/// One paired withdrawal of a blocked instrument, with its outcome.
+/// One evaluated blocked arrival, identified by its redemption when known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerBlockedArrivalRecord {
     pub instrument: InstrumentId,
-    pub withdrawal_operation_id: String,
+    pub withdrawal_operation_id: Option<String>,
     pub redemption_operation_id: Option<String>,
     pub outcome: BlockedArrivalOutcome,
     /// The reason code for a set-aside arrival; absent for a recorded one.
@@ -153,15 +153,28 @@ impl SqliteStore {
     /// Record the latest portfolio answer of one account, with its positions
     /// and the blocked arrivals of the sync that produced it.
     ///
-    /// The write is one transaction: a header without its positions is a
-    /// snapshot that claims the broker held nothing. An answer older than the
-    /// one already stored is ignored in full — neither its positions nor its
-    /// arrivals replace what the newer answer said.
+    /// The freshness check and write share an immediate transaction. An older
+    /// portfolio cannot replace a newer one, but the sync's operation
+    /// diagnostics remain relevant even when its portfolio answer was cached.
     pub fn record_broker_portfolio_snapshot(
-        &self,
+        &mut self,
         snapshot: &BrokerPortfolioSnapshotRecord,
         positions: &[BrokerPortfolioPositionRecord],
         arrivals: &[BrokerBlockedArrivalRecord],
+    ) -> Result<(), StoreError> {
+        self.with_immediate_transaction(std::convert::identity, |store| {
+            store.replace_broker_portfolio_if_current(snapshot, positions)?;
+            if arrivals.is_empty() {
+                return Ok(());
+            }
+            store.record_broker_blocked_arrivals(snapshot, arrivals)
+        })
+    }
+
+    fn replace_broker_portfolio_if_current(
+        &self,
+        snapshot: &BrokerPortfolioSnapshotRecord,
+        positions: &[BrokerPortfolioPositionRecord],
     ) -> Result<(), StoreError> {
         let latest: Option<i64> = self
             .conn
@@ -179,8 +192,7 @@ impl SqliteStore {
         if latest.is_some_and(|latest| latest > snapshot.observed_at_ns) {
             return Ok(());
         }
-        let transaction = self.conn.unchecked_transaction()?;
-        transaction.execute(
+        self.conn.execute(
             "DELETE FROM broker_portfolio_snapshots
              WHERE owner = ?1 AND account = ?2 AND broker = ?3",
             params![
@@ -189,7 +201,7 @@ impl SqliteStore {
                 snapshot.broker,
             ],
         )?;
-        transaction.execute(
+        self.conn.execute(
             "INSERT INTO broker_portfolio_snapshots
                  (id, owner, account, broker, source, as_of, observed_on,
                   observed_at, recorded_at, range_from, range_to)
@@ -208,51 +220,81 @@ impl SqliteStore {
                 date_text(snapshot.range_to)?,
             ],
         )?;
-        {
-            let mut statement = transaction.prepare(
-                "INSERT INTO broker_portfolio_positions
+        let mut statement = self.conn.prepare(
+            "INSERT INTO broker_portfolio_positions
                      (snapshot, instrument, instrument_type, quantity, quantity_lots,
                       blocked, blocked_lots, current_price, current_price_currency,
                       accrued_coupon, accrued_coupon_currency)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
-            for position in positions {
-                statement.execute(params![
-                    snapshot.id.to_string(),
-                    position.instrument.inner().to_string(),
-                    position.instrument_type,
-                    position.quantity,
-                    position.quantity_lots,
-                    position.blocked.map(i64::from),
-                    position.blocked_lots,
-                    position.current_price,
-                    position.current_price_currency.map(CurrencyCode::code),
-                    position.accrued_coupon,
-                    position.accrued_coupon_currency.map(CurrencyCode::code),
-                ])?;
-            }
+        )?;
+        for position in positions {
+            statement.execute(params![
+                snapshot.id.to_string(),
+                position.instrument.inner().to_string(),
+                position.instrument_type,
+                position.quantity,
+                position.quantity_lots,
+                position.blocked.map(i64::from),
+                position.blocked_lots,
+                position.current_price,
+                position.current_price_currency.map(CurrencyCode::code),
+                position.accrued_coupon,
+                position.accrued_coupon_currency.map(CurrencyCode::code),
+            ])?;
         }
-        {
-            let mut statement = transaction.prepare(
-                "INSERT INTO broker_blocked_arrivals
-                     (snapshot, instrument, withdrawal_operation_id,
-                      redemption_operation_id, outcome, code, detail, recorded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?;
-            for arrival in arrivals {
-                statement.execute(params![
-                    snapshot.id.to_string(),
-                    arrival.instrument.inner().to_string(),
-                    arrival.withdrawal_operation_id,
-                    arrival.redemption_operation_id,
-                    arrival.outcome.code(),
-                    arrival.code,
-                    arrival.detail,
-                    now(),
-                ])?;
-            }
+        Ok(())
+    }
+
+    fn record_broker_blocked_arrivals(
+        &self,
+        snapshot: &BrokerPortfolioSnapshotRecord,
+        arrivals: &[BrokerBlockedArrivalRecord],
+    ) -> Result<(), StoreError> {
+        // A narrower replay can miss the withdrawal, and a concurrent sync
+        // can set an arrival aside before the first sync's append is visible.
+        // Neither can erase evidence of a pairing or a successful append.
+        let mut statement = self.conn.prepare(
+            "INSERT INTO broker_blocked_arrivals
+                 (owner, account, broker, instrument, operation_key, withdrawal_operation_id,
+                  redemption_operation_id, outcome, code, detail, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT (owner, account, broker, instrument, operation_key) DO UPDATE SET
+                 withdrawal_operation_id = excluded.withdrawal_operation_id,
+                 redemption_operation_id = excluded.redemption_operation_id,
+                 outcome = excluded.outcome,
+                 code = excluded.code,
+                 detail = excluded.detail,
+                 recorded_at = excluded.recorded_at
+             WHERE (broker_blocked_arrivals.withdrawal_operation_id IS NULL
+                    OR excluded.withdrawal_operation_id IS NOT NULL)
+               AND (broker_blocked_arrivals.outcome = 'set_aside'
+                    OR (broker_blocked_arrivals.outcome = 'already_recorded'
+                        AND excluded.outcome = 'recorded'))",
+        )?;
+        for arrival in arrivals {
+            let operation_key = if let Some(redemption) = &arrival.redemption_operation_id {
+                format!("redemption/{redemption}")
+            } else if let Some(withdrawal) = &arrival.withdrawal_operation_id {
+                format!("withdrawal/{withdrawal}")
+            } else {
+                return Err(StoreError::SnapshotDecode(
+                    "blocked arrival has neither a redemption nor a withdrawal".to_owned(),
+                ));
+            };
+            statement.execute(params![
+                snapshot.owner.inner().to_string(),
+                snapshot.account.inner().to_string(),
+                snapshot.broker,
+                arrival.instrument.inner().to_string(),
+                operation_key,
+                arrival.withdrawal_operation_id,
+                arrival.redemption_operation_id,
+                arrival.outcome.code(),
+                arrival.code,
+                arrival.detail,
+                now(),
+            ])?;
         }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -265,8 +307,10 @@ impl SqliteStore {
         account: AccountId,
         broker: &str,
     ) -> Result<Option<BrokerPortfolioSnapshot>, StoreError> {
-        let header = self
-            .conn
+        // Both SELECTs must see the same snapshot if a writer replaces it
+        // between the header and positions reads.
+        let transaction = self.conn.unchecked_transaction()?;
+        let header = transaction
             .query_row(
                 "SELECT id, owner, account, broker, source, as_of, observed_on,
                         observed_at, recorded_at, range_from, range_to
@@ -322,7 +366,7 @@ impl SqliteStore {
             range_from: parse_date(&range_from)?,
             range_to: parse_date(&range_to)?,
         };
-        let mut statement = self.conn.prepare(
+        let mut statement = transaction.prepare(
             "SELECT instrument, instrument_type, quantity, quantity_lots, blocked,
                     blocked_lots, current_price, current_price_currency,
                     accrued_coupon, accrued_coupon_currency
@@ -363,34 +407,41 @@ impl SqliteStore {
                 })
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
+        drop(statement);
+        transaction.commit()?;
         Ok(Some(BrokerPortfolioSnapshot {
             snapshot,
             positions,
         }))
     }
 
-    /// What became of each blocked-asset arrival of one instrument in one
-    /// snapshot, newest withdrawal first. The caller passes the snapshot it
-    /// read, so a diagnostic read names the sync it speaks about.
+    /// The retained blocked-arrival outcomes for one instrument at a broker.
     pub fn broker_blocked_arrivals(
         &self,
-        snapshot: Uuid,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &str,
         instrument: InstrumentId,
     ) -> Result<Vec<BrokerBlockedArrivalRecord>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT instrument, withdrawal_operation_id, redemption_operation_id,
                     outcome, code, detail
              FROM broker_blocked_arrivals
-             WHERE snapshot = ?1 AND instrument = ?2
-             ORDER BY withdrawal_operation_id",
+             WHERE owner = ?1 AND account = ?2 AND broker = ?3 AND instrument = ?4
+             ORDER BY withdrawal_operation_id, redemption_operation_id",
         )?;
         let rows = statement
             .query_map(
-                params![snapshot.to_string(), instrument.inner().to_string()],
+                params![
+                    owner.inner().to_string(),
+                    account.inner().to_string(),
+                    broker,
+                    instrument.inner().to_string(),
+                ],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(1)?,
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, Option<String>>(4)?,

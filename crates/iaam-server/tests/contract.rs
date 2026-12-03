@@ -36896,7 +36896,7 @@ fn seed_broker_snapshot(
         BlockedArrivalOutcome, BrokerBlockedArrivalRecord, BrokerPortfolioPositionRecord,
         BrokerPortfolioSnapshotRecord, SnapshotAsOf,
     };
-    let store = SqliteStore::open(path).expect("second connection");
+    let mut store = SqliteStore::open(path).expect("second connection");
     if store.instrument(instrument).expect("read").is_none() {
         // The catalogue row decides whether a price may be multiplied; the
         // diagnostic read also publishes its blocked flag.
@@ -36930,7 +36930,7 @@ fn seed_broker_snapshot(
             }],
             &[BrokerBlockedArrivalRecord {
                 instrument,
-                withdrawal_operation_id: "withdrawal-1".to_owned(),
+                withdrawal_operation_id: Some("withdrawal-1".to_owned()),
                 redemption_operation_id: Some("redemption-1".to_owned()),
                 outcome: BlockedArrivalOutcome::SetAside,
                 code: Some("instrument_not_blocked".to_owned()),
@@ -37095,4 +37095,47 @@ async fn the_blocked_diagnostic_requires_an_instrument() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
     assert_eq!(response["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn broker_snapshot_reads_allow_agent_and_readonly_tokens_and_isolate_owners() {
+    let (harness, path) = harness_on_disk().await;
+    seed_broker_snapshot(&path, harness.owner, harness.account, harness.instrument);
+    let other_token = "other-snapshot-reader-token";
+    let other_owner = OwnerId::new_random();
+    let store = SqliteStore::open(&path).expect("second connection");
+    store
+        .insert_token(
+            &TokenRecord {
+                id: Uuid::new_v4(),
+                owner: other_owner,
+                label: "Other snapshot reader".to_owned(),
+                scope: TokenScope::Agent,
+                revoked: false,
+            },
+            &hash_token(other_token),
+        )
+        .expect("another owner's token");
+    drop(store);
+
+    let snapshot = format!(
+        "/v1/accounts/{}/broker-snapshot/tinkoff",
+        harness.account.inner()
+    );
+    let diagnostic = format!(
+        "{snapshot}/blocked?instrument={}",
+        harness.instrument.inner()
+    );
+    for (path, data) in [(&snapshot, "positions"), (&diagnostic, "arrivals")] {
+        for token in [&harness.agent_token, &harness.readonly_token] {
+            let (status, response) = call(&harness.router, get(path, Some(token))).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(response[data].as_array().unwrap().len(), 1, "{response}");
+        }
+        let (status, response) = call(&harness.router, get(path, Some(other_token))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+        assert_eq!(response["code"], "not_found");
+    }
+    drop(harness);
+    let _ = std::fs::remove_file(&path);
 }

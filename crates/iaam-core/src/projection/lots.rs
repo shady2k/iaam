@@ -3121,10 +3121,7 @@ mod tests {
         let failure = PositionFailure::ConversionDependsOnUnprojectedPosition { instrument };
         // The gap is in the other instrument's history: there is no pair of units to report.
         assert_eq!(failure.quantities(), None);
-        assert_eq!(
-            failure.code(),
-            "conversion_depends_on_unprojected_position"
-        );
+        assert_eq!(failure.code(), "conversion_depends_on_unprojected_position");
     }
 
     #[test]
@@ -3239,11 +3236,13 @@ mod tests {
                 instrument: trade.instrument
             })
         );
-        assert!(book.entry(&LotKey {
-            account: trade.account,
-            instrument: successor
-        })
-        .is_none());
+        assert!(
+            book.entry(&LotKey {
+                account: trade.account,
+                instrument: successor
+            })
+            .is_none()
+        );
     }
 
     #[test]

@@ -1701,13 +1701,13 @@ fn report_from_state(
 }
 /// Whether to recompute the entire journal after `advance` fails.
 ///
-/// A snapshot is a cache, and being unusable is not an operational error: almost
-/// any failure is a legitimate reason to recompute. Except one: an invariant
-/// violation will not be fixed by recomputation; it will produce exactly the same result, so we avoid
-/// doing the work twice and propagate the failure with a correlation ID
-/// (§15.2).
+/// An unusable snapshot can be replaced by a full recomputation. Invariants
+/// propagate with a correlation ID (§15.2). A position failure is found after
+/// validating the snapshot and its prefix, so the caller can go straight to
+/// the partial returns projection.
 fn recompute_is_worth_it(error: &ProjectionError) -> bool {
     !error.is_invariant_violation()
+        && !matches!(error, ProjectionError::Lot(error) if error.unprojected_position().is_some())
 }
 
 /// Building the projection: advancing the snapshot if applicable,
@@ -1718,10 +1718,8 @@ fn recompute_is_worth_it(error: &ProjectionError) -> bool {
 /// new» — an event arriving later with a date before the snapshot boundary would,
 /// under such filtering, silently disappear from the calculation.
 ///
-/// Any `advance` failure is a legitimate reason to recompute the entire journal:
-/// the snapshot is a cache, and being unusable is not an operational error.
-/// An invariant violation will not go away — it
-/// will also occur during full recomputation.
+/// A failed snapshot or prefix check requires a full recomputation. A known
+/// lot-history gap goes directly to the caller's partial returns path.
 async fn build_projection(
     services: &AppServices,
     owner: iaam_core::ids::OwnerId,
@@ -1760,9 +1758,6 @@ async fn build_projection(
         match advance(&snapshot, events, context) {
             Ok(projection) => return Ok(projection),
             Err(error) if !recompute_is_worth_it(&error) => {
-                // An invariant violation is no reason to recompute: a full
-                // recomputation will produce the same result. We propagate it so that
-                // it is logged with a correlation ID (§15.2).
                 return Err(AppError::from_projection(error));
             }
             Err(error) => tracing::info!(
@@ -2260,10 +2255,11 @@ mod tests {
     }
 
     #[test]
-    fn every_failure_except_a_broken_invariant_is_worth_a_full_recompute() {
-        // An unusable snapshot is routine: recalculate. A violated
-        // invariant will be reproduced verbatim by recalculation, so propagate it
-        // immediately.
+    fn strict_recompute_skips_invariants_and_lot_history_gaps() {
+        use iaam_core::ids::{AccountId, EventId, InstrumentId};
+        use iaam_core::money::{MoneyError, Quantity};
+        use iaam_core::projection::lots::LotError;
+
         assert!(recompute_is_worth_it(
             &ProjectionError::SnapshotFingerprintMismatch
         ));
@@ -2275,8 +2271,21 @@ mod tests {
         ));
         assert!(!recompute_is_worth_it(&ProjectionError::Invariant(
             InvariantViolation::ZeroExternalFlow {
-                event: iaam_core::ids::EventId::new_random(),
+                event: EventId::new_random(),
             }
+        )));
+        assert!(!recompute_is_worth_it(&ProjectionError::Lot(
+            LotError::MissingPosition {
+                key: LotKey {
+                    account: AccountId::new_random(),
+                    instrument: InstrumentId::new_random(),
+                },
+                event: EventId::new_random(),
+                requested: Quantity::zero(),
+            }
+        )));
+        assert!(recompute_is_worth_it(&ProjectionError::Lot(
+            LotError::Money(MoneyError::Overflow)
         )));
     }
 }

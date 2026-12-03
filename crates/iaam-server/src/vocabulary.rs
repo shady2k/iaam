@@ -7,6 +7,7 @@
 //! `iaam_app::ingest::verdict_vocabulary!`,
 //! `iaam_app::provided_by_vocabulary!`,
 //! `iaam_core::not_computable_vocabulary!`,
+//! `iaam_core::position_failure_vocabulary!`,
 //! `iaam_core::negative_cash_classification_vocabulary!` and
 //! `iaam_core::data_quality_status_vocabulary!` each call a macro in this
 //! module with every variant, its wire code and the sentence explaining it, and
@@ -31,6 +32,7 @@ use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Schema, SchemaType, T
 use iaam_app::actions::ProvidedBy;
 use iaam_app::ingest::Verdict;
 use iaam_core::perimeter::NegativeCashClassification;
+use iaam_core::projection::lots::PositionFailure;
 use iaam_core::returns::{DataQualityStatus, NotComputable};
 
 use iaam_app::scenarios::import_session::{NoFactReason, ReconciliationOutcome, RetentionReason};
@@ -287,6 +289,20 @@ macro_rules! define_not_computable_code_dto {
 }
 
 iaam_core::not_computable_vocabulary!(define_not_computable_code_dto);
+
+macro_rules! define_position_failure_code_dto {
+    ($($variant:ident => $code:literal : $meaning:literal),+ $(,)?) => {
+        vocabulary_enum! {
+            /// Why the position's lots could not be reconstructed.
+            PositionFailureCodeDto from PositionFailure {
+                "The first event that prevented reconstruction of the lots for this account and instrument."
+            }
+            $($variant => $code : $meaning),+
+        }
+    };
+}
+
+iaam_core::position_failure_vocabulary!(define_position_failure_code_dto);
 
 macro_rules! define_negative_cash_classification_dto {
     ($($variant:ident => $code:literal : $meaning:literal),+ $(,)?) => {

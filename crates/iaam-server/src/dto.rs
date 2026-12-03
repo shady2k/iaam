@@ -122,8 +122,9 @@ use utoipa::{IntoParams, PartialSchema, ToSchema};
 use uuid::Uuid;
 
 use crate::vocabulary::{
-    DataQualityStatusDto, NegativeCashClassificationDto, NotComputableCodeDto, ProvidedByDto,
-    ReconciliationOutcomeDto, ReconciliationReasonDto, VerdictCodeDto, described_vocabulary,
+    DataQualityStatusDto, NegativeCashClassificationDto, NotComputableCodeDto,
+    PositionFailureCodeDto, ProvidedByDto, ReconciliationOutcomeDto, ReconciliationReasonDto,
+    VerdictCodeDto, described_vocabulary,
 };
 
 // Custom date format: the standard serialisation of `time::Date` is not
@@ -4789,9 +4790,11 @@ pub struct UnprojectedPositionDto {
     pub instrument: Uuid,
     pub event: Uuid,
     /// Machine-readable reason for the first failure affecting this position.
-    pub code: String,
+    pub code: PositionFailureCodeDto,
+    /// Units stated by the event, when the failure is about quantity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested: Option<String>,
+    /// Units held just before the event, when the failure is about quantity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available: Option<String>,
     /// The other instrument in a conversion that could not be projected.
@@ -4812,7 +4815,7 @@ impl UnprojectedPositionDto {
             account: failure.key.account.inner(),
             instrument: failure.key.instrument.inner(),
             event: failure.event.inner(),
-            code: failure.reason.code().to_owned(),
+            code: PositionFailureCodeDto::from_domain(&failure.reason),
             requested: quantities.map(|(requested, _)| requested.0.inner().to_string()),
             available: quantities.map(|(_, available)| available.0.inner().to_string()),
             related_instrument,

@@ -1856,7 +1856,7 @@ async fn instrument_post_retains_broker_metadata_in_its_get_view() {
 }
 
 #[tokio::test]
-async fn returns_keeps_cash_flows_when_a_sale_exceeds_the_recorded_lots() {
+async fn returns_keeps_cash_flows_and_the_valid_snapshot_when_a_sale_exceeds_lots() {
     let (harness, path) = harness_on_disk().await;
     seed_instrument(&path, &harness);
     seed_custody(&path, &harness).await;
@@ -1875,7 +1875,7 @@ async fn returns_keeps_cash_flows_when_a_sale_exceeds_the_recorded_lots() {
     let account = harness.account.inner();
     let instrument = harness.instrument.inner();
     let custody = harness.custody.inner();
-    let (status, verdicts) = call(
+    let (status, prefix_verdicts) = call(
         &harness.router,
         post(
             "/v1/ingest/operations",
@@ -1891,7 +1891,38 @@ async fn returns_keeps_cash_flows_when_a_sale_exceeds_the_recorded_lots() {
                         "account": account, "type": "buy", "amount": "300.00", "currency": "RUB",
                         "instrument": instrument, "custody": custody, "quantity": "3",
                         "dates": { "trade": "2025-12-02", "cash_posted": "2025-12-02" }
-                    },
+                    }
+                ]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{prefix_verdicts}");
+    let report_path = format!("/v1/reports/returns?contour={}&currency=RUB", contour.0);
+    let (status, complete) = call(
+        &harness.router,
+        get(&report_path, Some(&harness.owner_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{complete}");
+    assert_eq!(complete["unprojected_positions"], json!([]));
+    let load_snapshot = || {
+        SqliteStore::open(&path)
+            .unwrap()
+            .load_snapshot(harness.owner, contour, ContourVersion(1), LotRuleVersion(1))
+            .unwrap()
+            .expect("complete report snapshot")
+    };
+    let snapshot = load_snapshot();
+
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source_label": "incomplete lot history",
+                "operations": [
                     {
                         "account": account, "type": "sell", "amount": "500.00", "currency": "RUB",
                         "instrument": instrument, "custody": custody, "quantity": "5",
@@ -1920,14 +1951,11 @@ async fn returns_keeps_cash_flows_when_a_sale_exceeds_the_recorded_lots() {
             .all(|row| row["verdict"] == "provisional"),
         "{verdicts}"
     );
-    let sale = verdicts[2]["event_id"].as_str().expect("recorded sale");
+    let sale = verdicts[0]["event_id"].as_str().expect("recorded sale");
 
     let (status, report) = call(
         &harness.router,
-        get(
-            &format!("/v1/reports/returns?contour={}&currency=RUB", contour.0),
-            Some(&harness.owner_token),
-        ),
+        get(&report_path, Some(&harness.owner_token)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{report}");
@@ -1963,13 +1991,7 @@ async fn returns_keeps_cash_flows_when_a_sale_exceeds_the_recorded_lots() {
         "position_not_projected"
     );
     assert_eq!(report["data_quality"]["status"], "incomplete");
-    assert!(
-        SqliteStore::open(&path)
-            .unwrap()
-            .load_snapshot(harness.owner, contour, ContourVersion(1), LotRuleVersion(1))
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(load_snapshot(), snapshot);
 }
 
 #[tokio::test]
@@ -3002,6 +3024,28 @@ async fn the_verdict_vocabulary_admits_which_codes_nothing_emits() {
             "a code production emits must not be described as reserved: {meaning}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_openapi_document_enumerates_and_explains_position_failures() {
+    let harness = harness().await;
+    let (status, spec) = call(&harness.router, get("/v1/openapi.json", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let vocabulary = "PositionFailureCodeDto";
+    assert!(refers_to(
+        &spec["components"]["schemas"]["UnprojectedPositionDto"]["properties"]["code"],
+        vocabulary,
+    ));
+    assert_eq!(
+        published_vocabulary(&spec, vocabulary),
+        [
+            "insufficient_quantity",
+            "missing_position",
+            "quantity_mismatch",
+            "conversion_depends_on_unprojected_position",
+        ]
+    );
+    assert!(published_meaning(&spec, vocabulary, "quantity_mismatch").contains("entire position"));
 }
 
 #[tokio::test]

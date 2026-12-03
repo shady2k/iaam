@@ -374,3 +374,149 @@ async fn contradictory_price_leaves_only_its_position_uncovered() {
                 })
     }));
 }
+
+/// A returns report survives a position whose lots cannot be reconstructed:
+/// the cash flows stay available and the position is named, instead of the
+/// whole report failing (`iaam-7hqof`).
+#[tokio::test]
+async fn an_unprojected_position_leaves_the_cash_flows_of_the_report_available() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let custody = CustodyId::new_random();
+    let services = services(&[CustodyRecord {
+        id: custody,
+        owner,
+        title: "Main Custody".to_owned(),
+        institution: None,
+        origin: CustodyOrigin::Declared,
+    }])
+    .await;
+    let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+    services
+        .store
+        .upsert_account(
+            owner,
+            AccountView {
+                id: account,
+                title: "returns".to_owned(),
+                institution: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("insert account: {error}"));
+    services
+        .store
+        .insert_contour_version(owner, contour.clone(), "returns".to_owned(), vec![account])
+        .await
+        .unwrap_or_else(|error| panic!("insert contour: {error}"));
+    services
+        .directory
+        .record_instrument(InstrumentUpsert {
+            id: instrument,
+            kind: Some(InstrumentKind::Share),
+            symbol: "SBER".to_owned(),
+            title: "Sberbank".to_owned(),
+            currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+            lineage: None,
+            metadata: None,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("insert instrument: {error}"));
+    // One unit is held...
+    seed_position(&services, owner, account, instrument, custody).await;
+    // ...and the journal then claims a sale of two. The lot book cannot honour it,
+    // which is a source defect to report, not a reason to refuse the report.
+    let sale = SubmittedOperation {
+        account,
+        kind: OperationKind::Sell {
+            instrument,
+            custody: Some(custody),
+            quantity: Dec::new(rust_decimal::Decimal::from(2)),
+            gross_minor: 20_000,
+            fee_minor: None,
+            basis_fee: None,
+            accrued_interest_minor: None,
+            currency: CurrencyCode::Rub,
+        },
+        dates: OperationDates {
+            trade: Some(date!(2026 - 08 - 20)),
+            settled: Some(date!(2026 - 08 - 20)),
+            cash_posted: Some(date!(2026 - 08 - 20)),
+            paid: None,
+        },
+        source_time: None,
+        idempotency_key: None,
+        source_operation_id: None,
+        source_position_id: None,
+        source_category: None,
+        owner_category: None,
+        source_code: None,
+        source_kind: None,
+        description: None,
+        counterparty: None,
+    };
+    let event = normalize(
+        &sale,
+        &iaam_ingest::operation::NormalizationContext {
+            owner,
+            source: SourceId::new_random(),
+            parser_version: ParserVersion(PARSER_VERSION.to_owned()),
+        },
+    )
+    .unwrap_or_else(|error| panic!("normalize sale: {error:?}"))
+    .event;
+    services
+        .store
+        .append_events(vec![event], IdentityScope::Source)
+        .await
+        .unwrap_or_else(|error| panic!("append sale: {error}"));
+
+    // The diagnostic the report writes for each omitted position is part of
+    // the answer to the couple: without an enabled level `tracing` never builds
+    // its fields, and a test would prove only that a line of source exists.
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(std::io::sink)
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+
+    let report = returns(
+        &services,
+        &principal(owner),
+        &ReturnsQuery {
+            contour: contour.id(),
+            contour_version: Some(contour.version()),
+            as_of: Some(date!(2026 - 08 - 26)),
+            report_currency: CurrencyCode::Rub,
+            fx: FxTable::new(FxSource::OwnerSupplied),
+            lot_rule: iaam_core::rules::LotRuleVersion(1),
+            held: HeldScope::None,
+        },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("report: {error}"))
+    .report;
+
+    assert_eq!(report.unprojected_positions.len(), 1);
+    let failure = &report.unprojected_positions[0];
+    assert_eq!(failure.key.account, account);
+    assert_eq!(failure.key.instrument, instrument);
+    assert_eq!(failure.reason.code(), "insufficient_quantity");
+    // The point of the resilience: the figures are answers, not refusals. A sale is
+    // an internal move, so the external flows stay zero — and must still be *stated*.
+    assert!(
+        matches!(&report.withdrawn, iaam_core::returns::Computed::Value(_)),
+        "the cash flows must remain an answer, not a refusal: {:?}",
+        report.withdrawn
+    );
+    // What cannot be computed is reported as such, per figure and by name.
+    assert!(matches!(
+        &report.xirr,
+        iaam_core::returns::Computed::NotComputable {
+            reason: iaam_core::returns::NotComputable::PositionNotProjected { .. }
+        }
+    ));
+}

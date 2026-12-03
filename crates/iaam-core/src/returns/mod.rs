@@ -35,7 +35,7 @@ use crate::numeric::approx::SolverPolicy;
 use crate::numeric::decimal::Dec;
 use crate::numeric::xirr::{DayCount, RateOutcome, SolverRefusal};
 use crate::perimeter::{PerimeterAssessment, PerimeterPolicy};
-use crate::projection::lots::{BasisGap, LotKey};
+use crate::projection::lots::{BasisGap, LotKey, UnprojectedPosition};
 use crate::projection::offers::{OfferBook, unresolved_submissions};
 use crate::projection::ownership::Ownership;
 use crate::projection::state::LedgerState;
@@ -85,6 +85,11 @@ impl<T> Computed<T> {
 /// Why the value was not computed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotComputable {
+    /// The journal could not reconstruct a position's lot history.
+    PositionNotProjected {
+        account: AccountId,
+        instrument: InstrumentId,
+    },
     /// No instrument price: the position value is unknown.
     MissingPrice { instrument: InstrumentId },
     /// No exchange rate for the date.
@@ -176,6 +181,8 @@ pub enum NotComputable {
 macro_rules! not_computable_vocabulary {
     ($receiver:path) => {
         $receiver! {
+            PositionNotProjected => "position_not_projected":
+                "The position's lot history could not be reconstructed from the journal.",
             MissingPrice => "missing_price":
                 "There is no price for the instrument, so the position cannot be valued: a valuation as of the report date is needed.",
             MissingFxRate => "missing_fx_rate":
@@ -310,6 +317,10 @@ data_quality_status_vocabulary!(define_data_quality_status_code);
 /// only when it affects the result (§10.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaterialIssue {
+    PositionNotProjected {
+        account: AccountId,
+        instrument: InstrumentId,
+    },
     /// The position was reconstructed without documented cost (§10.7).
     RestoredWithoutBasis { account: AccountId },
     /// The amortization allocation share was not derived, so the returned
@@ -423,7 +434,8 @@ impl MaterialIssue {
             | Self::ScheduledPostingsUnverifiable { reason, .. } => {
                 !matches!(reason, UnverifiableReason::HistoryStartsAfterSchedule)
             }
-            Self::AccruedInterestMismatch { .. }
+            Self::PositionNotProjected { .. }
+            | Self::AccruedInterestMismatch { .. }
             | Self::RestoredWithoutBasis { .. }
             | Self::AmortisationAllocationUnknown { .. }
             | Self::NegativeCash { .. }
@@ -703,6 +715,8 @@ pub struct ReturnsReport {
     pub withdrawn: Computed<Dec>,
     /// Portfolio value as of the report date: cash plus positions valued at their prices.
     pub terminal_value: Computed<Dec>,
+    /// Positions whose lots could not be reconstructed from the journal.
+    pub unprojected_positions: Vec<UnprojectedPosition>,
     /// Received income grouped by economic kind and native currency over the
     /// account history. Unknown kinds remain explicit; no FX conversion is made.
     pub income_by_kind:
@@ -904,6 +918,8 @@ struct SelectedInputs<'a> {
     flows: Vec<crate::projection::flows::ExternalFlow>,
     cash: Vec<(AccountId, crate::money::Money)>,
     positions: Vec<SelectedPosition>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unprojected_positions: Vec<&'a UnprojectedPosition>,
     fx: SelectedFx<'a>,
     bond_schedules: &'a BTreeMap<InstrumentId, BondSchedule>,
     accrued_observations: &'a BTreeMap<(InstrumentId, Venue, Date), PerUnitAmount>,
@@ -1028,6 +1044,7 @@ fn inputs_hash_with_bond_inputs(
         flows,
         cash,
         positions,
+        unprojected_positions: unprojected_in_contour(state, request.contour).collect(),
         fx: SelectedFx {
             source: request.fx.source(),
             rates,
@@ -1368,6 +1385,9 @@ pub fn returns_report_with_bond_inputs(
     let (posting_match_version, _) = posting_match_rule();
     let expense_policy_version = expense_policy_rule();
     let positions = position_values(state, request);
+    let unprojected_positions: Vec<_> = unprojected_in_contour(state, request.contour)
+        .copied()
+        .collect();
     let series = xirr::flow_series(state, request);
     let terminal = xirr::terminal_value_from_position_values(state, request, &positions);
     let (contributed, withdrawn) = match &series {
@@ -1412,7 +1432,12 @@ pub fn returns_report_with_bond_inputs(
         executability: data_quality.executability,
         exit_costs: AmountQualification::Unknown,
         tax: AmountQualification::Unknown,
-        accrued_interest_payable_on_termination: aggregate_payable_on_termination(&bond_attributes),
+        accrued_interest_payable_on_termination: match unprojected_positions.first() {
+            Some(failure) => Computed::NotComputable {
+                reason: position_not_projected(failure.key),
+            },
+            None => aggregate_payable_on_termination(&bond_attributes),
+        },
     };
 
     ReturnsReport {
@@ -1429,6 +1454,7 @@ pub fn returns_report_with_bond_inputs(
         contributed,
         withdrawn,
         terminal_value,
+        unprojected_positions,
         income_by_kind: match state.income().income_by_kind(request.contour) {
             Ok(rows) => Computed::Value(rows),
             Err(_) => Computed::NotComputable {
@@ -1457,6 +1483,23 @@ pub fn returns_report_with_bond_inputs(
         bond_attributes,
         data_quality,
     }
+}
+
+fn position_not_projected(key: LotKey) -> NotComputable {
+    NotComputable::PositionNotProjected {
+        account: key.account,
+        instrument: key.instrument,
+    }
+}
+
+fn unprojected_in_contour<'a>(
+    state: &'a LedgerState,
+    contour: &'a ContourDefinition,
+) -> impl Iterator<Item = &'a UnprojectedPosition> {
+    state
+        .book()
+        .unprojected()
+        .filter(|failure| contour.contains(failure.key.account))
 }
 
 fn cashflow_reason(error: crate::rules::CashflowError, instrument: InstrumentId) -> NotComputable {
@@ -1868,6 +1911,9 @@ fn bond_position_metrics(
                 account: assessment.account,
                 instrument: assessment.instrument,
             };
+            if state.book().is_unprojected(&key) {
+                return None;
+            }
             let lots = state.book().entry(&key);
             let unresolved: std::collections::BTreeSet<_> =
                 unresolved_submissions(offer_book, schedule)
@@ -1951,6 +1997,23 @@ fn position_assessments(
         .iter_positions()
         .filter(|(key, quantity)| request.contour.contains(key.account) && !quantity.0.is_zero())
         .map(|(key, quantity)| {
+            let lot_key = LotKey {
+                account: key.account,
+                instrument: key.instrument,
+            };
+            if state.book().is_unprojected(&lot_key) {
+                let reason = position_not_projected(lot_key);
+                return PositionAssessment {
+                    account: key.account,
+                    instrument: key.instrument,
+                    quantity,
+                    raw_price: None,
+                    kind: PositionAssessmentKind::Uncovered(UncoveredReason::NotComputable {
+                        reason: reason.clone(),
+                    }),
+                    remaining_face: Err(reason),
+                };
+            }
             // The one selection, shared with the asset snapshot. Assembling the
             // candidates here again would give the two reports two answers to
             // «what price values this instrument», and nothing would say which
@@ -2150,7 +2213,12 @@ fn data_quality(
     request: &ReturnsRequest,
     positions: &[PositionValue],
 ) -> DataQuality {
-    let mut issues = Vec::new();
+    let mut issues: Vec<_> = unprojected_in_contour(state, request.contour)
+        .map(|failure| MaterialIssue::PositionNotProjected {
+            account: failure.key.account,
+            instrument: failure.key.instrument,
+        })
+        .collect();
     for account in state.coverage().restored_accounts() {
         issues.push(MaterialIssue::RestoredWithoutBasis { account: *account });
     }
@@ -6336,6 +6404,7 @@ mod tests {
             flows: Vec::new(),
             cash: Vec::new(),
             positions: Vec::new(),
+            unprojected_positions: Vec::new(),
             fx: SelectedFx {
                 source: &fx_source,
                 rates: Vec::new(),

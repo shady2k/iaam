@@ -118,6 +118,9 @@ pub(super) fn account_values_from_position_values(
     positions: &[super::PositionValue],
 ) -> Result<BTreeMap<AccountId, AccountValue>, NotComputable> {
     guard_state_not_newer(state, request.as_of)?;
+    if let Some(failure) = super::unprojected_in_contour(state, request.contour).next() {
+        return Err(super::position_not_projected(failure.key));
+    }
     let mut values: BTreeMap<AccountId, AccountValue> = BTreeMap::new();
 
     for (account, money) in state.balances().iter_cash() {

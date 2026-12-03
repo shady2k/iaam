@@ -21,7 +21,6 @@ use crate::event::Event;
 use crate::event::allocation::BasisAllocation;
 use crate::event::corporate_action::{BasisTransferRule, CorporateAction};
 use crate::event::kind::{DateCertainty, EventKind, IncomeKind, TradeSide};
-use crate::event::leg::Leg;
 use crate::event::offer::OfferExerciseAction;
 use crate::ids::{AccountId, EventId, InstrumentId};
 use crate::money::{Money, MoneyError, Quantity};
@@ -802,22 +801,21 @@ impl LotBook {
             } => Some((key(*predecessor), key(*successor))),
             _ => None,
         };
-        if let Some((from, to)) = conversion {
-            if self.is_unprojected(&from) || self.is_unprojected(&to) {
-                self.exclude_conversion_pair(event.id, from, to);
-                return Ok(());
-            }
+        if let Some((from, to)) = conversion
+            && (self.is_unprojected(&from) || self.is_unprojected(&to))
+        {
+            self.exclude_conversion_pair(event.id, from, to);
+            return Ok(());
         }
-        let leg_key = |leg: &Leg| {
-            leg.instrument.map(|instrument| LotKey {
-                account: leg.account,
-                instrument,
-            })
-        };
         if event
             .legs
             .iter()
-            .filter_map(leg_key)
+            .filter_map(|leg| {
+                leg.instrument.map(|instrument| LotKey {
+                    account: leg.account,
+                    instrument,
+                })
+            })
             .any(|key| self.is_unprojected(&key))
             || matches!(&event.kind, EventKind::Income { instrument: Some(instrument), .. }
                 if self.is_unprojected(&key(*instrument)))

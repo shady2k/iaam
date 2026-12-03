@@ -36,6 +36,10 @@ pub use iaam_store::journal::RecordedEvent;
 // The grouping label deliberately does not live in `iaam-core`: the core is
 // where rules live, and nothing may branch on it.
 pub use iaam_core::report::balances::NegativeBalanceExpectation;
+pub use iaam_store::broker_snapshot::{
+    BlockedArrivalOutcome, BrokerBlockedArrivalRecord, BrokerPortfolioPositionRecord,
+    BrokerPortfolioSnapshot, BrokerPortfolioSnapshotRecord, SnapshotAsOf,
+};
 /// The market publication a [`StoreTx`] performs, in the store's own
 /// vocabulary: a run's handle, the page rows and the outcome the run ends in.
 /// Retyped nowhere, for the reason [`RecordedEvent`] gives above.
@@ -1250,6 +1254,35 @@ pub trait Store: Send + Sync {
         row_keys: &[String],
     ) -> Result<(), AppError>;
 
+    /// Keep the broker's portfolio answer beside the journal, with the blocked
+    /// arrivals the same sync derived or withheld (`iaam-xzz5.8`,
+    /// `iaam-xzz5.11`). A portfolio answer older than the one already kept
+    /// does not replace it. Arrival outcomes persist across portfolio answers.
+    async fn record_broker_portfolio_snapshot(
+        &self,
+        snapshot: BrokerPortfolioSnapshotRecord,
+        positions: Vec<BrokerPortfolioPositionRecord>,
+        arrivals: Vec<BrokerBlockedArrivalRecord>,
+    ) -> Result<(), AppError>;
+
+    /// The latest answer of one owner's account at one broker, with its
+    /// positions, or `None` when no sync has stored one.
+    async fn latest_broker_portfolio_snapshot(
+        &self,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &str,
+    ) -> Result<Option<BrokerPortfolioSnapshot>, AppError>;
+
+    /// The retained blocked-arrival outcomes for one instrument at a broker.
+    async fn broker_blocked_arrivals(
+        &self,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &str,
+        instrument: InstrumentId,
+    ) -> Result<Vec<BrokerBlockedArrivalRecord>, AppError>;
+
     async fn list_accounts(&self, owner: OwnerId) -> Result<Vec<AccountView>, AppError>;
     async fn list_account_activity(
         &self,
@@ -2399,6 +2432,17 @@ pub struct PortfolioSnapshot {
     pub as_of: PortfolioAsOf,
     pub claims: Vec<ControlClaim>,
     pub refused: Vec<Quarantined>,
+    /// The positions the channel stated, with the fields a claim cannot carry:
+    /// the broker's current price, its accrued coupon, its blocked flag and
+    /// its blocked lots (`iaam-xzz5.8`, `iaam-xzz5.11`). A row refused as a
+    /// duplicate appears in `refused` and not here: publishing it would be
+    /// the opinion the refusal withholds.
+    pub positions: Vec<PortfolioPositionObservation>,
+    /// The instant the transport first saw this answer, live or from the
+    /// response cache. Where `observed_on` keeps the day, this keeps the
+    /// moment a reader needs to say how old the snapshot is; `None` when the
+    /// transport gave no moment.
+    pub observed_at: Option<std::time::SystemTime>,
     /// The UTC date of the answer's own observation moment: the day the
     /// transport first saw this answer, live or from the response cache.
     /// A `Current` portfolio dated by it rather than by the sync's clock
@@ -2407,6 +2451,29 @@ pub struct PortfolioSnapshot {
     /// (`iaam-vg8te.1.1`). `None` when the transport gave no moment, and
     /// the caller then keeps its own dating (`services.clock.today()`).
     pub observed_on: Option<Date>,
+}
+
+/// One portfolio position as the broker stated it, before this system has an
+/// opinion about its value.
+///
+/// A `ControlClaim::PositionQuantity` carries one number because the
+/// reconciliation compares one; a reader of what the broker reported needs
+/// more than that number and must not have it folded into the claim. This is
+/// the shape the sync stores beside the journal (`iaam-xzz5.8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortfolioPositionObservation {
+    pub instrument: iaam_core::ids::InstrumentId,
+    /// `instrumentType` from the answer, uninterpreted.
+    pub instrument_type: Option<String>,
+    pub quantity: iaam_core::money::Quantity,
+    pub quantity_lots: Option<iaam_core::money::Quantity>,
+    /// The broker's blocked flag; `None` when the answer did not state one.
+    pub blocked: Option<bool>,
+    pub blocked_lots: Option<iaam_core::money::Quantity>,
+    /// The broker's price for one instrument and its accrued coupon, in the
+    /// precision and currency the answer stated.
+    pub current_price: Option<iaam_core::money::PerUnitAmount>,
+    pub accrued_coupon: Option<iaam_core::money::PerUnitAmount>,
 }
 
 /// Leave the last second of a sync to its result, not optional diagnostics.

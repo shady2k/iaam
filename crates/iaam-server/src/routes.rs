@@ -93,9 +93,9 @@ use crate::dto::{
     AccountTransferPartnersBatchDto, AccountTransferPartnersDto, ActionDto, ActionSubjectDto,
     ActionTargetDto, AddContourVersionRequest, AssetSnapshotDto, AssetSnapshotSeriesDto,
     AssetSnapshotSeriesEntryDto, BalancesReportDto, BalancesReportSeriesDto,
-    BalancesReportSeriesEntryDto, BrokerAccessDto, BrokerAccountBindingDto,
-    BrokerAccountBindingRequest, BrokerSyncRequest, CashAssetClassDto, CategoryDto,
-    CategoryGroupDto, CategoryGroupRequest, CategoryMatcherDto, CategoryRequest,
+    BalancesReportSeriesEntryDto, BlockedInstrumentDto, BrokerAccessDto, BrokerAccountBindingDto,
+    BrokerAccountBindingRequest, BrokerSnapshotDto, BrokerSyncRequest, CashAssetClassDto,
+    CategoryDto, CategoryGroupDto, CategoryGroupRequest, CategoryMatcherDto, CategoryRequest,
     CategoryRuleBatchRequest, CategoryRuleDto, CategoryRuleImpactDto, CategoryRuleRequest,
     ClassificationRuleBatchRequest, ClassificationRuleChangeDto, ClassificationRuleDto,
     ClassificationRuleRequest, ContourDto, ContourVersionDto, CorrectImportRequest,
@@ -1895,6 +1895,92 @@ pub async fn record_broker_account_binding(
         broker,
         broker_account: number.to_owned(),
     }))
+}
+
+/// The broker's latest portfolio answer for one account, beside the journal.
+///
+/// Served from the answer the last sync stored (`iaam-xzz5.8`): the route
+/// opens no broker channel, writes nothing, and does not value the journal's
+/// positions with the broker's prices. `observed_at` is the moment the
+/// transport first saw the answer, so a cached answer is visibly older.
+#[utoipa::path(
+    get,
+    path = "/v1/accounts/{id}/broker-snapshot/{broker}",
+    params(
+        ("id" = Uuid, Path, description = "Account identifier"),
+        ("broker" = String, Path, description = "Broker code")
+    ),
+    responses(
+        (status = 200, description = "The last synced portfolio answer, its positions beside the journal's quantities, and the blocked/available split", body = BrokerSnapshotDto),
+        (status = 404, description = "The account does not exist or belongs to someone else, or no sync has stored an answer for it at this broker (code `not_found`)", body = ApiError),
+        (status = 422, description = "Request could not be read", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn broker_portfolio_snapshot(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath((id, broker)): ApiPath<(Uuid, String)>,
+) -> Result<Json<BrokerSnapshotDto>, ApiFailure> {
+    let account = owned_account(&state, &principal, AccountId(id)).await?;
+    let code = broker_code(&broker)?;
+    let outcome = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+        &state.services,
+        &principal,
+        account.id,
+        code.as_str(),
+    )
+    .await?;
+    Ok(Json(BrokerSnapshotDto::from_domain(&outcome)))
+}
+
+/// Query for the blocked-asset diagnostic.
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct BlockedInstrumentParams {
+    /// Instrument identifier.
+    pub instrument: Uuid,
+}
+
+/// What the last sync saw and did for one instrument under the blocked flag.
+///
+/// The flag is the last stored answer's, not a new question to the broker;
+/// each paired withdrawal the sync looked at is listed with its outcome and
+/// reason code, so an investigation does not need another broker sync
+/// (`iaam-xzz5.11`).
+#[utoipa::path(
+    get,
+    path = "/v1/accounts/{id}/broker-snapshot/{broker}/blocked",
+    params(
+        ("id" = Uuid, Path, description = "Account identifier"),
+        ("broker" = String, Path, description = "Broker code"),
+        BlockedInstrumentParams
+    ),
+    responses(
+        (status = 200, description = "The blocked flag as the last snapshot stated it, the catalogue's flag with its handles, and each derived arrival's outcome and code", body = BlockedInstrumentDto),
+        (status = 404, description = "The account does not exist or belongs to someone else, or no sync has stored an answer for it at this broker (code `not_found`)", body = ApiError),
+        (status = 422, description = "Request could not be read", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn blocked_instrument_snapshot(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath((id, broker)): ApiPath<(Uuid, String)>,
+    ApiQuery(params): ApiQuery<BlockedInstrumentParams>,
+) -> Result<Json<BlockedInstrumentDto>, ApiFailure> {
+    let account = owned_account(&state, &principal, AccountId(id)).await?;
+    let code = broker_code(&broker)?;
+    let outcome = iaam_app::scenarios::broker_snapshot::blocked_instrument(
+        &state.services,
+        &principal,
+        account.id,
+        code.as_str(),
+        InstrumentId(params.instrument),
+    )
+    .await?;
+    Ok(Json(BlockedInstrumentDto::from_domain(&outcome)))
 }
 
 /// Manually synchronise one market series.
@@ -7432,6 +7518,10 @@ impl crate::extract::QueryRequirements for BalancesParams {
 
 impl crate::extract::QueryRequirements for AssetSnapshotParams {
     const REQUIRED: &'static [&'static str] = &["contour", "as_of"];
+}
+
+impl crate::extract::QueryRequirements for BlockedInstrumentParams {
+    const REQUIRED: &'static [&'static str] = &["instrument"];
 }
 
 impl crate::extract::QueryRequirements for ReturnsParams {

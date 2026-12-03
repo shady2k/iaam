@@ -86,6 +86,12 @@ use crate::dto::{
 };
 // Wave U's types, in a block of their own for the reason the block above gives.
 use crate::dto::UnresolvedAccountDto;
+// The broker snapshot's own types (iaam-xzz5.8, iaam-xzz5.11), in a block of
+// their own for the reason the blocks above give.
+use crate::dto::{
+    BlockedArrivalDto, BlockedInstrumentDto, BrokerSnapshotDto, BrokerSnapshotPositionDto,
+    BrokerSnapshotSideDto, NotValuedPositionDto, PortfolioAsOfDto, QuotedAmountDto,
+};
 // The reporting default (iaam-14is), in a block of its own for the same
 // reason.
 use crate::dto::{ContourListDto, DeclareReportDefaultContourRequest};
@@ -467,6 +473,14 @@ fn frequency_refusal(particular: Option<&str>) -> Response {
         BrokerAccountBindingDto,
         BrokerAccountBindingRequest,
         BrokerSyncRequest,
+        BrokerSnapshotDto,
+        BrokerSnapshotPositionDto,
+        BrokerSnapshotSideDto,
+        NotValuedPositionDto,
+        QuotedAmountDto,
+        PortfolioAsOfDto,
+        BlockedInstrumentDto,
+        BlockedArrivalDto,
         CategoryAmountDto,
         CategoryDto,
         CategoryMatcherDto,

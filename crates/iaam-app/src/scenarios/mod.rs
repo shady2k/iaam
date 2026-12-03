@@ -17,6 +17,7 @@ pub mod source_profile;
 pub mod transfer_pairing;
 
 pub mod broker_dictionary;
+pub mod broker_snapshot;
 pub mod classification;
 pub mod correction;
 pub mod documents;

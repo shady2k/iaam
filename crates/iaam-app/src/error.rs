@@ -114,6 +114,13 @@ pub enum AppError {
     /// to the journal rather than to the totals.
     #[error("asset snapshot not built: {0}")]
     AssetSnapshot(#[source] AssetSnapshotError),
+    /// The broker snapshot did not fold: adding the broker's own figures and
+    /// scaling one by its price overflowed a decimal. Separate from
+    /// `AssetSnapshot`, because nothing here came from the journal's fold —
+    /// the broker's answer was read and it is the summation over its rows that
+    /// did not fit.
+    #[error("broker snapshot not built: {0}")]
+    BrokerSnapshot(#[source] iaam_core::report::broker_snapshot::BrokerSnapshotError),
     /// An import batch did not total: adding one account's rows overflowed.
     /// Separate from `AssetSnapshot`, which names the same kind of failure over
     /// a different fold — reporting a batch that would not add up as a snapshot
@@ -378,6 +385,7 @@ impl AppError {
             Self::Reconciliation(_) => "reconciliation_failed",
             Self::Schedule(_) => "schedule_not_built",
             Self::AssetSnapshot(_) => "asset_snapshot_not_built",
+            Self::BrokerSnapshot(_) => "broker_snapshot_not_built",
             Self::BatchTotal(_) => "batch_not_totalled",
             Self::Perimeter(_) => "perimeter_assessment_failed",
             Self::Correction(_) => "corrections_do_not_resolve",

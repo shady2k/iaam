@@ -183,6 +183,8 @@ pub fn build(state: ServerState) -> Result<(Router, utoipa::openapi::OpenApi), B
             routes::get_broker_account_binding,
             routes::record_broker_account_binding
         ))
+        .routes(routes!(routes::broker_portfolio_snapshot))
+        .routes(routes!(routes::blocked_instrument_snapshot))
         .routes(routes!(routes::sync_market))
         .routes(routes!(routes::list_market_key_rate))
         .routes(routes!(routes::list_market_fx))

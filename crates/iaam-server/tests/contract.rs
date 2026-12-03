@@ -127,6 +127,9 @@ impl BrokerChannel for EmptyChannel {
             observed_on: None,
             claims: Vec::new(),
             refused: Vec::new(),
+
+            positions: Vec::new(),
+            observed_at: None,
         })
     }
 
@@ -205,6 +208,9 @@ impl BrokerChannel for PopulatedChannel {
             observed_on: None,
             claims: Vec::new(),
             refused: Vec::new(),
+
+            positions: Vec::new(),
+            observed_at: None,
         })
     }
 
@@ -12765,6 +12771,9 @@ impl BrokerChannel for TwinRowsChannel {
             observed_on: None,
             claims: Vec::new(),
             refused: Vec::new(),
+
+            positions: Vec::new(),
+            observed_at: None,
         })
     }
 
@@ -36378,6 +36387,9 @@ impl BrokerChannel for RecordingChannel {
             observed_on: None,
             claims: Vec::new(),
             refused: Vec::new(),
+
+            positions: Vec::new(),
+            observed_at: None,
         })
     }
 
@@ -36866,4 +36878,264 @@ async fn real_broker_factory_account_listing_preserves_the_database_after_startu
         before,
         "listing after serve startup changes no rows outside the authentication audit"
     );
+}
+
+// --- The broker's own portfolio answer beside the journal (iaam-xzz5.8,
+// iaam-xzz5.11) ---
+
+/// Stores one broker answer directly, the way a sync would, so the route can
+/// be read without a channel: the harness here has no broker configured, and a
+/// route that called one would answer 503 instead of the stored answer.
+fn seed_broker_snapshot(
+    path: &std::path::Path,
+    owner: OwnerId,
+    account: AccountId,
+    instrument: InstrumentId,
+) {
+    use iaam_store::broker_snapshot::{
+        BlockedArrivalOutcome, BrokerBlockedArrivalRecord, BrokerPortfolioPositionRecord,
+        BrokerPortfolioSnapshotRecord, SnapshotAsOf,
+    };
+    let mut store = SqliteStore::open(path).expect("second connection");
+    if store.instrument(instrument).expect("read").is_none() {
+        // The catalogue row decides whether a price may be multiplied; the
+        // diagnostic read also publishes its blocked flag.
+        seed_instrument_id(path, instrument, "CONTRACT");
+    }
+    store
+        .record_broker_portfolio_snapshot(
+            &BrokerPortfolioSnapshotRecord {
+                id: Uuid::new_v4(),
+                owner,
+                account,
+                broker: "tinkoff".to_owned(),
+                source: "contract-test".to_owned(),
+                as_of: SnapshotAsOf::Current,
+                observed_on: Some(date!(2026 - 12 - 03)),
+                observed_at_ns: 1_787_000_000_000_000_000,
+                range_from: date!(2026 - 11 - 01),
+                range_to: date!(2026 - 12 - 03),
+            },
+            &[BrokerPortfolioPositionRecord {
+                instrument,
+                instrument_type: Some("share".to_owned()),
+                quantity: "10".to_owned(),
+                quantity_lots: Some("2".to_owned()),
+                blocked: Some(true),
+                blocked_lots: Some("4".to_owned()),
+                current_price: Some("125.5".to_owned()),
+                current_price_currency: Some(CurrencyCode::Rub),
+                accrued_coupon: Some("0.42".to_owned()),
+                accrued_coupon_currency: Some(CurrencyCode::Rub),
+            }],
+            &[BrokerBlockedArrivalRecord {
+                instrument,
+                withdrawal_operation_id: Some("withdrawal-1".to_owned()),
+                redemption_operation_id: Some("redemption-1".to_owned()),
+                outcome: BlockedArrivalOutcome::SetAside,
+                code: Some("instrument_not_blocked".to_owned()),
+                detail: Some("nothing bounds the missing history".to_owned()),
+            }],
+        )
+        .expect("stored broker answer");
+}
+
+#[tokio::test]
+async fn broker_snapshot_reads_the_last_stored_answer_beside_the_journal() {
+    let (harness, path) = harness_on_disk().await;
+    seed_broker_snapshot(&path, harness.owner, harness.account, harness.instrument);
+    let (status, response) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/accounts/{}/broker-snapshot/tinkoff",
+                harness.account.inner()
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["account"], json!(harness.account.inner()));
+    assert_eq!(response["broker"], "tinkoff");
+    assert_eq!(response["source"], "contract-test");
+    assert_eq!(response["as_of"], "current");
+    // A snapshot shown without its time is the defect this answer exists to
+    // remove, so the moment is present and the day it names is the answer's own.
+    assert_eq!(response["observed_on"], "2026-12-03");
+    assert!(
+        response["observed_at"]
+            .as_str()
+            .is_some_and(|at| at.contains('T')),
+        "{response}"
+    );
+    assert_eq!(response["range_from"], "2026-11-01");
+    assert_eq!(response["range_to"], "2026-12-03");
+    let position = &response["positions"][0];
+    assert_eq!(position["instrument"], json!(harness.instrument.inner()));
+    assert_eq!(position["quantity"], "10");
+    assert_eq!(position["blocked"], json!(true));
+    assert_eq!(position["blocked_lots"], "4");
+    assert_eq!(position["current_price"]["value"], "125.5");
+    assert_eq!(position["current_price"]["currency"], "RUB");
+    assert_eq!(position["accrued_coupon"]["value"], "0.42");
+    // Nothing in the harness's journal holds this instrument, so the journal's
+    // quantity and the difference are absent rather than zero.
+    assert!(position.get("journal_quantity").is_none(), "{response}");
+    assert!(position.get("difference").is_none(), "{response}");
+    // The broker's flag and its blocked lots are separate facts, and the
+    // totals state which one each counts.
+    assert_eq!(response["blocked"]["quantity"], "10");
+    assert_eq!(response["blocked"]["positions"], json!(1));
+    assert_eq!(response["available"]["quantity"], "0");
+    assert_eq!(response["available"]["positions"], json!(0));
+    assert!(
+        response["blocked"]["definition"]
+            .as_str()
+            .is_some_and(|text| text.contains("blocked flag")),
+        "{response}"
+    );
+    assert_eq!(response["blocked_lots"], "4");
+    // The catalogue names the kind, so the price is money per unit and the
+    // value is derived; a catalogue that did not would withhold it and name why.
+    assert_eq!(position["value"]["currency"], "RUB");
+    assert_eq!(position["value"]["value"], "1255.0");
+    assert_eq!(response["not_valued"], json!([]));
+    drop(harness);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn broker_snapshot_is_not_found_before_a_sync_stored_one() {
+    let harness = harness().await;
+    let (status, response) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/accounts/{}/broker-snapshot/tinkoff",
+                harness.account.inner()
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    assert_eq!(response["code"], "not_found");
+    // Another account's identifier is not found rather than read.
+    let (status, response) = call(
+        &harness.router,
+        get(
+            &format!("/v1/accounts/{}/broker-snapshot/tinkoff", Uuid::new_v4()),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+}
+
+#[tokio::test]
+async fn blocked_diagnostic_reads_the_last_sync_without_a_broker_call() {
+    let (harness, path) = harness_on_disk().await;
+    seed_broker_snapshot(&path, harness.owner, harness.account, harness.instrument);
+    let (status, response) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/accounts/{}/broker-snapshot/tinkoff/blocked?instrument={}",
+                harness.account.inner(),
+                harness.instrument.inner()
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["observed_on"], "2026-12-03");
+    assert!(response["observed_at"].as_str().is_some(), "{response}");
+    assert_eq!(response["instrument"], json!(harness.instrument.inner()));
+    assert_eq!(response["in_last_snapshot"], json!(true));
+    assert_eq!(response["blocked_stated"], json!(true));
+    assert_eq!(response["quantity"], "10");
+    // The catalogue's flag is its own answer, with no time of its own.
+    assert_eq!(response["catalogue_blocked"], json!(false));
+    assert_eq!(response["blocking_handles"], json!([]));
+    assert_eq!(
+        response["arrivals"][0]["withdrawal_operation_id"],
+        "withdrawal-1"
+    );
+    assert_eq!(
+        response["arrivals"][0]["redemption_operation_id"],
+        "redemption-1"
+    );
+    assert_eq!(response["arrivals"][0]["outcome"], "set_aside");
+    assert_eq!(response["arrivals"][0]["code"], "instrument_not_blocked");
+    assert!(
+        response["blocked_definition"]
+            .as_str()
+            .is_some_and(|text| text.contains("blocked flag")),
+        "{response}"
+    );
+    drop(harness);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn the_blocked_diagnostic_requires_an_instrument() {
+    let harness = harness().await;
+    let (status, response) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/accounts/{}/broker-snapshot/tinkoff/blocked",
+                harness.account.inner()
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+    assert_eq!(response["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn broker_snapshot_reads_allow_agent_and_readonly_tokens_and_isolate_owners() {
+    let (harness, path) = harness_on_disk().await;
+    seed_broker_snapshot(&path, harness.owner, harness.account, harness.instrument);
+    let other_token = "other-snapshot-reader-token";
+    let other_owner = OwnerId::new_random();
+    let store = SqliteStore::open(&path).expect("second connection");
+    store
+        .insert_token(
+            &TokenRecord {
+                id: Uuid::new_v4(),
+                owner: other_owner,
+                label: "Other snapshot reader".to_owned(),
+                scope: TokenScope::Agent,
+                revoked: false,
+            },
+            &hash_token(other_token),
+        )
+        .expect("another owner's token");
+    drop(store);
+
+    let snapshot = format!(
+        "/v1/accounts/{}/broker-snapshot/tinkoff",
+        harness.account.inner()
+    );
+    let diagnostic = format!(
+        "{snapshot}/blocked?instrument={}",
+        harness.instrument.inner()
+    );
+    for (path, data) in [(&snapshot, "positions"), (&diagnostic, "arrivals")] {
+        for token in [&harness.agent_token, &harness.readonly_token] {
+            let (status, response) = call(&harness.router, get(path, Some(token))).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(response[data].as_array().unwrap().len(), 1, "{response}");
+        }
+        let (status, response) = call(&harness.router, get(path, Some(other_token))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+        assert_eq!(response["code"], "not_found");
+    }
+    drop(harness);
+    let _ = std::fs::remove_file(&path);
 }

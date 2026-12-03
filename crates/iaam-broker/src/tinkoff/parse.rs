@@ -818,6 +818,14 @@ pub struct ChannelPortfolioPosition {
     pub blocked_lots: Option<Quantity>,
     /// `classCode`, carried without interpretation.
     pub class_code: Option<String>,
+    /// `currentPrice`: the broker's own price for one instrument, in the
+    /// precision and currency the answer stated. A price, not a valuation of
+    /// the position: multiplying is a decision for the report that publishes
+    /// it, and for a bond this value is a percentage of the nominal rather
+    /// than money per unit.
+    pub current_price: Option<CalcMoney>,
+    /// `currentNkd`: the accrued coupon per instrument, as stated.
+    pub current_nkd: Option<CalcMoney>,
 }
 
 /// Parse portfolio positions with everything the response stated about them,
@@ -943,6 +951,13 @@ fn parse_portfolio_position_row(
         .as_ref()
         .map(|value| parse_quantity(value, "blockedLots"))
         .transpose()?;
+    // Optional valuations can be unavailable even when the broker's quantity
+    // is usable. In particular, this channel can report currencies we do not
+    // represent as money.
+    let current_price =
+        parse_optional_calc_money(position.current_price.as_ref(), "currentPrice").unwrap_or(None);
+    let current_nkd =
+        parse_optional_calc_money(position.current_nkd.as_ref(), "currentNkd").unwrap_or(None);
     Ok(ChannelPortfolioPosition {
         instrument_uid,
         position_uid,
@@ -952,6 +967,8 @@ fn parse_portfolio_position_row(
         blocked: position.blocked,
         blocked_lots,
         class_code: position.class_code.clone(),
+        current_price,
+        current_nkd,
     })
 }
 
@@ -1262,8 +1279,8 @@ fn parse_optional_calc_money(
     let Some(value) = value else {
         return Ok(None);
     };
-    if value.currency.as_deref() == Some("")
-        && value.units.as_deref() == Some("0")
+    if matches!(value.currency.as_deref(), None | Some(""))
+        && matches!(value.units.as_deref(), None | Some("0"))
         && value.nano == 0
     {
         return Ok(None);
@@ -1527,6 +1544,8 @@ struct RawPortfolioPosition {
     current_price: Option<RawMoneyValue>,
     #[serde(rename = "averagePositionPrice")]
     average_position_price: Option<RawMoneyValue>,
+    #[serde(rename = "currentNkd")]
+    current_nkd: Option<RawMoneyValue>,
     /// Whether the broker reports any part of the position blocked.
     blocked: Option<bool>,
     #[serde(rename = "blockedLots")]
@@ -2136,5 +2155,116 @@ mod account_description_tests {
                 ..Default::default()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod portfolio_observation_tests {
+    use super::parse_portfolio_positions;
+    use iaam_core::money::CurrencyCode;
+
+    /// The response states a price, an accrued coupon, a blocked flag and
+    /// blocked lots; all four reach the position kept for the snapshot read
+    /// instead of vanishing at deserialisation (`iaam-xzz5.11`).
+    #[test]
+    fn a_position_keeps_the_price_coupon_and_blocked_figures_apart() {
+        let body = r#"{
+            "positions": [{
+                "instrumentUid": "0e9a3d1c-1111-4a2b-9c3d-000000000001",
+                "positionUid": "position-1",
+                "instrumentType": "share",
+                "quantity": {"units": "10", "nano": 0},
+                "quantityLots": {"units": "2", "nano": 0},
+                "blocked": true,
+                "blockedLots": {"units": "4", "nano": 0},
+                "currentPrice": {"units": "125", "nano": 500000000, "currency": "rub"},
+                "currentNkd": {"units": "12", "nano": 340000000, "currency": "rub"},
+                "classCode": "TQBR"
+            }]
+        }"#;
+        let parsed = parse_portfolio_positions(body).expect("parses");
+        assert_eq!(parsed.positions.len(), 1);
+        let position = &parsed.positions[0];
+        assert_eq!(position.quantity.0.inner().to_string(), "10");
+        assert_eq!(
+            position
+                .quantity_lots
+                .map(|lots| lots.0.inner().to_string()),
+            Some("2".to_owned())
+        );
+        assert_eq!(position.blocked, Some(true));
+        assert_eq!(
+            position.blocked_lots.map(|lots| lots.0.inner().to_string()),
+            Some("4".to_owned())
+        );
+        let price = position.current_price.expect("the price survives");
+        assert_eq!(price.value().inner().to_string(), "125.5");
+        assert_eq!(price.currency(), CurrencyCode::Rub);
+        let coupon = position.current_nkd.expect("the accrued coupon survives");
+        assert_eq!(coupon.value().inner().to_string(), "12.34");
+        assert_eq!(coupon.currency(), CurrencyCode::Rub);
+    }
+
+    /// A position that states neither keeps neither: an absent price is not a
+    /// zero price.
+    #[test]
+    fn a_position_without_a_price_states_none() {
+        let body = r#"{
+            "positions": [{
+                "instrumentUid": "0e9a3d1c-1111-4a2b-9c3d-000000000002",
+                "positionUid": "position-2",
+                "instrumentType": "share",
+                "quantity": {"units": "1", "nano": 0}
+            }]
+        }"#;
+        let parsed = parse_portfolio_positions(body).expect("parses");
+        let position = &parsed.positions[0];
+        assert_eq!(position.blocked, None);
+        assert!(position.blocked_lots.is_none());
+        assert!(position.current_price.is_none());
+        assert!(position.current_nkd.is_none());
+    }
+
+    #[test]
+    fn unavailable_valuations_preserve_portfolio_quantities_and_claims() {
+        for unavailable in [
+            serde_json::json!({"currency": "", "units": "0", "nano": 0}),
+            serde_json::json!({}),
+            serde_json::json!({"currency": ""}),
+            serde_json::json!({"currency": "hkd", "units": "10", "nano": 0}),
+        ] {
+            let body = serde_json::json!({
+                "positions": [{
+                    "instrumentUid": "0e9a3d1c-1111-4a2b-9c3d-000000000002",
+                    "positionUid": "position-2",
+                    "instrumentType": "share",
+                    "quantity": {"units": "10", "nano": 0},
+                    "blocked": true,
+                    "currentPrice": unavailable,
+                    "currentNkd": unavailable,
+                }]
+            })
+            .to_string();
+            let observations = parse_portfolio_positions(&body).unwrap();
+            assert!(observations.refused.is_empty(), "{body}");
+            let [position] = observations.positions.as_slice() else {
+                panic!("expected one position after parsing {body}");
+            };
+            assert!(position.current_price.is_none(), "{body}");
+            assert!(position.current_nkd.is_none(), "{body}");
+            assert_eq!(position.quantity.0.inner().to_string(), "10", "{body}");
+            assert_eq!(position.blocked, Some(true), "{body}");
+
+            let portfolio = super::parse_portfolio(&body).unwrap();
+            assert!(portfolio.refused.is_empty(), "{body}");
+            assert!(
+                matches!(
+                    portfolio.claims.as_slice(),
+                    [iaam_core::reconciliation::claim::ControlClaim::PositionQuantity { quantity, .. }]
+                        if *quantity == position.quantity
+                ),
+                "{body}"
+            );
+        }
     }
 }

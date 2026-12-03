@@ -423,6 +423,10 @@ pub async fn sync_broker(
     };
     let mut refusals: Vec<RefusedRow> = Vec::new();
     let mut refusal_records: Vec<SyncRefusalRecord> = Vec::new();
+    // What happened to each blocked-asset arrival this sync derived or set
+    // aside, kept with the portfolio answer it belongs to (`iaam-xzz5.11`).
+    let mut blocked_arrivals: Vec<iaam_store::broker_snapshot::BrokerBlockedArrivalRecord> =
+        Vec::new();
     let quarantined = parsed.quarantined.iter().chain(
         snapshot
             .as_ref()
@@ -701,45 +705,81 @@ pub async fn sync_broker(
                     resolve_full_redemption(services, principal.owner, &pending).await?;
                 if resolved.as_ref().is_err_and(|refusal| refusal.zero_holding)
                     && let Some(bound) = pending.withdrawal_date
-                    && let Some(event) =
-                        derived_blocked_arrival(services, principal, &channel, &pending, bound)
-                            .await?
+                    && let Some(withdrawal_id) = pending.withdrawal_operation_id.clone()
                 {
-                    let key = event
-                        .provenance
-                        .source_operation_id()
-                        .map(|id| dedup::DedupKey::SourceOperationId(id.to_owned()));
-                    let (decision, _) = dedup::assess_with_rule(
-                        key.as_ref(),
-                        event.provenance.raw_hash(),
-                        &context,
-                        &known,
-                    );
-                    if !matches!(decision, DedupDecision::Duplicate { .. }) {
-                        let result = crate::scenarios::ingest::append_checked(
-                            services,
-                            vec![event.clone()],
-                            broker.identity_scope(),
-                        )
-                        .await?;
-                        let verdict = verdict_from_recorded(&result, &mut duplicates);
-                        if let Some(event_id) = event_id_from_verdict(&verdict) {
-                            known.push(known_record(&event, event_id));
-                            tracing::info!(
-                                instrument = %pending.instrument.inner(),
-                                withdrawal_operation_id = ?pending.withdrawal_operation_id,
-                                redemption_operation_id = %pending.source_operation_id,
-                                "blocked-asset units arrival derived from withdrawal"
-                            );
-                            tracing::debug!(
-                                instrument = %pending.instrument.inner(),
-                                withdrawal_bound = %bound,
-                                "derived arrival date is a withdrawal bound, not the true arrival date"
+                    // Every paired withdrawal this sync looked at leaves one
+                    // record, whether it produced an arrival or not: the whole
+                    // point of `iaam-xzz5.11` is that the reason is readable
+                    // later, not only in a debug line that rotates.
+                    match derived_blocked_arrival(services, principal, &channel, &pending, bound)
+                        .await?
+                    {
+                        BlockedArrivalDerivation::Withheld { code, detail } => {
+                            blocked_arrivals.push(
+                                crate::scenarios::broker_snapshot::set_aside_arrival(
+                                    pending.instrument,
+                                    withdrawal_id,
+                                    Some(pending.source_operation_id.clone()),
+                                    code,
+                                    detail,
+                                ),
                             );
                         }
-                        recorded.push(verdict);
+                        BlockedArrivalDerivation::Derived(event) => {
+                            let event = *event;
+                            let key = event
+                                .provenance
+                                .source_operation_id()
+                                .map(|id| dedup::DedupKey::SourceOperationId(id.to_owned()));
+                            let (decision, _) = dedup::assess_with_rule(
+                                key.as_ref(),
+                                event.provenance.raw_hash(),
+                                &context,
+                                &known,
+                            );
+                            if matches!(decision, DedupDecision::Duplicate { .. }) {
+                                blocked_arrivals.push(
+                                    crate::scenarios::broker_snapshot::already_recorded_arrival(
+                                        pending.instrument,
+                                        withdrawal_id,
+                                        Some(pending.source_operation_id.clone()),
+                                    ),
+                                );
+                            } else {
+                                let result = crate::scenarios::ingest::append_checked(
+                                    services,
+                                    vec![event.clone()],
+                                    broker.identity_scope(),
+                                )
+                                .await?;
+                                let verdict = verdict_from_recorded(&result, &mut duplicates);
+                                if let Some(event_id) = event_id_from_verdict(&verdict) {
+                                    known.push(known_record(&event, event_id));
+                                    tracing::info!(
+                                        instrument = %pending.instrument.inner(),
+                                        withdrawal_operation_id = ?pending.withdrawal_operation_id,
+                                        redemption_operation_id = %pending.source_operation_id,
+                                        "blocked-asset units arrival derived from withdrawal"
+                                    );
+                                    tracing::debug!(
+                                        instrument = %pending.instrument.inner(),
+                                        withdrawal_bound = %bound,
+                                        "derived arrival date is a withdrawal bound, not the true arrival date"
+                                    );
+                                }
+                                blocked_arrivals.push(
+                                    crate::scenarios::broker_snapshot::recorded_arrival(
+                                        pending.instrument,
+                                        withdrawal_id,
+                                        Some(pending.source_operation_id.clone()),
+                                    ),
+                                );
+                                recorded.push(verdict);
+                            }
+                            resolved = resolve_full_redemption(services, principal.owner, &pending)
+                                .await?;
+                        }
                     }
-                    resolved = resolve_full_redemption(services, principal.owner, &pending).await?;
                 }
                 match resolved {
                     Ok(submitted) => submitted,
@@ -1004,6 +1044,25 @@ pub async fn sync_broker(
             .map_or(0, |snapshot| snapshot.claims.len()),
         "broker sync phase"
     );
+    // The portfolio answer is stored beside the journal here: every append
+    // above succeeded, and the snapshot is the broker's own reading of the
+    // account, independent of whether this sync's assertions stand. It is
+    // written once per sync, and an answer older than the one already kept is
+    // ignored by the store (`iaam-xzz5.8`).
+    if let Some(fetched) = snapshot.as_ref() {
+        crate::scenarios::broker_snapshot::keep_broker_snapshot(
+            services,
+            principal.owner,
+            account,
+            broker_code.as_str(),
+            from,
+            to,
+            fetched,
+            &channel,
+            &blocked_arrivals,
+        )
+        .await?;
+    }
     // An out-of-interval trade remains its own early-return condition, which is
     // why no portfolio was fetched for it; refusals only add the coverage gap
     // above and do not suppress the portfolio answer.
@@ -1573,7 +1632,7 @@ async fn derived_blocked_arrival(
     channel: &SourceChannel,
     pending: &crate::ports::PendingFullRedemption,
     bound: Date,
-) -> Result<Option<Event>, AppError> {
+) -> Result<BlockedArrivalDerivation, AppError> {
     use iaam_ingest::operation::{OperationDates, OperationKind, SubmittedOperation};
 
     let (Some(quantity), Some(withdrawal_id), Some(_)) = (
@@ -1581,10 +1640,24 @@ async fn derived_blocked_arrival(
         pending.withdrawal_operation_id.as_ref(),
         pending.withdrawal_date,
     ) else {
-        return Ok(None);
+        return Ok(BlockedArrivalDerivation::Withheld {
+            code: "no_paired_withdrawal",
+            detail: format!(
+                "redemption {} names no paired withdrawal with a date and a quantity, so nothing \
+                 bounds the missing history",
+                pending.source_operation_id
+            ),
+        });
     };
     if !quantity.0.is_positive() {
-        return Ok(None);
+        return Ok(BlockedArrivalDerivation::Withheld {
+            code: "non_positive_withdrawn_quantity",
+            detail: format!(
+                "the paired withdrawal of redemption {} retired no units, so there is no \
+                 quantity to restore",
+                pending.source_operation_id
+            ),
+        });
     }
     let instrument = services
         .directory
@@ -1592,7 +1665,14 @@ async fn derived_blocked_arrival(
         .instrument(pending.instrument)
         .await?;
     if !instrument.is_some_and(|instrument| instrument.blocked_tca_flag) {
-        return Ok(None);
+        return Ok(BlockedArrivalDerivation::Withheld {
+            code: "instrument_not_blocked",
+            detail: format!(
+                "instrument {} is not under the blocked flag in this system's catalogue, so an \
+                 arrival is not restored from a withdrawal",
+                pending.instrument.inner()
+            ),
+        });
     }
     if !pending.blocked_tca_flag && tracing::enabled!(tracing::Level::DEBUG) {
         let blocking_handles = services
@@ -1635,7 +1715,14 @@ async fn derived_blocked_arrival(
             reason = "recorded_arrival_exists",
             "blocked-asset arrival not derived from a zero balance after recorded arrivals"
         );
-        return Ok(None);
+        return Ok(BlockedArrivalDerivation::Withheld {
+            code: "recorded_arrival_exists",
+            detail: format!(
+                "instrument {} has a recorded arrival that is not itself derived, so a zero \
+                 balance is not from a missing arrival",
+                pending.instrument.inner()
+            ),
+        });
     }
     let identity = format!("derived-blocked-arrival/withdrawal/{withdrawal_id}");
     let operation = SubmittedOperation {
@@ -1696,7 +1783,19 @@ async fn derived_blocked_arrival(
             actual: rejection.actual,
         });
     }
-    Ok(Some(event))
+    Ok(BlockedArrivalDerivation::Derived(Box::new(event)))
+}
+
+/// What the blocked-asset derivation produced, or why it produced nothing.
+///
+/// The reason used to exist only as a debug line; the diagnostic read
+/// (`iaam-xzz5.11`) needs it as a code, so it travels with the decision.
+enum BlockedArrivalDerivation {
+    // Boxed: the event is the large half of this type, and the withheld reason
+    // is small; the derivation happens once per paired withdrawal, so the
+    // indirection costs nothing on the path that matters.
+    Derived(Box<Event>),
+    Withheld { code: &'static str, detail: String },
 }
 
 async fn resolve_full_redemption(

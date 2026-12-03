@@ -1111,7 +1111,7 @@ impl BrokerChannel for TinkoffChannel {
             );
             *positions = accepted_positions;
         }
-        let mut snapshot = adapt_portfolio(&raw.to_string(), observed_on)?;
+        let mut snapshot = adapt_portfolio(&raw.to_string(), observed_on, observed_at)?;
         for refusal in &mut snapshot.refused {
             if let Some(uid) = refusal
                 .raw
@@ -1168,6 +1168,7 @@ impl BrokerChannel for TinkoffChannel {
 fn adapt_portfolio(
     body: &str,
     observed_on: Option<Date>,
+    observed_at: Option<std::time::SystemTime>,
 ) -> Result<PortfolioSnapshot, BrokerError> {
     let parsed = parse_portfolio(body).map_err(parse_error)?;
     let positions = parse_portfolio_positions(body).map_err(parse_error)?;
@@ -1203,6 +1204,32 @@ fn adapt_portfolio(
             .map(|instrument| duplicate_position_refusal(instrument, &by_instrument[instrument])),
     );
 
+    // The same instrument set the claims keep: a pair the channel refused is
+    // published by neither half of the answer.
+    let mut observations = Vec::new();
+    for position in &positions.positions {
+        if duplicated.contains(position.instrument_uid.as_str()) {
+            continue;
+        }
+        let instrument: iaam_core::ids::InstrumentId =
+            serde_json::from_value(serde_json::Value::String(position.instrument_uid.clone()))
+                .map_err(|_| unparsable(format!("position names no identifier: {position:?}")))?;
+        observations.push(crate::ports::PortfolioPositionObservation {
+            instrument,
+            instrument_type: position.instrument_type.clone(),
+            quantity: position.quantity,
+            quantity_lots: position.quantity_lots,
+            blocked: position.blocked,
+            blocked_lots: position.blocked_lots,
+            current_price: position
+                .current_price
+                .map(|price| iaam_core::money::PerUnitAmount::new(price.value(), price.currency())),
+            accrued_coupon: position
+                .current_nkd
+                .map(|nkd| iaam_core::money::PerUnitAmount::new(nkd.value(), nkd.currency())),
+        });
+    }
+
     let claims = parsed
         .claims
         .into_iter()
@@ -1222,7 +1249,9 @@ fn adapt_portfolio(
         as_of: PortfolioAsOf::Current,
         claims,
         refused,
+        positions: observations,
         observed_on,
+        observed_at,
     })
 }
 
@@ -5817,6 +5846,7 @@ mod tests {
         let snapshot = adapt_portfolio(
             include_str!("../../../../tests/fixtures/api/tinkoff-portfolio.json"),
             None,
+            None,
         )
         .expect("portfolio adaptation");
 
@@ -5856,7 +5886,7 @@ mod tests {
             ]
         }"#;
 
-        let snapshot = adapt_portfolio(body, None).expect("portfolio adaptation");
+        let snapshot = adapt_portfolio(body, None, None).expect("portfolio adaptation");
 
         let disputed = InstrumentId(
             Uuid::parse_str("cccccccc-0000-0000-0000-000000000099").expect("instrument UID"),
@@ -5925,7 +5955,7 @@ mod tests {
             ]
         }"#;
 
-        let snapshot = adapt_portfolio(body, None).expect("portfolio adaptation");
+        let snapshot = adapt_portfolio(body, None, None).expect("portfolio adaptation");
 
         assert_eq!(snapshot.claims.len(), 1, "{:?}", snapshot.claims);
         assert_eq!(snapshot.refused.len(), 1, "{:?}", snapshot.refused);
@@ -5967,7 +5997,7 @@ mod tests {
             ]
         }"#;
 
-        let snapshot = adapt_portfolio(body, None).expect("portfolio adaptation");
+        let snapshot = adapt_portfolio(body, None, None).expect("portfolio adaptation");
 
         assert_eq!(
             snapshot
@@ -6013,7 +6043,7 @@ mod tests {
             ]
         }"#;
 
-        let snapshot = adapt_portfolio(body, None).expect("portfolio adaptation");
+        let snapshot = adapt_portfolio(body, None, None).expect("portfolio adaptation");
 
         assert_eq!(
             snapshot
@@ -6050,7 +6080,7 @@ mod tests {
             ]
         }"#;
 
-        let snapshot = adapt_portfolio(body, None).expect("portfolio adaptation");
+        let snapshot = adapt_portfolio(body, None, None).expect("portfolio adaptation");
 
         assert!(snapshot.claims.is_empty(), "{:?}", snapshot.claims);
         assert_eq!(snapshot.refused.len(), 1, "{:?}", snapshot.refused);

@@ -21,6 +21,12 @@ use iaam_store::sync_refusals::{SyncRefusalFilter, SyncRefusalRecord};
 use uuid::Uuid;
 
 fn rewind_tax_and_redemption_columns(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "DROP TABLE broker_blocked_arrivals; \
+         DROP TABLE broker_portfolio_positions; \
+         DROP TABLE broker_portfolio_snapshots;",
+    )
+    .expect("remove version-20 broker portfolio snapshots");
     conn.execute_batch("DROP TABLE instrument_broker_blocks;")
         .expect("remove version-18 broker handle evidence");
     conn.execute_batch("ALTER TABLE instruments DROP COLUMN blocked_tca_flag;")
@@ -62,6 +68,35 @@ fn rewind_tax_and_redemption_columns(conn: &rusqlite::Connection) {
          ALTER TABLE event_corporate_action_old RENAME TO event_corporate_action;",
     )
     .expect("remove the version-14 posted-principal columns");
+}
+
+#[test]
+fn version_nineteen_gains_the_broker_portfolio_snapshot_tables() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for (version, sql) in iaam_store::schema::MIGRATIONS {
+        if version <= 19 {
+            conn.execute_batch(sql).unwrap();
+        }
+    }
+    conn.execute_batch("PRAGMA user_version = 19;").unwrap();
+    migrate(&conn).unwrap();
+    // The answer, its positions and the blocked arrivals hang off it: a
+    // database that predates all three gains each of them.
+    conn.execute_batch(
+        "INSERT INTO broker_portfolio_snapshots
+             (id, owner, account, broker, source, as_of, observed_on,
+              observed_at, recorded_at, range_from, range_to)
+         VALUES ('s', 'o', 'a', 'tinkoff', 'src', 'current', '2026-12-03',
+                 1, '2026-12-03T00:00:00Z', '2026-12-01', '2026-12-03');
+         INSERT INTO broker_portfolio_positions
+             (snapshot, instrument, quantity, blocked, blocked_lots,
+              current_price, current_price_currency)
+         VALUES ('s', 'i', '10', 1, '4', '125.5', 'RUB');
+         INSERT INTO broker_blocked_arrivals
+             (snapshot, instrument, withdrawal_operation_id, outcome, code, recorded_at)
+         VALUES ('s', 'i', 'w', 'set_aside', 'instrument_not_blocked', '2026-12-03T00:00:00Z');",
+    )
+    .expect("the gained tables accept the answer they exist for");
 }
 
 #[test]

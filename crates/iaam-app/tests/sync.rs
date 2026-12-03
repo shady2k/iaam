@@ -555,6 +555,8 @@ fn api_with_claims(
             claims,
             refused: Vec::new(),
             observed_on: None,
+            positions: Vec::new(),
+            observed_at: None,
         }),
     }
 }
@@ -674,6 +676,8 @@ async fn a_position_with_no_trade_in_the_interval_registers_no_custody() {
             }],
             refused: Vec::new(),
             observed_on: None,
+            positions: Vec::new(),
+            observed_at: None,
         }),
     };
 
@@ -735,6 +739,8 @@ async fn account_scope_sync_records_same_source_identifier_for_two_accounts() {
             claims: Vec::new(),
             refused: Vec::new(),
             observed_on: None,
+            positions: Vec::new(),
+            observed_at: None,
         }),
     };
 
@@ -1012,6 +1018,9 @@ async fn a_refused_position_reaches_the_owner_counted_and_gapped() {
             dimensions: dimensions(&[Dimension::Positions]),
         }],
         observed_on: None,
+
+        positions: Vec::new(),
+        observed_at: None,
     });
 
     let outcome = sync_broker(
@@ -1514,6 +1523,9 @@ async fn a_partial_sync_never_settles_an_existing_refusal() {
             dimensions: dimensions(&[Dimension::Positions]),
         }],
         observed_on: None,
+
+        positions: Vec::new(),
+        observed_at: None,
     });
     let first = sync_broker(
         &services,
@@ -4128,6 +4140,8 @@ fn empty_portfolio() -> PortfolioSnapshot {
         claims: Vec::new(),
         refused: Vec::new(),
         observed_on: None,
+        positions: Vec::new(),
+        observed_at: None,
     }
 }
 
@@ -7496,4 +7510,202 @@ async fn default_account_descriptions_preserve_every_discovered_account_and_meta
             },
         ]
     );
+}
+
+/// The broker's own answer, with everything a claim cannot carry
+/// (`iaam-xzz5.8`): a quantity, the broker's price, its blocked flag and its
+/// blocked lots, and the moment the answer was observed.
+fn observed_portfolio(instrument: InstrumentId, observed_at: SystemTime) -> PortfolioSnapshot {
+    let claim = ControlClaim::PositionQuantity {
+        instrument,
+        quantity: iaam_core::money::Quantity(Dec::new(rust_decimal::Decimal::from(10))),
+        at: BalancePoint::Closing,
+    };
+    PortfolioSnapshot {
+        as_of: PortfolioAsOf::Current,
+        claims: vec![claim],
+        refused: Vec::new(),
+        positions: vec![iaam_app::ports::PortfolioPositionObservation {
+            instrument,
+            instrument_type: Some("share".to_owned()),
+            quantity: iaam_core::money::Quantity(Dec::new(rust_decimal::Decimal::from(10))),
+            quantity_lots: None,
+            blocked: Some(true),
+            blocked_lots: Some(iaam_core::money::Quantity(Dec::new(
+                rust_decimal::Decimal::from(4),
+            ))),
+            current_price: Some(iaam_core::money::PerUnitAmount::new(
+                Dec::new(rust_decimal::Decimal::new(125, 1)),
+                CurrencyCode::Rub,
+            )),
+            accrued_coupon: None,
+        }],
+        observed_on: Some(date!(2026 - 03 - 31)),
+        observed_at: Some(observed_at),
+    }
+}
+
+/// A sync keeps the portfolio answer beside the journal, and the read that
+/// follows finds it with the journal's quantity and the difference, without a
+/// second broker call (`iaam-xzz5.8`).
+#[tokio::test]
+async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let source = SourceId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+    let observed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_787_000_000);
+    let mut broker = api(account, source, trade_without_custody(account, instrument));
+    broker.portfolio = Ok(observed_portfolio(instrument, observed_at));
+    let outcome = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("sync: {error}"));
+    assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+
+    // The read opens no channel: `broker` is a double this call never sees,
+    // and the workspace's own channel factory is unconfigured here.
+    let read = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+        &services,
+        &principal(owner),
+        account,
+        broker_code().as_str(),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("read: {error}"));
+    assert_eq!(read.report.positions.len(), 1);
+    let line = &read.report.positions[0];
+    assert_eq!(
+        line.quantity,
+        iaam_core::money::Quantity(Dec::new(rust_decimal::Decimal::from(10)))
+    );
+    assert_eq!(
+        line.journal_quantity,
+        Some(iaam_core::money::Quantity(Dec::new(
+            rust_decimal::Decimal::from(1)
+        )))
+    );
+    assert_eq!(
+        line.difference,
+        Some(iaam_core::money::Quantity(Dec::new(
+            rust_decimal::Decimal::from(-9)
+        )))
+    );
+    assert_eq!(line.blocked, Some(true));
+    // The broker's price is published, and the value is withheld with its
+    // reason: the seeded catalogue row names no kind, and guessing one is
+    // forbidden (§4.9).
+    assert_eq!(
+        line.current_price.as_ref().map(|price| price.currency()),
+        Some(CurrencyCode::Rub)
+    );
+    assert_eq!(line.value, None);
+    assert_eq!(
+        line.value_withheld,
+        Some(iaam_core::report::broker_snapshot::ValueWithheld::InstrumentKindUnknown)
+    );
+    assert_eq!(read.report.not_valued.len(), 1);
+    // The broker's flag marks the whole position; the lots are separate.
+    assert_eq!(
+        read.report.blocked.quantity,
+        iaam_core::money::Quantity(Dec::new(rust_decimal::Decimal::from(10)))
+    );
+    assert_eq!(
+        read.report.available.quantity,
+        iaam_core::money::Quantity::zero()
+    );
+    assert_eq!(
+        read.report.blocked_lots,
+        Some(iaam_core::money::Quantity(Dec::new(
+            rust_decimal::Decimal::from(4)
+        )))
+    );
+    // The moment travels with the answer, so its age is readable.
+    assert_eq!(read.observed_at.unix_timestamp(), 1_787_000_000);
+    assert_eq!(read.observed_on, Some(date!(2026 - 03 - 31)));
+
+    // A second read sees the same answer: nothing was written by reading.
+    let again = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+        &services,
+        &principal(owner),
+        account,
+        broker_code().as_str(),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("second read: {error}"));
+    assert_eq!(again, read);
+}
+
+/// A reader of an account a sync never stored anything for is told so, and the
+/// diagnostic read answers from the same stored answer rather than the broker.
+#[tokio::test]
+async fn a_blocked_diagnostic_reads_the_last_sync_without_a_broker_call() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let source = SourceId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+    let missing = iaam_app::scenarios::broker_snapshot::blocked_instrument(
+        &services,
+        &principal(owner),
+        account,
+        broker_code().as_str(),
+        instrument,
+    )
+    .await;
+    assert!(
+        matches!(missing, Err(AppError::NotFound { .. })),
+        "{missing:?}"
+    );
+
+    let mut broker = api(account, source, trade_without_custody(account, instrument));
+    broker.portfolio = Ok(observed_portfolio(
+        instrument,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_787_000_000),
+    ));
+    sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("sync: {error}"));
+
+    let diagnostic = iaam_app::scenarios::broker_snapshot::blocked_instrument(
+        &services,
+        &principal(owner),
+        account,
+        broker_code().as_str(),
+        instrument,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("diagnostic: {error}"));
+    assert!(diagnostic.in_last_snapshot);
+    assert_eq!(diagnostic.blocked_stated, Some(true));
+    assert_eq!(
+        diagnostic.quantity,
+        Some(iaam_core::money::Quantity(Dec::new(
+            rust_decimal::Decimal::from(10)
+        )))
+    );
+    assert_eq!(diagnostic.catalogue_blocked, Some(false));
+    assert!(diagnostic.blocking_handles.is_empty());
+    // No paired withdrawal in this answer, so no arrival was looked at.
+    assert!(diagnostic.arrivals.is_empty());
 }

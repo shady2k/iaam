@@ -1367,6 +1367,14 @@ pub const TABLE_DISPOSITIONS: &[(&str, TableDisposition)] = &[
     // range re-records them from the broker's answer — and named for the work
     // that changes that.
     ("sync_refusals", TableDisposition::Pending("iaam-s7ue2")),
+    // The broker's own portfolio answer and the outcomes of the blocked-asset
+    // arrivals it produced (iaam-xzz5.8, iaam-xzz5.11). Derived, not carried:
+    // the answer is the broker's, and the next sync fetches it again; the
+    // arrivals are that sync's reading of the journal it re-reads. Restoring
+    // them would restore a claim no run on this machine made.
+    ("broker_portfolio_snapshots", TableDisposition::Derived),
+    ("broker_portfolio_positions", TableDisposition::Derived),
+    ("broker_blocked_arrivals", TableDisposition::Derived),
     // These three are the one deliberate exclusion this task's own
     // acceptance criteria asked for: each has a real foreign key into
     // `schedule_snapshots.id`, and that table is `Derived` — recomputed by a

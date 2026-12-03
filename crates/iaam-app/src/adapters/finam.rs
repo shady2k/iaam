@@ -23,6 +23,7 @@ use iaam_core::event::provenance::ParserVersion;
 use iaam_core::ids::{AccountId, InstrumentId, SourceId};
 #[cfg(test)]
 use iaam_core::instrument::AliasNamespace;
+use iaam_core::instrument::InstrumentKind;
 use iaam_core::money::CurrencyCode;
 use iaam_core::numeric::decimal::Dec;
 use iaam_core::reconciliation::Dimension;
@@ -193,6 +194,7 @@ impl BrokerChannel for FinamChannel {
             &body,
             at,
             observed_on,
+            observed_at,
             &Symbols {
                 channel: self,
                 context,
@@ -622,10 +624,15 @@ async fn adapt_portfolio(
     body: &str,
     at: Date,
     observed_on: Option<Date>,
+    observed_at: Option<std::time::SystemTime>,
     symbols: &Symbols<'_>,
 ) -> Result<PortfolioSnapshot, BrokerError> {
     let parsed = parse_portfolio(body).map_err(parse_error)?;
     let mut claims = parsed.claims;
+    // Finam's holdings answer names a quantity and a symbol, nothing else the
+    // broker states (no price, coupon or blocked field in this contract), so a
+    // stored snapshot carries the quantity and withholds the rest.
+    let mut observations = Vec::new();
     let mut refused: Vec<Quarantined> = parsed
         .refused
         .into_iter()
@@ -652,6 +659,16 @@ async fn adapt_portfolio(
                     instrument,
                     quantity: row.quantity,
                     at: BalancePoint::Closing,
+                });
+                observations.push(crate::ports::PortfolioPositionObservation {
+                    instrument,
+                    instrument_type: None,
+                    quantity: row.quantity,
+                    quantity_lots: None,
+                    blocked: None,
+                    blocked_lots: None,
+                    current_price: None,
+                    accrued_coupon: None,
                 });
             }
             Ok(Resolution::Unresolved(reason)) => refused.push(Quarantined {
@@ -693,7 +710,9 @@ async fn adapt_portfolio(
         as_of: PortfolioAsOf::Current,
         claims,
         refused,
+        positions: observations,
         observed_on,
+        observed_at,
     })
 }
 

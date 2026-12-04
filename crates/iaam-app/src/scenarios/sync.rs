@@ -1049,22 +1049,32 @@ pub async fn sync_broker(
         expected: "at most u32::MAX rows".to_owned(),
         actual: refusals.len().to_string(),
     })?;
-    // `None` where the refusals taint nothing — an attempt that refused only
-    // valuations withheld no confirmation from anybody — and the whole block is
-    // then skipped, because a gap that taints nothing is not a fact.
     let position_coverage_complete = !refusals
         .iter()
         .any(|row| row.dimensions.contains(&Dimension::Positions));
-    if let Some(mut gap) = coverage_gap_event(
-        AssertionTarget {
-            owner: principal.owner,
-            account,
-            from,
-            to,
-        },
-        refusals,
-        &channel,
-    ) {
+    let iss_channel = splits::source_channel();
+    let mut by_source = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for row in refusals {
+        by_source.entry(row.key.source).or_default().push(row);
+    }
+    for (source, rows) in by_source {
+        let source_channel = if source == iss_channel.source {
+            &iss_channel
+        } else {
+            &channel
+        };
+        let Some(mut gap) = coverage_gap_event(
+            AssertionTarget {
+                owner: principal.owner,
+                account,
+                from,
+                to,
+            },
+            rows,
+            source_channel,
+        ) else {
+            continue;
+        };
         let key = gap.idempotency_key.clone();
         if let Some(existing) = known.iter().find_map(|record| {
             (record.idempotency_key.as_deref() == key.as_deref()).then_some(record.event)
@@ -1570,6 +1580,14 @@ fn coverage_gap_event(
         channel.parser_version,
         rows.len()
     );
+    let identity = if channel.source == splits::source_channel().source {
+        // Two refusals of different ISS rows can share the same count and
+        // interval. An unchanged retry is the same gap, not a changed row.
+        let keys: BTreeSet<_> = rows.iter().map(|row| &row.key).collect();
+        format!("{identity}/{keys:?}")
+    } else {
+        identity
+    };
     let digest = Sha256::digest(identity.as_bytes());
     let hex = digest
         .iter()

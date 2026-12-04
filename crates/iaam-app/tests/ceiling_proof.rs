@@ -1615,6 +1615,24 @@ async fn exercise_instrument_not_found(destination: Destination) -> Scenario {
     scenario
 }
 
+struct EmptySplitRegister;
+
+#[async_trait::async_trait]
+impl iaam_app::ports::OutboundHttp for EmptySplitRegister {
+    async fn send(
+        &self,
+        request: HttpRequest,
+    ) -> Result<iaam_app::ports::OutboundResponse, iaam_app::error::AppError> {
+        assert_eq!(request.destination(), Destination::MoexIss);
+        Ok(iaam_app::ports::OutboundResponse {
+            status: 200,
+            body: br#"{"splits":{"columns":["tradedate","secid","before","after"],"data":[]}}"#
+                .to_vec(),
+            raw_hash: String::new(),
+        })
+    }
+}
+
 async fn exercise_tinkoff_retry_sync() -> Scenario {
     let scenario = Scenario::new_sync(
         "tinkoff-retry-sync",
@@ -1627,7 +1645,10 @@ async fn exercise_tinkoff_retry_sync() -> Scenario {
             LoopbackReply::complete(200, r#"{"positions":[]}"#),
         ],
     );
-    let (services, principal, account) = services().await;
+    let (mut services, principal, account) = services().await;
+    // This proof governs broker hosts; supply the independent public input
+    // off the broker wire so the broker's four measured sends are unchanged.
+    services.http = Arc::new(EmptySplitRegister);
     let channel = TinkoffChannel::new(
         TinkoffClient::new(Environment::Prod, token(), Arc::clone(&scenario.outbound)),
         SourceId::new_random(),

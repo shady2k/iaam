@@ -211,13 +211,35 @@ fn services_with(today: Date, setup: impl FnOnce(&SqliteStore)) -> AppServices {
         SqliteStore::open_in_memory().unwrap_or_else(|error| panic!("memory store: {error}"));
     setup(&store);
     let adapter = Arc::new(SqliteAdapter::new(store));
-    AppServices::new(
+    let mut services = AppServices::new(
         adapter.clone(),
         adapter.clone(),
         adapter.clone(),
         adapter,
         Arc::new(FixedClock(today)),
-    )
+    );
+    services.http = Arc::new(EmptySplitRegister);
+    services
+}
+
+// These broker fixtures do not carry split cases. Each real T-Invest sync
+// still fetches the public input through the split transport port.
+struct EmptySplitRegister;
+
+#[async_trait]
+impl iaam_app::ports::OutboundHttp for EmptySplitRegister {
+    async fn send(
+        &self,
+        request: HttpRequest,
+    ) -> Result<iaam_app::ports::OutboundResponse, AppError> {
+        assert_eq!(request.destination(), iaam_http::Destination::MoexIss);
+        Ok(iaam_app::ports::OutboundResponse {
+            status: 200,
+            body: br#"{"splits":{"columns":["tradedate","secid","before","after"],"data":[]}}"#
+                .to_vec(),
+            raw_hash: String::new(),
+        })
+    }
 }
 
 fn seed_account(store: &SqliteStore, owner: OwnerId, account: AccountId, title: &str) {
@@ -5519,9 +5541,8 @@ fn tinkoff_channel_with_time<T: Transport + 'static>(
 /// A portfolio fetched on day D and served from the response cache on day
 /// D+1 — within the hour, so the cache serves it — is dated by its own
 /// observation moment, not by the sync's clock: the sync asked day D+1, the
-/// answer describes day D, and the assertions are withheld as describing
-/// another day. No claim of day D+1 is recorded, and the day-D portfolio
-/// was never asked for again (`iaam-vg8te.1.1`).
+/// receipt still dates to day D, but is not proof of either day's closing
+/// position. The cached answer is retained and never requested twice.
 #[tokio::test]
 async fn a_cached_portfolio_keeps_the_day_it_was_answered_and_withholds_on_the_next_day() {
     let owner = OwnerId::new_random();
@@ -5549,8 +5570,7 @@ async fn a_cached_portfolio_keeps_the_day_it_was_answered_and_withholds_on_the_n
         tinkoff_channel_with_time(transport, SourceId::new_random(), Arc::clone(&time), &day_d);
 
     // Day D, half past eleven at night: the live read is dated 23:20 UTC
-    // and stored in the cache. The sync asked [D, D], and the answer
-    // describes D, so its claim is recorded for day D.
+    // and stored in the cache. Receipt does not prove day D's closing position.
     let first = sync_broker(
         &day_d,
         &principal(owner),
@@ -5561,13 +5581,11 @@ async fn a_cached_portfolio_keeps_the_day_it_was_answered_and_withholds_on_the_n
     )
     .await
     .unwrap_or_else(|error| panic!("day D sync: {error}"));
-    assert_eq!(first.assertions, 1, "{:?}", first.recorded);
+    assert_eq!(first.assertions, 0, "{:?}", first.recorded);
 
     // Day D+1, five minutes past midnight: within the hour, so the same
     // read is served by the cache, still dated by the moment it was first
-    // fetched. The sync now asks [D+1, D+1], and the served answer still
-    // describes D: its assertions are withheld, naming the answer's own
-    // day, and no claim of day D+1 is recorded.
+    // fetched. The next sync keeps the original receipt and withholds Closing.
     time.set_wall(SystemTime::from(datetime!(2026 - 04 - 02 00:05 UTC)));
     let second = sync_broker(
         &day_d_plus_one,
@@ -5583,8 +5601,8 @@ async fn a_cached_portfolio_keeps_the_day_it_was_answered_and_withholds_on_the_n
     assert_eq!(second.assertions, 0, "{:?}", second.recorded);
     assert_eq!(
         second.assertions_withheld,
-        Some(AssertionsWithheld::PortfolioDescribesAnotherDay {
-            as_of: date!(2026 - 04 - 01)
+        Some(AssertionsWithheld::PortfolioObservationNotClosing {
+            as_of: Some(date!(2026 - 04 - 01)),
         }),
         "the withheld portfolio is dated by the answer's own day, not the sync's clock"
     );
@@ -5603,11 +5621,9 @@ async fn a_cached_portfolio_keeps_the_day_it_was_answered_and_withholds_on_the_n
 }
 
 /// A portfolio fetched and served from the cache on one day — the serve
-/// still inside the hour — is dated by its own observation day, which IS
-/// the requested `to`: the same-day serve keeps recording the claims,
-/// exactly as before (`iaam-vg8te.1.1`).
+/// still inside the hour — retains its receipt but still cannot prove a close.
 #[tokio::test]
-async fn a_same_day_served_cached_portfolio_still_records_its_claims() {
+async fn a_same_day_cached_portfolio_is_an_observation_not_a_closing_assertion() {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
@@ -5643,10 +5659,9 @@ async fn a_same_day_served_cached_portfolio_still_records_its_claims() {
     )
     .await
     .unwrap_or_else(|error| panic!("first same-day sync: {error}"));
-    assert_eq!(first_sync.assertions, 1, "{:?}", first_sync.recorded);
+    assert_eq!(first_sync.assertions, 0, "{:?}", first_sync.recorded);
 
-    // Day E, half past ten: served from the cache, still dated day E — the
-    // requested `to` — and the claim is recorded as before.
+    // Day E, half past ten: served from the cache, retaining the original receipt.
     time.set_wall(SystemTime::from(datetime!(2026 - 04 - 05 10:30 UTC)));
     let second_sync = sync_broker(
         &second,
@@ -5659,8 +5674,13 @@ async fn a_same_day_served_cached_portfolio_still_records_its_claims() {
     .await
     .unwrap_or_else(|error| panic!("second same-day sync: {error}"));
 
-    assert_eq!(second_sync.assertions, 1, "{:?}", second_sync.recorded);
-    assert_eq!(second_sync.assertions_withheld, None);
+    assert_eq!(second_sync.assertions, 0, "{:?}", second_sync.recorded);
+    assert_eq!(
+        second_sync.assertions_withheld,
+        Some(AssertionsWithheld::PortfolioObservationNotClosing {
+            as_of: Some(date!(2026 - 04 - 05)),
+        })
+    );
     assert_eq!(
         portfolio_asked.load(Ordering::SeqCst),
         1,
@@ -5668,10 +5688,25 @@ async fn a_same_day_served_cached_portfolio_still_records_its_claims() {
     );
     let events = load_all(&second, owner).await;
     assert!(
-        events
+        !events
             .iter()
-            .any(|event| matches!(event.kind, EventKind::ControlAssertion { .. })),
-        "a same-day portfolio is still recorded as a claim"
+            .any(|event| matches!(event.kind, EventKind::ControlAssertion { .. }))
+    );
+    let stored = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+        &second,
+        &principal(owner),
+        account,
+        broker_code().as_str(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stored.observed_at,
+        Some(datetime!(2026 - 04 - 05 10:00 UTC))
+    );
+    assert_eq!(
+        stored.comparisons[&instrument].status.code(),
+        "incomparable"
     );
 }
 

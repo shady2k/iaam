@@ -2325,12 +2325,13 @@ fn operation_to_submitted(
         .and_then(|stamp| {
             OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339).ok()
         })
-        .map(|at| at.to_offset(time::UtcOffset::UTC));
+        .map(|at| at.to_offset(time::UtcOffset::UTC))
+        .filter(|at| Some(at.date()) == operation.date);
     Ok(SubmittedOperation {
         account,
         kind,
         dates: OperationDates {
-            trade: transfer_at.map_or(operation.date, |at| Some(at.date())),
+            trade: operation.date,
             ..OperationDates::default()
         },
         source_time: transfer_at

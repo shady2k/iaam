@@ -400,7 +400,16 @@ pub fn observe(
     account: AccountId,
     period: AssertionPeriod,
 ) -> Result<ObservedTotals, ObserveError> {
-    let exchange = events.iter().any(|event| {
+    observe_with_quantity_candidates(events, events, account, period)
+}
+
+pub(super) fn observe_with_quantity_candidates(
+    accounting: &[&Event],
+    quantity_candidates: &[&Event],
+    account: AccountId,
+    period: AssertionPeriod,
+) -> Result<ObservedTotals, ObserveError> {
+    let exchange = quantity_candidates.iter().any(|event| {
         event.account == account
             && (quantity::uses_exchange_clock(event) || crate::projection::is_legacy_split(event))
     });
@@ -414,13 +423,13 @@ pub fn observe(
     let mut totals = ObservedTotals::default();
     // Chosen before the fold, because a baseline is a moment to cut the fold at
     // and the cut has to be known while the events are going past.
-    let chosen = choose_baselines(&stated_cash_balances(events, account), period);
+    let chosen = choose_baselines(&stated_cash_balances(accounting, account), period);
     let mut baseline_folds: Vec<(BalanceMoment, Balances)> = distinct_moments(&chosen)
         .into_iter()
         .map(|moment| (moment, Balances::new()))
         .collect();
 
-    for event in events {
+    for event in accounting {
         let date = event
             .dates
             .effective_date()
@@ -464,7 +473,7 @@ pub fn observe(
     snapshot_cash(&closing, account, &mut totals.cash_closing);
     snapshot_cash(&boundary, account, &mut totals.cash_excluded_from_opening);
     if exchange {
-        observe_exchange_positions(events, account, period, &mut totals)?;
+        observe_exchange_positions(quantity_candidates, account, period, &mut totals)?;
     } else {
         snapshot_positions(&opening, account, &mut totals.positions_opening);
         snapshot_positions(&closing, account, &mut totals.positions_closing);
@@ -478,7 +487,25 @@ pub fn observe(
     // asserts the state before an account's first movement is a fact about the
     // account, and asking it per interval would make a March figure anchored
     // and the same account's April figure not.
-    record_anchors(&OpeningAnchors::of(events), account, &mut totals);
+    let cash_anchors = OpeningAnchors::of(accounting);
+    let position_anchors = exchange.then(|| {
+        let events: Vec<_> = accounting
+            .iter()
+            .copied()
+            .filter(|event| !quantity::has_effect(event))
+            .chain(quantity::select_effective(
+                quantity_candidates,
+                QuantityCut::Through(period.to),
+            ))
+            .collect();
+        OpeningAnchors::of(&events)
+    });
+    record_anchors(
+        &cash_anchors,
+        position_anchors.as_ref().unwrap_or(&cash_anchors),
+        account,
+        &mut totals,
+    );
     record_baselines(&chosen, &baseline_folds, account, &mut totals);
     Ok(totals)
 }
@@ -679,7 +706,12 @@ fn record_baselines(
 /// stamping it «unasserted» would say a sum rests on an invented start when
 /// there is no sum — the caller compares such a claim against the absence of a
 /// record, which is a different question and is answered elsewhere.
-fn record_anchors(anchors: &OpeningAnchors, account: AccountId, totals: &mut ObservedTotals) {
+fn record_anchors(
+    cash_anchors: &OpeningAnchors,
+    position_anchors: &OpeningAnchors,
+    account: AccountId,
+    totals: &mut ObservedTotals,
+) {
     for currency in totals
         .cash_opening
         .keys()
@@ -689,7 +721,7 @@ fn record_anchors(anchors: &OpeningAnchors, account: AccountId, totals: &mut Obs
     {
         totals
             .cash_anchor
-            .insert(currency, anchors.cash(account, currency));
+            .insert(currency, cash_anchors.cash(account, currency));
     }
     for instrument in totals
         .positions_opening
@@ -700,7 +732,7 @@ fn record_anchors(anchors: &OpeningAnchors, account: AccountId, totals: &mut Obs
     {
         totals
             .position_anchor
-            .insert(instrument, anchors.position(account, instrument));
+            .insert(instrument, position_anchors.position(account, instrument));
     }
 }
 
@@ -835,6 +867,48 @@ mod tests {
 
     fn qty(units: i64) -> Quantity {
         Quantity(Dec::new(Decimal::from(units)))
+    }
+
+    #[test]
+    fn an_exchange_quantity_candidate_outside_the_accounting_prefix_moves_no_cash() {
+        use crate::dates::{EffectiveOrder, EventDates, SettledDate, TradeDate};
+        use crate::event::provenance::{ParserVersion, Provenance};
+        use time::macros::time;
+
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let day = march().to;
+        let settlement = day.next_day().unwrap();
+        let money = rub(100);
+        let mut trade = event_with(
+            account,
+            settlement,
+            1,
+            EventKind::Trade {
+                side: TradeSide::Buy,
+                instrument,
+                quantity: qty(2),
+                gross: money,
+                fee: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+                accrued_interest: None,
+            },
+            vec![
+                Leg::security_without_custody(account, instrument, qty(2)),
+                Leg::cash(account, rub(-100)),
+            ],
+        );
+        trade.dates = EventDates::for_trade(TradeDate(day), Some(SettledDate(settlement)));
+        trade.order = EffectiveOrder::with_source_time(settlement, time!(10:00), 1);
+        trade.provenance = Provenance::new(
+            trade.provenance.source(),
+            trade.provenance.raw_hash().clone(),
+            ParserVersion("tinkoff-api/test".to_owned()),
+        );
+        let observed = observe_with_quantity_candidates(&[], &[&trade], account, march()).unwrap();
+        assert_eq!(observed.positions_closing.get(&instrument), Some(&qty(2)));
+        assert!(observed.cash_closing.is_empty());
     }
 
     fn per_unit(text: &str) -> crate::money::PerUnitAmount {

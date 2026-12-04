@@ -252,3 +252,206 @@ pub(super) fn refuse_retracted(id: EventId) -> StoreError {
         id.inner()
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use iaam_core::dates::{EffectiveOrder, EventDates};
+    use iaam_core::event::Confidence;
+    use iaam_core::event::corporate_action::SplitRatio;
+    use iaam_core::event::kind::OpeningAssertions;
+    use iaam_core::event::leg::Leg;
+    use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
+    use iaam_core::ids::{OwnerId, SourceId};
+    use iaam_core::instrument::{AliasInterval, CurrencyRoles};
+    use iaam_core::money::{CurrencyCode, Money, PostedMinor, Quantity};
+    use iaam_core::numeric::decimal::Dec;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use rust_decimal::Decimal;
+    use time::macros::date;
+
+    use super::*;
+    use crate::SqliteStore;
+    use crate::journal::Appended;
+    use crate::reference::{AccountRecord, InstrumentRecord};
+
+    fn planning_reads(pairs: usize) -> (usize, usize) {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let owner = OwnerId::new_random();
+        let account = AccountId::new_random();
+        store
+            .upsert_account(&AccountRecord {
+                owner,
+                id: account,
+                title: "Test account".to_owned(),
+                institution: None,
+            })
+            .unwrap();
+        let day = date!(2026 - 06 - 15);
+        let broker = SourceId::new_random();
+        let raw = RawHash::parse(&"1".repeat(64)).unwrap();
+        let base = Event {
+            id: EventId::new_random(),
+            owner,
+            account,
+            kind: EventKind::OpeningCash {
+                amount: Money::new(PostedMinor::new(0), CurrencyCode::Rub),
+            },
+            dates: EventDates::empty(),
+            order: EffectiveOrder::new(day.previous_day().unwrap(), 0),
+            legs: vec![Leg::cash(
+                account,
+                Money::new(PostedMinor::new(0), CurrencyCode::Rub),
+            )],
+            provenance: Provenance::new(broker, raw.clone(), ParserVersion("fixture/1".to_owned())),
+            relation: Relation::None,
+            confidence: Confidence::Known,
+            idempotency_key: None,
+        };
+        store
+            .append_event_in_order(&base, IdentityScope::Account)
+            .unwrap();
+        let mut proposed = Vec::new();
+        for pair in 0..pairs {
+            let instrument = InstrumentId::new_random();
+            let secid = format!("FIX{pair}");
+            let isin = format!("XX{pair:010}");
+            store
+                .upsert_instrument(&InstrumentRecord {
+                    id: instrument,
+                    kind: None,
+                    symbol: secid.clone(),
+                    title: secid.clone(),
+                    currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                    lineage: None,
+                    metadata: None,
+                    blocked_tca_flag: false,
+                })
+                .unwrap();
+            for (namespace, value) in [
+                (AliasNamespace::MoexSecid, &secid),
+                (AliasNamespace::Isin, &isin),
+            ] {
+                store
+                    .record_alias(&AliasRecord {
+                        namespace,
+                        value: value.clone(),
+                        instrument,
+                        interval: AliasInterval {
+                            valid_from: day,
+                            valid_to: day.next_day(),
+                        },
+                        source: MOEX_ISS_SPLIT_SOURCE,
+                    })
+                    .unwrap();
+            }
+            let unit = Quantity(Dec::new(Decimal::ONE));
+            let opening = Event {
+                id: EventId::new_random(),
+                kind: EventKind::OpeningPosition {
+                    instrument,
+                    quantity: unit,
+                    cost_basis: None,
+                    assertions: OpeningAssertions::default(),
+                },
+                legs: vec![Leg::security_without_custody(account, instrument, unit)],
+                ..base.clone()
+            };
+            store
+                .append_event_in_order(&opening, IdentityScope::Account)
+                .unwrap();
+            let identity = SplitIdentity {
+                reference: SplitIdentity::catalogue_reference(&secid, day),
+                secid,
+                isin,
+            };
+            let operation = identity.row_key(day);
+            let key = identity.idempotency_key(account, day);
+            proposed.push(Event {
+                id: EventId::new_random(),
+                kind: EventKind::CorporateAction {
+                    action: CorporateAction::Split {
+                        instrument,
+                        effective_date: day,
+                        ratio: SplitRatio::new(1, 10).unwrap(),
+                        identity: Some(identity),
+                    },
+                },
+                order: EffectiveOrder::new(day, 0),
+                legs: vec![],
+                provenance: Provenance::new(
+                    MOEX_ISS_SPLIT_SOURCE,
+                    raw.clone(),
+                    ParserVersion("fixture/1".to_owned()),
+                )
+                .with_source_operation_id(operation),
+                idempotency_key: Some(key),
+                ..base.clone()
+            });
+            proposed.push(Event {
+                id: EventId::new_random(),
+                kind: EventKind::SecuritiesTransferOut {
+                    instrument,
+                    quantity: Quantity(Dec::new(Decimal::ONE)),
+                },
+                order: EffectiveOrder::new(day, 0),
+                legs: vec![Leg::security_without_custody(
+                    account,
+                    instrument,
+                    Quantity(Dec::new(-Decimal::ONE)),
+                )],
+                ..base.clone()
+            });
+        }
+
+        let reads = Arc::new(Mutex::new((0, 0)));
+        let captured = Arc::clone(&reads);
+        store
+            .connection_mut()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    let TraceEvent::Stmt(_, sql) = event else {
+                        return;
+                    };
+                    let sql = sql.trim_start();
+                    if sql.starts_with("SELECT id FROM events WHERE owner")
+                        && sql.contains("ORDER BY effective_date")
+                    {
+                        captured.lock().unwrap().0 += 1;
+                    }
+                    if sql.starts_with("SELECT") && sql.contains("FROM instrument_aliases") {
+                        captured.lock().unwrap().1 += 1;
+                    }
+                }),
+            )
+            .unwrap();
+        // These are the two StoreTx reads used by the planner, followed by the
+        // common append. Count only planning reads, not SQL needed to write
+        // or read back each new event.
+        let recorded = store
+            .with_immediate_transaction(
+                |error| error,
+                |tx| {
+                    assert_eq!(tx.load_events_for_append_within(owner)?.len(), pairs + 1);
+                    assert_eq!(tx.list_aliases_for_append_within()?.len(), pairs * 2);
+                    tx.append_events_in_order_within(&proposed, IdentityScope::Account)
+                },
+            )
+            .unwrap();
+        assert_eq!(recorded.len(), pairs * 2);
+        assert!(
+            recorded
+                .iter()
+                .all(|outcome| matches!(outcome, Appended::Inserted { .. }))
+        );
+        *reads.lock().unwrap()
+    }
+
+    #[test]
+    fn split_append_reuses_the_planners_owner_and_alias_reads_for_a_batch() {
+        assert_eq!(planning_reads(1), (1, 1));
+        assert_eq!(planning_reads(4), (1, 1));
+    }
+}

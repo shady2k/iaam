@@ -21,6 +21,14 @@ use super::*;
 
 const PARSER: &str = "moex-iss-splits/1";
 
+pub(super) fn source_channel() -> SourceChannel {
+    SourceChannel {
+        source: MOEX_ISS_SPLIT_SOURCE,
+        parser_version: ParserVersion(PARSER.to_owned()),
+        document: None,
+    }
+}
+
 pub(super) async fn read_register(
     services: &AppServices,
     context: BrokerRequestContext<'_>,

@@ -1,7 +1,9 @@
 //! MOEX-backed syncs with invented account history and no network access.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use iaam_app::AppServices;
@@ -57,6 +59,7 @@ impl Clock for FixedClock {
 struct FakeBroker {
     channel: SourceChannel,
     operations: Vec<SubmittedOperation>,
+    observed_at: Option<SystemTime>,
 }
 
 #[async_trait]
@@ -123,7 +126,7 @@ impl BrokerChannel for FakeBroker {
             refused: Vec::new(),
             observed_on: None,
             positions: Vec::new(),
-            observed_at: None,
+            observed_at: self.observed_at,
             position_time: None,
         })
     }
@@ -175,12 +178,27 @@ struct Case {
 
 impl Case {
     fn new(secid: &str, isin: &str, day: Date, rows: serde_json::Value) -> Self {
+        Self::with_store(
+            SqliteStore::open_in_memory().unwrap(),
+            secid,
+            isin,
+            day,
+            rows,
+        )
+    }
+
+    fn with_store(
+        store: SqliteStore,
+        secid: &str,
+        isin: &str,
+        day: Date,
+        rows: serde_json::Value,
+    ) -> Self {
         let owner = OwnerId::new_random();
         let account = AccountId::new_random();
         let instrument = InstrumentId::new_random();
         let before = day.previous_day().unwrap();
         let after = day.next_day().unwrap();
-        let store = SqliteStore::open_in_memory().unwrap();
         store
             .upsert_account(&AccountRecord {
                 id: account,
@@ -247,6 +265,7 @@ impl Case {
                     document: None,
                 },
                 operations: Vec::new(),
+                observed_at: None,
             },
         }
     }
@@ -314,6 +333,10 @@ impl Case {
     }
 
     async fn sync(&self) -> SyncOutcome {
+        self.try_sync().await.expect("broker sync")
+    }
+
+    async fn try_sync(&self) -> Result<SyncOutcome, AppError> {
         sync_broker(
             &self.services,
             &self.principal,
@@ -326,7 +349,6 @@ impl Case {
             },
         )
         .await
-        .expect("broker sync")
     }
 
     async fn events(&self) -> Vec<Event> {
@@ -926,4 +948,133 @@ async fn an_assets_read_never_aggregates_proved_new_units_and_unproved_units() {
     let warm_mixed = assets_at(case.after).await.unwrap().snapshot;
     assert_eq!(mixed.accounts, warm_mixed.accounts);
     assert_eq!(mixed.positions, warm_mixed.positions);
+}
+
+struct FaultDirectory(PathBuf);
+
+impl FaultDirectory {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("iaam-split-fault-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for FaultDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_split_batch_rolls_back_movements_and_alias_without_publishing_the_snapshot() {
+    let directory = FaultDirectory::new();
+    let path = directory.0.join("journal.sqlite");
+    let isin = "RU000A0JNAA8";
+    let mut case = Case::with_store(
+        SqliteStore::open(&path).unwrap(),
+        "PLZL",
+        isin,
+        date!(2025 - 03 - 27),
+        serde_json::json!([["2025-03-27", "PLZL", 1, 10]]),
+    );
+    let old_receipt = SystemTime::UNIX_EPOCH + Duration::from_secs(1_743_148_800);
+    case.broker.observed_at = Some(old_receipt);
+    assert_eq!(case.sync().await.set_aside, 0);
+    let events_before = case.events().await;
+    let aliases_before = case.services.directory.list_aliases().await.unwrap();
+    // At first the dated action has no historical holdings to apply to.
+    assert!(
+        events_before
+            .iter()
+            .all(|event| event.provenance.source() != MOEX_ISS_SPLIT_SOURCE)
+    );
+    assert!(
+        aliases_before
+            .iter()
+            .all(|alias| alias.namespace != AliasNamespace::MoexSecid.code())
+    );
+    let snapshots = case.services.store.clone();
+    let latest = || {
+        snapshots.latest_broker_portfolio_snapshot(case.principal.owner, case.account, "tinkoff")
+    };
+    let old_snapshot = latest()
+        .await
+        .unwrap()
+        .expect("the initial observation was stored");
+
+    let control = SqliteStore::open_existing(&path).unwrap();
+    // Abort the last movement only once the earlier buy, alias and split are
+    // visible on the writer's connection. None of them may survive the error.
+    control
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER test_abort_after_split BEFORE INSERT ON events
+         WHEN NEW.source_operation_id = 'fault-withdrawal'
+           AND EXISTS (SELECT 1 FROM events WHERE source_operation_id = 'fault-buy')
+           AND EXISTS (SELECT 1 FROM events WHERE source_operation_id = 'PLZL:2025-03-27')
+           AND EXISTS (SELECT 1 FROM instrument_aliases WHERE value = 'PLZL')
+         BEGIN SELECT RAISE(ABORT, 'injected split batch interruption'); END;",
+        )
+        .unwrap();
+    case.broker.operations = vec![
+        case.outgoing("fault-withdrawal", case.before, time!(21:00), 5),
+        case.buy("fault-buy", time!(20:59), 2),
+    ];
+    let new_receipt = old_receipt + Duration::from_secs(1);
+    case.broker.observed_at = Some(new_receipt);
+    let error = case
+        .try_sync()
+        .await
+        .expect_err("the open transaction was interrupted");
+    assert!(
+        matches!(error, AppError::Store(ref detail) if detail.contains("injected split batch interruption")),
+        "{error:?}"
+    );
+    assert_eq!(case.events().await, events_before);
+    assert_eq!(
+        case.services.directory.list_aliases().await.unwrap(),
+        aliases_before
+    );
+    assert_eq!(latest().await.unwrap().as_ref(), Some(&old_snapshot));
+
+    control
+        .connection()
+        .execute_batch("DROP TRIGGER test_abort_after_split")
+        .unwrap();
+    for _ in 0..2 {
+        let outcome = case.sync().await;
+        assert_eq!(outcome.set_aside, 0, "{:?}", outcome.recorded);
+        let events = case.events().await;
+        case.assert_split(&events, (1, 10), "PLZL", isin);
+        assert_eq!(case.position(&case.project(&events, case.after)), units(15));
+        for id in ["fault-buy", "fault-withdrawal"] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.provenance.source_operation_id() == Some(id))
+                    .count(),
+                1
+            );
+        }
+    }
+    let fresh = latest()
+        .await
+        .unwrap()
+        .expect("the clean retry stored the observation");
+    assert!(fresh.snapshot.receipt_proven);
+    assert_eq!(
+        fresh.snapshot.observed_at_ns,
+        old_snapshot.snapshot.observed_at_ns + 1_000_000_000
+    );
+    let aliases_after = case.services.directory.list_aliases().await.unwrap();
+    assert_eq!(
+        aliases_after
+            .iter()
+            .filter(|alias| alias.namespace == AliasNamespace::MoexSecid.code()
+                && alias.instrument == case.instrument
+                && alias.value == "PLZL")
+            .count(),
+        1
+    );
 }

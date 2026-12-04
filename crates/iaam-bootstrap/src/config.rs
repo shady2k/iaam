@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use iaam_app::jobs::{MarketPlan, MarketSchedule, MarketSeries, default_queue_time};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Eq, PartialEq, Error)]
@@ -237,6 +238,10 @@ pub struct Config {
     pub listen: SocketAddr,
     pub rate_limit: u32,
     pub rate_window: Duration,
+    /// The daily market queue. Off unless `IAAM_MARKET_SYNC_SERIES` names
+    /// series: an instance nobody told about the queue never calls a source
+    /// by itself.
+    pub market_sync: MarketPlan,
 }
 
 impl Config {
@@ -270,6 +275,7 @@ impl Config {
         let rate_limit = parse_u32("IAAM_RATE_LIMIT", 120, &get)?;
         let rate_window =
             Duration::from_secs(u64::from(parse_u32("IAAM_RATE_WINDOW_SECONDS", 60, &get)?));
+        let market_sync = market_plan(&get)?;
 
         Ok(Self {
             database,
@@ -278,8 +284,105 @@ impl Config {
             listen,
             rate_limit,
             rate_window,
+            market_sync,
         })
     }
+}
+
+/// The daily market queue the deployment asks for.
+///
+/// `IAAM_MARKET_SYNC_SERIES` is the switch and the content; `IAAM_MARKET_SYNC_AT`
+/// moves the time of day and defaults to a few minutes after the MOEX close.
+/// Both are read here and nowhere else, so "what does this instance follow"
+/// has one answer.
+fn market_plan<F>(get: &F) -> Result<MarketPlan, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(value) = get("IAAM_MARKET_SYNC_SERIES") else {
+        return Ok(MarketPlan::off());
+    };
+    let value = value.into_string().map_err(|bytes| ConfigError::Invalid {
+        name: "IAAM_MARKET_SYNC_SERIES",
+        value: bytes.to_string_lossy().into_owned(),
+        allowed: SERIES_ALLOWED,
+    })?;
+    let at = text_setting(
+        "IAAM_MARKET_SYNC_AT",
+        get("IAAM_MARKET_SYNC_AT"),
+        "time of day HH:MM in Moscow time",
+    )?
+    .map_or_else(|| Ok(default_queue_time()), |text| parse_queue_time(&text))?;
+    let mut series = Vec::new();
+    for item in value.split(',') {
+        let series_item = parse_series(item.trim()).ok_or_else(|| ConfigError::Invalid {
+            name: "IAAM_MARKET_SYNC_SERIES",
+            value: value.clone(),
+            allowed: SERIES_ALLOWED,
+        })?;
+        if !series.contains(&series_item) {
+            series.push(series_item);
+        }
+    }
+    Ok(MarketPlan::new(series, MarketSchedule::default().at(at)))
+}
+
+const SERIES_ALLOWED: &str =
+    "a comma-separated list of cbr_daily, cbr_key_rate and moex:<engine>:<market>";
+
+fn parse_series(text: &str) -> Option<MarketSeries> {
+    match text {
+        "cbr_daily" => Some(MarketSeries::CbrDaily),
+        "cbr_key_rate" => Some(MarketSeries::CbrKeyRate),
+        _ => {
+            let mut parts = text.split(':');
+            let (Some("moex"), Some(engine), Some(market), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return None;
+            };
+            if segment(engine) && segment(market) {
+                Some(MarketSeries::Moex {
+                    engine: engine.to_owned(),
+                    market: market.to_owned(),
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// A MOEX engine or market name as it appears in a request path: plain
+/// lowercase ASCII, so a setting cannot send the request somewhere else.
+fn segment(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 32
+        && text
+            .chars()
+            .all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit())
+}
+
+fn parse_queue_time(text: &str) -> Result<time::Time, ConfigError> {
+    let invalid = || ConfigError::Invalid {
+        name: "IAAM_MARKET_SYNC_AT",
+        value: text.to_owned(),
+        allowed: "time of day HH:MM in Moscow time",
+    };
+    let mut parts = text.split(':');
+    let (Some(hours), Some(minutes), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(invalid());
+    };
+    if hours.len() != 2 || minutes.len() != 2 {
+        return Err(invalid());
+    }
+    let (Ok(hours), Ok(minutes)) = (hours.parse::<u8>(), minutes.parse::<u8>()) else {
+        return Err(invalid());
+    };
+    if hours > 23 || minutes > 59 {
+        return Err(invalid());
+    }
+    time::Time::from_hms(hours, minutes, 0).map_err(|_| invalid())
 }
 
 fn parse_u32<F>(name: &'static str, default: u32, get: &F) -> Result<u32, ConfigError>
@@ -563,5 +666,149 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// The serve settings of a deployment that names a database and a key
+    /// place, so a test about the queue does not depend on a home directory.
+    fn serving(values: &[(&str, &str)]) -> Config {
+        serving_lookup(values).unwrap()
+    }
+
+    fn serving_lookup(values: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let mut all = vec![
+            ("IAAM_DATABASE", "/var/lib/iaam/iaam.db"),
+            ("IAAM_BROKER_KEY_FILE", "/etc/iaam/broker-key"),
+        ];
+        all.extend_from_slice(values);
+        Config::from_lookup(values_of(&all))
+    }
+
+    /// A lookup over owned values, so a test can build its list at run time.
+    fn values_of<'a>(values: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(*value))
+        }
+    }
+
+    #[test]
+    fn the_market_queue_is_off_until_a_series_is_named() {
+        let config = serving(&[]);
+
+        assert!(config.market_sync.is_off());
+        assert!(config.market_sync.series().is_empty());
+    }
+
+    #[test]
+    fn the_series_list_is_read_in_the_operators_words() {
+        let config = serving(&[(
+            "IAAM_MARKET_SYNC_SERIES",
+            "cbr_daily, cbr_key_rate,moex:stock:shares,cbr_daily",
+        )]);
+
+        let series: Vec<String> = config
+            .market_sync
+            .series()
+            .iter()
+            .map(iaam_app::jobs::MarketSeries::text)
+            .collect();
+        assert_eq!(
+            series,
+            ["cbr_daily", "cbr_key_rate", "moex:stock:shares"],
+            "a repeated series is one target, and the order is the operator's"
+        );
+        assert_eq!(
+            config.market_sync.schedule().close_time(),
+            iaam_app::jobs::default_queue_time()
+        );
+        assert_eq!(
+            config.market_sync.schedule().offset(),
+            iaam_app::jobs::market_offset()
+        );
+    }
+
+    #[test]
+    fn the_queue_time_moves_with_its_variable() {
+        let config = serving(&[
+            ("IAAM_MARKET_SYNC_SERIES", "cbr_key_rate"),
+            ("IAAM_MARKET_SYNC_AT", "07:30"),
+        ]);
+
+        assert_eq!(
+            config.market_sync.schedule().close_time(),
+            time::Time::from_hms(7, 30, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_unknown_series_is_refused_naming_the_variable_and_the_forms() {
+        let error =
+            serving_lookup(&[("IAAM_MARKET_SYNC_SERIES", "cbr_daily,moex:stock")]).unwrap_err();
+
+        let text = error.to_string();
+        assert!(text.contains("IAAM_MARKET_SYNC_SERIES"), "{text}");
+        assert!(text.contains("moex:<engine>:<market>"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_series_list_is_refused_rather_than_read_as_off() {
+        // A setting that was silently ignored looks exactly like one that was
+        // never read; the queue stays off only when the variable is absent.
+        let error = serving_lookup(&[("IAAM_MARKET_SYNC_SERIES", "")]).unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                ConfigError::Invalid {
+                    name: "IAAM_MARKET_SYNC_SERIES",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_segment_that_could_redirect_the_request_is_refused() {
+        for series in [
+            "moex:stock:shares/../bonds",
+            "moex:STOCK:shares",
+            "moex::shares",
+        ] {
+            let error = serving_lookup(&[("IAAM_MARKET_SYNC_SERIES", series)]).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::Invalid {
+                        name: "IAAM_MARKET_SYNC_SERIES",
+                        ..
+                    }
+                ),
+                "{series}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_queue_time_is_refused() {
+        for at in ["19", "19:5", "7:30", "24:00", "19:60", "19:05:00", "вечер"] {
+            let error = serving_lookup(&[
+                ("IAAM_MARKET_SYNC_SERIES", "cbr_key_rate"),
+                ("IAAM_MARKET_SYNC_AT", at),
+            ])
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::Invalid {
+                        name: "IAAM_MARKET_SYNC_AT",
+                        ..
+                    }
+                ),
+                "{at}: {error}"
+            );
+        }
     }
 }

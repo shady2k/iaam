@@ -271,6 +271,54 @@ pub fn parse_accrued_interest(
     Ok(observations)
 }
 
+/// How far into a paged result one response reaches.
+///
+/// The source answers a history read in chunks, and the first chunk of a long
+/// range is a full page: its own length proves nothing about the rows it does
+/// not carry. `ends` is what tells a caller that no page follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageCursor {
+    /// Offset of the first row of this page.
+    pub index: u32,
+    /// Rows the whole result holds, across every page.
+    pub total: u32,
+    /// Rows this page carries.
+    pub rows: u32,
+}
+
+impl PageCursor {
+    /// Nothing follows this page: `index + rows` reaches the result's end.
+    #[must_use]
+    pub const fn ends(self) -> bool {
+        self.index.saturating_add(self.rows) >= self.total
+    }
+
+    /// Offset the next page starts at.
+    #[must_use]
+    pub const fn next_start(self) -> u32 {
+        self.index.saturating_add(self.rows)
+    }
+}
+
+/// The cursor a history response carries, when the source reported one.
+///
+/// `None` means the response has no cursor block, so it says nothing about
+/// other pages and the caller cannot prove it holds the whole result.
+pub fn page_cursor(body: &str) -> Result<Option<PageCursor>, MarketError> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|error| MarketError::Malformed(error.to_string()))?;
+    let rows = root
+        .get("history")
+        .and_then(|block| block.get("data"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    Ok(cursor_of(&root).map(|(index, total)| PageCursor {
+        index,
+        total,
+        rows: u32::try_from(rows).unwrap_or(u32::MAX),
+    }))
+}
+
 /// The page arrived complete.
 ///
 /// The ISS cursor provides `INDEX`, `TOTAL`, and `PAGESIZE`. A partial page
@@ -305,6 +353,23 @@ fn ensure_page_is_whole(root: &Value, got: usize) -> Result<(), MarketError> {
         });
     }
     Ok(())
+}
+
+/// `INDEX` and `TOTAL` from the cursor block, when it carries both.
+fn cursor_of(root: &Value) -> Option<(u32, u32)> {
+    let cursor = root.get("history.cursor")?;
+    let names = column_names(cursor).ok()?;
+    let row = cursor
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(Value::as_array)?;
+    let value = |name: &str| {
+        index_of(&names, name)
+            .and_then(|i| row.get(i)?.as_u64())
+            .and_then(|number| u32::try_from(number).ok())
+    };
+    Some((value("INDEX")?, value("TOTAL")?))
 }
 
 fn column_names(block: &Value) -> Result<Vec<String>, MarketError> {

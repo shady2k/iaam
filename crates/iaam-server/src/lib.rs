@@ -23,7 +23,7 @@ use std::sync::Arc;
 use axum::routing::get;
 use axum::{Extension, Json, Router, middleware};
 use iaam_app::AppServices;
-use iaam_app::jobs::{MarketScheduler, MarketSyncJob};
+use iaam_app::jobs::{MarketPlan, MarketScheduler};
 use thiserror::Error;
 use utoipa::Modify;
 use utoipa::OpenApi;
@@ -54,9 +54,12 @@ impl ServerState {
         }
     }
 
-    /// Register one market series before starting the server.
-    pub fn register_market_job(&self, job: Arc<MarketSyncJob>) {
-        self.market_scheduler.register(job);
+    /// Install the deployment's daily market plan, before the server starts.
+    ///
+    /// The queue's targets are derived from this plan on every pass; a plan
+    /// naming no series is the default and keeps the queue off.
+    pub fn schedule_market_sync(&self, plan: MarketPlan) {
+        self.market_scheduler.set_plan(plan);
     }
 }
 
@@ -221,12 +224,6 @@ pub fn build(state: ServerState) -> Result<(Router, utoipa::openapi::OpenApi), B
     // so an entry point advertising a route that no longer exists refuses the
     // build instead of reaching a client that has nothing else to go on.
     let discovery = ApiCatalog::from_openapi(&api)?;
-
-    // In production, build is called from within the tokio runtime. This check
-    // preserves the ability to build a Router in a normal synchronous test.
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::mem::drop(state.market_scheduler.clone().spawn());
-    }
 
     let spec = api.clone();
     let router = router

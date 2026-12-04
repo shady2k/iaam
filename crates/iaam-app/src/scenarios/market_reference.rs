@@ -114,31 +114,30 @@ pub struct MarketKeyRateView {
     pub boundary: String,
 }
 
+/// MOEX history fetches and publishes all sessions of one instrument and board.
+pub(crate) fn moex_price_series(instrument: InstrumentId, board: &str) -> SeriesKey {
+    SeriesKey {
+        source_id: "moex-iss".to_owned(),
+        dataset: "prices".to_owned(),
+        series_key: format!("{}:{board}", instrument.inner()),
+    }
+}
+
 pub async fn list_market_prices(
     services: &AppServices,
     query: MarketPricesQuery,
 ) -> Result<MarketSeries<MarketPriceView>, AppError> {
     validate_range(query.from, query.to)?;
-    let knowledge_as_of = format_timestamp(query.knowledge_as_of)?;
-    let series = SeriesKey {
-        source_id: "moex-iss".to_owned(),
-        dataset: "prices".to_owned(),
-        series_key: format!(
-            "{}:{}:{}",
-            query.instrument.inner(),
-            query.board,
-            query.session
-        ),
-    };
+    let knowledge_as_of = format_timestamp(query.knowledge_as_of.to_offset(time::UtcOffset::UTC))?;
+    let series = moex_price_series(query.instrument, &query.board);
+    let legacy_key = format!("{}:{}", series.series_key, query.session);
     let from = query.from.to_string();
     let to = query.to.to_string();
     let store = services.market_store.lock().await;
-    let complete_through = store
-        .complete_through_at_or_before(&series, &knowledge_as_of)
-        .map_err(store_error)?;
-    let rows = store
-        .prices_between(
+    let (rows, complete_through) = store
+        .price_series_between(
             &series,
+            &legacy_key,
             &query.instrument.inner().to_string(),
             &PriceVenue {
                 board: query.board,

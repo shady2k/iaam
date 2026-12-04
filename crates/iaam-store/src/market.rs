@@ -646,6 +646,76 @@ impl SqliteStore {
         venue: &PriceVenue,
         window: MarketWindow<'_>,
     ) -> Result<Vec<PriceRow>, StoreError> {
+        self.published_prices_between(
+            series,
+            &series.series_key,
+            instrument_id,
+            venue,
+            window,
+            None,
+        )
+    }
+
+    /// Read a session and its coverage from the same snapshot, including runs
+    /// recorded under the older session-specific key.
+    ///
+    /// A published price anywhere in a run confirms that run's boundary for
+    /// its session, even when no price falls inside the requested dates.
+    pub fn price_series_between(
+        &self,
+        series: &SeriesKey,
+        legacy_series_key: &str,
+        instrument_id: &str,
+        venue: &PriceVenue,
+        window: MarketWindow<'_>,
+    ) -> Result<(Vec<PriceRow>, Option<Date>), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let complete_through: Option<String> = tx.query_row(
+            "SELECT MAX(r.covered_to)
+             FROM price_observations AS p
+             JOIN sync_runs AS r ON r.id = p.sync_run_id
+             WHERE p.source_id = ?1 AND r.source_id = ?1 AND r.dataset = ?2
+               AND r.series_key IN (?3, ?4)
+               AND p.instrument_id = ?5 AND p.board = ?6 AND p.session = ?7
+               AND rtrim(p.observed_at, 'Z') <= rtrim(?8, 'Z')
+               AND rtrim(r.finished_at, 'Z') <= rtrim(?8, 'Z')
+               AND r.status = 'succeeded'",
+            params![
+                &series.source_id,
+                &series.dataset,
+                &series.series_key,
+                legacy_series_key,
+                instrument_id,
+                &venue.board,
+                venue.session,
+                window.knowledge_as_of,
+            ],
+            |row| row.get(0),
+        )?;
+        let rows = self.published_prices_between(
+            series,
+            legacy_series_key,
+            instrument_id,
+            venue,
+            window,
+            Some(window.knowledge_as_of),
+        )?;
+        tx.commit()?;
+        Ok((
+            rows,
+            complete_through.as_deref().map(parse_date).transpose()?,
+        ))
+    }
+
+    fn published_prices_between(
+        &self,
+        series: &SeriesKey,
+        alternate_series_key: &str,
+        instrument_id: &str,
+        venue: &PriceVenue,
+        window: MarketWindow<'_>,
+        finished_as_of: Option<&str>,
+    ) -> Result<Vec<PriceRow>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT p.instrument_id, p.board, p.session, p.trade_date,
                     p.kind, p.observed_at, p.price, p.currency,
@@ -655,12 +725,13 @@ impl SqliteStore {
              WHERE p.source_id = ?1
                AND r.source_id = ?1
                AND r.dataset = ?2
-               AND r.series_key = ?3
-               AND p.instrument_id = ?4
-               AND p.board = ?5
-               AND p.session = ?6
-               AND p.trade_date BETWEEN ?7 AND ?8
-               AND p.observed_at <= ?9
+               AND r.series_key IN (?3, ?4)
+               AND p.instrument_id = ?5
+               AND p.board = ?6
+               AND p.session = ?7
+               AND p.trade_date BETWEEN ?8 AND ?9
+               AND rtrim(p.observed_at, 'Z') <= rtrim(?10, 'Z')
+               AND (?11 IS NULL OR rtrim(r.finished_at, 'Z') <= rtrim(?11, 'Z'))
                AND r.status = 'succeeded'
              ORDER BY p.trade_date, p.observed_at, p.kind",
         )?;
@@ -669,12 +740,14 @@ impl SqliteStore {
                 &series.source_id,
                 &series.dataset,
                 &series.series_key,
+                alternate_series_key,
                 instrument_id,
                 &venue.board,
                 venue.session,
                 window.from,
                 window.to,
                 window.knowledge_as_of,
+                finished_as_of,
             ],
             |row| {
                 Ok(PriceRow {

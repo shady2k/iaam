@@ -1175,6 +1175,70 @@ fn the_quotation_basis_survives_a_round_trip_through_every_read_path() {
 }
 
 #[test]
+fn a_price_series_uses_the_boundary_and_rows_known_at_the_requested_time() {
+    let (mut store, instrument) = store_with_instrument();
+    let instrument_id = instrument.inner().to_string();
+    let current = series(&format!("{instrument_id}:TQBR"));
+    let legacy = series(&format!("{instrument_id}:TQBR:1"));
+    let from = date!(2026 - 08 - 03);
+    let next_day = date!(2026 - 08 - 04);
+    let old_price = price(instrument, "2026-08-04T10:00:00Z", "270");
+    let new_price = price(instrument, "2026-08-04T11:00:00Z", "275");
+
+    for (key, to, observation, finished_at) in [
+        (legacy.clone(), from, &old_price, "2026-08-04T10:00:00.1Z"),
+        (
+            current.clone(),
+            next_day,
+            &new_price,
+            "2026-08-04T11:00:00.1Z",
+        ),
+    ] {
+        let run = store.begin_run(key, from, to, lease()).unwrap();
+        store
+            .record_prices(&run, "raw-prices", std::slice::from_ref(observation))
+            .unwrap();
+        store.finish_run(&run, RunOutcome::Succeeded, None).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE sync_runs SET finished_at = ?1 WHERE id = ?2",
+                rusqlite::params![finished_at, run.id],
+            )
+            .unwrap();
+    }
+
+    let venue = PriceVenue {
+        board: "TQBR".to_owned(),
+        session: 1,
+    };
+    let read = |knowledge_as_of| {
+        store
+            .price_series_between(
+                &current,
+                &legacy.series_key,
+                &instrument_id,
+                &venue,
+                iaam_store::market::MarketWindow {
+                    from: "2026-08-03",
+                    to: "2026-08-04",
+                    knowledge_as_of,
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(read("2026-08-04T10:00:00Z"), (vec![], None));
+    assert_eq!(
+        read("2026-08-04T11:00:00Z"),
+        (vec![old_price.clone()], Some(from))
+    );
+    assert_eq!(
+        read("2026-08-04T11:00:00.1Z"),
+        (vec![old_price, new_price], Some(next_day))
+    );
+}
+
+#[test]
 fn completeness_boundary_is_available_at_knowledge_time_and_not_earlier() {
     let (mut store, _) = store_with_instrument();
     let series = series("SBER:TQBR:1");

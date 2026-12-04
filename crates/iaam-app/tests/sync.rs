@@ -1301,9 +1301,17 @@ async fn a_refused_t_invest_cash_row_gaps_cash_instead_of_positions() {
     .unwrap_or_else(|error| panic!("sync: {error}"));
 
     // The malformed currency row still taints cash only. A receipt does not
-    // turn the readable rows into independent closing assertions.
+    // turn the readable rows into independent closing assertions, so the
+    // security row is withheld; the readable currency row is still a cash
+    // observation this sync made, and it is recorded rather than dropped with
+    // the position claims. Nothing about the day's close is affirmed, and the
+    // refused row stays an open question.
     assert_eq!(outcome.set_aside, 1, "{:?}", outcome.recorded);
-    assert_eq!(outcome.assertions, 0, "{:?}", outcome.recorded);
+    assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+    assert_eq!(
+        outcome.assertions_withheld.map(AssertionsWithheld::code),
+        Some("portfolio_observation_not_closing")
+    );
     let events = load_all(&services, owner).await;
     let gap = events
         .iter()

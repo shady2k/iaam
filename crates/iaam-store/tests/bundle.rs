@@ -973,6 +973,18 @@ fn split_guard_refuses_remaps_and_overlapping_effects_but_accepts_a_batch_correc
         target.load_events(owner).unwrap(),
         source.load_events(owner).unwrap()
     );
+    // The restored archive keeps the same one effect: the proven conversion
+    // replaces the retracted ISS fact, so nothing about the position is hidden
+    // by the round trip.
+    let journal = target.load_events(owner).unwrap();
+    let restored = iaam_core::event::correction::resolve(&journal).expect("effective history");
+    let actions: Vec<_> = restored
+        .iter()
+        .filter_map(|event| {
+            matches!(event.kind, EventKind::CorporateAction { .. }).then_some(event.id)
+        })
+        .collect();
+    assert_eq!(actions, [conversion.id]);
 
     // An independent archive has the conversion but not the reversal; the
     // destination must refuse the merge rather than keep both effects.

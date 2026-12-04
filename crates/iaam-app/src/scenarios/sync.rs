@@ -598,6 +598,13 @@ pub async fn sync_broker(
         ));
     }
 
+    // A position row this attempt refused leaves the quantity before any split
+    // in this window unproven: the planner's fold cannot see a movement the
+    // sync dropped, so it must not scale a balance on it.
+    let position_gap_from = refusals
+        .iter()
+        .any(|row| row.dimensions.contains(&Dimension::Positions))
+        .then_some(from);
     let batch = splits::Batch {
         owner: principal.owner,
         account,
@@ -606,7 +613,9 @@ pub async fn sync_broker(
         number: broker_account.clone(),
         discovered: pending_binding.is_some(),
         scope: broker.identity_scope(),
+        from,
         through: to,
+        position_gap_from,
         register: split_register,
         instruments,
         movements: mapped
@@ -1229,7 +1238,17 @@ pub async fn sync_broker(
             (as_of != to).then_some(AssertionsWithheld::PortfolioDescribesAnotherDay { as_of })
         }
     };
-    if assertions_withheld.is_some() {
+    // A live portfolio observation is not a statement about the day's closing
+    // positions, but its cash figures are observations this sync did make.
+    // Withholding them too would drop a lawful cash record — the T-Invest
+    // currency row reaches here as one — merely because the position half
+    // cannot be certified. Only a portfolio that describes another day leaves
+    // nothing to assert.
+    let withhold_all = matches!(
+        assertions_withheld,
+        Some(AssertionsWithheld::PortfolioDescribesAnotherDay { .. })
+    );
+    if withhold_all {
         // As above: the operations and the gap were written, so the refused
         // rows are questions the owner can act on; only the assertions were
         // withheld. The withholding is exactly why nothing settles: the
@@ -1260,7 +1279,9 @@ pub async fn sync_broker(
     let assertion_duplicates_before = duplicates;
     let mut assertions = 0;
     for (index, claim) in snapshot.claims.into_iter().enumerate() {
-        if position_confirmation_blocked && claim.dimension() == Dimension::Positions {
+        if claim.dimension() == Dimension::Positions
+            && (position_confirmation_blocked || assertions_withheld.is_some())
+        {
             continue;
         }
         let mut event = assertion_event(
@@ -1306,11 +1327,14 @@ pub async fn sync_broker(
     // portfolio was fetched and the assertions were not withheld, so a row
     // absent from this sync's refusal list was re-read whole and is no
     // longer refused.
+    // A read that could only observe settles nothing, however many claims it
+    // wrote, for the reason the withheld-case branch gives: the rows absent
+    // from this refusal list were not demonstrably re-read whole.
     keep_refusal_questions(
         services,
         &refusal_context,
         &refusal_records,
-        !position_confirmation_blocked,
+        !position_confirmation_blocked && assertions_withheld.is_none(),
     )
     .await?;
     tracing::info!(
@@ -1328,7 +1352,7 @@ pub async fn sync_broker(
         possible_duplicates,
         set_aside,
         assertions,
-        assertions_withheld: None,
+        assertions_withheld,
         binding_recorded,
     })
 }

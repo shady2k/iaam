@@ -219,6 +219,24 @@ pub async fn broker_portfolio_snapshot(
     .map_err(AppError::from_projection)?;
     let journal_as_of =
         position_time.map(|time| iaam_core::event::quantity::moscow_day(time.bounds().0));
+    // Without a broker-certified cut there is nothing to compare, but the
+    // journal's own statement is still readable and is what this report has
+    // always shown beside the broker's quantity. A Finam answer carries no
+    // position-effective proof, and dropping the journal column there would
+    // change that contract without a decision to do so. The comparison status
+    // stays `incomparable`: a journal fold is not an observation of the
+    // broker's cut.
+    let journal_fallback = match journal_as_of {
+        // The journal column belongs to a broker answer that never carried a
+        // position-effective time: Finam's contract. A broker whose adapter
+        // reports certified time keeps the stricter rule, so a missing proof
+        // stays visible as `missing_broker_time_proof` with no journal figure
+        // beside it.
+        None if stored.snapshot.broker == FINAM_BROKER => {
+            Some(journal_quantities(services, principal.owner, account).await?)
+        }
+        _ => None,
+    };
     let kinds: BTreeMap<InstrumentId, Option<InstrumentKind>> = services
         .directory
         .list_instruments()
@@ -255,7 +273,12 @@ pub async fn broker_portfolio_snapshot(
             ),
             journal_quantity: comparisons
                 .get(&position.instrument)
-                .and_then(|comparison| comparison.expected),
+                .and_then(|comparison| comparison.expected)
+                .or_else(|| {
+                    journal_fallback
+                        .as_ref()
+                        .and_then(|journal| journal.get(&position.instrument).copied())
+                }),
         });
     }
     let report = broker_snapshot(&inputs).map_err(AppError::BrokerSnapshot)?;
@@ -372,6 +395,38 @@ fn decimal(text: Option<&str>) -> Option<Dec> {
 
 fn money(amount: Option<&str>, currency: Option<CurrencyCode>) -> Option<PerUnitAmount> {
     Some(PerUnitAmount::new(decimal(amount)?, currency?))
+}
+
+/// The journal's quantity per instrument for one account, folded from the
+/// effective chronology through today.
+///
+/// This is the journal's own statement, not a broker figure: it answers what
+/// the journal holds now, and is shown beside a broker answer that carries no
+/// certified cut of its own.
+/// The broker whose stored answers carry no position-effective time, and so
+/// keep the journal column this report has always shown beside the quantity.
+const FINAM_BROKER: &str = "finam";
+
+async fn journal_quantities(
+    services: &AppServices,
+    owner: OwnerId,
+    account: AccountId,
+) -> Result<BTreeMap<InstrumentId, Quantity>, AppError> {
+    let as_of = services.clock.today();
+    let events = services.store.load_events_through(owner, as_of).await?;
+    let effective = iaam_core::event::correction::resolve(&events).map_err(AppError::Correction)?;
+    let mut balances = iaam_core::projection::balances::Balances::new();
+    for event in effective {
+        balances
+            .apply(event)
+            .map_err(iaam_core::projection::ProjectionError::from)
+            .map_err(AppError::from_projection)?;
+    }
+    Ok(balances
+        .iter_positions()
+        .filter(|(key, _)| key.account == account)
+        .map(|(key, quantity)| (key.instrument, quantity))
+        .collect())
 }
 
 fn moment(nanoseconds: i64) -> OffsetDateTime {

@@ -58,6 +58,14 @@ pub struct Balances {
     instrument_boundaries: BTreeMap<InstrumentId, BTreeMap<Date, Option<SplitRatio>>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     position_split_history: BTreeMap<PositionKey, BTreeMap<Date, Option<SplitRatio>>>,
+    /// Earliest day this account's holding of the security was touched.
+    ///
+    /// Read by [`Self::position_has_current_units`]: an account whose first
+    /// movement is on or after a boundary never held the pre-boundary units,
+    /// so it needs no split of its own to be in the units the boundary
+    /// produced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    first_movement: BTreeMap<PositionKey, Date>,
 }
 
 impl Balances {
@@ -135,6 +143,14 @@ impl Balances {
                 if !excluded(key) {
                     let slot = self.positions.entry(key).or_insert_with(Quantity::zero);
                     *slot = Quantity(slot.0.checked_add(quantity.0)?);
+                    // The day the holding's units changed. Settlement is a
+                    // different axis and may cross the boundary on its own: a
+                    // trade before the split settled after it is still a
+                    // pre-boundary holding. The earlier of the quantity day and
+                    // the trade date is the conservative reading of both.
+                    let quantity_day = crate::event::quantity::day(event);
+                    let trade_day = event.dates.trade.map_or(quantity_day, |trade| trade.0);
+                    self.note_movement(key, quantity_day.min(trade_day));
                 }
             }
         }
@@ -153,6 +169,9 @@ impl Balances {
             .entry(key)
             .or_default()
             .insert(effective_date, ratio);
+        // A split is itself a movement of the holding: it says the account
+        // held units before the boundary and that they were converted.
+        self.note_movement(key, effective_date);
         self.instrument_boundaries
             .entry(key.instrument)
             .or_default()
@@ -163,6 +182,13 @@ impl Balances {
                 }
             })
             .or_insert(ratio);
+    }
+
+    fn note_movement(&mut self, key: PositionKey, day: Date) {
+        self.first_movement
+            .entry(key)
+            .and_modify(|first| *first = (*first).min(day))
+            .or_insert(day);
     }
 
     pub(super) fn exclude_position(&mut self, key: PositionKey) {
@@ -192,16 +218,35 @@ impl Balances {
             .and_then(|history| history.last_key_value().map(|(day, _)| *day))
     }
 
-    /// Whether the account proves the same split boundaries and exact terms as
-    /// the instrument. Missing and contradictory evidence are not equivalence.
+    /// Whether the account holds the units the instrument's latest boundary
+    /// produced.
+    ///
+    /// The question is about **units, not postings**. An account that recorded
+    /// the same split boundaries and terms proves them directly. An account
+    /// whose holding began after a boundary never held the units that
+    /// boundary converted — a purchase the day after the split is already in
+    /// the new units — so it needs no split of its own. What it must not do is
+    /// aggregate those units with a holding that crossed the boundary
+    /// unrecorded; that account's first movement predates the boundary, and
+    /// the answer is `false`. A holding the journal never saw appear has no
+    /// date to compare, so it is not proven either. Missing and contradictory
+    /// terms remain `false`: an unknown ratio proves nothing.
     #[must_use]
     pub fn position_has_current_units(&self, key: &PositionKey) -> bool {
-        self.instrument_boundaries
-            .get(&key.instrument)
-            .is_none_or(|history| {
-                history.values().all(Option::is_some)
-                    && self.position_split_history.get(key) == Some(history)
-            })
+        let Some(history) = self.instrument_boundaries.get(&key.instrument) else {
+            return true;
+        };
+        if !history.values().all(Option::is_some) {
+            return false;
+        }
+        if self.position_split_history.get(key) == Some(history) {
+            return true;
+        }
+        history.keys().all(|day| {
+            self.first_movement
+                .get(key)
+                .is_some_and(|first| first > day)
+        })
     }
 
     /// Account balance in the currency. `None` means “there were no movements”,

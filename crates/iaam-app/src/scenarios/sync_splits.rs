@@ -64,7 +64,20 @@ pub(super) struct Batch {
     pub number: String,
     pub discovered: bool,
     pub scope: dedup::IdentityScope,
+    /// First day this attempt re-read. A recorded gap is only unproven evidence
+    /// where it reaches before it: inside the window this attempt's own
+    /// coverage speaks for the interval.
+    pub from: Date,
     pub through: Date,
+    /// The first day of the sync window whose positions this attempt could not
+    /// take whole, when it refused a position row.
+    ///
+    /// The planner scales whatever balance its fold holds, and the fold can
+    /// only know what reached the journal. A sale refused in this very sync is
+    /// absent from it, so a split planned from the fold would multiply a
+    /// remaining quantity the account no longer had. The gap is dated: a split
+    /// on a day the refusal does not reach yet is unaffected.
+    pub position_gap_from: Option<Date>,
     pub register: Option<Result<Vec<StockSplit>, String>>,
     pub instruments: Vec<InstrumentView>,
     pub movements: Vec<Event>,
@@ -480,6 +493,28 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
         }
     }
     let mut extra_events = Vec::new();
+    // What the fold cannot prove. A gap in positions is a statement that an
+    // attempt was handed rows it did not take; the quantity in that span is
+    // therefore unproven, and a split over it would scale a balance the
+    // journal never established. This sync's own refused rows are dated by the
+    // sync start, an effective recorded gap by its period.
+    let mut unproven_from = batch.position_gap_from;
+    for event in &effective {
+        if let EventKind::ImportCoverageGap {
+            period,
+            dimensions,
+            rows,
+            ..
+        } = &event.kind
+            && period.from < batch.from
+            && dimensions.contains(&Dimension::Positions)
+            && rows
+                .iter()
+                .any(|row| row.split.is_none() && row.dimensions.contains(&Dimension::Positions))
+        {
+            unproven_from = Some(unproven_from.map_or(period.from, |known| known.min(period.from)));
+        }
+    }
     let mut possible_instruments = BTreeSet::new();
     for event in effective.iter().copied().chain(proposed.iter().copied()) {
         possible_instruments.extend(position_instruments(event));
@@ -569,7 +604,17 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
                                 let same = matches!(prior.kind, EventKind::CorporateAction { action: CorporateAction::Split {
                                     instrument: old_instrument, ratio, identity: Some(ref old_identity), ..
                                 } } if instrument == old_instrument && ratio == row.ratio() && identity.isin == old_identity.isin);
-                                if !same || !effective_ids.contains(&prior.id) {
+                                // A clean retraction and a proven replacement look
+                                // alike from the historical row alone: both leave it
+                                // ineffective. Only the replacement has an effective
+                                // action in the slot, and that action is judged on its
+                                // own terms below. Refusing here would write a gap
+                                // marker over a position the replacement already
+                                // establishes correctly.
+                                let replaced = effective.iter().any(|active| {
+                                    action_slot(active) == Some((instrument, row.trade_date()))
+                                });
+                                if !same || (!effective_ids.contains(&prior.id) && !replaced) {
                                     refusal = Some(if same {
                                         "ISS split was retracted or superseded; explicit correction required"
                                     } else {
@@ -779,6 +824,11 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
                     }
                     typed = SplitRefusalReason::EquivalentInvalidated;
                     reason = Some("existing adjustment overlaps the split boundary; explicit correction required".to_owned());
+                } else if unproven_from.is_some_and(|start| start <= day) {
+                    reason = Some(
+                        "position coverage before the split boundary is incomplete; the quantity before the split is not established"
+                            .to_owned(),
+                    );
                 } else if had_slot {
                     reason = Some("a prior adjustment was retracted or superseded; explicit correction required".to_owned());
                 } else if pending_prior

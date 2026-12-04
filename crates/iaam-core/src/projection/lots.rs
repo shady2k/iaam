@@ -917,14 +917,32 @@ impl LotBook {
     }
 
     fn exclude_conversion_pair(&mut self, event: EventId, from: LotKey, to: LotKey) {
+        // The successor's units are the predecessor's units in another
+        // instrument. An unproven boundary therefore travels with the
+        // conversion: keeping only the generic conversion failure would let a
+        // later purchase of the successor rebuild a balance the conversion
+        // never established, and the report would publish that purchase as the
+        // whole holding.
+        let boundary = self
+            .unprojected
+            .get(&from)
+            .and_then(|failure| failure.reason.split_boundary())
+            .or_else(|| {
+                self.unprojected
+                    .get(&to)
+                    .and_then(|failure| failure.reason.split_boundary())
+            });
         for (key, other) in [(from, to), (to, from)] {
-            self.exclude(UnprojectedPosition {
-                key,
-                event,
-                reason: PositionFailure::ConversionDependsOnUnprojectedPosition {
+            let reason = match boundary {
+                Some((source, effective_date)) => PositionFailure::SplitUnitsUnknown {
+                    source,
+                    effective_date,
+                },
+                None => PositionFailure::ConversionDependsOnUnprojectedPosition {
                     instrument: other.instrument,
                 },
-            });
+            };
+            self.exclude(UnprojectedPosition { key, event, reason });
         }
     }
 

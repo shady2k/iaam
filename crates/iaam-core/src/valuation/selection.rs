@@ -130,14 +130,22 @@ pub fn decide_price_in_units(
         .board
         .observations_at_or_before(query.instrument, query.as_of)
     {
+        // After a split boundary a date-only journal quote cannot prove its
+        // units. `PreviousClose` records the day the price was *assigned to*,
+        // not the session it came from: after a Friday split the Monday quote
+        // may still be Thursday's close in the old units, so the calendar gap
+        // to the boundary proves nothing. Carried-forward and stale values are
+        // the same statement with a different name. Only a quality that states
+        // a price for its own date — an executable quote or the owner's
+        // estimate — survives the boundary.
         if boundary.is_some_and(|day| {
             price.as_of <= day
                 || matches!(
                     price.quality,
-                    PriceQuality::CarriedForward | PriceQuality::Stale
+                    PriceQuality::CarriedForward
+                        | PriceQuality::Stale
+                        | PriceQuality::PreviousClose
                 )
-                || price.quality == PriceQuality::PreviousClose
-                    && day.next_day() == Some(price.as_of)
         }) {
             incompatible = true;
             continue;
@@ -314,6 +322,65 @@ mod tests {
             selected.candidate.origin,
             PriceOrigin::Market { .. }
         ));
+    }
+
+    #[test]
+    fn a_previous_close_quote_after_the_boundary_does_not_prove_new_units() {
+        // A split on Friday, and a Monday journal quote marked `PreviousClose`.
+        // That quality names the day the price was assigned to, not the session
+        // it came from: it may still be Thursday's close in the old units, and
+        // the calendar gap to the boundary proves nothing. Multiplying the new
+        // quantity by it would value the position at a price in the units it no
+        // longer holds.
+        let boundary = date!(2025 - 03 - 28);
+        let monday = date!(2025 - 03 - 31);
+        let price = |quality, as_of| {
+            let mut board = PriceBoard::new();
+            board.record(InstrumentPrice {
+                instrument: instrument(),
+                price: Dec::new(Decimal::from(100)),
+                currency: CurrencyCode::Rub,
+                quality,
+                as_of,
+            });
+            board
+        };
+        let decision = |board: &PriceBoard| {
+            decide_price_in_units(
+                PriceInputs {
+                    board,
+                    market: &[],
+                    source_priority: SourcePriorityVersion(1),
+                },
+                &PriceQuery {
+                    instrument: instrument(),
+                    as_of: monday,
+                    knowledge_as_of: KNOWN_AT,
+                },
+                Some(boundary),
+            )
+        };
+        assert_eq!(
+            decision(&price(PriceQuality::PreviousClose, monday)),
+            PriceDecision::Uncovered(UncoveredReason::IncompatibleUnits)
+        );
+        // A price stated for its own date is in that date's units.
+        assert!(
+            decision(&price(PriceQuality::Executable, monday))
+                .selected()
+                .is_some()
+        );
+        assert!(
+            decision(&price(PriceQuality::OwnerEstimate, monday))
+                .selected()
+                .is_some()
+        );
+        // A quote from before the boundary is in the units before it, whatever
+        // its quality: it stays unusable for a valuation after the boundary.
+        assert_eq!(
+            decision(&price(PriceQuality::Executable, date!(2025 - 03 - 26))),
+            PriceDecision::Uncovered(UncoveredReason::IncompatibleUnits)
+        );
     }
 
     #[test]

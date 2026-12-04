@@ -524,7 +524,20 @@ impl QuantityFold {
         let lot = lot_key(key);
         let source = event.provenance.source();
         if let Some(failure) = self.book.unprojected_position(&lot) {
-            return Ok(Some(failure.reason));
+            // The refusal must be a split refusal carrying this boundary, not
+            // whatever ordinary lot failure happened to be recorded first: an
+            // untyped failure excludes only the lots, so the balance would be
+            // rebuilt from trade legs and a later purchase would publish a
+            // quantity the split never touched. Keeping the split shape with
+            // its date and source blocks every dependent quantity.
+            return Ok(Some(if failure.reason.split_boundary().is_some() {
+                failure.reason
+            } else {
+                PositionFailure::SplitUnitsUnknown {
+                    source,
+                    effective_date,
+                }
+            }));
         }
         if self
             .untimed_api
@@ -1640,6 +1653,239 @@ mod tests {
             ParserVersion("tinkoff-api/14".to_owned()),
         );
         event
+    }
+
+    #[test]
+    fn a_lot_gap_at_a_split_keeps_the_boundary_refusal_and_blocks_later_quantities() {
+        // A sale the lots cannot explain leaves an ordinary lot refusal. At the
+        // split that must become a split refusal carrying its own date and
+        // source: an untyped failure withholds only the lots, so the balance
+        // would be rebuilt from the trade legs and the purchase after it would
+        // publish a quantity the split never converted.
+        use time::macros::datetime;
+
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let key = PositionKey {
+            account,
+            instrument,
+        };
+        let contour = contour_of(account);
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let unexplained = api_fill(key, datetime!(2025-03-25 10:00), date!(2025 - 03 - 25), -2);
+        let buy = api_fill(key, datetime!(2025-03-26 10:00), date!(2025 - 03 - 26), 2);
+        let split = split_event(account, instrument, 1, 10);
+        let source = split.provenance.source();
+        let later = api_fill(key, datetime!(2025-03-28 10:00), date!(2025 - 03 - 28), 3);
+
+        // The returns path is the partial one: a lot the journal cannot
+        // explain is recorded, not fatal, and that is exactly where the split
+        // must keep its own typed refusal.
+        let state = project_for_returns(&[unexplained, buy, split, later], &ctx).unwrap();
+        assert_eq!(
+            state.balances().position(&key),
+            None,
+            "a purchase after a refused split must not publish a quantity on its own"
+        );
+        assert_eq!(
+            state
+                .book()
+                .unprojected_position(&lot_key(key))
+                .unwrap()
+                .reason,
+            PositionFailure::SplitUnitsUnknown {
+                source,
+                effective_date: date!(2025 - 03 - 27),
+            }
+        );
+    }
+
+    #[test]
+    fn a_conversion_from_a_refused_boundary_withholds_the_successor_too() {
+        // The successor's units are the predecessor's units in another
+        // instrument. When the predecessor's boundary is unproven, the refusal
+        // must travel with the conversion: otherwise a later purchase of the
+        // successor alone rebuilds a balance that the conversion never
+        // established, and the report publishes a holding of three units.
+        use crate::event::corporate_action::{BasisTransferRule, FractionalTreatment};
+        use crate::event::source_row::{RefusedRow, RowName, SourceRowKey, SplitRefusal};
+        use crate::ids::CustodyId;
+        use crate::reconciliation::{Dimension, claim::AssertionPeriod};
+        use time::macros::datetime;
+
+        let account = AccountId::new_random();
+        let predecessor = InstrumentId::new_random();
+        let successor = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let contour = contour_of(account);
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let before = date!(2025 - 03 - 26);
+        let boundary = date!(2025 - 03 - 27);
+        let source = crate::event::corporate_action::MOEX_ISS_SPLIT_SOURCE;
+        let purchase = api_fill(
+            PositionKey {
+                account,
+                instrument: predecessor,
+            },
+            datetime!(2025-03-25 10:00),
+            before,
+            2,
+        );
+        let marker = event_with(
+            account,
+            boundary,
+            43,
+            EventKind::ImportCoverageGap {
+                period: AssertionPeriod::between(boundary, boundary).unwrap(),
+                dimensions: [Dimension::Positions].into_iter().collect(),
+                refused: 1,
+                rows: vec![RefusedRow {
+                    key: SourceRowKey {
+                        source,
+                        row: RowName::Given("test-predecessor:2025-03-27".to_owned()),
+                    },
+                    dimensions: [Dimension::Positions].into_iter().collect(),
+                    split: Some(SplitRefusal {
+                        instrument: predecessor,
+                        effective_date: boundary,
+                        reason: SplitRefusalReason::Unknown,
+                    }),
+                }],
+            },
+            vec![],
+        );
+        let conversion = event_with(
+            account,
+            boundary,
+            44,
+            EventKind::CorporateAction {
+                action: CorporateAction::Conversion {
+                    predecessor,
+                    successor,
+                    custody,
+                    ratio: qty(1).0,
+                    quantity_in: qty(2),
+                    quantity_out: qty(2),
+                    fractional: FractionalTreatment::NotApplicable,
+                    compensation: None,
+                    effective_date: boundary,
+                    record_date: None,
+                    grounds: None,
+                    basis_transfer: BasisTransferRule::CarryOver,
+                },
+            },
+            vec![
+                Leg::security(account, custody, predecessor, qty(-2)),
+                Leg::security(account, custody, successor, qty(2)),
+            ],
+        );
+        let later = api_fill(
+            PositionKey {
+                account,
+                instrument: successor,
+            },
+            datetime!(2025-03-28 10:00),
+            date!(2025 - 03 - 28),
+            3,
+        );
+        let state = project_for_returns(&[purchase, marker, conversion, later], &ctx).unwrap();
+        assert_eq!(
+            state.balances().position(&PositionKey {
+                account,
+                instrument: successor,
+            }),
+            None,
+            "a purchase after the converted refusal must not publish a quantity"
+        );
+        assert_eq!(
+            state
+                .book()
+                .unprojected_position(&lot_key(PositionKey {
+                    account,
+                    instrument: successor,
+                }))
+                .unwrap()
+                .reason
+                .split_boundary(),
+            Some((source, boundary)),
+            "the boundary refusal travels with the conversion"
+        );
+    }
+
+    #[test]
+    fn units_are_compared_rather_than_postings_at_a_boundary() {
+        // Account A holds two units before the split and records it, so it holds
+        // twenty in the new units. Account B is empty before the boundary and
+        // buys three the day after: those three are already in the new units
+        // even though B has no split of its own, and hiding them would drop a
+        // correct holding. An account that bought before the boundary without
+        // recording the split is the opposite case and stays unproven.
+        use time::macros::datetime;
+
+        let held = InstrumentId::new_random();
+        let before = AccountId::new_random();
+        let after = AccountId::new_random();
+        let crossed = AccountId::new_random();
+        let contour = crate::contour::ContourDefinition::new(
+            ContourId(uuid::Uuid::from_u128(3)),
+            ContourVersion(1),
+            [before, after, crossed],
+        );
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let key = |account| PositionKey {
+            account,
+            instrument: held,
+        };
+        let events = [
+            api_fill(
+                key(before),
+                datetime!(2025-03-26 10:00),
+                date!(2025 - 03 - 26),
+                2,
+            ),
+            api_fill(
+                key(after),
+                datetime!(2025 - 03 - 28 10:00),
+                date!(2025 - 03 - 28),
+                3,
+            ),
+            api_fill(
+                key(crossed),
+                datetime!(2025-03-26 10:00),
+                date!(2025 - 03 - 26),
+                3,
+            ),
+            split_event(before, held, 1, 10),
+        ];
+        let projected = project(&events, &ctx).unwrap();
+        let balances = projected.state().balances();
+        assert_eq!(balances.position(&key(before)), Some(qty(20)));
+        assert!(balances.position_has_current_units(&key(before)));
+        assert_eq!(balances.position(&key(after)), Some(qty(3)));
+        assert!(
+            balances.position_has_current_units(&key(after)),
+            "a purchase after the boundary is already in the new units"
+        );
+        assert_eq!(balances.position(&key(crossed)), Some(qty(3)));
+        assert!(
+            !balances.position_has_current_units(&key(crossed)),
+            "a holding that crossed the boundary unrecorded is not proven"
+        );
     }
 
     #[test]

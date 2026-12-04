@@ -1526,3 +1526,273 @@ async fn rejected_lot_split_stays_partial_until_the_history_is_corrected_and_iss
     assert!(assets.positions.split_refusals.is_empty());
     assert_eq!(assets.positions.holdings[0].quantity, units(1));
 }
+
+/// A sale this sync could not read leaves the quantity before the split
+/// unproven. The planner's fold holds the purchase and no sale at all, so a
+/// split published on it would scale a balance the account no longer had, and
+/// the position confirmation built on top of that number would be wrong too.
+/// The dependent conclusion is withheld — no split fact, no assertion — and the
+/// correction that makes the sale readable lets the same register row apply.
+#[tokio::test]
+async fn a_sale_the_sync_could_not_read_holds_the_split_until_the_history_is_corrected() {
+    let rows = serde_json::json!([["2025-03-27", "PLZL", 1, 10]]);
+    let mut case = Case::new("PLZL", "RU000A0JNAA8", date!(2025 - 03 - 27), rows.clone());
+    let sale = |case: &Case, id: &str, quantity: i64| {
+        case.operation(
+            id,
+            case.before,
+            time!(19:00),
+            OperationKind::Sell {
+                instrument: case.instrument,
+                custody: None,
+                quantity: units(quantity).0,
+                gross_minor: 8_000,
+                fee_minor: None,
+                basis_fee: None,
+                accrued_interest_minor: None,
+                currency: CurrencyCode::Rub,
+            },
+        )
+    };
+    // Zero units is structurally unreadable: the row is set aside before it can
+    // become a fact, exactly like a sale the source could not be parsed for.
+    case.broker.operations = vec![
+        case.buy("purchase", time!(18:00), 10),
+        sale(&case, "sale", 0),
+    ];
+    let held = case.sync().await;
+    // Two questions: the unreadable sale and the ISS row the journal will not
+    // apply until the sale is readable.
+    assert_eq!(held.set_aside, 2, "{:?}", held.recorded);
+    assert_eq!(held.assertions, 0, "{:?}", held.recorded);
+    assert!(
+        held.recorded.iter().any(|verdict| matches!(verdict,
+            Verdict::Quarantined { reason }
+                if reason.contains("position coverage before the split boundary"))),
+        "{:?}",
+        held.recorded
+    );
+    let journal = case.events().await;
+    assert!(
+        !journal.iter().any(|event| matches!(
+            event.kind,
+            EventKind::CorporateAction {
+                action: CorporateAction::Split { .. }
+            }
+        )),
+        "a split must not be posted on a quantity this sync could not prove"
+    );
+    assert!(
+        journal.iter().any(|event| matches!(&event.kind,
+        EventKind::ImportCoverageGap { rows, .. }
+            if rows.iter().any(|row| row.key.source == MOEX_ISS_SPLIT_SOURCE
+                && row.split
+                    == Some(SplitRefusal {
+                        instrument: case.instrument,
+                        effective_date: case.day,
+                        reason: SplitRefusalReason::Unknown,
+                    })))),
+        "the refusal keeps the ISS row and its boundary"
+    );
+    // The refusal withholds the quantity it could not prove, so the account's
+    // ten units are not published as a holding either.
+    assert!(
+        case.project(&journal, case.after)
+            .state()
+            .balances()
+            .position(&PositionKey {
+                account: case.account,
+                instrument: case.instrument,
+            })
+            .is_none(),
+        "the unproven quantity is not published"
+    );
+
+    // The same sale, now readable: eight of ten units are sold before the
+    // split, so the register applies to two and the boundary refusal is
+    // resolved rather than repeating.
+    case.broker.operations = vec![
+        case.buy("purchase", time!(18:00), 10),
+        sale(&case, "sale", 8),
+    ];
+    let corrected = case.sync().await;
+    assert_eq!(corrected.set_aside, 0, "{:?}", corrected.recorded);
+    let resolved = case.events().await;
+    case.assert_split(&resolved, (1, 10), "PLZL", "RU000A0JNAA8");
+    let resolved_projection = case.project(&resolved, case.after);
+    assert_eq!(case.position(&resolved_projection), units(20));
+    // The refused-sale question is answered by the readable row, and the split
+    // marker the first attempt wrote is reversed rather than left to repeat.
+    assert!(
+        iaam_core::event::correction::resolve(&resolved)
+            .expect("effective history")
+            .iter()
+            .all(|event| !matches!(&event.kind,
+                EventKind::ImportCoverageGap { rows, .. }
+                    if rows.iter().any(|row| row.split.is_some()))),
+        "no split boundary refusal stays effective once the row applies"
+    );
+}
+
+/// A retraction of the ISS fact that a proven, same-instrument conversion
+/// replaces must not hide the position: the replacement already establishes the
+/// new units, so the next sync recognises the row as answered instead of
+/// writing a gap over a correct holding. A retraction with nothing effective in
+/// its slot is the opposite case and stays withheld.
+#[tokio::test]
+async fn a_retracted_iss_split_with_a_proven_equivalent_keeps_the_position_on_a_retry() {
+    use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
+    use iaam_core::event::Confidence;
+    use iaam_core::event::corporate_action::{BasisTransferRule, FractionalTreatment};
+    use iaam_core::event::leg::Leg;
+    use iaam_core::event::provenance::{Provenance, RawHash};
+    use iaam_core::ids::{CustodyId, EventId};
+
+    let rows = serde_json::json!([["2025-03-27", "PLZL", 1, 10]]);
+    let mut case = Case::new("PLZL", "RU000A0JNAA8", date!(2025 - 03 - 27), rows.clone());
+    case.broker.operations = vec![case.buy("purchase", time!(18:00), 2)];
+    assert_eq!(case.sync().await.set_aside, 0);
+    let journal = case.events().await;
+    let split = journal
+        .iter()
+        .find(|event| {
+            matches!(
+                event.kind,
+                EventKind::CorporateAction {
+                    action: CorporateAction::Split { .. }
+                }
+            )
+        })
+        .expect("the ISS split")
+        .id;
+
+    // The proven equivalent: two old units became twenty, basis carried over,
+    // no cash and no fraction. Same instrument, so it explains the whole
+    // position without declaring a successor.
+    let custody = CustodyId::new_random();
+    case.services
+        .directory
+        .record_custody_place(
+            case.principal.owner,
+            iaam_app::ports::CustodyUpsert {
+                id: custody,
+                title: "Invented depositary".to_owned(),
+                institution: None,
+                origin: iaam_core::custody::CustodyOrigin::Declared,
+            },
+        )
+        .await
+        .expect("the custody place the equivalent names");
+    let equivalent = Event {
+        id: EventId::new_random(),
+        owner: case.principal.owner,
+        account: case.account,
+        kind: EventKind::CorporateAction {
+            action: CorporateAction::Conversion {
+                predecessor: case.instrument,
+                successor: case.instrument,
+                custody,
+                ratio: Dec::new(Decimal::from(10)),
+                quantity_in: units(2),
+                quantity_out: units(20),
+                fractional: FractionalTreatment::NotApplicable,
+                compensation: None,
+                effective_date: case.day,
+                record_date: None,
+                grounds: Some("verified depositary statement".to_owned()),
+                basis_transfer: BasisTransferRule::CarryOver,
+            },
+        },
+        dates: EventDates::for_cash(CashPostedDate(case.day)),
+        order: EffectiveOrder::new(case.day, 7),
+        legs: vec![
+            Leg::security(case.account, custody, case.instrument, units(-2)),
+            Leg::security(case.account, custody, case.instrument, units(20)),
+        ],
+        provenance: Provenance::new(
+            SourceId::new_random(),
+            RawHash::parse(&"7".repeat(64)).unwrap(),
+            ParserVersion("manual/1".to_owned()),
+        ),
+        relation: Relation::None,
+        confidence: Confidence::Known,
+        idempotency_key: None,
+    };
+    let equivalent_id = equivalent.id;
+    correct_events(
+        &case.services,
+        &case.principal,
+        true,
+        &[CorrectionRequest::Reversal { target: split }],
+    )
+    .await
+    .expect("the retraction commits");
+    case.services
+        .store
+        .append_events(vec![equivalent], IdentityScope::Account)
+        .await
+        .expect("the proven equivalent is accepted in the retracted slot");
+
+    // The same register row again: the row's historical ISS fact is retracted,
+    // but the slot has an effective, proven replacement, so nothing is hidden.
+    let retry = case.sync().await;
+    let answered = case.events().await;
+    assert!(
+        !answered.iter().any(|event| matches!(&event.kind,
+            EventKind::ImportCoverageGap { rows, .. }
+                if rows.iter().any(|row| row.key.source == MOEX_ISS_SPLIT_SOURCE))),
+        "a proven replacement must not be answered with a gap: {:?}",
+        retry.recorded
+    );
+    let projection = case.project(&answered, case.after);
+    assert_eq!(case.position(&projection), units(20));
+    assert!(
+        iaam_core::event::correction::resolve(&answered)
+            .expect("effective history")
+            .iter()
+            .any(|event| event.id == equivalent_id),
+        "the replacement stays the one effective action"
+    );
+
+    // Clean retraction: no replacement in the slot, so the row is held and the
+    // position is not published from units the journal cannot prove.
+    let mut reversal = answered
+        .iter()
+        .find(|event| event.id == equivalent_id)
+        .expect("the equivalent")
+        .clone();
+    reversal.id = EventId::new_random();
+    reversal.relation = Relation::Reversal {
+        target: equivalent_id,
+    };
+    reversal.legs = Vec::new();
+    correct_events(
+        &case.services,
+        &case.principal,
+        true,
+        &[CorrectionRequest::Reversal {
+            target: equivalent_id,
+        }],
+    )
+    .await
+    .expect("the replacement is retracted too");
+    let held = case.sync().await;
+    assert!(
+        held.recorded.iter().any(|verdict| matches!(verdict,
+            Verdict::Quarantined { reason } if reason.contains("explicit correction required"))),
+        "{:?}",
+        held.recorded
+    );
+    let withheld = case.project(&case.events().await, case.after);
+    assert!(
+        withheld
+            .state()
+            .balances()
+            .position(&PositionKey {
+                account: case.account,
+                instrument: case.instrument,
+            })
+            .is_none(),
+        "a clean retraction does not prove the old units are current"
+    );
+}

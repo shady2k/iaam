@@ -39,7 +39,7 @@ use std::collections::HashSet;
 
 use iaam_core::custody::CustodyOrigin;
 use iaam_core::event::Event;
-use iaam_core::ids::OwnerId;
+use iaam_core::ids::{EventId, OwnerId};
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,7 +47,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::journal::find_duplicate;
-use crate::journal::read::hydrate_one;
 use crate::journal::reads::load_owner_events;
 use crate::journal::splits;
 use crate::journal::write::insert_event_in;
@@ -3525,6 +3524,13 @@ impl SqliteStore {
             Vec::new()
         };
         let alias_index = splits::IssAliases::new(&aliases);
+        // A split that already exists is verified against what the journal
+        // stored, and hydrating one event costs the same fixed statement count
+        // as a page of them (the header, the legs and one read per detail
+        // table). Reading each match on the spot made a repeat archive import
+        // pay that cost per split row; the matches are collected here and read
+        // in one batch after the loop.
+        let mut split_duplicates: Vec<(&Event, EventId)> = Vec::new();
         for event in &bundle.events {
             if let Some(existing) = find_duplicate(
                 &transaction,
@@ -3535,15 +3541,6 @@ impl SqliteStore {
                 ),
             )? {
                 if splits::is_iss_split(event) {
-                    let stored = hydrate_one(&transaction, existing)?.ok_or_else(|| {
-                        StoreError::BundleCorrupted {
-                            detail: format!(
-                                "ISS source row points to missing event {}",
-                                existing.inner()
-                            ),
-                        }
-                    })?;
-                    splits::validate_iss_duplicate(event, &stored)?;
                     if existing != event.id {
                         // A correction in this archive may name this exact ID.
                         // Skipping the event would drop part of the history.
@@ -3555,6 +3552,7 @@ impl SqliteStore {
                             ),
                         });
                     }
+                    split_duplicates.push((event, existing));
                 }
                 duplicates += 1;
                 continue;
@@ -3564,6 +3562,28 @@ impl SqliteStore {
             }
             insert_event_in(&transaction, event)?;
             inserted += 1;
+        }
+        if !split_duplicates.is_empty() {
+            let ids: Vec<EventId> = split_duplicates
+                .iter()
+                .map(|(_, existing)| *existing)
+                .collect();
+            let by_id: std::collections::BTreeMap<EventId, Event> =
+                crate::journal::read::hydrate(&transaction, &ids)?
+                    .into_iter()
+                    .map(|stored| (stored.id, stored))
+                    .collect();
+            for (event, existing) in split_duplicates {
+                let stored = by_id
+                    .get(&existing)
+                    .ok_or_else(|| StoreError::BundleCorrupted {
+                        detail: format!(
+                            "ISS source row points to missing event {}",
+                            existing.inner()
+                        ),
+                    })?;
+                splits::validate_iss_duplicate(event, stored)?;
+            }
         }
         if bundle.events.iter().any(splits::may_add_split_effect) {
             splits::validate_effective_slots(&load_owner_events(&transaction, owner)?)?;

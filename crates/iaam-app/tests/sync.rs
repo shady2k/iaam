@@ -8465,6 +8465,141 @@ async fn a_recorded_order_repeated_with_the_other_rounding_stays_duplicates() {
 }
 
 #[tokio::test]
+async fn a_recorded_order_with_residual_on_the_largest_fill_stays_duplicates() {
+    let mut saved_fees = vec![23; 26];
+    saved_fees[8] = 90;
+    let (second, before, after) =
+        sync_order_with_saved_fees(residual_order_fills(), 665, saved_fees, |_| {}).await;
+    assert_eq!(second.duplicates, 26, "{second:?}");
+    assert_eq!(second.set_aside, 0, "{second:?}");
+    // Equality includes the two original keys, the trade facts and coverage.
+    assert_eq!(after, before);
+    assert_eq!(coverage_gaps(&after), 0);
+}
+
+#[tokio::test]
+async fn a_recorded_order_with_residual_on_the_last_fill_stays_duplicates() {
+    let mut saved_fees = vec![23; 26];
+    saved_fees[8] = 92;
+    saved_fees[25] = 21;
+    let (second, before, after) =
+        sync_order_with_saved_fees(residual_order_fills(), 665, saved_fees, |repeat| {
+            repeat.fills.reverse();
+        })
+        .await;
+    assert_eq!(second.duplicates, 26, "{second:?}");
+    assert_eq!(second.set_aside, 0, "{second:?}");
+    assert_eq!(after, before);
+    assert_eq!(coverage_gaps(&after), 0);
+}
+
+#[tokio::test]
+async fn a_reported_correction_of_a_saved_residual_keeps_the_conflict() {
+    let mut saved_fees = vec![23; 26];
+    saved_fees[8] = 90;
+    let (second, before, after) =
+        sync_order_with_saved_fees(residual_order_fills(), 665, saved_fees, |repeat| {
+            let mut reported = vec![23; 26];
+            reported[8] = 91;
+            reported[25] = 22;
+            repeat.report_fees = Some(reported);
+        })
+        .await;
+    assert_eq!(second.duplicates, 24, "{second:?}");
+    assert_commission_conflicts(&second, 2);
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+    assert_trade_coverage_gap(&after);
+}
+
+#[tokio::test]
+async fn a_saved_residual_with_a_changed_order_total_keeps_the_conflict() {
+    let mut saved_fees = vec![23; 26];
+    saved_fees[8] = 90;
+    let (second, before, after) =
+        sync_order_with_saved_fees(residual_order_fills(), 665, saved_fees, |repeat| {
+            repeat.order_commission = 666;
+        })
+        .await;
+    assert_eq!(second.duplicates, 25, "{second:?}");
+    assert_commission_conflicts(&second, 1);
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+    assert_trade_coverage_gap(&after);
+}
+
+#[tokio::test]
+async fn a_saved_residual_on_another_fill_keeps_the_conflict() {
+    let mut saved_fees = vec![23; 26];
+    saved_fees[8] = 92;
+    saved_fees[12] = 21;
+    let (second, before, after) =
+        sync_order_with_saved_fees(residual_order_fills(), 665, saved_fees, |_| {}).await;
+    assert_eq!(second.duplicates, 23, "{second:?}");
+    assert_commission_conflicts(&second, 3);
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+    assert_trade_coverage_gap(&after);
+}
+
+#[tokio::test]
+async fn an_explicit_zero_in_a_mixed_report_keeps_saved_residual_conflicts() {
+    let fills = vec![("a", 100, 1), ("b", 100, 1), ("c", 100, 1), ("d", 200, 2)];
+    // Without report evidence, these same amounts would prove the repeat.
+    let (second, before, after) =
+        sync_order_with_saved_fees(fills, 3, vec![1, 1, 1, 0], |repeat| {
+            repeat.report_fees = Some(vec![1, 1, 0, 1]);
+            repeat.omit_report_fee_for = Some("a");
+        })
+        .await;
+    assert_eq!(second.duplicates, 2, "{second:?}");
+    assert_commission_conflicts(&second, 2);
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+    assert_trade_coverage_gap(&after);
+}
+
+fn residual_order_fills() -> Vec<(&'static str, i64, i64)> {
+    let ids = [
+        "fill-01", "fill-02", "fill-03", "fill-04", "fill-05", "fill-06", "fill-07", "fill-08",
+        "fill-09", "fill-10", "fill-11", "fill-12", "fill-13", "fill-14", "fill-15", "fill-16",
+        "fill-17", "fill-18", "fill-19", "fill-20", "fill-21", "fill-22", "fill-23", "fill-24",
+        "fill-25", "fill-26",
+    ];
+    ids.into_iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let quantity = if index == 8 { 4 } else { 1 };
+            (id, 1_700 * quantity, quantity)
+        })
+        .collect()
+}
+
+async fn sync_order_with_saved_fees(
+    fills: Vec<(&'static str, i64, i64)>,
+    total: i64,
+    mut saved_fees: Vec<i64>,
+    configure_repeat: impl FnOnce(&mut RepeatedOrderTinvest),
+) -> (iaam_app::sync::SyncOutcome, Vec<Event>, Vec<Event>) {
+    let (services, owner, account, instrument) = repeated_order_book();
+    bind_repeated_order_account(&services, owner, account).await;
+    let source = SourceId::new_random();
+    let recorded =
+        RepeatedOrderTinvest::new(instrument, fills.clone(), total, Some(saved_fees.clone()));
+    let first = sync_repeated_fixture(&services, owner, account, source, recorded).await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    assert_eq!(first.duplicates, 0, "{first:?}");
+    let before = load_all(&services, owner).await;
+    saved_fees.retain(|fee| *fee != 0);
+    saved_fees.sort_unstable();
+    assert_eq!(recorded_fees(&before), saved_fees);
+    assert_eq!(coverage_gaps(&before), 0);
+
+    let mut repeat = RepeatedOrderTinvest::new(instrument, fills, total, None);
+    configure_repeat(&mut repeat);
+    let second = sync_repeated_fixture(&services, owner, account, source, repeat.clone()).await;
+    assert_eq!(repeat.report_counts(), (1, 1));
+    let after = load_all(&services, owner).await;
+    (second, before, after)
+}
+
+#[tokio::test]
 async fn a_repeat_that_changes_the_order_commission_keeps_the_conflict() {
     let (_services, _owner, first, second, before, after, _counts) = sync_invented_order_twice(
         Some(vec![285, 315]),

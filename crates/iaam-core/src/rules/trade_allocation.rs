@@ -197,6 +197,27 @@ pub fn is_rounded_commission_split(
     fills: &[(CalcMoney, Quantity)],
     split: &[PostedMinor],
 ) -> Result<bool, AllocationError> {
+    commission_split_matches(total, fills, split, false)
+}
+
+/// Whether a recorded split fits the ordinary rounding bounds or assigns the
+/// residual to one fractional share after rounding all other exact shares to
+/// the nearest minor unit. The eligible shares are the first largest gross
+/// and the last fill in the caller's deterministic order.
+pub fn is_recorded_commission_split(
+    total: PostedMinor,
+    fills: &[(CalcMoney, Quantity)],
+    split: &[PostedMinor],
+) -> Result<bool, AllocationError> {
+    commission_split_matches(total, fills, split, true)
+}
+
+fn commission_split_matches(
+    total: PostedMinor,
+    fills: &[(CalcMoney, Quantity)],
+    split: &[PostedMinor],
+    allow_residual: bool,
+) -> Result<bool, AllocationError> {
     if fills.len() != split.len() || total.raw() < 0 || split.iter().any(|amount| amount.raw() < 0)
     {
         return Ok(false);
@@ -231,20 +252,49 @@ pub fn is_rounded_commission_split(
         return Ok(total.raw() == 0 && split.iter().all(|amount| amount.raw() == 0));
     }
 
+    let largest_fill = if allow_residual {
+        weights
+            .iter()
+            .max()
+            .and_then(|largest| weights.iter().position(|weight| weight == largest))
+    } else {
+        None
+    };
+    let fill_count = weights.len();
+    let mut within_bounds = true;
+    let mut matches_residual = allow_residual;
+    let mut assigned_residual = false;
     let mut posted = 0_i64;
-    for (weight, amount) in weights.into_iter().zip(split) {
+    for (index, (weight, amount)) in weights.into_iter().zip(split).enumerate() {
         let numerator = i128::from(total.raw())
             .checked_mul(weight)
             .ok_or(AllocationError::Overflow)?;
         let floor = numerator / weight_total;
-        let ceiling = floor + i128::from(numerator % weight_total != 0);
-        if i128::from(amount.raw()) != floor && i128::from(amount.raw()) != ceiling {
+        let remainder = numerator % weight_total;
+        let ceiling = floor + i128::from(remainder != 0);
+        let amount = amount.raw();
+        let share = i128::from(amount);
+        within_bounds &= share == floor || share == ceiling;
+        if matches_residual {
+            // Match posted-money rounding (halfway away from zero) with
+            // exact integer arithmetic and no doubled remainder to overflow.
+            let nearest = floor + i128::from(remainder >= weight_total - remainder);
+            if share != nearest {
+                matches_residual = !assigned_residual
+                    && remainder != 0
+                    && (largest_fill == Some(index) || index + 1 == fill_count);
+                assigned_residual = true;
+            }
+        }
+        if !within_bounds && !matches_residual {
             return Ok(false);
         }
         posted = posted
-            .checked_add(amount.raw())
+            .checked_add(amount)
             .ok_or(AllocationError::TotalOverflow)?;
     }
+    // With the other shares fixed and every amount nonnegative, equality
+    // makes the exceptional share the exact nonnegative residual.
     Ok(posted == total.raw())
 }
 
@@ -645,6 +695,57 @@ mod tests {
                 &[PostedMinor::new(0), PostedMinor::new(0)],
             ),
             Ok(true)
+        );
+    }
+
+    #[test]
+    fn recorded_residual_requires_independent_rounding_on_every_other_fill() {
+        let fills = ["1", "1", "1", "2", "2"].map(|gross| {
+            (
+                CalcMoney::new(dec(gross), CurrencyCode::Rub),
+                Quantity(dec("1")),
+            )
+        });
+        let total = PostedMinor::new(3);
+        let split = [0, 0, 0, 2, 1].map(PostedMinor::new);
+        assert_eq!(
+            is_recorded_commission_split(total, &fills, &split),
+            Ok(true)
+        );
+        assert_eq!(
+            is_rounded_commission_split(total, &fills, &split),
+            Ok(false)
+        );
+
+        // The last share is within floor..ceil, but it independently rounds
+        // to one. The first largest share cannot absorb that second change.
+        assert_eq!(
+            is_recorded_commission_split(total, &fills, &[0, 0, 0, 3, 0].map(PostedMinor::new)),
+            Ok(false)
+        );
+        assert_eq!(
+            is_recorded_commission_split(total, &fills, &[0, 0, 0, 3, 1].map(PostedMinor::new)),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn recorded_residual_keeps_an_exact_whole_share_fixed() {
+        let fills = ["1", "1", "2"].map(|gross| {
+            (
+                CalcMoney::new(dec(gross), CurrencyCode::Rub),
+                Quantity(dec("1")),
+            )
+        });
+        // Both half-minor shares independently round up. The last (and
+        // largest) share is exactly three and must still remain three.
+        assert_eq!(
+            is_recorded_commission_split(
+                PostedMinor::new(6),
+                &fills,
+                &[2, 2, 2].map(PostedMinor::new),
+            ),
+            Ok(false)
         );
     }
 

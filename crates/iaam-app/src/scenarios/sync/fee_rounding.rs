@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use iaam_core::event::Event;
 use iaam_core::ids::{AccountId, EventId};
-use iaam_core::rules::trade_allocation::is_rounded_commission_split;
+use iaam_core::rules::trade_allocation::{
+    is_recorded_commission_split, is_rounded_commission_split,
+};
 use iaam_ingest::dedup::matching_fill_commissions;
 use iaam_ingest::operation::{NormalizationContext, SubmittedOperation, normalize};
 
@@ -146,7 +148,8 @@ fn prove_order(
         }
     }
 
-    let is_split =
-        |split| is_rounded_commission_split(order.total.amount(), &weights, split).unwrap_or(false);
-    (is_split(&old_split) && is_split(&new_split)).then_some(repeats)
+    let total = order.total.amount();
+    (is_rounded_commission_split(total, &weights, &new_split).ok()?
+        && is_recorded_commission_split(total, &weights, &old_split).ok()?)
+    .then_some(repeats)
 }

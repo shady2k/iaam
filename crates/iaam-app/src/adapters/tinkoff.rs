@@ -2464,6 +2464,10 @@ fn fill_commission_order(operation: &ChannelOperation) -> Option<FillCommissionO
 
     let currency = operation.commission?.currency();
     let total = posted_commission(operation.commission, currency).ok()??;
+    // Use the same execution ID order as commission allocation, regardless
+    // of the order in which the cursor returns fills.
+    let mut trades: Vec<_> = operation.trades.iter().collect();
+    trades.sort_unstable_by(|left, right| left.num.cmp(&right.num));
     Some(FillCommissionOrder {
         broker_account: operation.broker_account_id.clone(),
         source_prefix: fill_source_id(&operation.operation_id, ""),
@@ -2473,9 +2477,8 @@ fn fill_commission_order(operation: &ChannelOperation) -> Option<FillCommissionO
             "",
         ),
         total: iaam_core::money::Money::new(PostedMinor::new(total), currency),
-        fills: operation
-            .trades
-            .iter()
+        fills: trades
+            .into_iter()
             .map(|trade| FillCommissionEvidence {
                 key_suffix: escape_component(&trade.num),
                 price: trade.price,

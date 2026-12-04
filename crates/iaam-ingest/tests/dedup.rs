@@ -7,8 +7,8 @@ use iaam_core::event::provenance::RawHash;
 use iaam_core::ids::{AccountId, EventId, InstrumentId, SourceId};
 use iaam_core::money::CurrencyCode;
 use iaam_ingest::dedup::{
-    DedupDecision, DedupKey, DedupLevel, DocumentContext, IdentityScope, KnownRecord, assess,
-    canonical_form, choose_key, fingerprint,
+    DedupDecision, DedupKey, DedupLevel, DocumentContext, IdentityScope, KnownRecord,
+    StatementRowKey, assess, canonical_form, choose_key, fingerprint, stamp_statement_row_keys,
 };
 use iaam_ingest::{OperationDates, OperationKind, SubmittedOperation};
 use time::macros::date;
@@ -68,6 +68,7 @@ fn from_stream(account: AccountId) -> DocumentContext {
 
 fn recorded(operation: &SubmittedOperation, context: &DocumentContext) -> KnownRecord {
     KnownRecord {
+        fact: None,
         event: EventId::new_random(),
         source: context
             .broker_api_source
@@ -842,4 +843,368 @@ fn the_canonical_fingerprint_is_frozen() {
         fingerprint(&operation).as_str(),
         "366eff5d4b6007730b75786c85d7d9fc73d317e48b1df5c71545dafa3eb3831c"
     );
+}
+
+/// A key of this form is the one a channel that states its order issued, and the
+/// recognition is the shape, not the string: a stored key is read back as text.
+#[test]
+fn a_statement_row_key_is_recognised_only_in_its_own_form() {
+    let account = AccountId::new_random();
+    let content = fingerprint(&deposit(account, 100_000));
+    let key = StatementRowKey::of(SourceId(Uuid::from_u128(7)), account, &content, 2);
+
+    assert_eq!(StatementRowKey::parse(key.as_str()).as_ref(), Some(&key));
+    assert_eq!(StatementRowKey::parse("client-1"), None);
+    // A different occurrence is a different row.
+    let other = StatementRowKey::of(SourceId(Uuid::from_u128(7)), account, &content, 3);
+    assert_ne!(key, other);
+}
+
+/// Two rows identical in content are two rows: the second occurrence gets its own
+/// key. The same list stamped twice gives the same keys, which is what makes a
+/// repeat of the answer recognisable (ADR 0042 point 4).
+#[test]
+fn stamping_indexes_identical_rows_and_leaves_named_rows_alone() {
+    let account = AccountId::new_random();
+    let source = SourceId(Uuid::from_u128(9));
+    let keyless = deposit(account, 100_000);
+    let mut named = deposit(account, 100_000);
+    named.source_operation_id = Some("source-1".to_owned());
+    let mut rows = vec![keyless.clone(), keyless.clone(), named];
+
+    assert_eq!(stamp_statement_row_keys(&mut rows, source), 2);
+
+    let keys: Vec<Option<&str>> = rows
+        .iter()
+        .map(|operation| operation.idempotency_key.as_deref())
+        .collect();
+    assert_ne!(keys[0], keys[1], "two occurrences are two rows: {keys:?}");
+    assert!(keys[0].is_some() && keys[1].is_some());
+    assert_eq!(keys[2], None, "a source identifier outranks a derived key");
+
+    let mut again = vec![keyless.clone(), keyless];
+    assert_eq!(stamp_statement_row_keys(&mut again, source), 2);
+    assert_eq!(
+        again
+            .iter()
+            .map(|operation| operation.idempotency_key.clone())
+            .collect::<Vec<_>>(),
+        rows.iter()
+            .take(2)
+            .map(|operation| operation.idempotency_key.clone())
+            .collect::<Vec<_>>(),
+        "the same statement derives the same keys"
+    );
+}
+
+/// Two keys a channel issued inside one channel and one account prove two rows,
+/// exactly as two source identifiers do; a key a client chose proves nothing.
+#[test]
+fn two_statement_keys_in_one_channel_do_not_read_as_one_row() {
+    let account = AccountId::new_random();
+    let context = from_stream(account);
+    let content = fingerprint(&deposit(account, 100_000));
+    let source = context.broker_api_source.expect("channel");
+    let first = StatementRowKey::of(source, account, &content, 0);
+    let second = StatementRowKey::of(source, account, &content, 1);
+
+    let known = vec![KnownRecord {
+        fact: None,
+        idempotency_key: Some(first.as_str().to_owned()),
+        source_operation_id: None,
+        ..recorded(&deposit(account, 100_000), &context)
+    }];
+    let mut incoming = deposit(account, 100_000);
+    incoming.idempotency_key = Some(second.as_str().to_owned());
+    let (decision, rule) = iaam_ingest::dedup::assess_with_rule(
+        choose_key(&incoming, &context).as_ref(),
+        &fingerprint(&incoming),
+        &context,
+        &known,
+    );
+    assert_eq!(decision, DedupDecision::Fresh);
+    assert_eq!(
+        rule,
+        iaam_ingest::dedup::DedupRule::DistinctSourceKeysWithinChannel
+    );
+
+    // A client's own key is not that evidence: two of them leave the fingerprint
+    // match a hint, as before.
+    let mut client = known[0].clone();
+    client.idempotency_key = Some("client-1".to_owned());
+    let mut incoming = deposit(account, 100_000);
+    incoming.idempotency_key = Some("client-2".to_owned());
+    assert_eq!(
+        assess(
+            choose_key(&incoming, &context).as_ref(),
+            &fingerprint(&incoming),
+            &context,
+            std::slice::from_ref(&client)
+        ),
+        DedupDecision::PossibleDuplicate {
+            of: client.event,
+            level: DedupLevel::Probabilistic,
+        }
+    );
+}
+
+#[test]
+fn a_changed_amount_under_a_recorded_identifier_is_a_conflict_and_not_a_duplicate() {
+    // A broker that corrects an amount keeps the identifier it already used. The
+    // identifier says *which* fact this is; the journal's fingerprint says what
+    // the fact was. Answering the corrected row with the first one's verdict
+    // leaves the wrong number in the journal and tells the caller the repeat
+    // landed (`iaam-mkbfh.9`, ALX-2713 finding 2).
+    let account = AccountId::new_random();
+    let context = from_stream(account);
+    let mut first = deposit(account, 100_000);
+    first.source_operation_id = Some("OP-corrected".to_owned());
+    let known = vec![recorded(&first, &context)];
+
+    let mut corrected = first.clone();
+    corrected.kind = OperationKind::Deposit {
+        amount_minor: 125_000,
+        currency: CurrencyCode::Rub,
+    };
+
+    let (decision, rule) = iaam_ingest::dedup::assess_operation(&corrected, &context, &known, None);
+    assert_eq!(
+        decision,
+        DedupDecision::Conflict {
+            key: DedupKey::SourceOperationId("OP-corrected".to_owned()),
+            existing: known[0].event,
+        },
+        "the same identifier with another amount is a different fact"
+    );
+    assert_eq!(
+        rule,
+        iaam_ingest::dedup::DedupRule::SameIdentityChangedContent
+    );
+    assert!(
+        !decision.records_the_row(),
+        "a conflict is not recorded and is not silently skipped either"
+    );
+
+    // The unchanged repeat is still the recorded fact: the content decides, and
+    // an equal content under the same name stays a duplicate.
+    let (same, rule) = iaam_ingest::dedup::assess_operation(&first, &context, &known, None);
+    assert_eq!(
+        same,
+        DedupDecision::Duplicate {
+            key: DedupKey::SourceOperationId("OP-corrected".to_owned()),
+            existing: known[0].event,
+        }
+    );
+    assert_eq!(rule, iaam_ingest::dedup::DedupRule::KeyMatch);
+}
+
+#[test]
+fn a_historical_fingerprint_requires_proof_from_the_recorded_fact() {
+    use iaam_core::event::kind::TaxOrigin;
+    use iaam_core::event::provenance::ParserVersion;
+    use iaam_core::ids::OwnerId;
+    use iaam_core::numeric::decimal::Dec;
+    use iaam_ingest::dedup::{DedupRule, RecordedFact, assess_operation};
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let other = InstrumentId::new_random();
+    let context = from_stream(account);
+    let normalization = NormalizationContext {
+        owner: OwnerId::new_random(),
+        source: context.broker_api_source.unwrap(),
+        parser_version: ParserVersion("invented/1".to_owned()),
+    };
+    let mut operation = deposit(account, 1_300);
+    operation.source_operation_id = Some("historical-key".to_owned());
+    let tax = |instrument| OperationKind::Tax {
+        amount_minor: 1_300,
+        currency: CurrencyCode::Rub,
+        origin: TaxOrigin::WithheldAtSource,
+        instrument,
+    };
+    let buy = |fee_minor| OperationKind::Buy {
+        instrument,
+        custody: None,
+        quantity: Dec::one(),
+        gross_minor: 1_300,
+        fee_minor,
+        basis_fee: None,
+        accrued_interest_minor: None,
+        currency: CurrencyCode::Rub,
+    };
+
+    for (prior, fresh, changes_date, expected) in [
+        (tax(None), tax(None), false, DedupRule::KeyMatchRecordedFact),
+        (
+            tax(None),
+            tax(Some(instrument)),
+            false,
+            DedupRule::KeyMatchRecordedFact,
+        ),
+        (
+            tax(Some(instrument)),
+            tax(Some(other)),
+            false,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            tax(Some(instrument)),
+            tax(None),
+            false,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            tax(None),
+            tax(None),
+            true,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            buy(None),
+            buy(Some(100)),
+            false,
+            DedupRule::SameIdentityChangedContent,
+        ),
+    ] {
+        operation.kind = prior;
+        operation.dates.cash_posted = Some(date!(2026 - 04 - 01));
+        let original = normalize(&operation, &normalization).unwrap().event;
+        let mut known = recorded(&operation, &context);
+        known.fingerprint = hash("a");
+
+        operation.kind = fresh;
+        if changes_date {
+            operation.dates.cash_posted = Some(date!(2026 - 04 - 02));
+        }
+        let event = normalize(&operation, &normalization).unwrap().event;
+        assert_eq!(
+            assess_operation(
+                &operation,
+                &context,
+                std::slice::from_ref(&known),
+                Some(&event)
+            )
+            .1,
+            DedupRule::SameIdentityChangedContent,
+            "a key and an incomparable fingerprint are insufficient without the recorded fact"
+        );
+
+        known.fact = Some(RecordedFact::of(&original));
+        let (decision, rule) = assess_operation(&operation, &context, &[known], Some(&event));
+        assert_eq!(rule, expected, "{operation:?}");
+        assert_eq!(
+            matches!(decision, DedupDecision::Duplicate { .. }),
+            expected == DedupRule::KeyMatchRecordedFact
+        );
+    }
+}
+
+#[test]
+fn a_recorded_fill_states_its_commission_apart_from_the_order_split() {
+    use iaam_core::event::provenance::ParserVersion;
+    use iaam_core::ids::OwnerId;
+    use iaam_core::money::{CalcMoney, PostedMinor};
+    use iaam_core::numeric::decimal::Dec;
+    use iaam_ingest::dedup::matching_fill_commissions;
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let normalization = NormalizationContext {
+        owner: OwnerId::new_random(),
+        source: SourceId::new_random(),
+        parser_version: ParserVersion("invented/1".to_owned()),
+    };
+    let fee = |minor: i64| {
+        CalcMoney::new(
+            Dec::new(rust_decimal::Decimal::new(minor, 2)),
+            CurrencyCode::Rub,
+        )
+    };
+    let fill = |basis_fee: Option<i64>, gross_minor: i64, quantity: u64, day: time::Date| {
+        SubmittedOperation {
+            account,
+            kind: OperationKind::Sell {
+                instrument,
+                custody: None,
+                quantity: Dec::new(rust_decimal::Decimal::from(quantity)),
+                gross_minor,
+                fee_minor: None,
+                basis_fee: basis_fee.map(fee),
+                accrued_interest_minor: None,
+                currency: CurrencyCode::Rub,
+            },
+            dates: OperationDates {
+                trade: Some(day),
+                ..OperationDates::default()
+            },
+            source_time: None,
+            idempotency_key: Some("invented-order#fill".to_owned()),
+            source_operation_id: Some("invented-order#fill".to_owned()),
+            source_position_id: None,
+            source_category: None,
+            owner_category: None,
+            source_code: None,
+            source_kind: None,
+            description: None,
+            counterparty: None,
+        }
+    };
+    let day = date!(2026 - 03 - 15);
+    let recorded = normalize(&fill(Some(285), 1_000, 1, day), &normalization)
+        .unwrap()
+        .event;
+    let compare = |recorded: &iaam_core::event::Event, fresh: &SubmittedOperation| {
+        let fresh = normalize(fresh, &normalization).unwrap().event;
+        matching_fill_commissions(recorded, &fresh)
+    };
+
+    // Another rounding of the same order commission is still this fill.
+    assert_eq!(
+        compare(&recorded, &fill(Some(286), 1_000, 1, day)),
+        Some((PostedMinor::new(285), PostedMinor::new(286)))
+    );
+    // A fill recorded without a commission states a zero one.
+    assert_eq!(
+        compare(&recorded, &fill(None, 1_000, 1, day)),
+        Some((PostedMinor::new(285), PostedMinor::new(0)))
+    );
+    let mut free_recorded = recorded.clone();
+    free_recorded.kind = normalize(&fill(None, 1_000, 1, day), &normalization)
+        .unwrap()
+        .event
+        .kind;
+    assert_eq!(
+        compare(&free_recorded, &fill(Some(0), 1_000, 1, day)),
+        Some((PostedMinor::new(0), PostedMinor::new(0)))
+    );
+
+    // Everything else about the fill must be equal, and only a fill answers.
+    let elsewhere = date!(2026 - 03 - 16);
+    for (fresh, why) in [
+        (fill(Some(285), 1_100, 1, day), "changed gross"),
+        (fill(Some(285), 1_000, 2, day), "changed quantity"),
+        (fill(Some(285), 1_000, 1, elsewhere), "changed day"),
+        (deposit(account, 1_000), "not a fill"),
+    ] {
+        assert_eq!(
+            compare(&recorded, &fresh),
+            None,
+            "{why}: the record is not this fill beyond its order's split"
+        );
+    }
+    let mut buy = fill(Some(285), 1_000, 1, day);
+    buy.kind = OperationKind::Buy {
+        instrument,
+        custody: None,
+        quantity: Dec::new(rust_decimal::Decimal::from(1)),
+        gross_minor: 1_000,
+        fee_minor: None,
+        basis_fee: Some(fee(285)),
+        accrued_interest_minor: None,
+        currency: CurrencyCode::Rub,
+    };
+    assert_eq!(compare(&recorded, &buy), None);
 }

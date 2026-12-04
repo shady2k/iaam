@@ -37,8 +37,8 @@ use uuid::Uuid;
 use time::{Date, OffsetDateTime};
 
 use crate::ports::{
-    BrokerChannel, BrokerError, BrokerRequestContext, InstrumentDirectory, ParsedOperations,
-    PortfolioAsOf, PortfolioSnapshot, Quarantined,
+    BrokerChannel, BrokerError, BrokerRequestContext, FillCommissionEvidence, FillCommissionOrder,
+    InstrumentDirectory, ParsedOperations, PortfolioAsOf, PortfolioSnapshot, Quarantined,
 };
 
 #[path = "tinkoff_report.rs"]
@@ -543,8 +543,6 @@ struct TradeFillIdentity {
     idempotency_key: String,
 }
 
-// The prospective identity does not require payment to be posted. Keep this
-// shared with trade emission so report admission cannot invent another key.
 fn trade_fill_identity(account: &str, operation_id: &str, trade_id: &str) -> TradeFillIdentity {
     TradeFillIdentity {
         source_operation_id: fill_source_id(operation_id, trade_id),
@@ -573,7 +571,8 @@ fn subminor_nonpayment_is_valid(operation: &ChannelOperation) -> bool {
 }
 
 enum ReportAdmission {
-    Recorded(Vec<iaam_core::ids::EventId>),
+    Recorded(usize),
+    Settlement,
     Fresh,
     Unmapped,
 }
@@ -604,7 +603,7 @@ fn report_admission(
         row: None,
         identity_scope: IdentityScope::Account,
     };
-    let existing = if iaam_broker::tinkoff::needs_report_payment(operation) {
+    if iaam_broker::tinkoff::needs_report_payment(operation) {
         if order_state_reason(&kind, &operation.state).is_some()
             || operation.operation_id.is_empty()
             || required_instrument(operation).is_err()
@@ -618,46 +617,27 @@ fn report_admission(
         {
             return Ok(ReportAdmission::Unmapped);
         }
-        operation
-            .trades
-            .iter()
-            .map(|trade| {
-                let identity = trade_fill_identity(
-                    &operation.broker_account_id,
-                    &operation.operation_id,
-                    &trade.num,
-                );
-                dedup::assess_identity(
-                    Some(&identity.source_operation_id),
-                    Some(&identity.idempotency_key),
-                    &context,
-                    known,
-                )
-                .map(|(_, existing)| existing)
-            })
-            .collect::<Option<Vec<_>>>()
+        return Ok(ReportAdmission::Settlement);
+    }
+    let (preview, _) = adapt_operations_with_currencies(
+        account,
+        vec![operation.clone()],
+        dictionary,
+        currency_rows,
+    )?;
+    if preview.accepted.is_empty() || !preview.quarantined.is_empty() {
+        return Ok(ReportAdmission::Unmapped);
+    }
+    if preview.accepted.iter().all(|mapped| {
+        matches!(
+            dedup::assess_operation(mapped, &context, known, None).0,
+            DedupDecision::Duplicate { .. }
+        )
+    }) {
+        Ok(ReportAdmission::Recorded(preview.accepted.len()))
     } else {
-        let (preview, _) = adapt_operations_with_currencies(
-            account,
-            vec![operation.clone()],
-            dictionary,
-            currency_rows,
-        )?;
-        if preview.accepted.is_empty() || !preview.quarantined.is_empty() {
-            return Ok(ReportAdmission::Unmapped);
-        }
-        preview
-            .accepted
-            .iter()
-            .map(
-                |mapped| match dedup::assess_operation(mapped, &context, known).0 {
-                    DedupDecision::Duplicate { existing, .. } => Some(existing),
-                    _ => None,
-                },
-            )
-            .collect::<Option<Vec<_>>>()
-    };
-    Ok(existing.map_or(ReportAdmission::Fresh, ReportAdmission::Recorded))
+        Ok(ReportAdmission::Fresh)
+    }
 }
 
 fn received_by_type(operations: &[ChannelOperation]) -> std::collections::BTreeMap<&str, usize> {
@@ -754,8 +734,16 @@ impl BrokerChannel for TinkoffChannel {
         questions_timestamps::trace_timestamps(&operations, from, to);
         questions_commission::trace_commission(&operations, &[]);
         questions_zone::trace_trading_zone(&operations, &[]);
+        let mut order_ids = HashSet::new();
+        let mut repeated_orders = HashSet::new();
+        for operation in &operations {
+            if operation.broker_account_id == broker_account
+                && !order_ids.insert(operation.operation_id.as_str())
+            {
+                repeated_orders.insert(fill_source_id(&operation.operation_id, ""));
+            }
+        }
         let received = operations.len();
-        let mut duplicates = Vec::new();
         let mut has_out_of_interval_trade = false;
         let mut diagnostic_operations = diagnostics::capture(&operations);
         tracing::info!(
@@ -891,104 +879,140 @@ impl BrokerChannel for TinkoffChannel {
             "broker sync phase complete"
         );
         *self.diagnostic_operations.lock().await = diagnostic_operations;
-        let mut fresh_operations = Vec::new();
+        let mut recorded_orders = Vec::new();
+        let mut report_operations = Vec::new();
+        let mut report_candidates = Vec::new();
         let mut recorded_facts = 0;
-        let mut retained = Vec::new();
-        for operation in checked {
-            match report_admission(
-                &operation,
+        for (index, operation) in checked.iter().enumerate() {
+            let admission = report_admission(
+                operation,
                 account,
                 self.source,
                 context.known,
                 &self.dictionary,
                 &currency_rows,
-            )? {
-                ReportAdmission::Recorded(existing) => {
-                    recorded_facts += existing.len();
-                    if iaam_broker::tinkoff::needs_report_payment(&operation) {
-                        for (row_index, trade) in operation.trades.iter().enumerate() {
-                            tracing::debug!(
-                                phase = "map", row_index,
-                                source = %self.source.inner(),
-                                source_operation_id = fill_source_id(&operation.operation_id, &trade.num),
-                                rule = "key_match", verdict = "duplicate",
-                                "broker sync dedup assessment"
-                            );
-                        }
-                        duplicates.extend(existing);
-                        has_out_of_interval_trade |= operation.trades.iter().any(|trade| {
-                            let date = trade.at.to_offset(time::UtcOffset::UTC).date();
-                            date < from || date > to
-                        });
-                        continue;
-                    }
+            )?;
+            match admission {
+                ReportAdmission::Recorded(count) => {
+                    recorded_facts += count;
+                    recorded_orders.push(index);
+                }
+                ReportAdmission::Settlement => {
+                    has_out_of_interval_trade |= operation.trades.iter().any(|trade| {
+                        let date = trade.at.to_offset(time::UtcOffset::UTC).date();
+                        date < from || date > to
+                    });
+                    report_candidates.push((index, true));
+                    report_operations.push(operation.clone());
                 }
                 ReportAdmission::Fresh => {
-                    if iaam_broker::tinkoff::needs_report_payment(&operation)
-                        || operation.commission.is_some()
+                    if operation.commission.is_some()
                         || (self.question_reports_enabled
                             && (!questions_commission::affected_dates(std::slice::from_ref(
-                                &operation,
+                                operation,
                             ))
                             .is_empty()
                                 || !questions_zone::affected_dates(std::slice::from_ref(
-                                    &operation,
+                                    operation,
                                 ))
                                 .is_empty()))
                     {
-                        fresh_operations.push(operation.clone());
+                        report_candidates.push((index, false));
+                        report_operations.push(operation.clone());
                     }
                 }
                 ReportAdmission::Unmapped => {}
             }
-            retained.push(operation);
         }
         tracing::debug!(
             received,
-            fresh_mapped_trades = fresh_operations.len(),
+            report_candidates = report_operations.len(),
             recorded_facts,
             question_reports_enabled = self.question_reports_enabled,
             "T-Invest report enrichment admission"
         );
-        let settlement_rows = self
-            .resolve_report_payments(&mut fresh_operations, broker_account, from, to, context)
+        let mut settlement = self
+            .resolve_report_payments(&mut report_operations, broker_account, from, to, context)
             .await?;
-        // Payment resolution reparses source JSON. Copy the resolved rows back
-        // without losing the instrument identities already resolved above.
-        for operation in &mut retained {
-            if let Some(resolved) = fresh_operations
-                .iter()
-                .find(|fresh| fresh.deduplication_key == operation.deduplication_key)
-            {
-                *operation = resolved.clone();
-            }
-        }
-        let question_operations = fresh_operations;
-        let mut checked = retained;
         let report_rows = self
             .read_question_reports(
-                &question_operations,
+                &report_operations,
                 broker_account,
                 (from, to),
                 context,
-                &settlement_rows,
+                &settlement,
             )
             .await;
-        for operation in &mut checked {
-            if !question_operations
-                .iter()
-                .any(|fresh| fresh.deduplication_key == operation.deduplication_key)
-            {
-                continue;
+        if self.question_reports_enabled {
+            questions_commission::trace_commission(&report_operations, &report_rows);
+            questions_zone::trace_trading_zone(&report_operations, &report_rows);
+        }
+
+        let mut unconfirmed = HashSet::new();
+        let mut report_backed_fills = BTreeSet::new();
+        for (candidate, ((index, needs_settlement), mut operation)) in report_candidates
+            .into_iter()
+            .zip(report_operations)
+            .enumerate()
+        {
+            if needs_settlement {
+                let result = match settlement.refusals.remove(&candidate) {
+                    Some(reason) => Err(reason),
+                    None => settlement_commissions(&operation),
+                };
+                match result {
+                    Ok(resolved) => {
+                        report_backed_fills.extend(resolved.trades.iter().map(|trade| {
+                            trade_fill_identity(
+                                &resolved.broker_account_id,
+                                &resolved.operation_id,
+                                &trade.num,
+                            )
+                            .idempotency_key
+                        }));
+                        operation = resolved;
+                    }
+                    Err(reason) => {
+                        unconfirmed.insert(index);
+                        refused.push(Quarantined {
+                            raw: std::mem::take(&mut checked[index].raw),
+                            reason: format!("broker report trade could not be confirmed: {reason}"),
+                            dimensions: cash_positions(),
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                match iaam_broker::tinkoff::resolve_report_commissions(&operation, &report_rows) {
+                    Ok(resolved) => operation = resolved,
+                    Err(error) => operation.rejection = Some(error),
+                }
             }
-            match iaam_broker::tinkoff::resolve_report_commissions(operation, &report_rows) {
-                Ok(resolved) => *operation = resolved,
-                Err(error) => operation.rejection = Some(error),
+            checked[index] = operation;
+        }
+        // A recorded identity can skip requesting a report of its own. Reuse
+        // any rows already fetched for this window before deciding its commission.
+        if !report_rows.is_empty() {
+            for index in recorded_orders {
+                let operation = &mut checked[index];
+                match iaam_broker::tinkoff::resolve_report_commissions(operation, &report_rows) {
+                    Ok(resolved) => *operation = resolved,
+                    Err(error) => operation.rejection = Some(error),
+                }
             }
         }
+        let checked = checked
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, operation)| (!unconfirmed.contains(&index)).then_some(operation))
+            .collect();
         let (mut parsed, accounting) =
             adapt_operations_with_currencies(account, checked, &self.dictionary, &currency_rows)?;
-        parsed.duplicates = duplicates;
+        parsed.report_backed_fills = report_backed_fills;
+        parsed.fill_commission_orders.retain(|order| {
+            order.broker_account == broker_account
+                && !repeated_orders.contains(&order.source_prefix)
+        });
         parsed.has_out_of_interval_trade = has_out_of_interval_trade;
         for pending in &mut parsed.pending_redemptions {
             pending.blocked_tca_flag = pending
@@ -1019,10 +1043,6 @@ impl BrokerChannel for TinkoffChannel {
                 parsed.accepted.len() + parsed.journal.len() + parsed.pending_redemptions.len(),
             "T-Invest operations accounted"
         );
-        if self.question_reports_enabled {
-            questions_commission::trace_commission(&question_operations, &report_rows);
-            questions_zone::trace_trading_zone(&question_operations, &report_rows);
-        }
         Ok(parsed)
     }
 
@@ -1553,6 +1573,7 @@ fn adapt_operations_with_currencies(
         ));
     }
     let mut accepted = Vec::new();
+    let mut fill_commission_orders = Vec::new();
     let mut journal = Vec::new();
     let mut pending_redemptions = Vec::new();
     let mut quarantined = Vec::new();
@@ -1767,10 +1788,14 @@ fn adapt_operations_with_currencies(
                 continue;
             }
             let dimensions = dimensions_for_kind(&kind);
+            let commission_order = fill_commission_order(&operation);
             match trade_operations(account, operation, kind)
                 .map_err(|error| error.with_dimensions(dimensions))
             {
-                Ok(operations) => accepted.extend(operations),
+                Ok(operations) => {
+                    accepted.extend(operations);
+                    fill_commission_orders.extend(commission_order);
+                }
                 Err(RowRefusal::Row { reason, dimensions }) => {
                     trace_quarantined_operation(&operation_id, &source_kind, "conversion");
                     quarantined.push(Quarantined {
@@ -1828,8 +1853,9 @@ fn adapt_operations_with_currencies(
         - accounting.quarantined_trade;
     Ok((
         ParsedOperations {
-            duplicates: Vec::new(),
             has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders,
             accepted,
             journal,
             pending_redemptions,
@@ -2423,6 +2449,46 @@ fn trade_row_reason(operation: &ChannelOperation, kind: &ChannelOperationKind) -
     trade_gross_allocations(payment, accrued, &operation.trades, currency).err()
 }
 
+fn fill_commission_order(operation: &ChannelOperation) -> Option<FillCommissionOrder> {
+    // Open and partially executed orders can map real fills, but cannot
+    // establish the complete set for a rounding comparison.
+    if operation.state != ChannelOrderState::Executed
+        || operation.quantity != Some(operation.quantity_done)
+        || operation.quantity_rest != iaam_core::money::Quantity::zero()
+        || operation.operation_id.is_empty()
+        || operation.trades.len() < 2
+        || operation.trades.iter().any(|trade| trade.num.is_empty())
+    {
+        return None;
+    }
+
+    let currency = operation.commission?.currency();
+    let total = posted_commission(operation.commission, currency).ok()??;
+    // Use the same execution ID order as commission allocation, regardless
+    // of the order in which the cursor returns fills.
+    let mut trades: Vec<_> = operation.trades.iter().collect();
+    trades.sort_unstable_by(|left, right| left.num.cmp(&right.num));
+    Some(FillCommissionOrder {
+        broker_account: operation.broker_account_id.clone(),
+        source_prefix: fill_source_id(&operation.operation_id, ""),
+        idempotency_prefix: composite_identity(
+            &operation.broker_account_id,
+            &operation.operation_id,
+            "",
+        ),
+        total: iaam_core::money::Money::new(PostedMinor::new(total), currency),
+        fills: trades
+            .into_iter()
+            .map(|trade| FillCommissionEvidence {
+                key_suffix: escape_component(&trade.num),
+                price: trade.price,
+                quantity: trade.quantity,
+                reported_commission: trade.broker_commission,
+            })
+            .collect(),
+    })
+}
+
 fn trade_operations(
     account: AccountId,
     operation: ChannelOperation,
@@ -2594,6 +2660,47 @@ fn posted_commission(
         .checked_abs()
         .map(Some)
         .ok_or_else(|| row_unparsable("commission magnitude is not representable"))
+}
+
+fn settlement_commissions(operation: &ChannelOperation) -> Result<ChannelOperation, String> {
+    let rows = operation.raw["brokerReportSettlement"]
+        .as_array()
+        .ok_or_else(|| "confirmed settlement rows are missing".to_owned())?;
+    let resolved = iaam_broker::tinkoff::resolve_report_commissions(operation, rows)
+        .map_err(|error| error.to_string())?;
+    // One unknown fee is fixed by the order total. Two unknown fees can
+    // only be inferred exactly when there is no commission left to split.
+    if let Some(commission) = resolved.commission
+        && resolved
+            .trades
+            .iter()
+            .filter(|trade| trade.broker_commission.is_none())
+            .take(2)
+            .count()
+            == 2
+    {
+        let allocation_error = |error: RowRefusal| match error {
+            RowRefusal::Row { reason, .. } | RowRefusal::Adapter(reason) => reason,
+        };
+        if let Some(total) =
+            posted_commission(Some(commission), commission.currency()).map_err(allocation_error)?
+        {
+            let allocations =
+                allocate_trade_commission(total, &resolved.trades, &resolved.operation_id)
+                    .map_err(allocation_error)?;
+            if resolved
+                .trades
+                .iter()
+                .zip(allocations)
+                .any(|(trade, fee)| trade.broker_commission.is_none() && fee != 0)
+            {
+                return Err(
+                    "report does not establish the commission for each execution".to_owned(),
+                );
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 fn allocate_trade_commission(
@@ -3359,10 +3466,10 @@ mod tests {
             .client
             .generate_broker_report(
                 "invented",
-                "2026-08-01T00:00:00Z",
-                "2026-08-31T00:00:00Z",
+                ("2026-08-01T00:00:00Z", "2026-08-31T00:00:00Z"),
                 None,
                 broker_context(None).allowance,
+                iaam_broker::tinkoff::ReportRead::Cached,
             )
             .await
             .unwrap();
@@ -3438,10 +3545,10 @@ mod tests {
             .client
             .generate_broker_report(
                 "invented",
-                "2026-08-01T00:00:00Z",
-                "2026-08-31T00:00:00Z",
+                ("2026-08-01T00:00:00Z", "2026-08-31T00:00:00Z"),
                 None,
                 broker_context(None).allowance,
+                iaam_broker::tinkoff::ReportRead::Cached,
             )
             .await
             .unwrap();
@@ -3497,10 +3604,10 @@ mod tests {
             .client
             .generate_broker_report(
                 "invented",
-                "2026-08-01T00:00:00Z",
-                "2026-08-31T00:00:00Z",
+                ("2026-08-01T00:00:00Z", "2026-08-31T00:00:00Z"),
                 None,
                 broker_context(None).allowance,
+                iaam_broker::tinkoff::ReportRead::Cached,
             )
             .await
             .unwrap();
@@ -3586,10 +3693,10 @@ mod tests {
             .client
             .generate_broker_report(
                 "invented",
-                "2026-08-01T00:00:00Z",
-                "2026-08-31T00:00:00Z",
+                ("2026-08-01T00:00:00Z", "2026-08-31T00:00:00Z"),
                 None,
                 broker_context(None).allowance,
+                iaam_broker::tinkoff::ReportRead::Cached,
             )
             .await
             .unwrap();
@@ -3647,10 +3754,10 @@ mod tests {
             .client
             .generate_broker_report(
                 "invented",
-                "2026-08-01T00:00:00Z",
-                "2026-08-31T00:00:00Z",
+                ("2026-08-01T00:00:00Z", "2026-08-31T00:00:00Z"),
                 None,
                 broker_context(None).allowance,
+                iaam_broker::tinkoff::ReportRead::Cached,
             )
             .await
             .unwrap();
@@ -3996,13 +4103,17 @@ mod tests {
         operation.instrument_uid = Some(InstrumentId::new_random().inner().to_string());
         let mapped =
             trade_operations(account, operation.clone(), super::ChannelOperationKind::Buy).unwrap();
+        // The admission is about the row the channel emitted, so the record it is
+        // compared against names that row's own content: the identity alone does
+        // not say the fact is the one the journal holds (ALX-2713 finding 2).
         let record = KnownRecord {
             event: EventId::new_random(),
             source,
             account,
             source_operation_id: Some("legacy source key".to_owned()),
             idempotency_key: mapped[0].idempotency_key.clone(),
-            fingerprint: RawHash::parse(&"a".repeat(64)).unwrap(),
+            fact: None,
+            fingerprint: iaam_ingest::dedup::fingerprint(&mapped[0]),
             document: None,
             sheet: None,
             row: None,
@@ -4014,12 +4125,29 @@ mod tests {
                 &operation,
                 account,
                 source,
-                &[record],
+                std::slice::from_ref(&record),
                 &dictionary,
                 &currencies,
             )
             .unwrap(),
             super::ReportAdmission::Recorded(_)
+        ));
+        // The same identity and another content is not the recorded row, and the
+        // admission does not claim it is: the sync's own comparison inside the
+        // transaction is what reports it.
+        let mut changed = record.clone();
+        changed.fingerprint = RawHash::parse(&"a".repeat(64)).unwrap();
+        assert!(matches!(
+            super::report_admission(
+                &operation,
+                account,
+                source,
+                &[changed],
+                &dictionary,
+                &currencies
+            )
+            .unwrap(),
+            super::ReportAdmission::Fresh
         ));
         assert!(matches!(
             super::report_admission(&operation, account, source, &[], &dictionary, &currencies,)
@@ -4050,7 +4178,7 @@ mod tests {
         };
         assert!(matches!(
             admission(&operation),
-            super::ReportAdmission::Fresh
+            super::ReportAdmission::Settlement
         ));
         let mut missing_figi = operation.clone();
         missing_figi.figi = None;
@@ -4066,99 +4194,6 @@ mod tests {
         assert!(iaam_broker::tinkoff::needs_report_payment(&operation));
         assert!(matches!(
             admission(&operation),
-            super::ReportAdmission::Unmapped
-        ));
-    }
-
-    #[test]
-    fn report_admission_uses_every_fill_key_and_keeps_partial_orders_fresh() {
-        use iaam_core::{event::provenance::RawHash, ids::EventId};
-        use iaam_ingest::dedup::KnownRecord;
-        let account = AccountId::new_random();
-        let source = SourceId::new_random();
-        let mut operation = report_operation();
-        operation.operation_id = "order/#%".to_owned();
-        operation.position_uid = Some("position".to_owned());
-        operation.instrument_uid = Some(InstrumentId::new_random().inner().to_string());
-        operation.trades[0].num = "fill/#%".to_owned();
-        let mut second = operation.trades[0].clone();
-        second.num = "second".to_owned();
-        operation.trades.push(second);
-        operation.quantity_done = iaam_core::money::sum_quantities(
-            &operation
-                .trades
-                .iter()
-                .map(|trade| trade.quantity)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let dictionary = dictionary();
-        let currency_rows = std::collections::HashMap::new();
-        let mut records: Vec<_> = operation
-            .trades
-            .iter()
-            .map(|trade| {
-                let identity = super::trade_fill_identity(
-                    &operation.broker_account_id,
-                    &operation.operation_id,
-                    &trade.num,
-                );
-                KnownRecord {
-                    event: EventId::new_random(),
-                    source,
-                    account,
-                    source_operation_id: Some(identity.source_operation_id),
-                    idempotency_key: Some(identity.idempotency_key),
-                    fingerprint: RawHash::parse(&"a".repeat(64)).unwrap(),
-                    document: None,
-                    sheet: None,
-                    row: None,
-                }
-            })
-            .collect();
-        let admission = |operation: &iaam_broker::tinkoff::ChannelOperation,
-                         account,
-                         records: &[KnownRecord]| {
-            super::report_admission(
-                operation,
-                account,
-                source,
-                records,
-                &dictionary,
-                &currency_rows,
-            )
-            .unwrap()
-        };
-        assert!(matches!(
-            admission(&operation, account, &records[..1]),
-            super::ReportAdmission::Fresh
-        ));
-        let super::ReportAdmission::Recorded(existing) = admission(&operation, account, &records)
-        else {
-            panic!("every fill is recorded");
-        };
-        assert_eq!(
-            existing,
-            records
-                .iter()
-                .map(|record| record.event)
-                .collect::<Vec<_>>()
-        );
-        // Storage also recognizes an older source key through idempotency.
-        for record in &mut records {
-            record.source_operation_id = Some("legacy source key".to_owned());
-        }
-        assert!(matches!(
-            admission(&operation, account, &records),
-            super::ReportAdmission::Recorded(_)
-        ));
-        assert!(matches!(
-            admission(&operation, AccountId::new_random(), &records),
-            super::ReportAdmission::Recorded(_)
-        ));
-        operation.trades.clear();
-        assert!(matches!(
-            admission(&operation, account, &records),
             super::ReportAdmission::Unmapped
         ));
     }
@@ -4198,14 +4233,14 @@ mod tests {
             requests.lock().unwrap().clear();
             channel
                 .read_question_reports(
-                    &[operation.clone()],
+                    std::slice::from_ref(&operation),
                     "invented",
                     (
                         time::macros::date!(2026 - 08 - 01),
                         time::macros::date!(2026 - 08 - 31),
                     ),
                     broker_context(None),
-                    &[],
+                    &super::report::SettlementReport::default(),
                 )
                 .await;
             assert_eq!(requests.lock().unwrap().len(), if enabled { 2 } else { 0 });
@@ -4229,7 +4264,10 @@ mod tests {
                     time::macros::date!(2026 - 08 - 31),
                 ),
                 broker_context(None),
-                &rows,
+                &super::report::SettlementReport {
+                    rows: rows.clone(),
+                    ..Default::default()
+                },
             )
             .await;
         assert_eq!(actual, rows);

@@ -189,6 +189,115 @@ pub fn allocate_commission_minor(
         .collect())
 }
 
+/// Whether a split consists of the floor or ceiling of every fill's exact
+/// share, and adds up to the stated order total. The caller must separately
+/// establish the provenance of the split and the order's membership.
+pub fn is_rounded_commission_split(
+    total: PostedMinor,
+    fills: &[(CalcMoney, Quantity)],
+    split: &[PostedMinor],
+) -> Result<bool, AllocationError> {
+    commission_split_matches(total, fills, split, false)
+}
+
+/// Whether a recorded split fits the ordinary rounding bounds or assigns the
+/// residual to one fractional share after rounding all other exact shares to
+/// the nearest minor unit. The eligible shares are the first largest gross
+/// and the last fill in the caller's deterministic order.
+pub fn is_recorded_commission_split(
+    total: PostedMinor,
+    fills: &[(CalcMoney, Quantity)],
+    split: &[PostedMinor],
+) -> Result<bool, AllocationError> {
+    commission_split_matches(total, fills, split, true)
+}
+
+fn commission_split_matches(
+    total: PostedMinor,
+    fills: &[(CalcMoney, Quantity)],
+    split: &[PostedMinor],
+    allow_residual: bool,
+) -> Result<bool, AllocationError> {
+    if fills.len() != split.len() || total.raw() < 0 || split.iter().any(|amount| amount.raw() < 0)
+    {
+        return Ok(false);
+    }
+    let weights = fills
+        .iter()
+        .map(|(price, quantity)| {
+            let price = price.value().inner().normalize();
+            let quantity = quantity.0.inner().normalize();
+            let mantissa = price
+                .mantissa()
+                .checked_mul(quantity.mantissa())
+                .and_then(i128::checked_abs)
+                .ok_or(AllocationError::Overflow)?;
+            Ok((mantissa, price.scale() + quantity.scale()))
+        })
+        .collect::<Result<Vec<_>, AllocationError>>()?;
+    let scale = weights.iter().map(|&(_, scale)| scale).max().unwrap_or(0);
+    let weights = weights
+        .into_iter()
+        .map(|(mantissa, places)| {
+            10_i128
+                .checked_pow(scale - places)
+                .and_then(|factor| mantissa.checked_mul(factor))
+                .ok_or(AllocationError::Overflow)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let weight_total = weights.iter().try_fold(0_i128, |sum, weight| {
+        sum.checked_add(*weight).ok_or(AllocationError::Overflow)
+    })?;
+    if weight_total == 0 {
+        return Ok(total.raw() == 0 && split.iter().all(|amount| amount.raw() == 0));
+    }
+
+    let largest_fill = if allow_residual {
+        weights
+            .iter()
+            .max()
+            .and_then(|largest| weights.iter().position(|weight| weight == largest))
+    } else {
+        None
+    };
+    let fill_count = weights.len();
+    let mut within_bounds = true;
+    let mut matches_residual = allow_residual;
+    let mut assigned_residual = false;
+    let mut posted = 0_i64;
+    for (index, (weight, amount)) in weights.into_iter().zip(split).enumerate() {
+        let numerator = i128::from(total.raw())
+            .checked_mul(weight)
+            .ok_or(AllocationError::Overflow)?;
+        let floor = numerator / weight_total;
+        let remainder = numerator % weight_total;
+        let ceiling = floor + i128::from(remainder != 0);
+        let amount = amount.raw();
+        let share = i128::from(amount);
+        within_bounds &= share == floor || share == ceiling;
+        if matches_residual {
+            // Match posted-money rounding (halfway away from zero) with
+            // exact integer arithmetic and no doubled remainder to overflow.
+            let nearest = floor + i128::from(remainder >= weight_total - remainder);
+            if share != nearest {
+                matches_residual = !assigned_residual
+                    && remainder != 0
+                    && (largest_fill == Some(index) || index + 1 == fill_count);
+                assigned_residual = true;
+            }
+        }
+        if !within_bounds && !matches_residual {
+            return Ok(false);
+        }
+        posted = posted
+            .checked_add(amount)
+            .ok_or(AllocationError::TotalOverflow)?;
+    }
+    // With the other shares fixed and every amount nonnegative, equality
+    // makes the exceptional share the exact nonnegative residual.
+    Ok(posted == total.raw())
+}
+
 /// Failure while distributing a posted order amount across fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AllocationError {
@@ -478,6 +587,165 @@ mod tests {
             Err(CommissionAllocationError::Allocation(
                 AllocationError::ZeroQuantity
             ))
+        );
+    }
+
+    #[test]
+    fn rounded_split_accepts_another_writer_rounding_the_same_total() {
+        // 6.00 across fills of 10.00 and 11.00: the exact shares are 2.857… and
+        // 3.142…, so the value allocation posts 2.86 and 3.14 while the
+        // broker's report states 2.85 and 3.15 for the same order total.
+        let grosses = [
+            CalcMoney::new(dec("10"), CurrencyCode::Rub),
+            CalcMoney::new(dec("11"), CurrencyCode::Rub),
+        ];
+        for split in [[285, 315], [286, 314]] {
+            assert_eq!(
+                is_rounded_commission_split(
+                    PostedMinor::new(600),
+                    &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                    &split.map(PostedMinor::new),
+                ),
+                Ok(true),
+                "{split:?}"
+            );
+        }
+        // A correction states a figure rounding cannot produce, and a total
+        // nothing adds up to keeps the conflict.
+        for (total, split) in [
+            (600, [299, 301]),
+            (600, [284, 316]),
+            (601, [285, 315]),
+            (600, [285, 316]),
+            (600, [315, 285]),
+        ] {
+            assert_eq!(
+                is_rounded_commission_split(
+                    PostedMinor::new(total),
+                    &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                    &split.map(PostedMinor::new),
+                ),
+                Ok(false),
+                "{total} {split:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rounded_split_handles_one_fill_and_a_zero_total() {
+        let grosses = [CalcMoney::new(dec("10.5"), CurrencyCode::Rub)];
+        assert_eq!(
+            is_rounded_commission_split(
+                PostedMinor::new(13),
+                &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(13)],
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            is_rounded_commission_split(
+                PostedMinor::new(13),
+                &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(12)]
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            is_rounded_commission_split(
+                PostedMinor::new(0),
+                &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(0)],
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn rounded_split_refuses_negative_lengths_mismatch_and_zero_weights() {
+        let grosses = [CalcMoney::new(dec("1"), CurrencyCode::Rub); 2];
+        assert_eq!(
+            is_rounded_commission_split(
+                PostedMinor::new(4),
+                &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(2)],
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            is_rounded_commission_split(
+                PostedMinor::new(4),
+                &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(2), PostedMinor::new(-2)],
+            ),
+            Ok(false)
+        );
+        let zero = [CalcMoney::new(dec("0"), CurrencyCode::Rub); 2];
+        assert_eq!(
+            is_rounded_commission_split(
+                PostedMinor::new(4),
+                &zero.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(2), PostedMinor::new(2)],
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            is_rounded_commission_split(
+                PostedMinor::new(0),
+                &zero.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(0), PostedMinor::new(0)],
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn recorded_residual_requires_independent_rounding_on_every_other_fill() {
+        let fills = ["1", "1", "1", "2", "2"].map(|gross| {
+            (
+                CalcMoney::new(dec(gross), CurrencyCode::Rub),
+                Quantity(dec("1")),
+            )
+        });
+        let total = PostedMinor::new(3);
+        let split = [0, 0, 0, 2, 1].map(PostedMinor::new);
+        assert_eq!(
+            is_recorded_commission_split(total, &fills, &split),
+            Ok(true)
+        );
+        assert_eq!(
+            is_rounded_commission_split(total, &fills, &split),
+            Ok(false)
+        );
+
+        // The last share is within floor..ceil, but it independently rounds
+        // to one. The first largest share cannot absorb that second change.
+        assert_eq!(
+            is_recorded_commission_split(total, &fills, &[0, 0, 0, 3, 0].map(PostedMinor::new)),
+            Ok(false)
+        );
+        assert_eq!(
+            is_recorded_commission_split(total, &fills, &[0, 0, 0, 3, 1].map(PostedMinor::new)),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn recorded_residual_keeps_an_exact_whole_share_fixed() {
+        let fills = ["1", "1", "2"].map(|gross| {
+            (
+                CalcMoney::new(dec(gross), CurrencyCode::Rub),
+                Quantity(dec("1")),
+            )
+        });
+        // Both half-minor shares independently round up. The last (and
+        // largest) share is exactly three and must still remain three.
+        assert_eq!(
+            is_recorded_commission_split(
+                PostedMinor::new(6),
+                &fills,
+                &[2, 2, 2].map(PostedMinor::new),
+            ),
+            Ok(false)
         );
     }
 

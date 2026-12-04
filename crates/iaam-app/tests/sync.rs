@@ -12,14 +12,15 @@ use iaam_app::adapters::tinkoff::TinkoffChannel;
 use iaam_app::error::AppError;
 use iaam_app::ports::{
     BrokerChannel, BrokerError, BrokerRequestContext, Clock, CustodyUpsert, ParsedOperations,
-    PortfolioAsOf, PortfolioSnapshot, Principal, Scope,
+    PortfolioAsOf, PortfolioSnapshot, Principal, Scope, Store,
 };
 use iaam_app::scenarios::ingest::append_checked;
 use iaam_app::sync::{AssertionsWithheld, SYNC_DEADLINE};
 use iaam_broker::credentials::{Key, open, seal};
 use iaam_broker::environment::Environment;
 use iaam_broker::operation_kind::{OperationKindDictionary, seed_for};
-use iaam_broker::tinkoff::TinkoffClient;
+use iaam_broker::tinkoff::{ReportRead, TinkoffClient};
+use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
 use iaam_core::custody::CustodyOrigin;
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
 use iaam_core::event::kind::EventKind;
@@ -28,11 +29,13 @@ use iaam_core::event::{Confidence, Event, Relation};
 use iaam_core::ids::{AccountId, CustodyId, EventId, InstrumentId, OwnerId, SourceId};
 use iaam_core::money::{CurrencyCode, PostedMinor};
 use iaam_core::numeric::decimal::Dec;
+use iaam_core::projection::{ProjectionContext, project};
 use iaam_core::reconciliation::Dimension;
 use iaam_core::reconciliation::claim::{AssertionPeriod, BalancePoint, ControlClaim};
 use iaam_core::reconciliation::evidence::SourceChannel;
+use iaam_core::rules::{LotRuleVersion, RuleRegistry};
 use iaam_http::gateway::{BUDGETS, Clock as GatewayClock, Sleeper, Transport};
-use iaam_http::{Gateway, HttpError, HttpRequest, HttpResponse, RequestAllowance};
+use iaam_http::{Gateway, HttpError, HttpRequest, HttpResponse, Outbound, RequestAllowance};
 use iaam_ingest::dedup::DedupLevel;
 use iaam_ingest::dedup::IdentityScope;
 use iaam_ingest::operation::{OperationDates, OperationKind, PARSER_VERSION};
@@ -55,6 +58,11 @@ struct FakeBroker {
     identity_scope: IdentityScope,
     operations: Result<ParsedOperations, BrokerError>,
     portfolio: Result<PortfolioSnapshot, BrokerError>,
+    /// Whether this double states that its identical rows keep one order inside
+    /// a day. `false` everywhere but the tests that speak for such a channel:
+    /// both channels this repository ships name every row, so a keyless row is a
+    /// statement about the channel that only the channel can make.
+    same_day_rows_keep_their_order: bool,
     /// The account numbers the access sees. Empty is empty: the access sees
     /// none, and a sync that asks is refused rather than left to guess.
     accounts: Vec<String>,
@@ -116,6 +124,10 @@ impl BrokerChannel for FakeBroker {
 
     fn identity_scope(&self) -> IdentityScope {
         self.identity_scope
+    }
+
+    fn same_day_rows_keep_their_order(&self) -> bool {
+        self.same_day_rows_keep_their_order
     }
 }
 
@@ -552,6 +564,7 @@ fn api_with_claims(
     claims: Vec<ControlClaim>,
 ) -> FakeBroker {
     FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -562,8 +575,9 @@ fn api_with_claims(
         },
         identity_scope: IdentityScope::Source,
         operations: Ok(ParsedOperations {
-            duplicates: Vec::new(),
             has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: vec![operation],
@@ -669,6 +683,7 @@ async fn a_position_with_no_trade_in_the_interval_registers_no_custody() {
     });
 
     let broker = FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -679,8 +694,9 @@ async fn a_position_with_no_trade_in_the_interval_registers_no_custody() {
         },
         identity_scope: IdentityScope::Source,
         operations: Ok(ParsedOperations {
-            duplicates: Vec::new(),
             has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: Vec::new(),
@@ -736,6 +752,7 @@ async fn account_scope_sync_records_same_source_identifier_for_two_accounts() {
     let first_operation = trade_without_custody(first_account, instrument);
     let second_operation = trade_without_custody(second_account, instrument);
     let make_broker = |operation| FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -746,8 +763,9 @@ async fn account_scope_sync_records_same_source_identifier_for_two_accounts() {
         },
         identity_scope: IdentityScope::Account,
         operations: Ok(ParsedOperations {
-            duplicates: Vec::new(),
             has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: vec![operation],
@@ -941,8 +959,9 @@ async fn a_refused_commission_records_a_cash_gap_but_preserves_position_evidence
         ],
     );
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: broker
@@ -1021,8 +1040,9 @@ async fn a_refused_position_reaches_the_owner_counted_and_gapped() {
     let operation = trade_without_custody(account, instrument);
     let mut broker = api(account, SourceId::new_random(), operation);
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: Vec::new(),
@@ -1098,8 +1118,9 @@ async fn repeating_refused_sync_appends_one_coverage_gap() {
     let operation = trade_without_custody(account, instrument);
     let mut broker = api(account, SourceId::new_random(), operation);
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: broker
@@ -1146,6 +1167,243 @@ async fn repeating_refused_sync_appends_one_coverage_gap() {
             .count(),
         1
     );
+}
+
+/// A sync whose every row is refused and whose portfolio is withheld writes one
+/// coverage gap and nothing else, so the account's data-coverage dates — the
+/// global bounds and the per-account ones — do not move: a gap says an attempt
+/// refused rows, which is the opposite of a day the account's data covers
+/// (iaam-y07x).
+#[tokio::test]
+async fn a_gap_only_sync_does_not_move_the_coverage_dates() {
+    let owner = OwnerId::new_random();
+    let covered = AccountId::new_random();
+    let gap_only = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    // A day past the interval: the channel reports its present portfolio, so
+    // the answer describes another day, is withheld, and only the gap is
+    // written.
+    let services = services_with(date!(2026 - 04 - 01), |store| {
+        seed_account(store, owner, covered, "Main");
+        seed_account(store, owner, gap_only, "Savings");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+
+    let covered_broker = api(
+        covered,
+        SourceId::new_random(),
+        trade_without_custody(covered, instrument),
+    );
+    sync_broker(
+        &services,
+        &principal(owner),
+        &covered_broker,
+        covered,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("covered account sync: {error}"));
+
+    let mut refused_broker = api(
+        gap_only,
+        SourceId::new_random(),
+        trade_without_custody(gap_only, instrument),
+    );
+    refused_broker.operations = Ok(ParsedOperations {
+        has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
+        journal: Vec::new(),
+        pending_redemptions: Vec::new(),
+        accepted: Vec::new(),
+        quarantined: vec![iaam_app::ports::Quarantined {
+            raw: serde_json::json!({"operationId": "invented-1", "payment": {"units": "1", "nano": 5}}),
+            reason: "payment has a fraction below the currency's smallest unit".to_owned(),
+            dimensions: dimensions(&[Dimension::Cash]),
+        }],
+    });
+    let gap_sync = sync_broker(
+        &services,
+        &principal(owner),
+        &refused_broker,
+        gap_only,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("refused account sync: {error}"));
+    assert_eq!(gap_sync.assertions, 0);
+    assert_eq!(
+        gap_sync.assertions_withheld,
+        Some(AssertionsWithheld::PortfolioDescribesAnotherDay {
+            as_of: date!(2026 - 04 - 01)
+        })
+    );
+
+    let events = load_all(&services, owner).await;
+    let trade_day = events
+        .iter()
+        .find_map(|event| match event.kind {
+            EventKind::Trade { .. } => event.dates.effective_date(),
+            _ => None,
+        })
+        .expect("the covered account's trade");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. }))
+            .count(),
+        1,
+        "the attempt left one gap"
+    );
+
+    let rules = RuleRegistry::with_defaults();
+    let contour = ContourDefinition::new(
+        ContourId::new_random(),
+        ContourVersion(1),
+        [covered, gap_only],
+    );
+    let context = ProjectionContext {
+        contour: &contour,
+        rules: &rules,
+        lot_rule: LotRuleVersion(1),
+    };
+    let projection =
+        project(&events, &context).unwrap_or_else(|error| panic!("projection: {error}"));
+    let coverage = projection.state().coverage();
+    assert_eq!(coverage.first_event(), Some(trade_day));
+    assert_eq!(
+        coverage.last_event(),
+        Some(trade_day),
+        "a refused attempt is not a day the journal's data reaches"
+    );
+    assert_eq!(coverage.first_event_for(covered), Some(trade_day));
+    assert_eq!(
+        coverage.first_event_for(gap_only),
+        None,
+        "an account whose only event is a gap covers no day"
+    );
+
+    // The store's own account bounds already answer this way; the projection is
+    // what a report reads, and it must agree.
+    let activity = services
+        .store
+        .list_account_activity(owner)
+        .await
+        .unwrap_or_else(|error| panic!("account activity: {error}"));
+    let refused = activity
+        .iter()
+        .find(|row| row.account == gap_only)
+        .expect("the account whose attempt refused every row");
+    assert!(!refused.has_business_fact);
+    assert_eq!(refused.first_effective_date, None);
+    assert_eq!(refused.last_effective_date, None);
+}
+
+/// A sync that records **only a control assertion** moves no data-coverage
+/// date, for the same reason a gap does not: an assertion is a claim about a
+/// point, not a day the account's data reaches (iaam-y07x). Two separate cases
+/// and not one: the gap was already excluded, and the projection used to count
+/// the assertion the store's own bounds leave out, so a report started from the
+/// last day of a period whose rows had all been refused.
+#[tokio::test]
+async fn an_assertion_only_sync_does_not_move_the_coverage_dates() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+    });
+
+    let mut broker = api(
+        account,
+        SourceId::new_random(),
+        trade_without_custody(account, InstrumentId::new_random()),
+    );
+    // No operations at all, and a portfolio that answers: the attempt writes
+    // its control assertions and nothing else.
+    broker.operations = Ok(ParsedOperations {
+        has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
+        journal: Vec::new(),
+        pending_redemptions: Vec::new(),
+        accepted: Vec::new(),
+        quarantined: Vec::new(),
+    });
+    broker.portfolio = Ok(PortfolioSnapshot {
+        as_of: PortfolioAsOf::Current,
+        claims: vec![cash_opening_claim()],
+        refused: Vec::new(),
+        positions: Vec::new(),
+        observed_at: None,
+        observed_on: None,
+    });
+
+    let outcome = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("assertion-only sync: {error}"));
+    assert_eq!(outcome.assertions, 1, "the attempt states one assertion");
+
+    let events = load_all(&services, owner).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::ControlAssertion { .. }))
+            .count(),
+        1,
+        "the assertion the test is about is in the journal"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. })),
+        "and the attempt refused no rows, so there is no gap beside it"
+    );
+
+    let rules = RuleRegistry::with_defaults();
+    let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+    let context = ProjectionContext {
+        contour: &contour,
+        rules: &rules,
+        lot_rule: LotRuleVersion(1),
+    };
+    let projection =
+        project(&events, &context).unwrap_or_else(|error| panic!("projection: {error}"));
+    let coverage = projection.state().coverage();
+    assert_eq!(
+        coverage.first_event(),
+        None,
+        "an assertion is not a day the journal's data reaches"
+    );
+    assert_eq!(coverage.last_event(), None);
+    assert_eq!(
+        coverage.first_event_for(account),
+        None,
+        "nor a day this account's data reaches"
+    );
+
+    // The store's bounds answer the same way, which is what the projection is
+    // being kept in step with.
+    let activity = services
+        .store
+        .list_account_activity(owner)
+        .await
+        .unwrap_or_else(|error| panic!("account activity: {error}"));
+    let stated = activity
+        .iter()
+        .find(|row| row.account == account)
+        .expect("the account the assertion was about");
+    assert!(!stated.has_business_fact);
+    assert_eq!(stated.first_effective_date, None);
+    assert_eq!(stated.last_effective_date, None);
 }
 
 /// A T-Invest that answers each RPC from the path in the request URL: the
@@ -1529,8 +1787,9 @@ async fn a_partial_sync_never_settles_an_existing_refusal() {
     // owner's question for the whole March interval.
     let mut first_broker = api(account, source, trade_without_custody(account, instrument));
     first_broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: Vec::new(),
@@ -1668,8 +1927,9 @@ async fn a_later_refusal_widens_the_existing_gap_for_reconciliation() {
         ],
     );
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: broker
@@ -1704,8 +1964,9 @@ async fn a_later_refusal_widens_the_existing_gap_for_reconciliation() {
     );
 
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: broker
@@ -1755,7 +2016,7 @@ async fn a_later_refusal_widens_the_existing_gap_for_reconciliation() {
 }
 
 #[tokio::test]
-async fn a_fingerprint_match_is_recorded_as_a_possible_duplicate() {
+async fn a_keyless_fingerprint_match_is_set_aside_rather_than_written() {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
@@ -1790,22 +2051,33 @@ async fn a_fingerprint_match_is_recorded_as_a_possible_duplicate() {
     .await
     .unwrap_or_else(|error| panic!("sync: {error}"));
 
-    assert_eq!(outcome.possible_duplicates, 1);
-    let Verdict::PossibleDuplicate { event, of, level } = &outcome.recorded[0] else {
+    assert_eq!(outcome.possible_duplicates, 0);
+    // The row names no identity of its own and the channel states no order for
+    // identical rows, so the fingerprint match is a hint and not an identity:
+    // it is refused with its reason, which is what asks the owner to settle it
+    // (ADR 0042 point 4). Writing it would have recorded one line twice.
+    let Verdict::Quarantined { reason } = &outcome.recorded[0] else {
         panic!(
-            "expected possible duplicate verdict: {:?}",
+            "a keyless ambiguous row is set aside, not written: {:?}",
             outcome.recorded[0]
         );
     };
-    assert_ne!(*event, existing.id);
-    assert_eq!(*of, existing.id);
-    assert_eq!(*level, DedupLevel::Probabilistic);
     assert!(
-        load(&services, owner)
-            .await
+        reason.contains("no identity of its own"),
+        "the refusal says why the row could not be placed: {reason}"
+    );
+    let events = load(&services, owner).await;
+    assert!(
+        events
             .iter()
-            .any(|record| record.id == *event),
-        "possible duplicate event must be recorded"
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. })),
+        "the set-aside row is disclosed as a gap beside the refusal"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::Trade { .. }) && event.id != existing.id),
+        "no second copy of the line enters the journal"
     );
 }
 
@@ -1949,13 +2221,16 @@ async fn mixed_sync_counts_possible_duplicates_separately_from_duplicates() {
         .unwrap_or_else(|error| panic!("seed report: {error}"));
 
     let mut possible = duplicate.clone();
-    possible.source_operation_id = None;
+    // A **keyed** row: the renumbering is an identity, and the fingerprint
+    // match against a fact from an independent source stays a hint beside it.
+    possible.source_operation_id = Some("RENUMBERED-1".to_owned());
     let mut fresh = trade_without_custody(account, fresh_instrument);
     fresh.source_operation_id = Some("FRESH-1".to_owned());
     let mut broker = api(account, SourceId::new_random(), possible.clone());
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: vec![possible, duplicate, fresh],
@@ -1988,6 +2263,231 @@ async fn mixed_sync_counts_possible_duplicates_separately_from_duplicates() {
         Some(Verdict::Provisional { .. })
     ));
     assert_eq!(load(&services, owner).await.len(), 4);
+}
+
+/// A row that names neither a source identifier nor a key of its own has no
+/// identity to be recognised by, so a repeat of the answer that carried it used
+/// to record it again. Where the channel states that its identical rows keep one
+/// order inside a day, the row is given the occurrence key that order implies,
+/// and the repeat answers `duplicate` (ADR 0042 point 4, iaam-mkbfh.2).
+#[tokio::test]
+async fn a_keyless_row_of_a_channel_that_states_its_order_is_recorded_once_by_a_repeat() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+
+    let mut operation = trade_without_custody(account, instrument);
+    operation.source_operation_id = None;
+    operation.idempotency_key = None;
+    let mut broker = api(account, SourceId::new_random(), operation);
+    broker.same_day_rows_keep_their_order = true;
+
+    let first = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("first sync: {error}"));
+    let recorded = match first.recorded.first() {
+        Some(Verdict::Provisional { event }) => *event,
+        other => panic!("the keyless row is recorded the first time: {other:?}"),
+    };
+    assert_eq!(first.duplicates, 0);
+    assert_eq!(first.possible_duplicates, 0);
+
+    let second = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("repeat sync: {error}"));
+
+    assert_eq!(
+        second.possible_duplicates, 0,
+        "the repeat is recognised, not left as a hint: {:?}",
+        second.recorded
+    );
+    assert!(
+        second
+            .recorded
+            .contains(&Verdict::Duplicate { existing: recorded }),
+        "the repeat answers with the row the first sync recorded: {:?}",
+        second.recorded
+    );
+    let trades: Vec<_> = load_all(&services, owner)
+        .await
+        .into_iter()
+        .filter(|event| matches!(event.kind, EventKind::Trade { .. }))
+        .collect();
+    assert_eq!(trades.len(), 1, "the row is recorded once: {trades:?}");
+}
+
+/// Two identical rows of one statement are two operations, not one: the second
+/// occurrence has its own key, so both are kept and a repeat of the statement
+/// recognises both rather than guessing between them (ADR 0042 point 4).
+#[tokio::test]
+async fn two_identical_keyless_rows_of_one_statement_are_both_kept() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+
+    let mut operation = trade_without_custody(account, instrument);
+    operation.source_operation_id = None;
+    operation.idempotency_key = None;
+    let mut broker = api(account, SourceId::new_random(), operation.clone());
+    broker.same_day_rows_keep_their_order = true;
+    broker.operations = Ok(ParsedOperations {
+        has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
+        journal: Vec::new(),
+        pending_redemptions: Vec::new(),
+        accepted: vec![operation.clone(), operation],
+        quarantined: Vec::new(),
+    });
+
+    let first = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("first sync: {error}"));
+    assert_eq!(
+        first.possible_duplicates, 0,
+        "two occurrences of one row are not each other's hint: {:?}",
+        first.recorded
+    );
+    let trades: Vec<EventId> = load_all(&services, owner)
+        .await
+        .into_iter()
+        .filter(|event| matches!(event.kind, EventKind::Trade { .. }))
+        .map(|event| event.id)
+        .collect();
+    assert_eq!(trades.len(), 2, "both identical rows are kept: {trades:?}");
+
+    let second = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("repeat sync: {error}"));
+    assert_eq!(second.possible_duplicates, 0, "{:?}", second.recorded);
+    for trade in &trades {
+        assert!(
+            second
+                .recorded
+                .contains(&Verdict::Duplicate { existing: *trade }),
+            "the repeat recognises the row it recorded: {trade:?} {:?}",
+            second.recorded
+        );
+    }
+    assert_eq!(
+        load_all(&services, owner)
+            .await
+            .into_iter()
+            .filter(|event| matches!(event.kind, EventKind::Trade { .. }))
+            .count(),
+        2,
+        "the repeat keeps the two rows and writes no third"
+    );
+}
+
+/// A channel that states no order leaves its keyless row exactly as §10.6 has
+/// it: the repeat is a hint the owner settles, never a key this system guessed.
+/// This is the guard on the derivation above — it must stay conditional.
+#[tokio::test]
+async fn a_keyless_row_of_a_channel_without_a_stated_order_stays_a_hint() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+
+    let mut operation = trade_without_custody(account, instrument);
+    operation.source_operation_id = None;
+    operation.idempotency_key = None;
+    let broker = api(account, SourceId::new_random(), operation);
+
+    sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("first sync: {error}"));
+    let second = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("repeat sync: {error}"));
+
+    assert_eq!(
+        second.possible_duplicates, 0,
+        "the ambiguity is not written as a fact: {:?}",
+        second.recorded
+    );
+    // ADR 0042 point 4: the row names no identity and the channel states no
+    // order, so the second answer's identical row is a hint and not an identity.
+    // It is set aside with its reason — the owner is told, and the line is not
+    // recorded twice — instead of entering the journal as a second fact wearing
+    // a `possible_duplicate` verdict.
+    assert!(
+        matches!(
+            second.recorded.first(),
+            Some(Verdict::Quarantined { reason }) if reason.contains("no identity of its own")
+        ),
+        "the repeat is set aside with its reason: {:?}",
+        second.recorded
+    );
+    let events = load_all(&services, owner).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::Trade { .. }))
+            .count(),
+        1,
+        "the repeat does not record the line a second time"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. })),
+        "and the set-aside row is disclosed as a gap"
+    );
 }
 
 #[tokio::test]
@@ -2099,8 +2599,9 @@ async fn partial_operations_record_control_assertion_and_coverage_gap() {
     let operation = trade_without_custody(account, instrument);
     let mut broker = api(account, SourceId::new_random(), operation);
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: broker
@@ -2148,8 +2649,9 @@ async fn a_transfer_refusal_becomes_a_quarantined_verdict_without_losing_other_r
     second.source_operation_id = Some("TRADE-MARCH-2".to_owned());
     let mut broker = api(account, SourceId::new_random(), first);
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: vec![
@@ -2202,8 +2704,9 @@ async fn bond_amortisation_and_unknown_rows_become_quarantined_verdicts() {
         let broker_operation = trade_without_custody(account, instrument);
         let mut broker = api(account, SourceId::new_random(), broker_operation);
         broker.operations = Ok(ParsedOperations {
-            duplicates: Vec::new(),
             has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: broker
@@ -2257,8 +2760,9 @@ async fn a_normalisation_rejection_stops_one_row_and_records_the_other_rows() {
     invalid.source_operation_id = Some("INVALID-MARCH-1".to_owned());
     let mut broker = api(account, SourceId::new_random(), valid.clone());
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: vec![valid, invalid],
@@ -2316,8 +2820,9 @@ async fn a_structural_rejection_stops_one_operation_and_records_its_dimensions()
         trade(account, InstrumentId::new_random(), CustodyId::new_random()),
     );
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: vec![invalid],
@@ -3847,8 +4352,9 @@ async fn existing_quarantine_reasons_reach_the_owner_as_row_verdicts() {
         trade_without_custody(account, instrument),
     );
     broker.operations = Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
         journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: broker
@@ -3917,6 +4423,7 @@ async fn one_broker_failure_does_not_poison_another_sync() {
     });
 
     let failed = FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -4147,8 +4654,9 @@ async fn a_requested_portfolio_is_recorded_for_its_requested_interval() {
 /// An empty sync source: no operations, and a portfolio with nothing in it.
 fn empty_operations() -> ParsedOperations {
     ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted: Vec::new(),
@@ -4504,6 +5012,7 @@ async fn a_failed_sync_releases_its_account() {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let failing = FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -4853,6 +5362,10 @@ fn channel_over_with<T: Transport + 'static>(
     source: SourceId,
     services: &AppServices,
 ) -> TinkoffChannel {
+    channel_over_gateway(test_tinkoff_gateway(transport, false), source, services)
+}
+
+fn test_tinkoff_gateway<T: Transport + 'static>(transport: T, cached: bool) -> Arc<dyn Outbound> {
     // The gateway's wall clock dates live answers and cache stamps, and the
     // channel turns the moment into the portfolio's observation date. The
     // tests this helper serves request 2026-03-31 intervals with same-day
@@ -4864,7 +5377,12 @@ fn channel_over_with<T: Transport + 'static>(
         wall: Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_774_958_400)),
     });
     let database = broker_egress_database();
-    let gateway = Gateway::with_parts_for_database(
+    let build = if cached {
+        Gateway::with_parts_for_database_with_response_cache
+    } else {
+        Gateway::with_parts_for_database
+    };
+    let gateway = build(
         transport,
         BUDGETS,
         Arc::clone(&time) as Arc<dyn GatewayClock>,
@@ -4873,9 +5391,21 @@ fn channel_over_with<T: Transport + 'static>(
         &database,
     )
     .expect("the documented table is valid");
+    Arc::new(gateway)
+}
+
+fn test_tinkoff_client(gateway: Arc<dyn Outbound>) -> TinkoffClient {
     let key = Key::from_bytes([5; 32]);
     let token = open(&key, &seal(&key, "invented-token")).expect("token opens");
-    let client = TinkoffClient::new(Environment::Prod, token, Arc::new(gateway));
+    TinkoffClient::new(Environment::Prod, token, gateway)
+}
+
+fn channel_over_gateway(
+    gateway: Arc<dyn Outbound>,
+    source: SourceId,
+    services: &AppServices,
+) -> TinkoffChannel {
+    let client = test_tinkoff_client(gateway);
     let (seed_name, seed) = seed_for("tinkoff").expect("a T-Invest seed");
     let (dictionary, unreadable) = OperationKindDictionary::build(seed.iter().copied());
     assert!(unreadable.is_empty(), "{seed_name}: {unreadable:?}");
@@ -4923,6 +5453,7 @@ async fn a_broker_that_stays_throttled_is_unreachable_for_the_minimum_pause() {
 /// A broker whose operations request always fails with `error`.
 fn failing_broker(error: BrokerError) -> FakeBroker {
     FakeBroker {
+        same_day_rows_keep_their_order: false,
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
@@ -5050,11 +5581,87 @@ async fn a_broker_whose_portfolio_fails_leaves_the_journal_unchanged() {
     assert!(load_all(&services, owner).await.is_empty());
 }
 
+/// iaam-ge08: a sync whose portfolio fetch fails after rows were refused
+/// leaves no coverage gap behind, and no question either. The gap is not a fact
+/// about the attempt that may outlive it: it and the assertions land together
+/// or not at all (ADR 0042 point 1).
+#[tokio::test]
+async fn a_portfolio_that_fails_after_rows_were_refused_leaves_no_gap() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let source = SourceId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+    let mut broker = api(account, source, trade_without_custody(account, instrument));
+    broker.operations = Ok(ParsedOperations {
+        has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
+        fill_commission_orders: Vec::new(),
+        accepted: vec![trade_without_custody(account, instrument)],
+        journal: Vec::new(),
+        pending_redemptions: Vec::new(),
+        quarantined: vec![iaam_app::ports::Quarantined {
+            raw: serde_json::json!({ "symbol": "FIXT@MISX" }),
+            reason: "symbol FIXT@MISX is not resolved to an instrument".to_owned(),
+            dimensions: dimensions(&[Dimension::Positions]),
+        }],
+    });
+    broker.portfolio = Err(BrokerError::Unreachable {
+        broker: "test".to_owned(),
+        detail: "offline".to_owned(),
+        retry_after: None,
+    });
+
+    let error = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .expect_err("the portfolio request fails");
+    assert!(
+        matches!(error, AppError::SourceUnreachable { .. }),
+        "{error:?}"
+    );
+
+    let events = load_all(&services, owner).await;
+    assert!(
+        events.is_empty(),
+        "a refused row without the assertions of its attempt leaves no fact and no gap: {:?}",
+        events
+            .iter()
+            .map(|event| event.kind.discriminant())
+            .collect::<Vec<_>>()
+    );
+    let open = services
+        .store
+        .list_open_sync_refusals(
+            owner,
+            account,
+            &source.inner().to_string(),
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("list refusals: {error}"));
+    assert!(
+        open.is_empty(),
+        "and no question the attempt did not live to keep: {open:?}"
+    );
+}
+
 // --- iaam-xzz5.3.2: a sync reaches the broker's own account --------------
 
 /// A channel with nothing to say but an access that sees `accounts`.
 fn quiet_broker(accounts: Vec<String>) -> FakeBroker {
     FakeBroker {
+        same_day_rows_keep_their_order: false,
         source: held_channel(),
         identity_scope: IdentityScope::Account,
         operations: Ok(empty_operations()),
@@ -6130,6 +6737,166 @@ async fn outbound_transfers_require_holdings_and_retry_without_consuming_refused
 }
 
 #[tokio::test]
+async fn outbound_transfers_and_redemptions_share_one_transactional_journal_read() {
+    use iaam_core::event::corporate_action::CorporateAction;
+    use iaam_core::event::provenance::RawHash;
+    use iaam_core::money::{Money, Quantity};
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let history_source = SourceId::new_random();
+    let dated = |day| OperationDates {
+        trade: Some(day),
+        settled: Some(day),
+        cash_posted: Some(day),
+        paid: None,
+    };
+    let mut historical_purchase = trade_without_custody(account, instrument);
+    historical_purchase.dates = dated(date!(2026 - 03 - 01));
+    historical_purchase.source_operation_id = Some("INVENTED-OLD-BUY".to_owned());
+    let historical_purchase = normalize(
+        &historical_purchase,
+        &NormalizationContext {
+            owner,
+            source: history_source,
+            parser_version: ParserVersion("history/1".to_owned()),
+        },
+    )
+    .unwrap()
+    .event;
+    let reversal_day = date!(2026 - 03 - 25);
+    let reversal = Event {
+        id: EventId::new_random(),
+        dates: EventDates::for_cash(CashPostedDate(reversal_day)),
+        order: EffectiveOrder::new(reversal_day, 1),
+        provenance: Provenance::new(
+            history_source,
+            RawHash::parse(&"f".repeat(64)).unwrap(),
+            ParserVersion("history/1".to_owned()),
+        ),
+        relation: Relation::Reversal {
+            target: historical_purchase.id,
+        },
+        idempotency_key: Some("invented-reversal".to_owned()),
+        ..historical_purchase.clone()
+    };
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "INVENTEDSHARE");
+    });
+    append_checked(
+        &services,
+        vec![historical_purchase, reversal],
+        IdentityScope::Source,
+    )
+    .await
+    .expect("seed a holding and its later reversal");
+
+    // The sync's purchase supplies five units. The older purchase supplies the
+    // unit left for the first redemption, because its reversal is dated later.
+    let mut purchase = trade_without_custody(account, instrument);
+    purchase.kind = OperationKind::Buy {
+        instrument,
+        custody: None,
+        quantity: Dec::new(5.into()),
+        gross_minor: 50_000,
+        fee_minor: None,
+        basis_fee: None,
+        accrued_interest_minor: None,
+        currency: CurrencyCode::Rub,
+    };
+    purchase.dates = dated(date!(2026 - 03 - 02));
+    purchase.source_operation_id = Some("INVENTED-NEW-BUY".to_owned());
+    let mut channel = api_with_claims(SourceId::new_random(), purchase, Vec::new());
+    let operations = channel.operations.as_mut().unwrap();
+    for day in [
+        date!(2026 - 03 - 10),
+        date!(2026 - 03 - 11),
+        date!(2026 - 03 - 12),
+        date!(2026 - 03 - 13),
+        date!(2026 - 03 - 14),
+    ] {
+        let mut transfer = trade_without_custody(account, instrument);
+        transfer.kind = OperationKind::SecuritiesTransferOut {
+            instrument,
+            quantity: Dec::one(),
+        };
+        transfer.dates = dated(day);
+        transfer.source_operation_id = Some(format!("INVENTED-OUT-{}", day.day()));
+        operations.accepted.push(transfer);
+    }
+    for name in ["first", "second"] {
+        operations
+            .pending_redemptions
+            .push(iaam_app::ports::PendingFullRedemption {
+                blocked_tca_flag: false,
+                withdrawn_quantity: None,
+                withdrawal_operation_id: None,
+                withdrawal_date: None,
+                account,
+                instrument,
+                compensation: Money::new(PostedMinor::new(1_000), CurrencyCode::Rub),
+                effective_date: date!(2026 - 03 - 20),
+                idempotency_key: format!("invented-redemption-{name}"),
+                source_operation_id: format!("INVENTED-REDEMPTION-{name}"),
+                raw: format!(r#"{{"id":"{name}"}}"#),
+            });
+    }
+
+    let writer = AccountingLogWriter::default();
+    let captured = writer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let outcome = sync_broker(
+        &services,
+        &principal(owner),
+        &channel,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .expect("sync with transfers and redemptions");
+    let logs =
+        String::from_utf8(captured.0.lock().expect("accounting log buffer").clone()).unwrap();
+    assert_eq!(
+        logs.matches("the owner's journal read inside the transaction")
+            .count(),
+        1,
+        "{logs}"
+    );
+    assert_eq!(outcome.set_aside, 1, "{:?}", outcome.recorded);
+    let events = load(&services, owner).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::SecuritiesTransferOut { .. }))
+            .count(),
+        5
+    );
+    let redeemed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::CorporateAction {
+                action: CorporateAction::Redemption { quantity, .. },
+            } => Some((event.provenance.source_operation_id(), *quantity)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        redeemed,
+        vec![(Some("INVENTED-REDEMPTION-first"), Quantity(Dec::one()))]
+    );
+}
+
+#[tokio::test]
 async fn repeated_sync_warns_about_existing_invalid_outbound_transfer_without_deleting_it() {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
@@ -6975,10 +7742,49 @@ async fn paired_fund_redemption_retires_exact_units_and_never_invents_a_twin_arr
     assert!(again.duplicates >= 2);
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+enum FillReportReply {
+    #[default]
+    Original,
+    GrossChanged,
+    CommissionsChanged,
+    Incomplete,
+    MissingTrade,
+    MissingCommissions,
+    DuplicateRow,
+    Unsettled,
+    WrongCurrency,
+    Unavailable,
+}
+
+#[derive(Clone)]
 struct FreshFillReportTinvest {
     instrument: InstrumentId,
+    day: Date,
+    native_payment: bool,
+    reply: Arc<Mutex<FillReportReply>>,
     report_generations: Arc<AtomicUsize>,
     report_reads: Arc<AtomicUsize>,
+}
+
+impl FreshFillReportTinvest {
+    fn new(instrument: InstrumentId) -> Self {
+        Self {
+            instrument,
+            day: date!(2026 - 03 - 15),
+            native_payment: false,
+            reply: Arc::default(),
+            report_generations: Arc::default(),
+            report_reads: Arc::default(),
+        }
+    }
+
+    fn report_counts(&self) -> (usize, usize) {
+        (
+            self.report_generations.load(Ordering::SeqCst),
+            self.report_reads.load(Ordering::SeqCst),
+        )
+    }
 }
 
 impl Transport for FreshFillReportTinvest {
@@ -6987,15 +7793,15 @@ impl Transport for FreshFillReportTinvest {
         let body = if request.path().ends_with("/GetOperationsByCursor") {
             serde_json::json!({"hasNext":false,"items":[{
                 "id":"report/order#1", "cursor":"report-cursor", "brokerAccountId":"invented-account",
-                "date":"2026-03-15T10:00:00Z", "type":"OPERATION_TYPE_BUY",
+                "date":format!("{}T10:00:00Z", self.day), "type":"OPERATION_TYPE_BUY",
                 "state":"OPERATION_STATE_EXECUTED", "instrumentUid":self.instrument.inner().to_string(),
                 "figi":"INVENTEDREPORTFIGI", "positionUid":"invented-report-position",
                 "quantity":"2", "quantityDone":"2", "quantityRest":"0",
-                "payment":{"units":"-30","nano":-1000000,"currency":"rub"},
+                "payment":{"units":"-30","nano":if self.native_payment { 0 } else { -1_000_000 },"currency":"rub"},
                 "commission":money("6"),
                 "tradesInfo":{"trades":[
-                    {"num":"fill/one", "date":"2026-03-15T10:00:00Z", "quantity":"1", "price":money("10")},
-                    {"num":"fill#two", "date":"2026-03-15T10:01:00Z", "quantity":"1", "price":money("20")}
+                    {"num":"fill/one", "date":format!("{}T10:00:00Z", self.day), "quantity":"1", "price":money("10")},
+                    {"num":"fill#two", "date":format!("{}T10:01:00Z", self.day), "quantity":"1", "price":money("20")}
                 ]}
             }]}).to_string()
         } else if request.path().ends_with("/GetBrokerReport") {
@@ -7011,19 +7817,56 @@ impl Transport for FreshFillReportTinvest {
                     "unexpected report request: {payload}"
                 );
                 self.report_reads.fetch_add(1, Ordering::SeqCst);
-                let rows: Vec<_> = [("fill/one", "10", "1"), ("fill#two", "20", "5")]
+                let mut rows: Vec<_> = [("fill/one", "10", "1"), ("fill#two", "20", "5")]
                     .into_iter()
                     .map(|(id, gross, commission)| {
                         serde_json::json!({
                             "tradeId":id, "figi":"INVENTEDREPORTFIGI", "quantity":"1",
-                            "tradeDatetime":"2026-03-15T10:00:00Z",
+                            "tradeDatetime":format!("{}T10:00:00Z", self.day),
                             "clearValueDate":"2026-03-16T10:00:00Z",
                             "totalOrderAmount":money(gross), "brokerCommission":money(commission)
                         })
                     })
                     .collect();
+                let reply = *self.reply.lock().expect("report reply");
+                match reply {
+                    FillReportReply::Original => {}
+                    FillReportReply::GrossChanged => {
+                        rows[0]["totalOrderAmount"]["nano"] = 10_000_000.into();
+                    }
+                    FillReportReply::CommissionsChanged => {
+                        rows[0]["brokerCommission"] = money("2");
+                        rows[1]["brokerCommission"] = money("4");
+                    }
+                    FillReportReply::Incomplete => rows.clear(),
+                    FillReportReply::MissingTrade => rows.truncate(1),
+                    FillReportReply::Unavailable => {
+                        return Ok(HttpResponse {
+                            status: 400,
+                            body: br#"{"code":30064}"#.to_vec(),
+                            ..Default::default()
+                        });
+                    }
+                    FillReportReply::MissingCommissions => {
+                        for row in &mut rows {
+                            row.as_object_mut().unwrap().remove("brokerCommission");
+                        }
+                    }
+                    FillReportReply::DuplicateRow => rows[1] = rows[0].clone(),
+                    FillReportReply::Unsettled => {
+                        rows[0].as_object_mut().unwrap().remove("clearValueDate");
+                    }
+                    FillReportReply::WrongCurrency => {
+                        rows[0]["totalOrderAmount"]["currency"] = "usd".into();
+                    }
+                }
+                let count = if matches!(reply, FillReportReply::Incomplete) {
+                    2
+                } else {
+                    rows.len()
+                };
                 serde_json::json!({"getBrokerReportResponse":{
-                    "brokerReport":rows,"itemsCount":2,"pagesCount":1,"page":0
+                    "brokerReport":rows,"itemsCount":count,"pagesCount":1,"page":0
                 }})
                 .to_string()
             }
@@ -7042,7 +7885,7 @@ impl Transport for FreshFillReportTinvest {
     }
 }
 
-async fn resync_reported_fills(to: Date) {
+async fn resync_reported_fills(to: Date, reply: FillReportReply, cache: bool) {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
@@ -7050,24 +7893,56 @@ async fn resync_reported_fills(to: Date) {
         seed_account(store, owner, account, "Main");
         seed_instrument(store, instrument, "FRESHREPORT");
     });
-    let generations = Arc::new(AtomicUsize::new(0));
-    let reads = Arc::new(AtomicUsize::new(0));
-    let source = SourceId::new_random();
-    let make_channel = || {
-        channel_over_with(
-            FreshFillReportTinvest {
-                instrument,
-                report_generations: Arc::clone(&generations),
-                report_reads: Arc::clone(&reads),
-            },
-            source,
-            &services,
+    services
+        .store
+        .record_broker_account_binding(
+            owner,
+            account,
+            &broker_code(),
+            "invented-account".to_owned(),
         )
-    };
+        .await
+        .unwrap();
+    let fixture = FreshFillReportTinvest::new(instrument);
+    let source = SourceId::new_random();
+    let gateway = test_tinkoff_gateway(fixture.clone(), cache);
+    let channel = channel_over_gateway(Arc::clone(&gateway), source, &services);
+    if cache {
+        assert_eq!(to, date!(2026 - 03 - 31));
+        // The old report and its task ID are already in the real Gateway cache.
+        // Keeping the task ID unchanged makes both cached responses observable.
+        let client = test_tinkoff_client(gateway);
+        let allowance = RequestAllowance::new(4);
+        for _ in 0..2 {
+            client
+                .generate_broker_report(
+                    "invented-account",
+                    ("2026-03-01T00:00:00Z", "2026-03-30T23:59:59.999999999Z"),
+                    None,
+                    &allowance,
+                    ReportRead::Cached,
+                )
+                .await
+                .unwrap();
+            client
+                .get_broker_report(
+                    "invented-fresh-fill-task",
+                    0,
+                    None,
+                    &allowance,
+                    ReportRead::Cached,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(fixture.report_counts(), (1, 1));
+        assert_eq!(allowance.remaining(), 2);
+    }
+    let before_first = fixture.report_counts().0;
     let first = sync_broker(
         &services,
         &principal(owner),
-        &make_channel(),
+        &channel,
         account,
         date!(2026 - 03 - 01),
         date!(2026 - 03 - 31),
@@ -7076,8 +7951,10 @@ async fn resync_reported_fills(to: Date) {
     .expect("first sync repairs subminor cash from report");
     assert_eq!(first.set_aside, 0, "{first:?}");
     assert_eq!(first.duplicates, 0);
-    assert_eq!(generations.load(Ordering::SeqCst), 1);
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.report_counts(),
+        (before_first + 1, before_first + 1)
+    );
     let before = load_all(&services, owner).await;
     let fills: Vec<_> = before
         .iter()
@@ -7101,23 +7978,88 @@ async fn resync_reported_fills(to: Date) {
         };
         assert_eq!(fee.amount().raw(), expected_fee);
     }
-    generations.store(0, Ordering::SeqCst);
-    reads.store(0, Ordering::SeqCst);
-    // A new gateway excludes cached report responses as an explanation for zero calls.
+    *fixture.reply.lock().unwrap() = reply;
     let second = sync_broker(
         &services,
         &principal(owner),
-        &make_channel(),
+        &channel,
         account,
         date!(2026 - 03 - 01),
         to,
     )
     .await
-    .expect("known raw fills need no settlement or commission report");
-    assert_eq!(second.duplicates, 2, "{second:?}");
-    assert_eq!(second.set_aside, 0, "{second:?}");
-    assert_eq!(generations.load(Ordering::SeqCst), 0);
-    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    .expect("resync obtains current report evidence");
+    assert_eq!(
+        fixture.report_counts(),
+        (before_first + 2, before_first + 2)
+    );
+    match reply {
+        FillReportReply::Original => {
+            assert_eq!(second.duplicates, 2, "{second:?}");
+            assert_eq!(second.set_aside, 0, "{second:?}");
+            if to < fixture.day {
+                assert_eq!(second.assertions, 0, "{second:?}");
+            }
+        }
+        FillReportReply::GrossChanged | FillReportReply::CommissionsChanged => {
+            assert!(second.set_aside >= 1, "{second:?}");
+            assert!(
+                second.recorded.iter().any(|verdict| matches!(
+                    verdict, Verdict::Quarantined { reason } if reason.contains("different content")
+                )),
+                "{second:?}"
+            );
+        }
+        rejected => {
+            assert_eq!(second.duplicates, 0, "{second:?}");
+            assert_eq!(second.set_aside, 1, "{second:?}");
+            let source_text = source.inner().to_string();
+            let open_refusals = || {
+                services.store.list_open_sync_refusals(
+                    owner,
+                    account,
+                    &source_text,
+                    date!(2026 - 03 - 01),
+                    to,
+                )
+            };
+            let open = open_refusals().await.unwrap();
+            assert_eq!(open.len(), 1, "{rejected:?}");
+            assert!(
+                open[0]
+                    .reason
+                    .contains("broker report trade could not be confirmed")
+            );
+            let gap_dimensions = dimensions(&[Dimension::Cash, Dimension::Positions]);
+            assert!(
+                load_all(&services, owner)
+                    .await
+                    .iter()
+                    .any(|event| matches!(
+                        &event.kind, EventKind::ImportCoverageGap { dimensions, .. }
+                            if dimensions == &gap_dimensions
+                    ))
+            );
+            let again = sync_broker(
+                &services,
+                &principal(owner),
+                &channel,
+                account,
+                date!(2026 - 03 - 01),
+                to,
+            )
+            .await
+            .unwrap();
+            assert_eq!(again.set_aside, 1);
+            assert_eq!(
+                fixture.report_counts(),
+                (before_first + 3, before_first + 3)
+            );
+            let repeated = open_refusals().await.unwrap();
+            assert_eq!(repeated.len(), 1);
+            assert_eq!(repeated[0].row_key, open[0].row_key);
+        }
+    }
     let after = load_all(&services, owner).await;
     let after_trades: Vec<_> = after
         .iter()
@@ -7130,13 +8072,1161 @@ async fn resync_reported_fills(to: Date) {
 }
 
 #[tokio::test]
-async fn recorded_subminor_multifill_order_skips_all_reports_on_resync() {
-    resync_reported_fills(date!(2026 - 03 - 31)).await;
+async fn recorded_subminor_fills_use_current_report_with_a_warm_gateway_cache() {
+    resync_reported_fills(date!(2026 - 03 - 31), FillReportReply::Original, true).await;
 }
 
 #[tokio::test]
-async fn recorded_fills_after_requested_interval_still_skip_reports_on_resync() {
-    resync_reported_fills(date!(2026 - 03 - 14)).await;
+async fn recorded_fills_after_requested_interval_use_current_report_on_resync() {
+    resync_reported_fills(date!(2026 - 03 - 14), FillReportReply::Original, false).await;
+}
+
+#[tokio::test]
+async fn changes_only_in_the_report_are_refused_even_with_a_warm_cache() {
+    for reply in [
+        FillReportReply::GrossChanged,
+        FillReportReply::CommissionsChanged,
+    ] {
+        resync_reported_fills(date!(2026 - 03 - 31), reply, true).await;
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_reported_fills_leave_a_stable_cash_and_positions_gap() {
+    for reply in [
+        FillReportReply::Incomplete,
+        FillReportReply::MissingTrade,
+        FillReportReply::MissingCommissions,
+        FillReportReply::DuplicateRow,
+        FillReportReply::Unsettled,
+        FillReportReply::WrongCurrency,
+        FillReportReply::Unavailable,
+    ] {
+        resync_reported_fills(date!(2026 - 03 - 31), reply, false).await;
+    }
+}
+
+/// One T-Invest order whose fills are already in the journal, as the cursor, the
+/// report and the instrument description answer a repeat of it.
+///
+/// The figures are invented for the shape PRA-001 found: the order's commission
+/// splits into per-fill shares whose exact values carry a fraction, so one
+/// writer rounds the remainder onto one fill and the broker's report states the
+/// other fill a minor unit away — the same order total either way.
+#[derive(Clone)]
+struct RepeatedOrderTinvest {
+    instrument: InstrumentId,
+    broker_account: &'static str,
+    order_state: &'static str,
+    quantity_rest: i64,
+    omit_report_fee_for: Option<&'static str>,
+    include_fresh_order: bool,
+    /// The fills the cursor returns: trade id, gross in minor units, quantity.
+    fills: Vec<(&'static str, i64, i64)>,
+    /// The order's own commission, in minor units.
+    order_commission: i64,
+    /// The per-fill commission the report states, in minor units, aligned with
+    /// `fills`; `None` states none and leaves the split to the allocation.
+    report_fees: Option<Vec<i64>>,
+    day: Date,
+    report_generations: Arc<AtomicUsize>,
+    report_reads: Arc<AtomicUsize>,
+}
+
+impl RepeatedOrderTinvest {
+    fn new(
+        instrument: InstrumentId,
+        fills: Vec<(&'static str, i64, i64)>,
+        order_commission: i64,
+        report_fees: Option<Vec<i64>>,
+    ) -> Self {
+        Self {
+            instrument,
+            broker_account: "invented-account",
+            order_state: "OPERATION_STATE_EXECUTED",
+            quantity_rest: 0,
+            omit_report_fee_for: None,
+            include_fresh_order: false,
+            fills,
+            order_commission,
+            report_fees,
+            day: date!(2026 - 03 - 15),
+            report_generations: Arc::default(),
+            report_reads: Arc::default(),
+        }
+    }
+
+    fn report_counts(&self) -> (usize, usize) {
+        (
+            self.report_generations.load(Ordering::SeqCst),
+            self.report_reads.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// A posted rouble figure in the broker's own `units`/`nano` shape.
+fn invented_roubles(minor: i64) -> serde_json::Value {
+    serde_json::json!({
+        "units": (minor / 100).to_string(),
+        "nano": (minor % 100) * 10_000_000,
+        "currency": "rub",
+    })
+}
+
+impl Transport for RepeatedOrderTinvest {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        let body = if request.path().ends_with("/GetOperationsByCursor") {
+            let quantity: i64 = self.fills.iter().map(|(_, _, quantity)| *quantity).sum();
+            let payment: i64 = self.fills.iter().map(|(_, gross, _)| *gross).sum();
+            let trades: Vec<_> = self
+                .fills
+                .iter()
+                .map(|(id, gross, quantity)| {
+                    serde_json::json!({
+                        "num": id,
+                        "date": format!("{}T10:00:00Z", self.day),
+                        "quantity": quantity.to_string(),
+                        "price": invented_roubles(gross / quantity),
+                    })
+                })
+                .collect();
+            let order = serde_json::json!({
+                "id":"repeat/order#1", "cursor":"repeat-cursor",
+                "brokerAccountId":self.broker_account,
+                "date":format!("{}T10:00:00Z", self.day), "type":"OPERATION_TYPE_SELL",
+                "state":self.order_state,
+                "instrumentUid":self.instrument.inner().to_string(),
+                "figi":"INVENTEDREPEATFIGI", "positionUid":"invented-repeat-position",
+                "quantity":(quantity + self.quantity_rest).to_string(), "quantityDone":quantity.to_string(),
+                "quantityRest":self.quantity_rest.to_string(),
+                "payment":invented_roubles(payment),
+                "commission":invented_roubles(self.order_commission),
+                "tradesInfo":{"trades":trades}
+            });
+            let mut orders = vec![order.clone()];
+            if self.include_fresh_order {
+                let mut fresh = order;
+                fresh["id"] = serde_json::json!("different-order");
+                fresh["cursor"] = serde_json::json!("different-cursor");
+                for trade in fresh["tradesInfo"]["trades"].as_array_mut().unwrap() {
+                    trade["num"] =
+                        serde_json::json!(format!("other:{}", trade["num"].as_str().unwrap()));
+                }
+                orders.push(fresh);
+            }
+            serde_json::json!({"hasNext": false, "items": orders}).to_string()
+        } else if request.path().ends_with("/GetBrokerReport") {
+            let payload: serde_json::Value =
+                serde_json::from_str(request.body().expect("report request body").payload())
+                    .expect("report request JSON");
+            if payload.get("generateBrokerReportRequest").is_some() {
+                self.report_generations.fetch_add(1, Ordering::SeqCst);
+                serde_json::json!({
+                    "generateBrokerReportResponse":{"taskId":"invented-repeat-task"}
+                })
+                .to_string()
+            } else {
+                self.report_reads.fetch_add(1, Ordering::SeqCst);
+                let rows: Vec<_> = self
+                    .fills
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (id, gross, quantity))| {
+                        let mut row = serde_json::json!({
+                            "tradeId": id, "figi": "INVENTEDREPEATFIGI",
+                            "quantity": quantity.to_string(),
+                            "tradeDatetime": format!("{}T10:00:00Z", self.day),
+                            "clearValueDate": "2026-03-16T10:00:00Z",
+                            "totalOrderAmount": invented_roubles(*gross),
+                        });
+                        if let Some(fees) = &self.report_fees
+                            && self.omit_report_fee_for != Some(*id)
+                        {
+                            row["brokerCommission"] = invented_roubles(fees[index]);
+                        }
+                        row
+                    })
+                    .collect();
+                serde_json::json!({"getBrokerReportResponse":{
+                    "brokerReport": rows, "itemsCount": rows.len(), "pagesCount": 1, "page": 0
+                }})
+                .to_string()
+            }
+        } else if request.path().ends_with("/GetInstrumentBy") {
+            invented_description(request)
+        } else if request.path().ends_with("/GetPortfolio") {
+            r#"{"positions":[]}"#.to_owned()
+        } else {
+            panic!("unexpected repeated-order request: {}", request.path());
+        };
+        Ok(HttpResponse {
+            status: 200,
+            body: body.into_bytes(),
+            ..Default::default()
+        })
+    }
+}
+
+/// The recorded order of `repeated_order_tests`: two fills of one sale whose
+/// commission, 6.00, splits into exact shares of 2.857… and 3.142… The value
+/// allocation rounds those to 2.86 and 3.14; the report for the same order
+/// states 2.85 and 3.15.
+const REPEATED_ORDER_FILLS: [(&str, i64, i64); 2] =
+    [("repeat/fill-one", 1_000, 1), ("repeat/fill#two", 1_100, 1)];
+
+/// The book one invented recorded order is synced into.
+fn repeated_order_book() -> (AppServices, OwnerId, AccountId, InstrumentId) {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "REPEATORDER");
+    });
+    (services, owner, account, instrument)
+}
+
+async fn bind_repeated_order_account(services: &AppServices, owner: OwnerId, account: AccountId) {
+    bind_order_account(services, owner, account, "invented-account").await;
+}
+
+async fn bind_order_account(
+    services: &AppServices,
+    owner: OwnerId,
+    account: AccountId,
+    broker_account: &str,
+) {
+    services
+        .store
+        .record_broker_account_binding(owner, account, &broker_code(), broker_account.to_owned())
+        .await
+        .unwrap();
+}
+
+/// The recorded fills' own commissions, smallest first.
+///
+/// The journal orders two fills of one second by the hash of their contents, and
+/// the invented account and source are random in every run, so the fills arrive
+/// in either order: a test that fixed the order would pass or fail by luck.
+fn recorded_fees(events: &[Event]) -> Vec<i64> {
+    let mut fees: Vec<i64> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Trade {
+                basis_fee: Some(fee),
+                ..
+            } => Some(fee.amount().raw()),
+            _ => None,
+        })
+        .collect();
+    fees.sort_unstable();
+    fees
+}
+
+fn coverage_gaps(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. }))
+        .count()
+}
+
+async fn sync_repeated_fixture(
+    services: &AppServices,
+    owner: OwnerId,
+    account: AccountId,
+    source: SourceId,
+    fixture: RepeatedOrderTinvest,
+) -> iaam_app::sync::SyncOutcome {
+    let channel = channel_over_with(fixture, source, services);
+    sync_broker(
+        services,
+        &principal(owner),
+        &channel,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap()
+}
+
+fn assert_commission_conflicts(outcome: &iaam_app::sync::SyncOutcome, count: usize) {
+    assert_eq!(outcome.set_aside, count, "{outcome:?}");
+    assert_eq!(
+        outcome
+            .recorded
+            .iter()
+            .filter(|verdict| matches!(
+                verdict,
+                Verdict::Quarantined { reason } if reason.contains("different content")
+            ))
+            .count(),
+        count,
+        "{outcome:?}"
+    );
+}
+
+fn assert_trade_coverage_gap(events: &[Event]) {
+    assert!(events.iter().any(|event| match &event.kind {
+        EventKind::ImportCoverageGap { rows, .. } => {
+            rows.iter().any(|row| {
+                row.dimensions.contains(&Dimension::Cash)
+                    && row.dimensions.contains(&Dimension::Positions)
+            })
+        }
+        _ => false,
+    }));
+}
+
+/// Sync the invented order once with the report's own split, then again with the
+/// second answer: both syncs run the ordinary broker-sync path over the same
+/// channel identity.
+async fn sync_invented_order_twice(
+    first_report_fees: Option<Vec<i64>>,
+    repeat_fills: Vec<(&'static str, i64, i64)>,
+    repeat_commission: i64,
+    repeat_report_fees: Option<Vec<i64>>,
+) -> (
+    AppServices,
+    OwnerId,
+    iaam_app::sync::SyncOutcome,
+    iaam_app::sync::SyncOutcome,
+    Vec<Event>,
+    Vec<Event>,
+    (usize, usize),
+) {
+    let (services, owner, account, instrument) = repeated_order_book();
+    bind_repeated_order_account(&services, owner, account).await;
+    let source = SourceId::new_random();
+    let recorded = RepeatedOrderTinvest::new(
+        instrument,
+        REPEATED_ORDER_FILLS.to_vec(),
+        600,
+        first_report_fees,
+    );
+    let first = sync_repeated_fixture(&services, owner, account, source, recorded).await;
+    let before = load_all(&services, owner).await;
+    let repeat = RepeatedOrderTinvest::new(
+        instrument,
+        repeat_fills,
+        repeat_commission,
+        repeat_report_fees,
+    );
+    let second = sync_repeated_fixture(&services, owner, account, source, repeat.clone()).await;
+    let after = load_all(&services, owner).await;
+    (
+        services,
+        owner,
+        first,
+        second,
+        before,
+        after,
+        repeat.report_counts(),
+    )
+}
+
+#[tokio::test]
+async fn a_recorded_order_repeated_with_the_other_rounding_stays_duplicates() {
+    let (services, owner, first, second, before, after, report_counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        REPEATED_ORDER_FILLS.to_vec(),
+        600,
+        None,
+    )
+    .await;
+    // The first answer records the report's own split.
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    assert_eq!(first.duplicates, 0, "{first:?}");
+    assert_eq!(recorded_fees(&before), vec![285, 315]);
+    // The repeat rounds the same 6.00 to 2.86 and 3.14: the difference is the
+    // split, not the order, so the recorded facts stand and nothing is refused.
+    assert_eq!(report_counts, (1, 1));
+    assert_eq!(second.duplicates, 2, "{second:?}");
+    assert_eq!(second.set_aside, 0, "{second:?}");
+    assert_eq!(second.assertions, 0, "{second:?}");
+    assert!(
+        !second
+            .recorded
+            .iter()
+            .any(|verdict| matches!(verdict, Verdict::Quarantined { .. })),
+        "{second:?}"
+    );
+    assert_eq!(
+        recorded_fees(&after),
+        vec![285, 315],
+        "a repeat keeps the journal's own split"
+    );
+    // Event equality covers the source operation and idempotency keys as
+    // well as the original journal facts and any coverage events.
+    assert_eq!(after, before);
+    assert_eq!(coverage_gaps(&after), coverage_gaps(&before));
+    assert_eq!(coverage_gaps(&after), 0);
+    let _ = (services, owner);
+}
+
+#[tokio::test]
+async fn a_recorded_order_with_residual_on_the_largest_fill_stays_duplicates() {
+    let mut saved_fees = vec![23; 26];
+    saved_fees[8] = 90;
+    let (second, before, after) =
+        sync_order_with_saved_fees(residual_order_fills(), 665, saved_fees, |_| {}).await;
+    assert_eq!(second.duplicates, 26, "{second:?}");
+    assert_eq!(second.set_aside, 0, "{second:?}");
+    // Equality includes the two original keys, the trade facts and coverage.
+    assert_eq!(after, before);
+    assert_eq!(coverage_gaps(&after), 0);
+}
+
+#[tokio::test]
+async fn a_recorded_order_with_residual_on_the_last_fill_stays_duplicates() {
+    let mut saved_fees = vec![23; 26];
+    saved_fees[8] = 92;
+    saved_fees[25] = 21;
+    let (second, before, after) =
+        sync_order_with_saved_fees(residual_order_fills(), 665, saved_fees, |repeat| {
+            repeat.fills.reverse();
+        })
+        .await;
+    assert_eq!(second.duplicates, 26, "{second:?}");
+    assert_eq!(second.set_aside, 0, "{second:?}");
+    assert_eq!(after, before);
+    assert_eq!(coverage_gaps(&after), 0);
+}
+
+#[tokio::test]
+async fn a_reported_correction_of_a_saved_residual_keeps_the_conflict() {
+    let mut saved_fees = vec![23; 26];
+    saved_fees[8] = 90;
+    let (second, before, after) =
+        sync_order_with_saved_fees(residual_order_fills(), 665, saved_fees, |repeat| {
+            let mut reported = vec![23; 26];
+            reported[8] = 91;
+            reported[25] = 22;
+            repeat.report_fees = Some(reported);
+        })
+        .await;
+    assert_eq!(second.duplicates, 24, "{second:?}");
+    assert_commission_conflicts(&second, 2);
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+    assert_trade_coverage_gap(&after);
+}
+
+#[tokio::test]
+async fn a_saved_residual_with_a_changed_order_total_keeps_the_conflict() {
+    let mut saved_fees = vec![23; 26];
+    saved_fees[8] = 90;
+    let (second, before, after) =
+        sync_order_with_saved_fees(residual_order_fills(), 665, saved_fees, |repeat| {
+            repeat.order_commission = 666;
+        })
+        .await;
+    assert_eq!(second.duplicates, 25, "{second:?}");
+    assert_commission_conflicts(&second, 1);
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+    assert_trade_coverage_gap(&after);
+}
+
+#[tokio::test]
+async fn a_saved_residual_on_another_fill_keeps_the_conflict() {
+    let mut saved_fees = vec![23; 26];
+    saved_fees[8] = 92;
+    saved_fees[12] = 21;
+    let (second, before, after) =
+        sync_order_with_saved_fees(residual_order_fills(), 665, saved_fees, |_| {}).await;
+    assert_eq!(second.duplicates, 23, "{second:?}");
+    assert_commission_conflicts(&second, 3);
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+    assert_trade_coverage_gap(&after);
+}
+
+#[tokio::test]
+async fn an_explicit_zero_in_a_mixed_report_keeps_saved_residual_conflicts() {
+    let fills = vec![("a", 100, 1), ("b", 100, 1), ("c", 100, 1), ("d", 200, 2)];
+    // Without report evidence, these same amounts would prove the repeat.
+    let (second, before, after) =
+        sync_order_with_saved_fees(fills, 3, vec![1, 1, 1, 0], |repeat| {
+            repeat.report_fees = Some(vec![1, 1, 0, 1]);
+            repeat.omit_report_fee_for = Some("a");
+        })
+        .await;
+    assert_eq!(second.duplicates, 2, "{second:?}");
+    assert_commission_conflicts(&second, 2);
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+    assert_trade_coverage_gap(&after);
+}
+
+fn residual_order_fills() -> Vec<(&'static str, i64, i64)> {
+    let ids = [
+        "fill-01", "fill-02", "fill-03", "fill-04", "fill-05", "fill-06", "fill-07", "fill-08",
+        "fill-09", "fill-10", "fill-11", "fill-12", "fill-13", "fill-14", "fill-15", "fill-16",
+        "fill-17", "fill-18", "fill-19", "fill-20", "fill-21", "fill-22", "fill-23", "fill-24",
+        "fill-25", "fill-26",
+    ];
+    ids.into_iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let quantity = if index == 8 { 4 } else { 1 };
+            (id, 1_700 * quantity, quantity)
+        })
+        .collect()
+}
+
+async fn sync_order_with_saved_fees(
+    fills: Vec<(&'static str, i64, i64)>,
+    total: i64,
+    mut saved_fees: Vec<i64>,
+    configure_repeat: impl FnOnce(&mut RepeatedOrderTinvest),
+) -> (iaam_app::sync::SyncOutcome, Vec<Event>, Vec<Event>) {
+    let (services, owner, account, instrument) = repeated_order_book();
+    bind_repeated_order_account(&services, owner, account).await;
+    let source = SourceId::new_random();
+    let recorded =
+        RepeatedOrderTinvest::new(instrument, fills.clone(), total, Some(saved_fees.clone()));
+    let first = sync_repeated_fixture(&services, owner, account, source, recorded).await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    assert_eq!(first.duplicates, 0, "{first:?}");
+    let before = load_all(&services, owner).await;
+    saved_fees.retain(|fee| *fee != 0);
+    saved_fees.sort_unstable();
+    assert_eq!(recorded_fees(&before), saved_fees);
+    assert_eq!(coverage_gaps(&before), 0);
+
+    let mut repeat = RepeatedOrderTinvest::new(instrument, fills, total, None);
+    configure_repeat(&mut repeat);
+    let second = sync_repeated_fixture(&services, owner, account, source, repeat.clone()).await;
+    assert_eq!(repeat.report_counts(), (1, 1));
+    let after = load_all(&services, owner).await;
+    (second, before, after)
+}
+
+#[tokio::test]
+async fn a_repeat_that_changes_the_order_commission_keeps_the_conflict() {
+    let (_services, _owner, first, second, before, after, _counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        REPEATED_ORDER_FILLS.to_vec(),
+        601,
+        None,
+    )
+    .await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    // The order's total moved, so the fill whose share moved is set aside. The
+    // other fill states exactly what the journal holds and stays a duplicate.
+    assert_eq!(second.duplicates, 1, "{second:?}");
+    assert_eq!(second.set_aside, 1, "{second:?}");
+    assert!(
+        second.recorded.iter().any(|verdict| matches!(
+            verdict,
+            Verdict::Quarantined { reason } if reason.contains("different content")
+        )),
+        "{second:?}"
+    );
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+    assert!(coverage_gaps(&after) > coverage_gaps(&before));
+}
+
+#[tokio::test]
+async fn a_report_that_explicitly_changes_fees_within_rounding_keeps_the_conflict() {
+    let (_services, _owner, first, second, before, after, _counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        REPEATED_ORDER_FILLS.to_vec(),
+        600,
+        Some(vec![286, 314]),
+    )
+    .await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    assert_eq!(second.duplicates, 0, "{second:?}");
+    assert_eq!(second.set_aside, 2, "{second:?}");
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+}
+
+#[tokio::test]
+async fn a_report_that_restates_a_fill_beyond_rounding_keeps_the_conflict() {
+    let (_services, _owner, first, second, before, after, _counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        REPEATED_ORDER_FILLS.to_vec(),
+        600,
+        Some(vec![299, 301]),
+    )
+    .await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    // The same order total, but a fill's stated commission moved outside the
+    // window rounding of the same shares can produce: the owner settles it.
+    assert_eq!(second.duplicates, 0, "{second:?}");
+    assert_eq!(second.set_aside, 2, "{second:?}");
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+}
+
+#[tokio::test]
+async fn a_repeat_that_changes_a_fill_keeps_the_conflict() {
+    let (_services, _owner, first, second, before, after, _counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        vec![("repeat/fill-one", 1_000, 1), ("repeat/fill#two", 1_200, 1)],
+        600,
+        None,
+    )
+    .await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    assert_eq!(second.duplicates, 0, "{second:?}");
+    assert_eq!(second.set_aside, 2, "{second:?}");
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+}
+
+#[tokio::test]
+async fn a_repeat_missing_a_recorded_fill_keeps_the_conflict() {
+    let (_services, _owner, first, second, before, after, _counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        vec![("repeat/fill-one", 1_000, 1)],
+        600,
+        None,
+    )
+    .await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    // The order no longer states every fill the journal holds: its composition
+    // is unproven, so the repeat is a conflict even though the total stands.
+    assert_eq!(second.duplicates, 0, "{second:?}");
+    assert_eq!(second.set_aside, 1, "{second:?}");
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+}
+
+struct ReportWithConcurrentFill {
+    channel: TinkoffChannel,
+    store: Arc<dyn Store>,
+    fill: Option<Event>,
+}
+
+#[async_trait]
+impl BrokerChannel for ReportWithConcurrentFill {
+    async fn fetch_accounts(
+        &self,
+        context: BrokerRequestContext<'_>,
+    ) -> Result<Vec<iaam_app::ports::BrokerAccountDescription>, BrokerError> {
+        self.channel.fetch_accounts(context).await
+    }
+
+    async fn fetch_operations(
+        &self,
+        account: AccountId,
+        broker_account: &str,
+        from: Date,
+        to: Date,
+        context: BrokerRequestContext<'_>,
+    ) -> Result<ParsedOperations, BrokerError> {
+        let operations = self
+            .channel
+            .fetch_operations(account, broker_account, from, to, context)
+            .await?;
+        // The adapter has finished reading the report. Insert the competing
+        // fact before the sync can start its write transaction.
+        if let Some(event) = &self.fill {
+            self.store
+                .append_events(vec![event.clone()], IdentityScope::Account)
+                .await
+                .expect("concurrent fill recorded before the sync write");
+        }
+        Ok(operations)
+    }
+
+    async fn fetch_portfolio(
+        &self,
+        account: AccountId,
+        broker_account: &str,
+        at: Date,
+        context: BrokerRequestContext<'_>,
+    ) -> Result<PortfolioSnapshot, BrokerError> {
+        self.channel
+            .fetch_portfolio(account, broker_account, at, context)
+            .await
+    }
+
+    fn identity_scope(&self) -> IdentityScope {
+        self.channel.identity_scope()
+    }
+
+    fn channel(&self) -> SourceChannel {
+        self.channel.channel()
+    }
+}
+
+#[tokio::test]
+async fn rounding_repeat_uses_canonical_keys_with_legacy_source_ids() {
+    let (original, owner, account, instrument) = repeated_order_book();
+    bind_repeated_order_account(&original, owner, account).await;
+    let source = SourceId::new_random();
+    let old = RepeatedOrderTinvest::new(
+        instrument,
+        REPEATED_ORDER_FILLS.to_vec(),
+        600,
+        Some(vec![285, 315]),
+    );
+    assert_eq!(
+        sync_repeated_fixture(&original, owner, account, source, old)
+            .await
+            .set_aside,
+        0
+    );
+    let legacy = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "REPEATORDER");
+    });
+    bind_repeated_order_account(&legacy, owner, account).await;
+    let mut fills = load_all(&original, owner).await;
+    for fill in &mut fills {
+        let id = format!("legacy:{}", fill.provenance.source_operation_id().unwrap());
+        fill.provenance = fill.provenance.clone().with_source_operation_id(id);
+    }
+    legacy
+        .store
+        .append_events(fills, IdentityScope::Account)
+        .await
+        .unwrap();
+    let before = load_all(&legacy, owner).await;
+    let repeat = RepeatedOrderTinvest::new(instrument, REPEATED_ORDER_FILLS.to_vec(), 600, None);
+    let outcome = sync_repeated_fixture(&legacy, owner, account, source, repeat.clone()).await;
+    assert_eq!(outcome.duplicates, 2, "{outcome:?}");
+    assert_eq!(outcome.set_aside, 0, "{outcome:?}");
+    assert_eq!(repeat.report_counts(), (1, 1));
+    assert_eq!(load_all(&legacy, owner).await, before);
+}
+
+#[tokio::test]
+async fn rounding_repeat_is_scoped_to_the_order_owner_source_and_account() {
+    let owner = OwnerId::new_random();
+    let other_owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let other_account = AccountId::new_random();
+    let other_owners_account = AccountId::new_random();
+    let source = SourceId::new_random();
+    let other_source = SourceId::new_random();
+    let instrument = InstrumentId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_account(store, owner, other_account, "Other account");
+        seed_account(
+            store,
+            other_owner,
+            other_owners_account,
+            "Other owner's account",
+        );
+        seed_instrument(store, instrument, "REPEATORDER");
+    });
+    let old = RepeatedOrderTinvest::new(
+        instrument,
+        REPEATED_ORDER_FILLS.to_vec(),
+        600,
+        Some(vec![285, 315]),
+    );
+    bind_repeated_order_account(&services, owner, account).await;
+    assert_eq!(
+        sync_repeated_fixture(&services, owner, account, source, old)
+            .await
+            .set_aside,
+        0
+    );
+
+    for (o, a, s, remote, fill) in [
+        (
+            owner,
+            other_account,
+            source,
+            "different-account",
+            REPEATED_ORDER_FILLS[0].0,
+        ),
+        (
+            owner,
+            account,
+            other_source,
+            "invented-account",
+            "another-source-fill",
+        ),
+        (
+            other_owner,
+            other_owners_account,
+            source,
+            "invented-account",
+            REPEATED_ORDER_FILLS[0].0,
+        ),
+    ] {
+        if a != account {
+            bind_order_account(&services, o, a, remote).await;
+        }
+        let unrelated = RepeatedOrderTinvest {
+            broker_account: remote,
+            ..RepeatedOrderTinvest::new(instrument, vec![(fill, 1_000, 1)], 300, None)
+        };
+        let outcome = sync_repeated_fixture(&services, o, a, s, unrelated).await;
+        assert_eq!(outcome.duplicates, 0, "{outcome:?}");
+        assert_eq!(outcome.set_aside, 0, "{outcome:?}");
+    }
+
+    let before = load_all(&services, owner).await;
+    let other_before = load_all(&services, other_owner).await;
+    let repeat = RepeatedOrderTinvest::new(instrument, REPEATED_ORDER_FILLS.to_vec(), 600, None);
+    let outcome = sync_repeated_fixture(&services, owner, account, source, repeat).await;
+    assert_eq!(outcome.duplicates, 2, "{outcome:?}");
+    assert_eq!(outcome.set_aside, 0, "{outcome:?}");
+    assert_eq!(load_all(&services, owner).await, before);
+    assert_eq!(load_all(&services, other_owner).await, other_before);
+}
+
+#[tokio::test]
+async fn a_canonical_key_reserved_by_another_source_keeps_the_rounding_conflict() {
+    let (original, owner, account, instrument) = repeated_order_book();
+    bind_repeated_order_account(&original, owner, account).await;
+    let source = SourceId::new_random();
+    let old = RepeatedOrderTinvest::new(
+        instrument,
+        REPEATED_ORDER_FILLS.to_vec(),
+        600,
+        Some(vec![285, 315]),
+    );
+    assert_eq!(
+        sync_repeated_fixture(&original, owner, account, source, old)
+            .await
+            .set_aside,
+        0
+    );
+
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "REPEATORDER");
+    });
+    bind_repeated_order_account(&services, owner, account).await;
+    let mut fills = load_all(&original, owner).await;
+    let mut competing = fills[0].clone();
+    fills[0].idempotency_key = None;
+    competing.id = EventId::new_random();
+    competing.provenance = Provenance::new(
+        SourceId::new_random(),
+        competing.provenance.raw_hash().clone(),
+        competing.provenance.parser_version().clone(),
+    )
+    .with_source_operation_id("competing-source");
+    fills.push(competing);
+    services
+        .store
+        .append_events(fills, IdentityScope::Account)
+        .await
+        .unwrap();
+    assert_eq!(load_all(&services, owner).await.len(), 3);
+
+    let repeat = RepeatedOrderTinvest::new(instrument, REPEATED_ORDER_FILLS.to_vec(), 600, None);
+    let outcome = sync_repeated_fixture(&services, owner, account, source, repeat).await;
+    assert_eq!(outcome.duplicates, 0, "{outcome:?}");
+    assert_commission_conflicts(&outcome, 2);
+}
+
+#[tokio::test]
+async fn a_concurrent_third_fill_invalidates_the_rounding_proof_on_both_sides_of_the_bound() {
+    for (day, canonical_only) in [
+        (date!(2026 - 03 - 20), false),
+        (date!(2026 - 04 - 01), false),
+        (date!(2026 - 04 - 01), true),
+    ] {
+        let (services, owner, account, instrument) = repeated_order_book();
+        bind_repeated_order_account(&services, owner, account).await;
+        let source = SourceId::new_random();
+        let first = RepeatedOrderTinvest::new(
+            instrument,
+            REPEATED_ORDER_FILLS.to_vec(),
+            600,
+            Some(vec![285, 315]),
+        );
+        assert_eq!(
+            sync_repeated_fixture(&services, owner, account, source, first)
+                .await
+                .set_aside,
+            0
+        );
+        let before = load_all(&services, owner).await;
+
+        let mut third = before[0].clone();
+        third.id = EventId::new_random();
+        third.dates = EventDates::for_trade(iaam_core::dates::TradeDate(day), None);
+        third.order = EffectiveOrder::with_source_time(day, time::macros::time!(10:00), 0);
+        third.provenance = third
+            .provenance
+            .with_source_operation_id(if canonical_only {
+                "legacy:repeat%2Forder%231#third"
+            } else {
+                "repeat%2Forder%231#third"
+            });
+        third.idempotency_key =
+            canonical_only.then(|| "invented-account/repeat%2Forder%231#third".to_owned());
+        let repeat =
+            RepeatedOrderTinvest::new(instrument, REPEATED_ORDER_FILLS.to_vec(), 600, None);
+        let channel = ReportWithConcurrentFill {
+            channel: channel_over_with(repeat.clone(), source, &services),
+            store: Arc::clone(&services.store),
+            fill: Some(third.clone()),
+        };
+        let outcome = sync_broker(
+            &services,
+            &principal(owner),
+            &channel,
+            account,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.duplicates, 0, "{day} {canonical_only}: {outcome:?}");
+        assert_commission_conflicts(&outcome, 2);
+        assert_eq!(repeat.report_counts(), (1, 1));
+        let after = load_all(&services, owner).await;
+        assert!(before.iter().all(|event| after.contains(event)));
+        assert!(after.iter().any(|event| event.id == third.id));
+        assert_trade_coverage_gap(&after);
+    }
+}
+
+#[tokio::test]
+async fn an_exact_whole_share_cannot_absorb_an_extra_minor_unit() {
+    let (services, owner, account, instrument) = repeated_order_book();
+    bind_repeated_order_account(&services, owner, account).await;
+    let source = SourceId::new_random();
+    let fills = vec![("a", 100, 1), ("b", 100, 1), ("c", 200, 1)];
+    let old = RepeatedOrderTinvest::new(instrument, fills.clone(), 6, Some(vec![1, 1, 4]));
+    assert_eq!(
+        sync_repeated_fixture(&services, owner, account, source, old)
+            .await
+            .set_aside,
+        0
+    );
+    let repeat = RepeatedOrderTinvest::new(instrument, fills, 6, None);
+    let outcome = sync_repeated_fixture(&services, owner, account, source, repeat).await;
+    assert_eq!(outcome.duplicates, 1, "{outcome:?}");
+    assert_commission_conflicts(&outcome, 2);
+    let after = load_all(&services, owner).await;
+    assert_eq!(recorded_fees(&after), [1, 1, 4]);
+    assert_trade_coverage_gap(&after);
+}
+
+#[tokio::test]
+async fn an_explicit_zero_in_a_mixed_report_keeps_the_rounding_conflicts() {
+    let (services, owner, account, instrument) = repeated_order_book();
+    bind_repeated_order_account(&services, owner, account).await;
+    let source = SourceId::new_random();
+    let fills = vec![("a", 100, 1), ("b", 100, 1)];
+    let old = RepeatedOrderTinvest::new(instrument, fills.clone(), 1, Some(vec![0, 1]));
+    assert_eq!(
+        sync_repeated_fixture(&services, owner, account, source, old)
+            .await
+            .set_aside,
+        0
+    );
+    let repeat = RepeatedOrderTinvest {
+        omit_report_fee_for: Some("a"),
+        ..RepeatedOrderTinvest::new(instrument, fills, 1, Some(vec![1, 0]))
+    };
+    let outcome = sync_repeated_fixture(&services, owner, account, source, repeat.clone()).await;
+    assert_eq!(repeat.report_counts(), (1, 1));
+    assert_eq!(outcome.duplicates, 0, "{outcome:?}");
+    assert_commission_conflicts(&outcome, 2);
+}
+
+#[tokio::test]
+async fn a_recorded_order_uses_explicit_fees_from_an_already_fetched_report() {
+    let (services, owner, account, instrument) = repeated_order_book();
+    bind_repeated_order_account(&services, owner, account).await;
+    let source = SourceId::new_random();
+    let old = RepeatedOrderTinvest::new(instrument, REPEATED_ORDER_FILLS.to_vec(), 600, None);
+    let recorded = sync_repeated_fixture(&services, owner, account, source, old).await;
+    assert_eq!(recorded.set_aside, 0);
+    assert_eq!(recorded_fees(&load_all(&services, owner).await), [286, 314]);
+
+    // The cursor still matches both recorded facts. Only the fresh order
+    // requires a report request, which also reveals the changed commissions.
+    let repeat = RepeatedOrderTinvest {
+        include_fresh_order: true,
+        ..RepeatedOrderTinvest::new(
+            instrument,
+            REPEATED_ORDER_FILLS.to_vec(),
+            600,
+            Some(vec![285, 315]),
+        )
+    };
+    let outcome = sync_repeated_fixture(&services, owner, account, source, repeat.clone()).await;
+    assert_eq!(repeat.report_counts(), (1, 1));
+    assert_eq!(outcome.duplicates, 0, "{outcome:?}");
+    assert_commission_conflicts(&outcome, 2);
+}
+
+#[tokio::test]
+async fn open_and_incomplete_orders_do_not_get_the_rounding_exception() {
+    for state in ["OPERATION_STATE_PROGRESS", "OPERATION_STATE_EXECUTED"] {
+        let (services, owner, account, instrument) = repeated_order_book();
+        bind_repeated_order_account(&services, owner, account).await;
+        let source = SourceId::new_random();
+        let old = RepeatedOrderTinvest::new(
+            instrument,
+            REPEATED_ORDER_FILLS.to_vec(),
+            600,
+            Some(vec![285, 315]),
+        );
+        assert_eq!(
+            sync_repeated_fixture(&services, owner, account, source, old)
+                .await
+                .set_aside,
+            0
+        );
+        let repeat = RepeatedOrderTinvest {
+            order_state: state,
+            quantity_rest: 1,
+            ..RepeatedOrderTinvest::new(instrument, REPEATED_ORDER_FILLS.to_vec(), 600, None)
+        };
+        let outcome = sync_repeated_fixture(&services, owner, account, source, repeat).await;
+        assert_eq!(outcome.duplicates, 0, "{outcome:?}");
+        assert_commission_conflicts(&outcome, 2);
+        assert_trade_coverage_gap(&load_all(&services, owner).await);
+    }
+}
+
+#[tokio::test]
+async fn partially_known_order_is_compared_against_the_journal_after_report_fetch() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let source = SourceId::new_random();
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let services = || {
+        services_with(to, |store| {
+            seed_account(store, owner, account, "Main");
+            seed_instrument(store, instrument, "FRESHREPORT");
+        })
+    };
+    let before = services();
+    let original = FreshFillReportTinvest::new(instrument);
+    let channel = channel_over_with(original, source, &before);
+    sync_broker(&before, &principal(owner), &channel, account, from, to)
+        .await
+        .unwrap();
+    let mut fills = load_all(&before, owner)
+        .await
+        .into_iter()
+        .filter(|event| matches!(event.kind, EventKind::Trade { .. }));
+    let known = fills.next().unwrap();
+    let concurrent = fills.next().unwrap();
+
+    for concurrent in [None, Some(concurrent)] {
+        let after = services();
+        after
+            .store
+            .append_events(vec![known.clone()], IdentityScope::Account)
+            .await
+            .unwrap();
+        let report = FreshFillReportTinvest::new(instrument);
+        let channel = ReportWithConcurrentFill {
+            channel: channel_over_with(report.clone(), source, &after),
+            store: Arc::clone(&after.store),
+            fill: concurrent.clone(),
+        };
+        let outcome = sync_broker(&after, &principal(owner), &channel, account, from, to)
+            .await
+            .unwrap();
+        assert_eq!(outcome.set_aside, 0, "{outcome:?}");
+        assert_eq!(outcome.duplicates, if concurrent.is_some() { 2 } else { 1 });
+        assert_eq!(report.report_counts(), (1, 1));
+        let events = load_all(&after, owner).await;
+        let fills: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::Trade { .. }))
+            .collect();
+        assert_eq!(fills.len(), 2);
+        assert!(fills.iter().any(|event| event.id == known.id));
+        if let Some(concurrent) = concurrent {
+            assert!(fills.iter().any(|event| event.id == concurrent.id));
+        }
+    }
+}
+
+#[tokio::test]
+async fn older_report_compares_matching_keys_even_after_the_loaded_journal_prefix() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let source = SourceId::new_random();
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let services = services_with(to, |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "FRESHREPORT");
+    });
+    let later = FreshFillReportTinvest {
+        day: date!(2026 - 03 - 17),
+        ..FreshFillReportTinvest::new(instrument)
+    };
+    let channel = channel_over_with(later, source, &services);
+    sync_broker(&services, &principal(owner), &channel, account, from, to)
+        .await
+        .unwrap();
+    let before = load_all(&services, owner).await;
+    let earlier = FreshFillReportTinvest::new(instrument);
+    let channel = channel_over_with(earlier.clone(), source, &services);
+    let outcome = sync_broker(
+        &services,
+        &principal(owner),
+        &channel,
+        account,
+        from,
+        date!(2026 - 03 - 14),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.duplicates, 0, "{outcome:?}");
+    assert_eq!(outcome.set_aside, 2, "{outcome:?}");
+    assert_eq!(outcome.assertions, 0, "{outcome:?}");
+    assert!(
+        outcome
+            .recorded
+            .iter()
+            .filter_map(|verdict| match verdict {
+                Verdict::Quarantined { reason } => Some(reason),
+                _ => None,
+            })
+            .all(|reason| reason.contains("different content"))
+    );
+    assert_eq!(earlier.report_counts(), (1, 1));
+    let after = load_all(&services, owner).await;
+    assert!(
+        before
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::Trade { .. }))
+            .eq(after
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::Trade { .. })))
+    );
+}
+
+#[tokio::test]
+async fn already_recorded_fills_with_provable_native_payment_skip_report() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let services = services_with(to, |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "FRESHREPORT");
+    });
+    let fixture = FreshFillReportTinvest {
+        native_payment: true,
+        ..FreshFillReportTinvest::new(instrument)
+    };
+    // The cursor's commission allocation equals the report's distribution.
+    *fixture.reply.lock().unwrap() = FillReportReply::CommissionsChanged;
+    let channel = channel_over(fixture.clone(), &services);
+    let first = sync_broker(&services, &principal(owner), &channel, account, from, to)
+        .await
+        .unwrap();
+    assert_eq!(first.set_aside, 0);
+    assert_eq!(fixture.report_counts(), (1, 1));
+    let repeat = sync_broker(&services, &principal(owner), &channel, account, from, to)
+        .await
+        .unwrap();
+    assert_eq!(repeat.duplicates, 2, "{repeat:?}");
+    assert_eq!(repeat.set_aside, 0, "{repeat:?}");
+    assert_eq!(fixture.report_counts(), (1, 1));
 }
 
 struct MixedHistoryReportTinvest {
@@ -7253,18 +9343,13 @@ async fn resync_mixed_full_history(legacy_fill_source_keys: bool) {
         seed_account(store, owner, account, "Main");
         seed_instrument_from(store, instrument, "MIXEDHISTORY", date!(2020 - 01 - 01));
     });
-    let generations = Arc::new(AtomicUsize::new(0));
-    let reads = Arc::new(AtomicUsize::new(0));
+    let fills = FreshFillReportTinvest::new(instrument);
     let operation_reads = Arc::new(AtomicUsize::new(0));
     let source = SourceId::new_random();
     let make_channel = || {
         channel_over_with(
             MixedHistoryReportTinvest {
-                fills: FreshFillReportTinvest {
-                    instrument,
-                    report_generations: Arc::clone(&generations),
-                    report_reads: Arc::clone(&reads),
-                },
+                fills: fills.clone(),
                 operation_reads: Arc::clone(&operation_reads),
             },
             source,
@@ -7287,8 +9372,7 @@ async fn resync_mixed_full_history(legacy_fill_source_keys: bool) {
         first.set_aside, 1,
         "only cancelled cash is refused: {first:?}"
     );
-    assert_eq!(generations.load(Ordering::SeqCst), 1);
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(fills.report_counts(), (1, 1));
     let before = load_all(&services, owner).await;
     let expected_keys = BTreeSet::from([
         "report%2Forder%231#fill%2Fone",
@@ -7390,16 +9474,10 @@ async fn resync_mixed_full_history(legacy_fill_source_keys: bool) {
     };
     let resync_services = legacy_services.as_ref().unwrap_or(&services);
     let before = load_all(resync_services, owner).await;
-    generations.store(0, Ordering::SeqCst);
-    reads.store(0, Ordering::SeqCst);
     // Keep the source identity, but rebuild the gateway so cached reports cannot hide requests.
     let channel = channel_over_with(
         MixedHistoryReportTinvest {
-            fills: FreshFillReportTinvest {
-                instrument,
-                report_generations: Arc::clone(&generations),
-                report_reads: Arc::clone(&reads),
-            },
+            fills: fills.clone(),
             operation_reads: Arc::clone(&operation_reads),
         },
         source,
@@ -7416,8 +9494,7 @@ async fn resync_mixed_full_history(legacy_fill_source_keys: bool) {
     .await
     .expect("resync mixed full history through a fresh gateway");
     assert_eq!(operation_reads.load(Ordering::SeqCst), 2);
-    assert_eq!(generations.load(Ordering::SeqCst), 0);
-    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(fills.report_counts(), (2, 2));
     assert_eq!(
         second.duplicates,
         expected_keys.len() + 1,
@@ -7442,7 +9519,7 @@ async fn resync_mixed_full_history(legacy_fill_source_keys: bool) {
 }
 
 #[tokio::test]
-async fn mixed_full_history_resync_counts_only_recorded_facts_and_skips_reports() {
+async fn mixed_full_history_resync_only_rereads_the_settlement_report_window() {
     resync_mixed_full_history(false).await;
 }
 
@@ -7817,4 +9894,478 @@ async fn a_blocked_diagnostic_reads_the_last_sync_without_a_broker_call() {
     assert!(diagnostic.blocking_handles.is_empty());
     // No paired withdrawal in this answer, so no arrival was looked at.
     assert!(diagnostic.arrivals.is_empty());
+}
+
+/// A broker correcting an amount under an identifier it already used states a
+/// fact this journal has not got, and the sync says so instead of calling it a
+/// duplicate (`iaam-mkbfh.9`, ALX-2713 finding 2).
+///
+/// The identifier is the broker's promise about *which* fact this is; the
+/// content is what the fact was. Answered as a duplicate, the row is skipped
+/// without a refusal, the journal keeps the number the broker has since
+/// corrected, and the sync's own answer reports a successful repeat.
+#[tokio::test]
+async fn a_broker_correction_under_a_recorded_identifier_is_set_aside_and_changes_nothing() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let custody = CustodyId::new_random();
+    let source = SourceId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+    seed_custody(&services, owner, custody, "Test Custody").await;
+
+    let original = trade(account, instrument, custody);
+    let outcome = sync_broker(
+        &services,
+        &principal(owner),
+        &api(account, source, original.clone()),
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("first sync: {error}"));
+    assert_eq!(outcome.set_aside, 0, "{:?}", outcome.recorded);
+    let recorded_trade = match outcome.recorded.first() {
+        Some(Verdict::Provisional { event }) => *event,
+        other => panic!("the first sync records the trade first, got {other:?}"),
+    };
+
+    // The same source identifier, and 25% more paid for the same quantity: the
+    // broker has corrected the trade, not repeated it.
+    let mut corrected = original.clone();
+    corrected.kind = OperationKind::Buy {
+        instrument,
+        custody: Some(custody),
+        quantity: Dec::one(),
+        gross_minor: 12_500,
+        fee_minor: None,
+        basis_fee: None,
+        accrued_interest_minor: None,
+        currency: CurrencyCode::Rub,
+    };
+    let second = sync_broker(
+        &services,
+        &principal(owner),
+        &api(account, source, corrected),
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("second sync: {error}"));
+
+    assert!(
+        !second.recorded.iter().any(
+            |verdict| matches!(verdict, Verdict::Duplicate { existing } if *existing == recorded_trade)
+        ),
+        "a changed fact under a recorded identifier is not the recorded trade's duplicate: {:?}",
+        second.recorded
+    );
+    assert_eq!(
+        second.set_aside, 1,
+        "and it is not recorded either: {:?}",
+        second.recorded
+    );
+    match second.recorded.first() {
+        Some(Verdict::Quarantined { reason }) => assert!(
+            reason.contains("different content"),
+            "the refusal says what is wrong: {reason}"
+        ),
+        other => panic!("the corrected row must be set aside, got {other:?}"),
+    }
+
+    // The journal is the owner's record of the fact the broker has since
+    // changed: it still holds the first number, and correcting it is the
+    // corrections route's job rather than a re-send's.
+    let journal = load(&services, owner).await;
+    let trades: Vec<&EventKind> = journal
+        .iter()
+        .map(|event| &event.kind)
+        .filter(|kind| matches!(kind, EventKind::Trade { .. }))
+        .collect();
+    assert_eq!(
+        trades.len(),
+        1,
+        "the set-aside row wrote no event and the recorded trade is still one"
+    );
+    match trades[0] {
+        EventKind::Trade { gross, .. } => assert_eq!(
+            gross.amount().raw(),
+            10_000,
+            "the recorded amount is the one the broker stated first"
+        ),
+        other => panic!("the recorded fact is the trade, got {other:?}"),
+    }
+}
+
+/// A broker's corporate action that states neither a source identifier nor a
+/// key is a row without an identity of its own, and a repeat of that answer must
+/// not file it twice (`iaam-mkbfh.9`, ALX-2713 finding 4).
+///
+/// The accepted rows already state this rule; the journal rows wrote first and
+/// asked afterwards, so a channel that names no order for identical rows — the
+/// case this double stands for — put the same partial repayment in the journal
+/// once per sync. Its content is a hint, not an identity, exactly as it is for an
+/// accepted row.
+#[tokio::test]
+async fn a_keyless_journal_row_matching_a_recorded_fact_is_set_aside_not_written_again() {
+    use iaam_core::event::allocation::BasisAllocation;
+    use iaam_core::event::corporate_action::CorporateAction;
+    use iaam_core::money::{Money, PerUnitAmount, Quantity};
+    use iaam_ingest::{JournalFact, SubmittedJournalEvent};
+
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let custody = CustodyId::new_random();
+    let source = SourceId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+    seed_custody(&services, owner, custody, "Test Custody").await;
+
+    // The same fact twice, with no identifier and no key either time: only its
+    // content and the day it took effect name it.
+    let keyless = || SubmittedJournalEvent {
+        account,
+        fact: JournalFact::CorporateAction(CorporateAction::PartialRedemption {
+            instrument,
+            custody: Some(custody),
+            quantity: Quantity(Dec::one()),
+            principal_returned_per_unit: PerUnitAmount::new(Dec::one(), CurrencyCode::Rub),
+            compensation: Money::new(PostedMinor::new(1_000), CurrencyCode::Rub),
+            effective_date: date!(2026 - 03 - 20),
+            record_date: None,
+            grounds: None,
+            basis_allocation: BasisAllocation::default(),
+        }),
+        idempotency_key: None,
+        source_operation_id: None,
+    };
+    let broker = |journal| FakeBroker {
+        same_day_rows_keep_their_order: false,
+        accounts: vec!["invented-one".to_owned()],
+        requested_numbers: Mutex::new(Vec::new()),
+        accounts_requests: AtomicUsize::new(0),
+        source: SourceChannel {
+            source,
+            parser_version: ParserVersion("keyless-journal/1".to_owned()),
+            document: None,
+        },
+        identity_scope: IdentityScope::Source,
+        operations: Ok(ParsedOperations {
+            has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
+            journal: vec![journal],
+            pending_redemptions: Vec::new(),
+            accepted: Vec::new(),
+            quarantined: Vec::new(),
+        }),
+        portfolio: Ok(PortfolioSnapshot {
+            as_of: PortfolioAsOf::Current,
+            claims: Vec::new(),
+            refused: Vec::new(),
+            observed_on: None,
+            positions: Vec::new(),
+            observed_at: None,
+        }),
+    };
+
+    let first = sync_broker(
+        &services,
+        &principal(owner),
+        &broker(keyless()),
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("first sync: {error}"));
+    assert_eq!(first.duplicates, 0, "{:?}", first.recorded);
+    assert_eq!(
+        first
+            .recorded
+            .iter()
+            .filter(|verdict| matches!(verdict, Verdict::Provisional { .. }))
+            .count(),
+        1,
+        "the first answer's fact is recorded: {:?}",
+        first.recorded
+    );
+
+    let second = sync_broker(
+        &services,
+        &principal(owner),
+        &broker(keyless()),
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("second sync: {error}"));
+
+    assert_eq!(
+        second.set_aside, 1,
+        "the repeat is set aside with its reason: {:?}",
+        second.recorded
+    );
+    assert_eq!(
+        second.duplicates, 0,
+        "a content match is not an identity, so it is not reported as a duplicate: {:?}",
+        second.recorded
+    );
+    match second.recorded.first() {
+        Some(Verdict::Quarantined { reason }) => assert!(
+            reason.contains("names no identity of its own"),
+            "the refusal says why it cannot be filed: {reason}"
+        ),
+        other => panic!("the keyless repeat must be set aside, got {other:?}"),
+    }
+    let journal = load(&services, owner).await;
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::CorporateAction { .. }))
+            .count(),
+        1,
+        "one partial repayment is in the journal, not one per sync: {:?}",
+        journal.iter().map(|event| &event.kind).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn a_legacy_tax_with_the_same_cash_and_a_new_instrument_is_a_repeat() {
+    use iaam_core::event::kind::TaxOrigin;
+    use iaam_core::event::provenance::RawHash;
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+    use sha2::{Digest, Sha256};
+
+    let owner = OwnerId::new_random();
+    let account = AccountId(uuid::uuid!("58ae0294-b7fe-4924-81e6-70aa93e082e2"));
+    let instrument = InstrumentId::new_random();
+    let source = SourceId::new_random();
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let services = services_with(to, |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+
+    let mut tax = trade_without_custody(account, instrument);
+    tax.kind = OperationKind::Tax {
+        amount_minor: 1300,
+        currency: CurrencyCode::Rub,
+        origin: TaxOrigin::WithheldAtSource,
+        instrument: None,
+    };
+    tax.dates = OperationDates {
+        cash_posted: Some(date!(2026 - 03 - 20)),
+        ..OperationDates::default()
+    };
+    tax.source_operation_id = Some("TAX-1".to_owned());
+    tax.idempotency_key = None;
+    // Before ef2a797a, an import could record this tax with a fingerprint
+    // taken before Tax had an instrument field at all.
+    let historical = concat!(
+        r#"{"v":1,"account":"58ae0294-b7fe-4924-81e6-70aa93e082e2","#,
+        r#""kind":{"Tax":{"amount_minor":1300,"currency":"Rub","origin":"WithheldAtSource"}},"#,
+        r#""dates":{"trade":null,"settled":null,"cash_posted":"2026-03-20","paid":null}}"#,
+    );
+    assert_eq!(
+        iaam_ingest::dedup::canonical_form(&tax),
+        historical.replace(
+            r#""WithheldAtSource""#,
+            r#""WithheldAtSource","instrument":null"#
+        )
+    );
+    let legacy_digest: String = Sha256::digest(historical.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut event = normalize(
+        &tax,
+        &NormalizationContext {
+            owner,
+            source: SourceId::new_random(),
+            parser_version: ParserVersion(PARSER_VERSION.to_owned()),
+        },
+    )
+    .unwrap()
+    .event;
+    let recorded = event.id;
+    event.provenance = event
+        .provenance
+        .with_raw_hash(RawHash::parse(&legacy_digest).unwrap());
+    append_checked(&services, vec![event], IdentityScope::Account)
+        .await
+        .unwrap();
+
+    let broker = |amount_minor| {
+        let mut tax = tax.clone();
+        tax.kind = OperationKind::Tax {
+            amount_minor,
+            currency: CurrencyCode::Rub,
+            origin: TaxOrigin::WithheldAtSource,
+            instrument: Some(instrument),
+        };
+        let mut channel = api_with_claims(source, tax, vec![cash_opening_claim()]);
+        channel.identity_scope = IdentityScope::Account;
+        channel
+    };
+    for _ in 0..2 {
+        let result = sync_broker(
+            &services,
+            &principal(owner),
+            &broker(1300),
+            account,
+            from,
+            to,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result.recorded.first(), Some(Verdict::Duplicate { existing }) if *existing == recorded)
+        );
+        assert_eq!(result.set_aside, 0, "{result:?}");
+        assert_eq!(result.assertions_withheld, None);
+    }
+    let before = load(&services, owner).await;
+    assert!(
+        before
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ControlAssertion { .. }))
+    );
+    assert!(
+        !before
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. }))
+    );
+    assert!(
+        services
+            .store
+            .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let result = sync_broker(
+        &services,
+        &principal(owner),
+        &broker(1400),
+        account,
+        from,
+        to,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result.recorded.first(), Some(Verdict::Quarantined { reason }) if reason.contains("different content"))
+    );
+    assert_eq!(result.set_aside, 1);
+    let after = load(&services, owner).await;
+    assert!(
+        after
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. }))
+    );
+    let taxes = after
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::Tax { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(taxes.len(), 1);
+    assert!(
+        matches!(taxes[0].kind, EventKind::Tax { amount, instrument: None, .. } if amount.amount().raw() == -1300)
+    );
+    assert_eq!(
+        services
+            .store
+            .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_journal_row_moved_into_the_window_conflicts_with_its_later_recorded_date() {
+    use iaam_core::event::allocation::BasisAllocation;
+    use iaam_core::event::corporate_action::CorporateAction;
+    use iaam_core::money::{Money, PerUnitAmount, Quantity};
+    use iaam_ingest::{JournalFact, SubmittedJournalEvent};
+
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let custody = CustodyId::new_random();
+    let source = SourceId::new_random();
+    let later = date!(2026 - 04 - 01);
+    let services = services_with(later, |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+    seed_custody(&services, owner, custody, "Test Custody").await;
+    let broker = |day| {
+        let mut broker = api(account, source, trade_without_custody(account, instrument));
+        let parsed = broker.operations.as_mut().unwrap();
+        parsed.accepted.clear();
+        parsed.journal.push(SubmittedJournalEvent {
+            account,
+            fact: JournalFact::CorporateAction(CorporateAction::PartialRedemption {
+                instrument,
+                custody: Some(custody),
+                quantity: Quantity(Dec::one()),
+                principal_returned_per_unit: PerUnitAmount::new(Dec::one(), CurrencyCode::Rub),
+                compensation: Money::new(PostedMinor::new(1_000), CurrencyCode::Rub),
+                effective_date: day,
+                record_date: None,
+                grounds: None,
+                basis_allocation: BasisAllocation::default(),
+            }),
+            idempotency_key: None,
+            source_operation_id: Some("J-1".to_owned()),
+        });
+        broker
+    };
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let principal = principal(owner);
+    let first = sync_broker(&services, &principal, &broker(later), account, from, later)
+        .await
+        .unwrap();
+    assert!(
+        matches!(first.recorded.first(), Some(Verdict::Provisional { .. })),
+        "{first:?}"
+    );
+    let result = sync_broker(&services, &principal, &broker(to), account, from, to)
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.recorded.first(), Some(Verdict::Quarantined { reason }) if reason.contains("different content")),
+        "{result:?}"
+    );
+    assert_eq!(result.set_aside, 1);
+    let events = load(&services, owner).await;
+    let actions = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::CorporateAction { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].dates.effective_date(), Some(later));
+    assert_eq!(
+        services
+            .store
+            .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

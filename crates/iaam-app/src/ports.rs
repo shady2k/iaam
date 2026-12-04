@@ -32,7 +32,7 @@ use iaam_store::documents::BrokerCode;
 // The store mints `recorded_at` from its own clock, so a port copy of the pair
 // would be the same two fields written twice — and the retyping is where the
 // two could come to disagree about which moment the stamp names.
-pub use iaam_store::journal::RecordedEvent;
+pub use iaam_store::journal::{BrokerJournalKeys, RecordedEvent, Removal};
 // The grouping label deliberately does not live in `iaam-core`: the core is
 // where rules live, and nothing may branch on it.
 pub use iaam_core::report::balances::NegativeBalanceExpectation;
@@ -48,6 +48,7 @@ pub use iaam_store::market::{
 };
 pub use iaam_store::reference::CashAssetClass;
 pub use iaam_store::sync_refusals::{SyncRefusalFilter, SyncRefusalRecord};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use time::{Date, OffsetDateTime};
@@ -58,7 +59,11 @@ use crate::error::AppError;
 
 /// Result of writing an event. The type belongs to the port, not the store:
 /// otherwise the transport would learn about SQLite through the return value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serializable because a commit's answer is kept with the session it closed and
+/// given back to a repeat of the same request (ADR 0042 point 4): the answer
+/// names the events it wrote, and a retry must name the same ones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Recorded {
     Inserted { id: iaam_core::ids::EventId },
     Duplicate { existing: iaam_core::ids::EventId },
@@ -103,6 +108,346 @@ pub trait StoreTx {
         owner: OwnerId,
         through: Date,
     ) -> Result<Vec<Event>, AppError>;
+
+    /// Stable broker identities dated after the journal read in this transaction.
+    /// Order prefixes also find unseen fills within the given source and account.
+    /// Each pair ends at the literal separator in the source and canonical keys.
+    fn load_events_by_broker_keys_after(
+        &mut self,
+        owner: OwnerId,
+        channel: (SourceId, Option<AccountId>),
+        after: Date,
+        keys: BrokerJournalKeys<'_>,
+    ) -> Result<Vec<Event>, AppError>;
+
+    /// How the owner's corrections left one recorded fact, inside the caller's
+    /// transaction.
+    ///
+    /// `None` while the fact still stands. This is what a duplicate is judged
+    /// against: a key held by a fact that was withdrawn or superseded is
+    /// something the caller may replace, and one held by a standing fact is an
+    /// ordinary duplicate. Answered by the relations that name the fact rather
+    /// than by the journal, because the caller asks it once per duplicate row.
+    fn removal_of(
+        &mut self,
+        owner: OwnerId,
+        event: iaam_core::ids::EventId,
+    ) -> Result<Option<Removal>, AppError>;
+
+    /// The catalogue's own row for one instrument, or `None` while the
+    /// catalogue holds none.
+    ///
+    /// A read of the same connection the transaction runs on: the sync's
+    /// mapping asks the catalogue whether a blocked instrument is one, and
+    /// answers from inside the transaction rather than from a copy taken
+    /// before it.
+    fn instrument(&mut self, id: InstrumentId) -> Result<Option<InstrumentView>, AppError>;
+
+    /// The broker handles that block one instrument in the catalogue.
+    fn blocked_instrument_handles(&mut self, id: InstrumentId) -> Result<Vec<String>, AppError>;
+
+    /// Every alias the catalogue holds, for the one diagnostic that names an
+    /// instrument's ISIN beside a refusal.
+    fn list_aliases(&mut self) -> Result<Vec<AliasView>, AppError>;
+
+    /// Bind one of the owner's accounts to the broker's own account number
+    /// for it, inside the caller's transaction.
+    ///
+    /// The same upsert as [`Store::record_broker_account_binding`], except
+    /// that a broker sync writes the binding with the facts that confirmed it,
+    /// so a kill leaves neither (ADR 0042 point 1).
+    fn record_broker_account_binding(
+        &mut self,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &BrokerCode,
+        broker_account: String,
+    ) -> Result<(), AppError>;
+
+    /// The broker's own account number one of the owner's accounts is bound to,
+    /// read inside the caller's transaction.
+    ///
+    /// A sync rechecks the binding here before it writes: a binding another
+    /// request recorded while this one was on the network makes the facts it
+    /// fetched someone else's, and the reading taken before the fetch cannot
+    /// see that (ADR 0042 point 2).
+    fn broker_account_binding(
+        &mut self,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &BrokerCode,
+    ) -> Result<Option<String>, AppError>;
+
+    /// Record or refresh one refused row of a broker sync, inside the caller's
+    /// transaction, so the owner can act on it with the row and the reason in
+    /// hand (`iaam-vg8te.1.2`). A re-sync of the same owner row updates the
+    /// record and reopens it; only a later sync that no longer lists the row
+    /// settles it.
+    fn upsert_sync_refusal(&mut self, record: SyncRefusalRecord) -> Result<(), AppError>;
+
+    /// Settle every open refusal of the channel that this sync no longer
+    /// lists, among those whose interval it demonstrably covers (the filter's
+    /// `from`..`to` is the sync's own). A row that the sync refused again
+    /// stays open, however `row_keys` is ordered.
+    fn settle_sync_refusals_besides(
+        &mut self,
+        filter: SyncRefusalFilter,
+        row_keys: &[String],
+    ) -> Result<(), AppError>;
+
+    /// Keep the broker's portfolio answer beside the journal, with the blocked
+    /// arrivals the same sync derived or withheld, inside the caller's
+    /// transaction (`iaam-xzz5.8`, `iaam-xzz5.11`).
+    ///
+    /// The answer belongs to the transaction that writes the facts it
+    /// describes: a kill leaves the snapshot, its arrival history and the
+    /// journal together or leaves none of them (ADR 0042 point 1). A portfolio
+    /// answer older than the one already kept does not replace it.
+    fn record_broker_portfolio_snapshot(
+        &mut self,
+        snapshot: BrokerPortfolioSnapshotRecord,
+        positions: Vec<BrokerPortfolioPositionRecord>,
+        arrivals: Vec<BrokerBlockedArrivalRecord>,
+    ) -> Result<(), AppError>;
+
+    /// Everything one session's plan is computed from, read inside the caller's
+    /// transaction.
+    ///
+    /// `None` when the session is not the owner's or not there, which are one
+    /// answer (§14). The commit computes its plan from this reading and writes
+    /// from the same one, so no writer can change the session or the journal
+    /// between the reading and the write (ADR 0042 point 2).
+    fn import_plan_reads(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Option<ImportPlanReads>, AppError>;
+
+    /// The answer the commit that closed this session gave, read inside the
+    /// caller's transaction.
+    ///
+    /// `None` for a session this store's commit did not close, which includes
+    /// one closed before the answer was kept. A caller that finds nothing has
+    /// no first answer to give and says so.
+    fn import_commit_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Option<ImportCommitReceipt>, AppError>;
+
+    /// Close the session as committed, recording what the commit answered.
+    ///
+    /// The answer and the close are one write and take part in the caller's
+    /// transaction, so a kill leaves neither a closed session whose commit
+    /// wrote nothing nor a commit whose answer was lost (ADR 0042 points 1
+    /// and 4). The rows, the assertions and the gaps go in before it, through
+    /// [`StoreTx::append_events_in_order`].
+    ///
+    /// Refused for a session that is not open: a commit closes an open session
+    /// and nothing else.
+    fn commit_import_session(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        revision: &str,
+        answer: &str,
+    ) -> Result<(), AppError>;
+
+    /// The session as it stands, read inside the caller's transaction.
+    ///
+    /// `None` when the session is not the owner's or not there, which are one
+    /// answer (§14). An answer's request reads the session it answers here
+    /// rather than before the transaction, so the state the write depends on —
+    /// open, and holding the question the caller named — is the state the write
+    /// runs under (ADR 0042 point 2).
+    fn load_import_session(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Option<ImportSessionView>, AppError>;
+
+    /// The rows a session holds, in submission order, read inside the caller's
+    /// transaction.
+    fn list_import_observations(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Vec<ImportObservationView>, AppError>;
+
+    /// The questions a session holds, in row order, read inside the caller's
+    /// transaction.
+    fn list_import_questions(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Vec<ImportQuestionView>, AppError>;
+
+    /// The owner's accounts with everything they declare, read inside the
+    /// caller's transaction: what a submitted row or an answer is resolved
+    /// against.
+    fn list_account_details(&mut self, owner: OwnerId) -> Result<Vec<AccountDetailView>, AppError>;
+
+    /// What the owner has said about which of his accounts money moves
+    /// between, read inside the caller's transaction.
+    fn list_account_transfer_statements(
+        &mut self,
+        owner: OwnerId,
+    ) -> Result<Vec<AccountTransferStatementView>, AppError>;
+
+    /// The owner's classification rules, retired ones included, read inside the
+    /// caller's transaction.
+    ///
+    /// All of them rather than the active ones, so that a rule retired between a
+    /// caller's reading and the write is seen as the change it is; the caller
+    /// drops the retired ones itself (`Resolver::from_views`).
+    fn list_classification_rules(
+        &mut self,
+        owner: OwnerId,
+    ) -> Result<Vec<ClassificationRuleView>, AppError>;
+
+    /// Hold one submitted line inside the caller's transaction, and say what
+    /// answer the request that wrote it gave.
+    ///
+    /// The row's key is what a repeat of an intake request is recognised by
+    /// (ADR 0042 point 4): a key this session already holds returns the row it
+    /// occupies — with the payload it was written from, which the caller checks
+    /// its own command against — and `receipt` is the answer the first call
+    /// gave, where a request of this build gave one. Nothing is written for a
+    /// key already held.
+    fn hold_import_row(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        row_key: Option<String>,
+        concluded: bool,
+        payload: String,
+    ) -> Result<HeldImportRow, AppError>;
+
+    /// Read a held row and its receipt by key, including in a closed session.
+    fn find_import_row(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        key: &str,
+    ) -> Result<Option<HeldImportRow>, AppError>;
+
+    fn import_document_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: &RawHash,
+    ) -> Result<Option<String>, AppError>;
+
+    fn record_import_document_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: &RawHash,
+        receipt: &str,
+        unresolved: &[UnresolvedAccountName],
+    ) -> Result<(), AppError>;
+
+    /// Record the question one held row raises, or return the one it already
+    /// raised, inside the caller's transaction.
+    fn record_import_question(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        row: u32,
+        asking: NewImportQuestion,
+    ) -> Result<ImportQuestionView, AppError>;
+
+    /// Keep the answer one intake request gave for one row.
+    ///
+    /// Written after the row it answers, in the same transaction, so a kill
+    /// leaves neither a row whose request never answered it nor an answer to a
+    /// row that is not there (ADR 0042 points 1 and 4).
+    fn record_intake_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        row: u32,
+        receipt: &str,
+    ) -> Result<(), AppError>;
+
+    /// Record the owner's answer on one question and on the row it is about,
+    /// inside the caller's transaction.
+    fn answer_import_question(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        answer: String,
+    ) -> Result<ImportQuestionView, AppError>;
+
+    /// Name the standing rule an answered question was generalised into,
+    /// inside the caller's transaction.
+    fn attach_import_question_rule(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        rule: String,
+    ) -> Result<ImportQuestionView, AppError>;
+
+    /// Stamp a minted rule onto every row one answer settled, inside the
+    /// caller's transaction.
+    fn attach_import_answer_rule(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        rows: &[u32],
+        rule: ClassificationRuleId,
+        version: u32,
+    ) -> Result<(), AppError>;
+
+    /// Create a classification rule inside the caller's transaction.
+    ///
+    /// The rule an answer mints is written with the answer, so a kill cannot
+    /// leave a standing rule for an answer no session shows (`iaam-77hk`,
+    /// ADR 0042 point 1). A rule is a different port's fact; this is that
+    /// port's write, made to take part in the one transaction the request is.
+    ///
+    /// **This write only creates.** Amending an existing rule is a different
+    /// act with its own transaction (`ClassificationRuleStore::amend_rule`),
+    /// and a branch here that reached for it opened a second `BEGIN` inside
+    /// the caller's — which SQLite refuses, or accepts as a nested unit whose
+    /// rollback no longer covers the outer write. The one caller mints a new
+    /// rule and passes no predecessor, so the branch was dead code that could
+    /// only break the transaction it was added to.
+    fn create_classification_rule(
+        &mut self,
+        owner: OwnerId,
+        matcher: iaam_ingest::classification::RuleMatcher,
+        outcome: iaam_ingest::classification::Classification,
+    ) -> Result<ClassificationRuleView, AppError>;
+
+    /// What the answer request that answered this question answered, as it
+    /// answered it, read inside the caller's transaction.
+    ///
+    /// `None` for a question no answer request of this build has answered: a
+    /// question still open, one answered before the answer was kept, and one in
+    /// a session that is not the owner's. A caller that finds nothing has no
+    /// first answer to give and says so.
+    fn import_answer_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+    ) -> Result<Option<String>, AppError>;
+
+    /// Keep the answer one answer request gave, with the question it addressed.
+    ///
+    /// Written after the answers it describes, in the same transaction, so a
+    /// kill leaves neither an answered question whose request recorded no answer
+    /// nor an answer to a question nothing answered (ADR 0042 points 1 and 4).
+    fn record_answer_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        receipt: &str,
+    ) -> Result<(), AppError>;
 
     /// Write one page of price observations to an unfinished run.
     ///
@@ -1025,6 +1370,15 @@ pub trait Store: Send + Sync {
         through: Date,
     ) -> Result<Vec<Event>, AppError>;
 
+    /// The same targeted read as [`StoreTx::removal_of`], outside a
+    /// transaction: one request writing a single duplicate asks the same
+    /// question and gets the same answer.
+    async fn removal_of(
+        &self,
+        owner: OwnerId,
+        event: iaam_core::ids::EventId,
+    ) -> Result<Option<Removal>, AppError>;
+
     /// One page of the owner's journal, narrowed by whatever handles the caller
     /// holds and bounded by `limit`.
     ///
@@ -1227,12 +1581,6 @@ pub trait Store: Send + Sync {
         broker_account: String,
     ) -> Result<(), AppError>;
 
-    /// Record or refresh one refused row of a broker sync, so the owner can
-    /// act on it with the row and the reason in hand (iaam-vg8te.1.2). A
-    /// re-sync of the same owner row updates the record and reopens it; only
-    /// a later sync that no longer lists the row settles it.
-    async fn upsert_sync_refusal(&self, record: SyncRefusalRecord) -> Result<(), AppError>;
-
     /// The open refusals of one owner account and channel whose interval
     /// overlaps `[from, to]`, ordered by the row's key.
     async fn list_open_sync_refusals(
@@ -1252,17 +1600,6 @@ pub trait Store: Send + Sync {
         &self,
         filter: SyncRefusalFilter,
         row_keys: &[String],
-    ) -> Result<(), AppError>;
-
-    /// Keep the broker's portfolio answer beside the journal, with the blocked
-    /// arrivals the same sync derived or withheld (`iaam-xzz5.8`,
-    /// `iaam-xzz5.11`). A portfolio answer older than the one already kept
-    /// does not replace it. Arrival outcomes persist across portfolio answers.
-    async fn record_broker_portfolio_snapshot(
-        &self,
-        snapshot: BrokerPortfolioSnapshotRecord,
-        positions: Vec<BrokerPortfolioPositionRecord>,
-        arrivals: Vec<BrokerBlockedArrivalRecord>,
     ) -> Result<(), AppError>;
 
     /// The latest answer of one owner's account at one broker, with its
@@ -1577,6 +1914,26 @@ pub trait Store: Send + Sync {
         session: ImportSessionId,
     ) -> Result<Option<ImportSessionView>, AppError>;
 
+    /// The first answer to a document intake, read before parsing account names.
+    async fn import_document_receipt(
+        &self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: RawHash,
+    ) -> Result<Option<String>, AppError>;
+
+    /// Everything one session's plan is computed from, as one read.
+    ///
+    /// The assessment route's door to the same reading the commit takes inside
+    /// its transaction, so the plan a caller approves and the plan a commit
+    /// writes are computed from one list of reads (see [`ImportPlanReads`]).
+    /// `None` when the session is not theirs or not there (§14).
+    async fn import_plan_reads(
+        &self,
+        owner: OwnerId,
+        session: ImportSessionId,
+    ) -> Result<Option<ImportPlanReads>, AppError>;
+
     /// Every session of the owner's, newest first, with how much each holds.
     ///
     /// This is what makes a question outlive the response that carried it.
@@ -1667,9 +2024,11 @@ pub trait Store: Send + Sync {
 
     /// Name the standing rule an already-recorded answer was generalised into.
     ///
-    /// Separate from the answer because the rule is a different port's fact and
-    /// no transaction spans the two. Refused for a question that is still open
-    /// or already names a rule: this may not invent a generalisation for an
+    /// Separate from the answer because the rule is a different port's fact; an
+    /// answer writes it through [`StoreTx::create_classification_rule`] and names
+    /// it here inside the same transaction, so no kill can leave the rule
+    /// standing unnamed (ADR 0042 point 1). Refused for a question that is still
+    /// open or already names a rule: this may not invent a generalisation for an
     /// unanswered question, and it may not overwrite one.
     async fn attach_import_question_rule(
         &self,
@@ -1858,6 +2217,85 @@ pub struct ImportSessionSummaryView {
     pub row_count: usize,
     /// How many of its questions are still waiting on the owner.
     pub unanswered: usize,
+}
+
+/// What the commit that closed a session answered, as the store keeps it.
+///
+/// Both halves are opaque here: `revision` is the stamp the commit was planned
+/// from and `answer` is the answer it gave, in the application's own
+/// vocabulary. The port carries strings rather than the commit's outcome
+/// because a receipt is stored and read back unchanged — the store neither
+/// mints nor interprets it, exactly as it neither mints nor interprets an
+/// observation's payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportCommitReceipt {
+    /// The revision the commit was planned from, which names the commit a
+    /// repeat of it is.
+    pub revision: String,
+    /// What the commit answered.
+    pub answer: String,
+}
+
+/// One row a session holds, with the answer the request that wrote it gave.
+///
+/// The pair is what a repeat of an intake request finds (ADR 0042 point 4): the
+/// row carries the command — the payload it was written from — and `receipt` is
+/// what the first call answered, in the application's own vocabulary. The port
+/// carries it as a string because a receipt is stored and read back unchanged;
+/// the store neither mints nor interprets it, exactly as it neither mints nor
+/// interprets an observation's payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldImportRow {
+    pub row: ImportObservationView,
+    /// `None` for a row no request of this build has answered yet.
+    pub receipt: Option<String>,
+}
+
+/// Everything one session's plan is computed from, read as one thing.
+///
+/// **One list, because a plan has one reading.** The assessment route
+/// publishes a plan and the commit writes one, and the two must be the same
+/// function of the same state or the caller approves a plan the commit does not
+/// carry out (`iaam-k1xa`). A plan read added to that function is one field
+/// here, and both callers see it — the alternative, a second list of reads
+/// beside the plan's own, is how the assessment and the commit come to disagree
+/// about which journal the rows were judged against.
+///
+/// It is also what makes the reads happen **inside the commit's transaction**
+/// (ADR 0042 point 2): the journal this reads shows what the same work already
+/// wrote, and a session changed since the caller read its plan is refused rather
+/// than written on a stale reading.
+///
+/// The owner's accounts appear once, in [`ImportPlanReads::accounts`]. The
+/// narrower [`AccountView`] a refusal offers as an answer's candidates is a
+/// projection of that same reading rather than a second query: two reads of one
+/// table can see two different states, and the candidate list would then offer
+/// an account the resolution did not know about.
+#[derive(Debug, Clone)]
+pub struct ImportPlanReads {
+    /// The session as it stands, state included: the commit's refusal for a
+    /// closed session and its recognition of a retry both read it here.
+    pub session: ImportSessionView,
+    pub observations: Vec<ImportObservationView>,
+    pub questions: Vec<ImportQuestionView>,
+    /// The control figures the source printed about itself, as it printed them.
+    pub control_figures: Vec<ControlSection>,
+    /// The owner's contours, which decide which of his accounts are in scope.
+    pub contours: Vec<ContourView>,
+    /// The accounts he has said are outside the scope, with his reason.
+    pub exclusions: Vec<AccountScopeExclusionView>,
+    /// Names a reading of one of his documents could not place.
+    pub unresolved: Vec<UnresolvedAccountView>,
+    /// His accounts, with what they declare: what every row is resolved against.
+    pub accounts: Vec<AccountDetailView>,
+    /// What he has said about which of his accounts money moves between.
+    pub transfer_statements: Vec<AccountTransferStatementView>,
+    /// His classification rules, retired ones included: the plan reads the
+    /// standing ones, and reading them all is what lets a rule retired since
+    /// the caller's reading be seen as the change it is.
+    pub classification_rules: Vec<ClassificationRuleView>,
+    /// The owner's journal through every day, in effective order.
+    pub journal: Vec<Event>,
 }
 
 /// One submitted line held in a session.
@@ -2394,14 +2832,37 @@ pub struct PendingFullRedemption {
 /// reach the caller together with the reason and original JSON.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedOperations {
-    /// Exact recorded matches omitted before broker enrichment.
-    pub duplicates: Vec<iaam_core::ids::EventId>,
-    /// A discarded duplicate trade falls outside the requested interval.
+    /// A trade requiring settlement evidence falls outside the requested interval.
     pub has_out_of_interval_trade: bool,
+    /// Idempotency keys of executions whose payment was confirmed by the report.
+    pub report_backed_fills: std::collections::BTreeSet<String>,
+    /// T-Invest orders with a stated total and a complete set of executions.
+    pub fill_commission_orders: Vec<FillCommissionOrder>,
     pub accepted: Vec<SubmittedOperation>,
     pub journal: Vec<iaam_ingest::SubmittedJournalEvent>,
     pub pending_redemptions: Vec<PendingFullRedemption>,
     pub quarantined: Vec<Quarantined>,
+}
+
+/// Transient evidence from a single T-Invest sync. The journal does not
+/// encode where each execution's commission came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillCommissionOrder {
+    pub broker_account: String,
+    pub source_prefix: String,
+    pub idempotency_prefix: String,
+    pub total: iaam_core::money::Money,
+    pub fills: Vec<FillCommissionEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillCommissionEvidence {
+    /// The escaped execution ID following either key prefix.
+    pub key_suffix: String,
+    pub price: iaam_core::money::CalcMoney,
+    pub quantity: iaam_core::money::Quantity,
+    /// An explicit report commission, including zero. Absent means allocated.
+    pub reported_commission: Option<iaam_core::money::CalcMoney>,
 }
 
 /// What a channel's portfolio answer describes.
@@ -2587,6 +3048,27 @@ pub trait BrokerChannel: Send + Sync {
     /// Scope guaranteed for source operation identifiers from this channel.
     fn identity_scope(&self) -> IdentityScope;
     fn channel(&self) -> SourceChannel;
+
+    /// Whether the identical rows of one calendar day come back in one order,
+    /// whatever window contains that day, so the n-th such row of a day is the
+    /// same row in every answer (ADR 0042 point 4).
+    ///
+    /// A row that names neither a source identifier nor a key of its own has no
+    /// identity to be recognised by, and a repeat of the answer that carried it
+    /// would record it again. The one identity ADR 0042 allows such a row is
+    /// derived from its content and its occurrence inside a statement boundary,
+    /// and only a channel that states that the order holds may have one
+    /// (`iaam_ingest::dedup::stamp_statement_row_keys`). The answer is `false`
+    /// by default, and a channel that cannot promise the order must leave the
+    /// default: its keyless rows then stay §10.6's hint for the owner to settle
+    /// instead of a key this system guessed.
+    ///
+    /// Both channels this repository ships name every row, so both keep the
+    /// default; a channel whose access prints a statement without identifiers
+    /// answers `true` only when its order is a fact about its own statement.
+    fn same_day_rows_keep_their_order(&self) -> bool {
+        false
+    }
 }
 /// Broker channel creation: the factory opens one channel per call, so one
 /// channel instance is one synchronisation's scope (the sync routes open

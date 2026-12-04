@@ -100,7 +100,22 @@ impl Coverage {
 
     fn observe(&mut self, event: &Event) {
         self.events_applied += 1;
-        if let Some(date) = event.dates.effective_date() {
+        // Neither of the two service kinds is a fact about the account's data:
+        // a gap is an attempt that refused rows — it says a day the data does
+        // **not** reach — and a control assertion is the owner's or a broker's
+        // claim about a point, not a movement of the account. Either one would
+        // move a bound that only a recorded fact may move: a sync that recorded
+        // nothing but a gap would claim the journal reaches the last day of its
+        // interval, and an assertion dated at the end of a statement would
+        // claim the same for a period whose rows were all refused (iaam-y07x).
+        // The store's account bounds exclude the same two kinds, and this is
+        // that reading kept in step with them (`iaam_store::journal::reads`).
+        if !matches!(
+            event.kind,
+            crate::event::kind::EventKind::ImportCoverageGap { .. }
+                | crate::event::kind::EventKind::ControlAssertion { .. }
+        ) && let Some(date) = event.dates.effective_date()
+        {
             self.first_event = Some(match self.first_event {
                 Some(existing) => existing.min(date),
                 None => date,

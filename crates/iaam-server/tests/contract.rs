@@ -106,8 +106,9 @@ impl BrokerChannel for EmptyChannel {
         _context: BrokerRequestContext<'_>,
     ) -> Result<ParsedOperations, BrokerError> {
         Ok(ParsedOperations {
-            duplicates: Vec::new(),
             has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: Vec::new(),
@@ -167,8 +168,9 @@ impl BrokerChannel for PopulatedChannel {
         _context: BrokerRequestContext<'_>,
     ) -> Result<ParsedOperations, BrokerError> {
         Ok(ParsedOperations {
-            duplicates: Vec::new(),
             has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: vec![SubmittedOperation {
@@ -12941,8 +12943,9 @@ impl BrokerChannel for TwinRowsChannel {
             counterparty: None,
         };
         Ok(ParsedOperations {
-            duplicates: Vec::new(),
             has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: vec![row("twin-a"), row("twin-b")],
@@ -36894,8 +36897,9 @@ impl BrokerChannel for RecordingChannel {
             .unwrap_or_else(|error| error.into_inner())
             .push(broker_account.to_owned());
         Ok(ParsedOperations {
-            duplicates: Vec::new(),
             has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: vec![SubmittedOperation {
@@ -37690,4 +37694,189 @@ async fn broker_snapshot_reads_allow_agent_and_readonly_tokens_and_isolate_owner
     }
     drop(harness);
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn import_intake_replays_the_first_answer_after_an_account_name_is_reassigned() {
+    use iaam_app::ingest::observation::Intake;
+    use iaam_core::ids::ImportSessionId;
+
+    let (harness, path) = harness_on_disk().await;
+    let token = &harness.owner_token;
+    let create_account = |title| post("/v1/accounts", token, &json!({ "title": title }));
+    let (status, original) = call(&harness.router, create_account("Main")).await;
+    assert_eq!(status, StatusCode::CREATED, "{original}");
+    let original_id = original["id"].as_str().unwrap();
+    let (status, opened) = call(
+        &harness.router,
+        post("/v1/import-sessions", token, &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    let session = opened["session"].as_str().unwrap();
+    let rows_path = format!("/v1/import-sessions/{session}/rows");
+    let document_path = format!("/v1/import-sessions/{session}/document");
+    let rows_request = |key, amount| {
+        post(
+            &rows_path,
+            token,
+            &json!({ "operations": [{
+            "account": "Main",
+            "type": "deposit",
+            "amount": amount,
+            "currency": "RUB",
+            "dates": { "cash_posted": "2026-08-05" },
+            "idempotency_key": key,
+        }] }),
+        )
+    };
+    let mut fixture =
+        include_str!("../../../tools/tbank-csv-import/fixtures/synthetic-export.csv").lines();
+    let bytes = format!(
+        "{}\n{}\n{}\n",
+        fixture.next().unwrap(),
+        fixture.next().unwrap(),
+        fixture
+            .next()
+            .unwrap()
+            .replacen("\"Main\"", "\"Unknown account\"", 1)
+    );
+    let document_request = |uri: &str, bytes: &str| {
+        Request::builder()
+            .uri(uri)
+            .method("POST")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "text/csv")
+            .body(Body::from(bytes.to_owned()))
+            .unwrap()
+    };
+    let journal_before = journal_rows(&harness).await;
+    let (status, first_rows) = call(&harness.router, rows_request("same", "13.00")).await;
+    assert_eq!(status, StatusCode::OK, "{first_rows}");
+    assert_eq!(first_rows[0]["state"], "held");
+    let (status, first_document) =
+        call(&harness.router, document_request(&document_path, &bytes)).await;
+    assert_eq!(status, StatusCode::OK, "{first_document}");
+    assert_eq!(first_document["rows"][1]["state"], "unreadable");
+    assert_eq!(
+        first_document["unresolved_accounts"][0]["printed"],
+        "Unknown account"
+    );
+
+    let (status, renamed) = call(
+        &harness.router,
+        put(
+            &format!("/v1/accounts/{original_id}/title"),
+            token,
+            &json!({ "title": "Renamed Main" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+
+    for reuse in [false, true] {
+        let replacement = if reuse {
+            let (status, replacement) = call(&harness.router, create_account("Main")).await;
+            assert_eq!(status, StatusCode::CREATED, "{replacement}");
+            let (status, resolved) = call(&harness.router, create_account("Unknown account")).await;
+            assert_eq!(status, StatusCode::CREATED, "{resolved}");
+            Some(replacement)
+        } else {
+            None
+        };
+
+        let (status, answer) = call(&harness.router, rows_request("same", "13.00")).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer, first_rows);
+        let (status, answer) = call(&harness.router, rows_request("same", "13")).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            answer, first_rows,
+            "equivalent decimals are the same request"
+        );
+        let (status, answer) = call(&harness.router, rows_request("same", "14.00")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["code"], "already_exists");
+
+        let (status, answer) =
+            call(&harness.router, document_request(&document_path, &bytes)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer, first_document);
+        let (status, answer) = call(
+            &harness.router,
+            document_request(&format!("{document_path}?account={original_id}"), &bytes),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["code"], "already_exists");
+
+        let store = SqliteStore::open(&path).unwrap();
+        let session_id = ImportSessionId(Uuid::parse_str(session).unwrap());
+        let original_rows = store.list_import_observations(session_id).unwrap();
+        assert_eq!(original_rows.len(), 2, "retries add no observations");
+        assert!(original_rows.iter().all(|row| {
+            let intake: Intake = serde_json::from_str(&row.payload).unwrap();
+            intake.account().inner().to_string() == original_id
+        }));
+        if let Some(replacement) = replacement {
+            let (status, new_rows) = call(&harness.router, rows_request("new", "13")).await;
+            assert_eq!(status, StatusCode::OK, "{new_rows}");
+            assert_eq!(new_rows[0]["row"], 3);
+            let changed_bytes = bytes.replace("Shop One", "Another shop");
+            let (status, new_doc) = call(
+                &harness.router,
+                document_request(&document_path, &changed_bytes),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{new_doc}");
+            assert_ne!(new_doc["document_hash"], first_document["document_hash"]);
+            let current_rows = store.list_import_observations(session_id).unwrap();
+            assert_eq!(current_rows.len(), 5);
+            for row in &current_rows[2..4] {
+                let intake: Intake = serde_json::from_str(&row.payload).unwrap();
+                assert_eq!(
+                    intake.account().inner().to_string(),
+                    replacement["id"].as_str().unwrap()
+                );
+            }
+        }
+    }
+
+    let (status, closed) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/abandon"),
+            token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    let (status, answer) = call(&harness.router, rows_request("same", "13.00")).await;
+    assert_eq!((status, answer), (StatusCode::OK, first_rows));
+    let (status, answer) = call(&harness.router, document_request(&document_path, &bytes)).await;
+    assert_eq!((status, answer), (StatusCode::OK, first_document));
+    let (status, answer) = call(&harness.router, rows_request("after-close", "13.00")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    assert_eq!(answer["code"], "not_found");
+    let (status, answer) = call(
+        &harness.router,
+        document_request(&document_path, &bytes.replace("Shop One", "After close")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    assert_eq!(answer["code"], "not_found");
+    assert_eq!(journal_rows(&harness).await, journal_before);
+
+    let spec = serde_json::to_value(&harness.api).unwrap();
+    for route in ["rows", "document"] {
+        let responses =
+            &spec["paths"][format!("/v1/import-sessions/{{session}}/{route}")]["post"]["responses"];
+        for code in ["404", "409"] {
+            assert!(
+                responses[code].is_object(),
+                "{route} is missing HTTP {code}"
+            );
+        }
+    }
 }

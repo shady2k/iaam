@@ -1209,3 +1209,52 @@ until the lease expires — at most ten minutes — because the lease is the one
 thing a killed process leaves behind on purpose. The scheduled job treats the
 answer as «try next tick», never as a spent day: the series is synced once the
 lease runs out, and the owner does nothing.
+
+## 11. A request repeated, and the answer it is given
+
+> **A write whose response was lost is repeated, and the repeat is answered as
+the first call was — or refused because it is a different request.** Nothing is
+written twice, and a changed command does not inherit another call's success
+(ADR 0042 point 4).
+
+The import routes recognise a repeat by a natural key rather than by a header:
+
+| Route | The key | Same request | Different request |
+|---|---|---|---|
+| `POST /v1/import-sessions/{session}/rows` | the row's own key (the source document and row, or the caller's idempotency key) | `200` with the first answer | `409` `already_exists` — the key is held by another payload |
+| `POST /v1/import-sessions/{session}/document` | the session and SHA-256 of the document | `200` with the first answer, including unreadable records | `409` `already_exists` — the document was read under another profile or account declaration |
+| `POST /v1/import-sessions/{session}/questions/{question}/answer` | the session and the question | `200` with the first answer | `409` `already_exists` — «answered by another request» |
+| `POST /v1/import-sessions/{session}/answers` | the session and each question in the batch | `200`, with the first answer in that question's own element | `200` — the whole batch has one status, so a conflict is reported in the element it belongs to, as `already_exists` |
+| `POST /v1/import-sessions/{session}/commit` | the session and the command: the revision the caller stated (`null` for a blind commit) and whether it accepted a control mismatch | `200` with the first answer | falls through to the session's state, which a committed session answers `404` `not_found` for |
+
+**«The same request» is a meaning, not a byte count.** A row stored by an
+earlier build without a field that now carries `#[serde(default)]` is the same
+row as one arriving with that field at its default; changed data under the same
+key is a different row and is refused. Deciding it by bytes would refuse a
+retry for a field the retry never sent.
+
+The first answer to a keyed row or document survives a change to the account
+directory, including reuse of a printed account name. A fresh row resolves
+that reference against the current directory. To read the same document
+again after correcting the directory or selecting another profile, use a
+new session.
+
+**A closed session is not itself a `409`.** A request with no stored answer for
+it — one this build never ran, or a revision that names another reading —
+finds no open session and is refused `404` `not_found`, because there is no
+first answer to give it. The `200` of a repeat is therefore always an answer a
+request of this build earned.
+
+**A row with no key is not a repeat.** Its identity is the one its channel
+states — the source's identifier, or the occurrence inside a statement whose
+order the channel guarantees (ADR 0042 point 4) — and a channel that states
+neither leaves the row without one. Feeding that row twice is two rows, and a
+row that only *looks* like a recorded fact stays a refusal for the owner to
+settle rather than a guessed duplicate (§10 above is the same rule for a
+series' lease). Do not read the keyed cases as the general guarantee.
+
+**A broker sync is not in this table.** It keeps no receipt: a repeat is a new
+run of its interval, and it answers what that run did. Its facts cannot be
+recorded twice — the deduplication ports decide each row against the journal as
+the transaction finds it — but the answer describes the repeat, not the first
+call.

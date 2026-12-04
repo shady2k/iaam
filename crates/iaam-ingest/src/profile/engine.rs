@@ -81,7 +81,7 @@ pub struct DocumentReading {
 /// account. It is not a claim that the account has that many movements — the
 /// records were refused, so nothing was read out of them — and it is not a
 /// proposal that an account be created under this name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnresolvedAccountName {
     /// The cell as the document printed it, transcribed verbatim.
     pub printed: String,

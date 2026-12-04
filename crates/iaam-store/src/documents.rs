@@ -11,7 +11,7 @@
 
 use iaam_core::event::provenance::{ParserVersion, RawHash};
 use iaam_core::ids::{OwnerId, SourceId};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{SqliteStore, StoreError, now};
 
@@ -134,6 +134,39 @@ pub struct RawRow {
     pub row: u64,
     pub payload: String,
     pub status: RowStatus,
+}
+
+pub(super) fn replace_unresolved_accounts(
+    conn: &Connection,
+    owner: OwnerId,
+    document_hash: &RawHash,
+    import_session: uuid::Uuid,
+    names: &[(String, u32)],
+) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM document_unresolved_accounts
+             WHERE owner = ?1 AND document_hash = ?2",
+        params![owner.inner().to_string(), document_hash.as_str()],
+    )?;
+    let recorded_at = now();
+    for (ordinal, (printed, records)) in names.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO document_unresolved_accounts (
+                     owner, document_hash, printed, ordinal, records,
+                     import_session, recorded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                owner.inner().to_string(),
+                document_hash.as_str(),
+                printed.as_str(),
+                i64::try_from(ordinal).unwrap_or(i64::MAX),
+                i64::from(*records),
+                import_session.to_string(),
+                recorded_at,
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 impl SqliteStore {
@@ -452,29 +485,7 @@ impl SqliteStore {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "DELETE FROM document_unresolved_accounts
-             WHERE owner = ?1 AND document_hash = ?2",
-            params![owner.inner().to_string(), document_hash.as_str()],
-        )?;
-        let recorded_at = now();
-        for (ordinal, (printed, records)) in names.iter().enumerate() {
-            transaction.execute(
-                "INSERT INTO document_unresolved_accounts (
-                     owner, document_hash, printed, ordinal, records,
-                     import_session, recorded_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    owner.inner().to_string(),
-                    document_hash.as_str(),
-                    printed.as_str(),
-                    i64::try_from(ordinal).unwrap_or(i64::MAX),
-                    i64::from(*records),
-                    import_session.to_string(),
-                    recorded_at,
-                ],
-            )?;
-        }
+        replace_unresolved_accounts(&transaction, owner, document_hash, import_session, names)?;
         transaction.commit()?;
         Ok(())
     }

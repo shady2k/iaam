@@ -2097,7 +2097,7 @@ fn evidence_fixture() -> (SqliteStore, OwnerId, BondReferenceData) {
             "{\"invented\":true}",
         )
         .unwrap();
-    store
+    let question = store
         .record_import_question(
             owner,
             session.id,
@@ -2106,6 +2106,35 @@ fn evidence_fixture() -> (SqliteStore, OwnerId, BondReferenceData) {
                 question: "\"invented_question\"".to_owned(),
                 alternatives: "[\"a\",\"b\"]".to_owned(),
                 prompt: "which one?".to_owned(),
+            },
+        )
+        .unwrap();
+    // The answers the requests over this session gave, which a restore must
+    // carry too: a session restored without them answers a repeat of either
+    // request with nothing (`iaam-mkbfh.9.1`, ADR 0042 point 4).
+    store
+        .with_immediate_transaction(
+            |error| error,
+            |store| {
+                store.record_intake_receipt_within(
+                    owner,
+                    session.id,
+                    1,
+                    r#"{"held":{"row":1}}"#,
+                )?;
+                store.record_import_document_receipt_within(
+                    owner,
+                    session.id,
+                    &document_hash,
+                    r#"{"document":"invented","rows":[]}"#,
+                    &[("SOME PRINTED NAME".to_owned(), 3)],
+                )?;
+                store.record_answer_receipt_within(
+                    owner,
+                    session.id,
+                    question.id,
+                    r#"{"settled":[]}"#,
+                )
             },
         )
         .unwrap();
@@ -2123,6 +2152,26 @@ fn evidence_fixture() -> (SqliteStore, OwnerId, BondReferenceData) {
                 debit_turnover: Some(50_000),
                 credit_turnover: Some(150_000),
             }],
+        )
+        .unwrap();
+
+    // The command a commit was asked and the answer it gave, kept beside the
+    // session it closed: a restore that lost them answers a repeat of the commit
+    // with «session not open» instead of the answer it earned (`iaam-mkbfh.4`,
+    // ADR 0042 point 4). Non-empty here, because a pair of `NULL`s is what an
+    // abandoned session carries and would round-trip without the fields ever
+    // being read.
+    store
+        .with_immediate_transaction(
+            |error| error,
+            |store| {
+                store.commit_import_session_within(
+                    owner,
+                    session.id,
+                    "invented-revision",
+                    "{\"stated\":\"invented-revision\",\"accept_control_mismatch\":true,\"answer\":{\"revision\":\"invented-revision\",\"verdicts\":[],\"control_assertions\":[],\"coverage_gaps\":[]}}",
+                )
+            },
         )
         .unwrap();
 
@@ -2242,6 +2291,7 @@ fn the_evidence_he_acquired_round_trips_into_a_genuinely_empty_database() {
     assert_eq!(bundle.document_unresolved_accounts.len(), 1);
     assert_eq!(bundle.import_sessions.len(), 1);
     assert_eq!(bundle.import_observations.len(), 1);
+    assert_eq!(bundle.import_document_receipts.len(), 1);
     assert_eq!(bundle.import_questions.len(), 1);
     assert_eq!(bundle.import_control_figures.len(), 1);
     assert_eq!(bundle.source_profile_versions.len(), 1);
@@ -2270,7 +2320,35 @@ fn the_evidence_he_acquired_round_trips_into_a_genuinely_empty_database() {
     );
     assert_eq!(back.import_sessions, bundle.import_sessions);
     assert_eq!(back.import_observations, bundle.import_observations);
+    assert_eq!(
+        back.import_document_receipts,
+        bundle.import_document_receipts
+    );
     assert_eq!(back.import_questions, bundle.import_questions);
+    assert_eq!(
+        back.import_observations[0].intake_receipt.as_deref(),
+        Some(r#"{"held":{"row":1}}"#),
+        "the answer the intake request gave survives the round trip"
+    );
+    assert_eq!(
+        back.import_questions[0].answer_receipt.as_deref(),
+        Some(r#"{"settled":[]}"#),
+        "and so does the one the answer request gave"
+    );
+    assert_eq!(
+        back.import_sessions[0].commit_revision.as_deref(),
+        Some("invented-revision"),
+        "the revision a commit was asked for survives the round trip"
+    );
+    assert!(
+        back.import_sessions[0].commit_receipt.is_some(),
+        "the fixture committed the session, so the pair is not two NULLs"
+    );
+    assert_eq!(
+        back.import_sessions[0].commit_receipt.as_deref(),
+        bundle.import_sessions[0].commit_receipt.as_deref(),
+        "and so does the answer it gave, which is what a repeated commit is read from"
+    );
     assert_eq!(back.import_control_figures, bundle.import_control_figures);
     assert_eq!(back.source_profile_versions, bundle.source_profile_versions);
     assert_eq!(back.broker_operation_kinds, bundle.broker_operation_kinds);
@@ -2891,4 +2969,68 @@ fn a_binding_naming_an_account_the_archive_does_not_carry_is_refused_by_name() {
         "the refusal names the account the archive does not hold: {detail}"
     );
     assert!(!detail.contains("SQLite") && !detail.contains("trigger"));
+}
+
+/// An archive written before the receipt fields existed still restores.
+///
+/// The file beside this test is **not** something this build exports: it was
+/// written by the build at `2924582b`, from rows invented for it end to end, and
+/// it keeps the checksum that build computed. That is the whole point — an
+/// archive re-exported by this build would only prove that two readings of one
+/// build agree, while the archive the owner actually holds was written by the
+/// build that was in front of him when he took it.
+///
+/// The fields that make this a regression are the three receipts and the
+/// revision a commit was planned from (`iaam-mkbfh.4`, `iaam-mkbfh.9.1`). They
+/// are absent from this archive and default to `None`; with `#[serde(default)]`
+/// alone, re-serializing for the checksum wrote them back as `null` keys and the
+/// archive refused itself as `checksum does not match contents` — every archive
+/// with an import session in it, which is every archive taken while a statement
+/// was half-answered (ALX-2713 finding 1).
+#[test]
+fn an_archive_written_before_the_receipt_fields_existed_still_restores() {
+    let archive: Bundle = serde_json::from_str(include_str!(
+        "fixtures/bundle-schema-21-with-an-import-session.json"
+    ))
+    .expect("the archived JSON is the shape the exporter writes");
+
+    assert_eq!(
+        archive.schema_version, 21,
+        "the archive predates this build"
+    );
+    assert_eq!(archive.import_sessions.len(), 1);
+    assert_eq!(archive.import_observations.len(), 1);
+    assert_eq!(archive.import_questions.len(), 1);
+    assert_eq!(
+        archive.import_sessions[0].commit_revision, None,
+        "the build that wrote it could not state a commit revision"
+    );
+    assert_eq!(archive.import_sessions[0].commit_receipt, None);
+    assert_eq!(archive.import_observations[0].intake_receipt, None);
+    assert_eq!(archive.import_questions[0].answer_receipt, None);
+
+    assert_eq!(
+        archive.checksum,
+        archive.compute_checksum(),
+        "the checksum describes what this archive holds, and a field it never carried \
+         must not appear in it as a null key"
+    );
+
+    let mut restored = SqliteStore::open_in_memory().expect("memory store");
+    let outcome = restored
+        .import_bundle(&archive)
+        .expect("an archive carrying an import session must restore");
+    assert_eq!(
+        outcome,
+        ImportOutcome::Applied {
+            inserted: 0,
+            duplicates: 0
+        },
+        "the archive holds pre-journal state and no facts"
+    );
+
+    let back = restored.export_bundle(archive.owner).expect("export");
+    assert_eq!(back.import_sessions, archive.import_sessions);
+    assert_eq!(back.import_observations, archive.import_observations);
+    assert_eq!(back.import_questions, archive.import_questions);
 }

@@ -1,6 +1,31 @@
 //! Optional evidence for the open commission and trading-day questions.
 
 use super::*;
+use report::SettlementReport;
+
+fn exclude_settlement_windows(
+    (mut from, to): (Date, Date),
+    settlement_windows: &[(Date, Date)],
+) -> Vec<(Date, Date)> {
+    let mut periods = Vec::new();
+    for &(start, end) in settlement_windows {
+        if end < from {
+            continue;
+        }
+        if start > to {
+            break;
+        }
+        if from < start {
+            periods.push((from, start.saturating_sub(time::Duration::DAY)));
+        }
+        if end >= to {
+            return periods;
+        }
+        from = end.saturating_add(time::Duration::DAY);
+    }
+    periods.push((from, to));
+    periods
+}
 
 impl TinkoffChannel {
     #[cfg(test)]
@@ -13,7 +38,13 @@ impl TinkoffChannel {
         context: BrokerRequestContext<'_>,
     ) {
         let rows = self
-            .read_question_reports(operations, account, (from, to), context, &[])
+            .read_question_reports(
+                operations,
+                account,
+                (from, to),
+                context,
+                &SettlementReport::default(),
+            )
             .await;
         questions_commission::trace_commission(operations, &rows);
         questions_zone::trace_trading_zone(operations, &rows);
@@ -25,14 +56,14 @@ impl TinkoffChannel {
         account: &str,
         interval: (Date, Date),
         context: BrokerRequestContext<'_>,
-        existing_rows: &[serde_json::Value],
+        settlement: &SettlementReport,
     ) -> Vec<serde_json::Value> {
         let (from, to) = interval;
         let uncovered: Vec<_> = operations
             .iter()
             .filter(|operation| {
                 !operation.trades.iter().all(|trade| {
-                    existing_rows.iter().any(|row| {
+                    settlement.rows.iter().any(|row| {
                         row.get("tradeId").and_then(serde_json::Value::as_str)
                             == Some(trade.num.as_str())
                     })
@@ -54,9 +85,19 @@ impl TinkoffChannel {
             dates.extend(questions_commission::affected_dates(&uncovered));
             dates.extend(questions_zone::affected_dates(&uncovered));
         }
-        let mut rows = existing_rows.to_vec();
+        dates.retain(|date| {
+            !settlement
+                .windows
+                .iter()
+                .any(|(from, to)| from <= date && date <= to)
+        });
+        let mut rows = settlement.rows.clone();
         if !dates.is_empty() {
-            let windows = report::report_windows(&dates, from, to);
+            let windows: Vec<_> = report::report_windows(&dates, from, to)
+                .into_iter()
+                .flat_map(|period| exclude_settlement_windows(period, &settlement.windows))
+                .filter(|(from, to)| dates.iter().any(|date| from <= date && date <= to))
+                .collect();
             tracing::debug!(window_count = windows.len(), windows = ?windows,
                 question_reports_enabled = self.question_reports_enabled,
                 "planned shared fresh-operation report windows");

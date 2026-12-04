@@ -597,6 +597,26 @@ pub struct ImportSessionSection {
     pub opened_at: String,
     pub closed_at: Option<String>,
     pub account: Option<uuid::Uuid>,
+    /// The revision the commit that closed this session was planned from, and
+    /// the answer it gave, where a commit closed it.
+    ///
+    /// Carried because a restore that dropped them would leave a committed
+    /// session whose retry is refused as «session not open» — the answer the
+    /// owner lost would be lost for good (`iaam-mkbfh.4`, ADR 0042 point 4).
+    /// Absent from a bundle written before they existed, and absent is what an
+    /// open or abandoned session holds: an absence, not a value.
+    ///
+    /// `skip_serializing_if` is not cosmetic here, and it belongs beside
+    /// `default`: the checksum is computed over this struct re-serialized
+    /// ([`Bundle::compute_checksum`]), so a field that reads back as `None`
+    /// and writes as a `null` key turns every archive written before it
+    /// existed into «checksum does not match contents» — the archive that
+    /// restores his import sessions stops restoring at all. The pair is what
+    /// keeps an absent value absent on both sides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_receipt: Option<String>,
 }
 
 /// One row of `import_observations`: one submitted line's provisional state.
@@ -610,6 +630,25 @@ pub struct ImportObservationSection {
     pub answer: Option<String>,
     pub answer_rule: Option<uuid::Uuid>,
     pub answer_rule_version: Option<i64>,
+    /// The answer the intake request that wrote this row gave for it, where a
+    /// request of this build wrote it (`iaam-mkbfh.9.1`).
+    ///
+    /// Carried because a restore that dropped it would leave a row whose repeat
+    /// is answered from nothing — the answer the owner lost would be lost for
+    /// good (ADR 0042 point 4). Absent from a bundle written before it existed,
+    /// and absent is what a row nothing has answered holds: an absence, not a
+    /// value. The `skip_serializing_if` half of the pair is what keeps an older
+    /// archive's checksum valid — see [`ImportSessionSection::commit_revision`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake_receipt: Option<String>,
+}
+
+/// First answer for a document, including records the session never held.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportDocumentReceiptSection {
+    pub session: uuid::Uuid,
+    pub document_hash: String,
+    pub receipt: String,
 }
 
 /// One row of `import_questions`: one thing the engine could not decide on
@@ -626,6 +665,16 @@ pub struct ImportQuestionSection {
     pub answered_at: Option<String>,
     pub answer: Option<String>,
     pub rule: Option<uuid::Uuid>,
+    /// The answer the answer request that settled this question gave, where a
+    /// request of this build settled it (`iaam-mkbfh.9.1`).
+    ///
+    /// Carried for the reason [`ImportObservationSection::intake_receipt`] is:
+    /// a restore that dropped it would leave a question whose repeat is refused
+    /// as «already answered» (ADR 0042 point 4). The `skip_serializing_if` half
+    /// of the pair is what keeps an older archive's checksum valid — see
+    /// [`ImportSessionSection::commit_revision`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_receipt: Option<String>,
 }
 
 /// One row of `import_control_figures`: the control section a statement
@@ -922,6 +971,8 @@ pub struct Bundle {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_observations: Vec<ImportObservationSection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_document_receipts: Vec<ImportDocumentReceiptSection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_questions: Vec<ImportQuestionSection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_control_figures: Vec<ImportControlFigureSection>,
@@ -1016,6 +1067,8 @@ struct BundleContent<'a> {
     import_sessions: &'a [ImportSessionSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     import_observations: &'a [ImportObservationSection],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    import_document_receipts: &'a [ImportDocumentReceiptSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     import_questions: &'a [ImportQuestionSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -1129,6 +1182,7 @@ impl Bundle {
             document_unresolved_accounts: &self.document_unresolved_accounts,
             import_sessions: &self.import_sessions,
             import_observations: &self.import_observations,
+            import_document_receipts: &self.import_document_receipts,
             import_questions: &self.import_questions,
             import_control_figures: &self.import_control_figures,
             source_profile_versions: &self.source_profile_versions,
@@ -1359,6 +1413,7 @@ pub const TABLE_DISPOSITIONS: &[(&str, TableDisposition)] = &[
     ("market_source_codes", TableDisposition::Carried),
     ("import_sessions", TableDisposition::Carried),
     ("import_observations", TableDisposition::Carried),
+    ("import_document_receipts", TableDisposition::Carried),
     ("import_questions", TableDisposition::Carried),
     ("import_control_figures", TableDisposition::Carried),
     // The broker sync's reading state, the way import questions are: the
@@ -2149,7 +2204,8 @@ impl SqliteStore {
         }
 
         let mut statement = self.conn.prepare(
-            "SELECT id, state, source, import, opened_at, closed_at, account
+            "SELECT id, state, source, import, opened_at, closed_at, account,
+                    commit_revision, commit_receipt
              FROM import_sessions
              WHERE owner = ?1
              ORDER BY opened_at, id",
@@ -2163,11 +2219,14 @@ impl SqliteStore {
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut import_sessions = Vec::new();
         for row in rows {
-            let (id, state, source, import, opened_at, closed_at, account) = row?;
+            let (id, state, source, import, opened_at, closed_at, account, revision, receipt) =
+                row?;
             import_sessions.push(ImportSessionSection {
                 id: parse(&id, "import session")?,
                 state,
@@ -2176,6 +2235,8 @@ impl SqliteStore {
                 opened_at,
                 closed_at,
                 account: account.map(|value| parse(&value, "account")).transpose()?,
+                commit_revision: revision,
+                commit_receipt: receipt,
             });
         }
 
@@ -2184,7 +2245,7 @@ impl SqliteStore {
         // tables below carries an `owner` column of its own.
         let mut statement = self.conn.prepare(
             "SELECT o.session, o.row, o.row_key, o.concluded, o.payload, o.answer,
-                    o.answer_rule, o.answer_rule_version
+                    o.answer_rule, o.answer_rule_version, o.intake_receipt
              FROM import_observations o
              JOIN import_sessions s ON s.id = o.session
              WHERE s.owner = ?1
@@ -2200,6 +2261,7 @@ impl SqliteStore {
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut import_observations = Vec::new();
@@ -2213,6 +2275,7 @@ impl SqliteStore {
                 answer,
                 answer_rule,
                 answer_rule_version,
+                intake_receipt,
             ) = row?;
             import_observations.push(ImportObservationSection {
                 session: parse(&session, "import session")?,
@@ -2225,12 +2288,28 @@ impl SqliteStore {
                     .map(|value| parse(&value, "classification rule"))
                     .transpose()?,
                 answer_rule_version,
+                intake_receipt,
+            });
+        }
+
+        let mut statement = self.conn.prepare(
+            "SELECT r.session, r.document_hash, r.receipt
+             FROM import_document_receipts r JOIN import_sessions s ON s.id = r.session
+             WHERE s.owner = ?1 ORDER BY r.session, r.document_hash",
+        )?;
+        let mut rows = statement.query([owner.inner().to_string()])?;
+        let mut import_document_receipts = Vec::new();
+        while let Some(row) = rows.next()? {
+            import_document_receipts.push(ImportDocumentReceiptSection {
+                session: parse(&row.get::<_, String>(0)?, "import session")?,
+                document_hash: row.get(1)?,
+                receipt: row.get(2)?,
             });
         }
 
         let mut statement = self.conn.prepare(
             "SELECT q.id, q.session, q.row, q.question, q.alternatives, q.prompt,
-                    q.asked_at, q.answered_at, q.answer, q.rule
+                    q.asked_at, q.answered_at, q.answer, q.rule, q.answer_receipt
              FROM import_questions q
              JOIN import_sessions s ON s.id = q.session
              WHERE s.owner = ?1
@@ -2248,6 +2327,7 @@ impl SqliteStore {
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
             ))
         })?;
         let mut import_questions = Vec::new();
@@ -2263,6 +2343,7 @@ impl SqliteStore {
                 answered_at,
                 answer,
                 rule,
+                answer_receipt,
             ) = row?;
             import_questions.push(ImportQuestionSection {
                 id: parse(&id, "import question")?,
@@ -2277,6 +2358,7 @@ impl SqliteStore {
                 rule: rule
                     .map(|value| parse(&value, "classification rule"))
                     .transpose()?,
+                answer_receipt,
             });
         }
 
@@ -2748,6 +2830,7 @@ impl SqliteStore {
             document_unresolved_accounts,
             import_sessions,
             import_observations,
+            import_document_receipts,
             import_questions,
             import_control_figures,
             source_profile_versions,
@@ -3607,8 +3690,10 @@ impl SqliteStore {
 
         for session in &bundle.import_sessions {
             transaction.execute(
-                "INSERT INTO import_sessions (id, owner, state, source, import, opened_at, closed_at, account)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO import_sessions
+                     (id, owner, state, source, import, opened_at, closed_at, account,
+                      commit_revision, commit_receipt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT (id) DO NOTHING",
                 params![
                     session.id.to_string(),
@@ -3619,6 +3704,8 @@ impl SqliteStore {
                     session.opened_at,
                     session.closed_at,
                     session.account.map(|id| id.to_string()),
+                    session.commit_revision,
+                    session.commit_receipt,
                 ],
             )?;
         }
@@ -3644,8 +3731,9 @@ impl SqliteStore {
         for observation in &bundle.import_observations {
             transaction.execute(
                 "INSERT INTO import_observations
-                     (session, row, row_key, concluded, payload, answer, answer_rule, answer_rule_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     (session, row, row_key, concluded, payload, answer, answer_rule, answer_rule_version,
+                      intake_receipt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT (session, row) DO NOTHING",
                 params![
                     observation.session.to_string(),
@@ -3656,6 +3744,19 @@ impl SqliteStore {
                     observation.answer,
                     observation.answer_rule.map(|id| id.to_string()),
                     observation.answer_rule_version,
+                    observation.intake_receipt,
+                ],
+            )?;
+        }
+
+        for saved in &bundle.import_document_receipts {
+            transaction.execute(
+                "INSERT INTO import_document_receipts (session, document_hash, receipt)
+                 VALUES (?1, ?2, ?3) ON CONFLICT (session, document_hash) DO NOTHING",
+                params![
+                    saved.session.to_string(),
+                    saved.document_hash,
+                    saved.receipt
                 ],
             )?;
         }
@@ -3664,8 +3765,8 @@ impl SqliteStore {
             transaction.execute(
                 "INSERT INTO import_questions
                      (id, session, row, question, alternatives, prompt, asked_at,
-                      answered_at, answer, rule)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                      answered_at, answer, rule, answer_receipt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (id) DO NOTHING",
                 params![
                     question.id.to_string(),
@@ -3678,6 +3779,7 @@ impl SqliteStore {
                     question.answered_at,
                     question.answer,
                     question.rule.map(|id| id.to_string()),
+                    question.answer_receipt,
                 ],
             )?;
         }

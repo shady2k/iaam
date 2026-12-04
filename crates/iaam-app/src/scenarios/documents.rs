@@ -361,7 +361,7 @@ async fn append_control_assertions(
 /// The return type is [`RawHash`] rather than a string because the digest of a
 /// SHA-256 is always a valid one: handing back a string would oblige every
 /// caller to re-parse it and to write an arm for a failure that cannot occur.
-fn hex_hash(bytes: &[u8]) -> RawHash {
+pub(super) fn hex_hash(bytes: &[u8]) -> RawHash {
     let digest = Sha256::digest(bytes);
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     RawHash::parse(&hex).expect("a SHA-256 digest is 64 hexadecimal characters")

@@ -174,6 +174,7 @@ pub struct HttpRequest {
     soap_action: Option<String>,
     reset_header: Option<&'static str>,
     idempotent: bool,
+    bypass_response_cache: bool,
     allowance: Option<RequestAllowance>,
     /// The stable access identity an authorized read is keyed on in the
     /// response cache, when the caller binds one: the long-lived secret,
@@ -260,6 +261,7 @@ impl HttpRequest {
             reset_header: None,
             allowance: None,
             cache_identity: None,
+            bypass_response_cache: false,
             redaction_words: Vec::new(),
             // A GET reads; any other method may act, and acting twice is
             // not undone by a later success.
@@ -300,6 +302,18 @@ impl HttpRequest {
     pub fn with_cache_identity(mut self, identity: &str) -> Self {
         self.cache_identity = Some(Secret::new(identity));
         self
+    }
+
+    /// Require a fresh transport answer while retaining gateway pacing,
+    /// retries, and request accounting.
+    #[must_use]
+    pub fn without_response_cache(mut self) -> Self {
+        self.bypass_response_cache = true;
+        self
+    }
+
+    pub(crate) const fn bypasses_response_cache(&self) -> bool {
+        self.bypass_response_cache
     }
 
     /// Name a body-carried credential the gateway must cut out of every

@@ -154,10 +154,11 @@ pub(crate) struct CacheKey([u8; 32]);
 
 impl CacheKey {
     /// The key of `request`, or `None` when the request is not cached: it
-    /// is not a read, or it is a credential exchange.
+    /// is a write, a credential exchange, or requires a fresh answer.
     #[must_use]
     pub(crate) fn of(request: &HttpRequest) -> Option<Self> {
-        if !is_read(request) || is_credential_exchange(request) {
+        if request.bypasses_response_cache() || !is_read(request) || is_credential_exchange(request)
+        {
             return None;
         }
         Some(Self(key_digest(request)))

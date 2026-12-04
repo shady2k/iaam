@@ -246,24 +246,66 @@ pub async fn submit_candidates(
     let declared_by = PrincipalId(principal.token_id);
 
     let mut verdicts = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
+    for candidate in stamp_candidates(candidates, declared_by, session) {
         // The sequence number within a day is assigned by the store in the same
         // transaction as the insert: calling «get next» separately is
         // a race that gives two events the same number (§4.8).
-        let mut event = match candidate {
-            Ok(event) => event,
-            Err(rejection) => {
-                verdicts.push(Verdict::Rejected { rejection });
-                continue;
-            }
-        };
-        event.provenance = event.provenance.with_declared_by(declared_by);
-        if let Some(session) = session {
-            event.provenance = event.provenance.with_import_session(session);
+        match candidate {
+            Ok(event) => verdicts.push(record_candidate(services, event, field).await?),
+            Err(rejection) => verdicts.push(Verdict::Rejected { rejection }),
         }
-        verdicts.push(record_candidate(services, event, field).await?);
     }
     Ok(verdicts)
+}
+
+/// The same submission inside the caller's transaction (ADR 0042 point 1).
+///
+/// The import commit writes its rows through here: the verdicts are the same
+/// ones [`submit_candidates`] gives — the same stamping, the same structural
+/// validation, the same duplicate and quarantine answers — and only the
+/// transaction boundary differs. The journal a duplicate is judged against is
+/// read through the transaction's own handle, so it holds what this commit has
+/// already written (ADR 0042 point 2).
+pub fn submit_candidates_within(
+    tx: &mut dyn crate::ports::StoreTx,
+    declared_by: PrincipalId,
+    session: ImportSessionId,
+    field: &'static str,
+    candidates: Vec<Result<Event, Rejection>>,
+) -> Result<Vec<Verdict>, AppError> {
+    let mut verdicts = Vec::with_capacity(candidates.len());
+    for candidate in stamp_candidates(candidates, declared_by, Some(session)) {
+        match candidate {
+            Ok(event) => verdicts.push(record_candidate_within(tx, event, field)?),
+            Err(rejection) => verdicts.push(Verdict::Rejected { rejection }),
+        }
+    }
+    Ok(verdicts)
+}
+
+/// The stamp every submission applies to its rows, in one place.
+///
+/// The declaring principal and the import session a row was committed under are
+/// stamped here rather than by each caller, exactly as they are in
+/// [`submit_candidates`]: two loops that stamped their own would eventually
+/// stamp different things, and a row whose provenance names no session cannot
+/// be told from one recorded outside an import.
+fn stamp_candidates(
+    candidates: Vec<Result<Event, Rejection>>,
+    declared_by: PrincipalId,
+    session: Option<ImportSessionId>,
+) -> Vec<Result<Event, Rejection>> {
+    candidates
+        .into_iter()
+        .map(|candidate| {
+            let mut event = candidate?;
+            event.provenance = event.provenance.with_declared_by(declared_by);
+            if let Some(session) = session {
+                event.provenance = event.provenance.with_import_session(session);
+            }
+            Ok(event)
+        })
+        .collect()
 }
 
 /// Convert a structural validation failure into the row rejection shared by all inputs.
@@ -305,6 +347,20 @@ pub async fn append_checked(
     services.store.append_events(events, scope).await
 }
 
+/// The same write inside the caller's transaction (ADR 0042 point 1).
+///
+/// A scenario that writes several things as one request appends through here,
+/// so the validation and the write stay one pair however many times a write
+/// path needs them.
+pub fn append_checked_within(
+    tx: &mut dyn crate::ports::StoreTx,
+    events: Vec<Event>,
+    scope: IdentityScope,
+) -> Result<Vec<Recorded>, AppError> {
+    refuse_malformed(&events)?;
+    tx.append_events_in_order(events, scope)
+}
+
 /// Write one candidate and report the outcome.
 ///
 /// Structural core validation happens before writing: the journal is append-only,
@@ -318,19 +374,61 @@ pub async fn record_candidate(
         return Ok(Verdict::Rejected { rejection });
     }
     let owner = event.owner;
-    let idempotency_key = event.idempotency_key.as_deref().map(str::to_owned);
+    let idempotency_key = event.idempotency_key.clone();
     let recorded = append_checked(services, vec![event], IdentityScope::Source).await?;
+    let removal = match recorded.first() {
+        Some(Recorded::Duplicate { existing }) => {
+            services.store.removal_of(owner, *existing).await?
+        }
+        _ => None,
+    };
+    verdict_of(&recorded, idempotency_key.as_deref(), removal)
+}
+
+/// The same write inside the caller's transaction (ADR 0042 point 1).
+///
+/// The correction a duplicate is judged against is read inside the transaction
+/// — one targeted question about the fact its key is held by, not the whole
+/// journal. The journal read was **one per duplicate row** (`iaam-mkbfh.4`): a
+/// commit of D duplicates over a journal of J events loaded and hydrated J
+/// events D times inside the write lock. What the verdict needs is whether the
+/// fact the key is held by was withdrawn or superseded, and the index that
+/// names a fact's corrections answers exactly that.
+pub fn record_candidate_within(
+    tx: &mut dyn crate::ports::StoreTx,
+    event: Event,
+    field: &'static str,
+) -> Result<Verdict, AppError> {
+    if let Some(rejection) = structural_rejection(&event, field) {
+        return Ok(Verdict::Rejected { rejection });
+    }
+    let owner = event.owner;
+    let idempotency_key = event.idempotency_key.clone();
+    let recorded = append_checked_within(tx, vec![event], IdentityScope::Source)?;
+    let removal = match recorded.first() {
+        Some(Recorded::Duplicate { existing }) => tx.removal_of(owner, *existing)?,
+        _ => None,
+    };
+    verdict_of(&recorded, idempotency_key.as_deref(), removal)
+}
+
+/// What one written candidate answered, given the correction state of the fact
+/// its key is held by.
+///
+/// Shared by the two doors above so that a row written inside an import commit
+/// and the same row written by its own request cannot be given two different
+/// verdicts for the same journal.
+fn verdict_of(
+    recorded: &[Recorded],
+    idempotency_key: Option<&str>,
+    removal: Option<crate::ports::Removal>,
+) -> Result<Verdict, AppError> {
     Ok(match recorded.first() {
         Some(Recorded::Inserted { id }) => Verdict::Provisional { event: *id },
         Some(Recorded::Duplicate { existing }) => {
-            let journal = services
-                .store
-                .load_events_through(owner, time::Date::MAX)
-                .await?;
-            if let Some(disposition) =
-                crate::scenarios::correction::removal_disposition(&journal, *existing)
-            {
-                let identity = idempotency_key.as_deref().map_or_else(
+            if let Some(removal) = removal {
+                let disposition = removal.describe();
+                let identity = idempotency_key.map_or_else(
                     || "the source operation identity".to_owned(),
                     |key| format!("idempotency key {key}"),
                 );

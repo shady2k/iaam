@@ -40,10 +40,12 @@ use iaam_core::ids::{EventId, OwnerId};
 use iaam_core::reconciliation::evidence::IdentityScope;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-pub use chain::{CHAIN_STEP_BACK_SQL, CHAIN_STEP_FORWARD_SQL, RecordedEvent};
+pub use chain::{
+    CHAIN_STEP_BACK_SQL, CHAIN_STEP_FORWARD_SQL, RELATIONS_TO_TARGET_SQL, RecordedEvent, Removal,
+};
 pub use query::{JournalCursor, JournalQuery, SourceCategoryQuery};
 pub(crate) use read::hydrate;
-pub use reads::{AccountActivityRecord, ControlAssertionRecord};
+pub use reads::{AccountActivityRecord, BrokerJournalKeys, ControlAssertionRecord};
 // `CUSTODY_REFERENCE_COLUMNS` alone, not the rest of `write`'s API: the
 // schema-coverage test (`tests/schema_coverage.rs`) needs the ground-truth
 // list to check the schema against, and nothing else in `write` is meant to

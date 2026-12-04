@@ -1,0 +1,54 @@
+{
+  "bundle_version": 8,
+  "schema_version": 21,
+  "schema_generation": 1,
+  "exported_at": "2026-12-03T22:40:53.22918085Z",
+  "owner": "78545966-d69c-4504-8396-09a804c0fdbb",
+  "events": [],
+  "accounts": [
+    {
+      "id": "3581b4ee-906d-4591-8d87-79cde291071a",
+      "title": "Main",
+      "institution": null
+    }
+  ],
+  "contours": [],
+  "import_sessions": [
+    {
+      "id": "881cc630-2044-4b54-884c-e4ae179ae0a2",
+      "state": "open",
+      "source": null,
+      "import": null,
+      "opened_at": "2026-12-03T22:40:53.223584733Z",
+      "closed_at": null,
+      "account": "3581b4ee-906d-4591-8d87-79cde291071a"
+    }
+  ],
+  "import_observations": [
+    {
+      "session": "881cc630-2044-4b54-884c-e4ae179ae0a2",
+      "row": 1,
+      "row_key": "invented/statement/row-1",
+      "concluded": false,
+      "payload": "{\"row\":1,\"kind\":\"observed\"}",
+      "answer": null,
+      "answer_rule": null,
+      "answer_rule_version": null
+    }
+  ],
+  "import_questions": [
+    {
+      "id": "b428edfb-4dd1-40f7-b262-5b1e3d8b02c7",
+      "session": "881cc630-2044-4b54-884c-e4ae179ae0a2",
+      "row": 1,
+      "question": "{\"question\":\"unresolved_direction\"}",
+      "alternatives": "[\"paid\",\"received\"]",
+      "prompt": "Which way did the money go?",
+      "asked_at": "2026-12-03T22:40:53.224472795Z",
+      "answered_at": null,
+      "answer": null,
+      "rule": null
+    }
+  ],
+  "checksum": "4b6dbc8f5950cd1e028d17884084d9f575581d1f1f66c08b47553555c6560a63"
+}

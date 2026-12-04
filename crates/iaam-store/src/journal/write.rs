@@ -577,14 +577,15 @@ fn insert_coverage_gap(tx: &Connection, detail: &CoverageGapDetail) -> Result<()
         write_result!(
             tx.execute(
                 "INSERT INTO event_coverage_gap_rows
-                 (event, ordinal, source, row_name_kind, row_name_value)
-             VALUES (?1,?2,?3,?4,?5)",
+                 (event, ordinal, source, row_name_kind, row_name_value, split_json)
+             VALUES (?1,?2,?3,?4,?5,?6)",
                 params![
                     row.event,
                     row.ordinal,
                     row.source,
                     row.row_name_kind,
                     row.row_name_value,
+                    row.split_json,
                 ],
             ),
             "insert_coverage_gap_rows_detail",

@@ -884,6 +884,7 @@ fn account_activity_excludes_both_bookkeeping_kinds() {
             row: iaam_core::event::source_row::RowName::Given("OP-1".to_owned()),
         },
         dimensions: dimensions.clone(),
+        split: None,
     };
     store
         .append_event(

@@ -114,3 +114,7 @@ ALTER TABLE broker_portfolio_snapshots ADD COLUMN position_window_start INTEGER;
 ALTER TABLE broker_portfolio_snapshots ADD COLUMN position_window_end INTEGER;
 ALTER TABLE broker_portfolio_snapshots ADD COLUMN
     operation_coverage INTEGER NOT NULL DEFAULT 0 CHECK (operation_coverage IN (0, 1));
+
+-- Refusal metadata for one dated split boundary, absent on other refused rows.
+ALTER TABLE event_coverage_gap_rows ADD COLUMN split_json TEXT
+    CHECK (split_json IS NULL OR json_valid(split_json));

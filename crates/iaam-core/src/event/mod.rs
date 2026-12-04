@@ -100,6 +100,8 @@ pub enum EventValidationError {
         "split ratio is not reduced, positive and non-identity, or ISS provenance is incomplete"
     )]
     InvalidSplit,
+    #[error("split coverage gap must name one MOEX row and cover its boundary in positions")]
+    InvalidSplitGap,
     #[error("for {kind} basis_fee and basis_fee_exact must be present together")]
     BasisFeePresenceMismatch { kind: &'static str },
     #[error(
@@ -1180,6 +1182,18 @@ impl Event {
                 field: "refused",
                 value: format!("{refused} declared, {} rows listed", rows.len()),
             });
+        }
+        if rows.iter().any(|row| {
+            row.split.is_some_and(|split| {
+                rows.len() != 1
+                    || row.key.source != corporate_action::MOEX_ISS_SPLIT_SOURCE
+                    || split.effective_date != period.from
+                    || !row
+                        .dimensions
+                        .contains(&crate::reconciliation::Dimension::Positions)
+            })
+        }) {
+            return Err(EventValidationError::InvalidSplitGap);
         }
         let union: std::collections::BTreeSet<crate::reconciliation::Dimension> = rows
             .iter()
@@ -3462,6 +3476,7 @@ mod tests {
                 .collect(),
             refused: 1,
             rows: vec![RefusedRow {
+                split: None,
                 key: row_key("OP-1"),
                 dimensions: [Dimension::Cash].into_iter().collect(),
             }],
@@ -3478,6 +3493,7 @@ mod tests {
             dimensions: [Dimension::Cash].into_iter().collect(),
             refused: 2,
             rows: vec![RefusedRow {
+                split: None,
                 key: row_key("OP-1"),
                 dimensions: [Dimension::Cash].into_iter().collect(),
             }],

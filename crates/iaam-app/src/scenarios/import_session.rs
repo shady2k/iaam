@@ -5355,6 +5355,7 @@ fn declined_row(owner: OwnerId, session: &ImportSessionView, read: &ReadRow) -> 
     DeclinedRow {
         account: read.account(),
         row: RefusedRow {
+            split: None,
             key: SourceRowKey { source, row },
             dimensions,
         },

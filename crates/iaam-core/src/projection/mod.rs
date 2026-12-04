@@ -35,6 +35,7 @@ use crate::event::corporate_action::{
 use crate::event::correction::{CorrectionError, resolve};
 use crate::event::kind::EventKind;
 use crate::event::quantity::{self, QuantityCut};
+use crate::event::source_row::SplitRefusalReason;
 use crate::money::Quantity;
 use crate::rules::{LotRuleVersion, RuleRegistry};
 use balances::{BalanceError, Balances, PositionKey};
@@ -583,6 +584,47 @@ impl QuantityFold {
         rules: &RuleRegistry,
         partial: bool,
     ) -> Result<(), ProjectionError> {
+        let refusal_rows = quantity::split_refusals(event);
+        if !refusal_rows.is_empty() {
+            for row in refusal_rows {
+                let Some(split) = &row.split else { continue };
+                let source = row.key.source;
+                let effective_date = split.effective_date;
+                let reason = match split.reason {
+                    SplitRefusalReason::Unknown => PositionFailure::SplitUnitsUnknown {
+                        source,
+                        effective_date,
+                    },
+                    SplitRefusalReason::QuantityNotRepresentable => {
+                        PositionFailure::SplitQuantityNotRepresentable {
+                            source,
+                            effective_date,
+                        }
+                    }
+                    SplitRefusalReason::LotNotRepresentable => {
+                        PositionFailure::SplitLotNotRepresentable {
+                            source,
+                            effective_date,
+                        }
+                    }
+                    SplitRefusalReason::EquivalentInvalidated => {
+                        PositionFailure::SplitEquivalentInvalidated {
+                            source,
+                            effective_date,
+                        }
+                    }
+                };
+                self.refuse(
+                    event,
+                    PositionKey {
+                        account: event.account,
+                        instrument: split.instrument,
+                    },
+                    reason,
+                );
+            }
+            return Ok(());
+        }
         if let EventKind::CorporateAction {
             action:
                 CorporateAction::Split {
@@ -1470,6 +1512,91 @@ mod tests {
             },
             vec![],
         )
+    }
+
+    #[test]
+    fn refusal_marker_blocks_only_the_named_pair_from_its_exchange_day() {
+        use crate::event::source_row::{RefusedRow, RowName, SourceRowKey, SplitRefusal};
+        use crate::reconciliation::{Dimension, claim::AssertionPeriod};
+        use time::macros::datetime;
+
+        let account = AccountId::new_random();
+        let affected = PositionKey {
+            account,
+            instrument: InstrumentId::new_random(),
+        };
+        let unrelated = PositionKey {
+            account,
+            instrument: InstrumentId::new_random(),
+        };
+        let contour = contour_of(account);
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let before = date!(2025 - 03 - 26);
+        let effective_date = date!(2025 - 03 - 27);
+        let recorded = date!(2025 - 03 - 31);
+        let source = crate::event::corporate_action::MOEX_ISS_SPLIT_SOURCE;
+        let buy = api_fill(affected, datetime!(2025-03-26 20:59), before, 2);
+        let healthy = api_fill(unrelated, datetime!(2025-03-26 20:59), before, 7);
+        let trade = api_fill(affected, datetime!(2025-03-26 21:00), effective_date, 5);
+        let marker = event_with(
+            account,
+            recorded,
+            44,
+            EventKind::ImportCoverageGap {
+                period: AssertionPeriod::between(effective_date, recorded).unwrap(),
+                dimensions: [Dimension::Positions].into_iter().collect(),
+                refused: 1,
+                rows: vec![RefusedRow {
+                    key: SourceRowKey {
+                        source,
+                        row: RowName::Given("test-sec:2025-03-27".to_owned()),
+                    },
+                    dimensions: [Dimension::Positions].into_iter().collect(),
+                    split: Some(SplitRefusal {
+                        instrument: affected.instrument,
+                        effective_date,
+                        reason: SplitRefusalReason::Unknown,
+                    }),
+                }],
+            },
+            vec![],
+        );
+        let actions = [
+            buy,
+            healthy,
+            trade,
+            marker,
+            split_event(account, affected.instrument, 1, 10),
+        ];
+        let previous = project_through(&actions, &ctx, before).unwrap();
+        assert_eq!(
+            previous.state().balances().position(&affected),
+            Some(qty(2))
+        );
+        let state = project_through(&actions, &ctx, effective_date).unwrap();
+        let state = state.state();
+        assert_eq!(state.balances().position(&affected), None);
+        assert_eq!(state.balances().position(&unrelated), Some(qty(7)));
+        assert_eq!(
+            state.balances().cash(account, CurrencyCode::Rub),
+            Some(rub(-1400))
+        );
+        assert_eq!(
+            state
+                .book()
+                .unprojected_position(&lot_key(affected))
+                .unwrap()
+                .reason,
+            PositionFailure::SplitUnitsUnknown {
+                source,
+                effective_date
+            }
+        );
     }
 
     fn api_fill(

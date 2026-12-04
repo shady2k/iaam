@@ -902,7 +902,18 @@ impl LotBook {
 
     pub(super) fn exclude(&mut self, failure: UnprojectedPosition) {
         self.entries.remove(&failure.key);
-        self.unprojected.entry(failure.key).or_insert(failure);
+        self.unprojected
+            .entry(failure.key)
+            .and_modify(|existing| {
+                // An explicit split refusal withholds both lots and balances.
+                // A prior ordinary lot refusal only withheld lots.
+                if failure.reason.split_boundary().is_some()
+                    && existing.reason.split_boundary().is_none()
+                {
+                    *existing = failure;
+                }
+            })
+            .or_insert(failure);
     }
 
     fn exclude_conversion_pair(&mut self, event: EventId, from: LotKey, to: LotKey) {

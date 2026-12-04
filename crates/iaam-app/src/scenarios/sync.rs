@@ -457,6 +457,7 @@ pub async fn sync_broker(
         };
         let dimensions = row.dimensions.clone();
         refusals.push(RefusedRow {
+            split: None,
             key: key.clone(),
             dimensions: dimensions.clone(),
         });
@@ -624,8 +625,9 @@ pub async fn sync_broker(
         .downcast::<splits::BatchResult>()
         .map_err(|_| AppError::Store("split batch returned an unexpected result".to_owned()))?;
     binding_recorded |= batch_result.binding_recorded;
-    let position_confirmation_blocked =
-        has_out_of_interval_trade || !batch_result.refusals.is_empty();
+    let position_confirmation_blocked = has_out_of_interval_trade
+        || batch_result.position_confirmation_blocked
+        || !batch_result.refusals.is_empty();
     for refusal in batch_result.refusals {
         let key = SourceRowKey {
             source: iaam_core::event::corporate_action::MOEX_ISS_SPLIT_SOURCE,
@@ -635,14 +637,25 @@ pub async fn sync_broker(
             .into_iter()
             .collect();
         let reason = format!("MOEX ISS split on {}: {}", refusal.date, refusal.reason);
-        refusal_records.push(refusal_record(
+        let mut record = refusal_record(
             &refusal_context,
             &key,
             &dimensions,
             reason.clone(),
             refusal.raw,
-        ));
-        refusals.push(RefusedRow { key, dimensions });
+        );
+        if let Some(position) = refusal.position {
+            // The typed gap was written with the movement batch and uses its
+            // historical boundary, not the requested operation start.
+            record.range_from = position.effective_date.to_string();
+        } else {
+            refusals.push(RefusedRow {
+                key,
+                dimensions,
+                split: None,
+            });
+        }
+        refusal_records.push(record);
         recorded.push(Verdict::Quarantined { reason });
     }
     for split in batch_result.splits {
@@ -885,7 +898,11 @@ pub async fn sync_broker(
                             reason.clone(),
                             pending.raw,
                         ));
-                        refusals.push(RefusedRow { key, dimensions });
+                        refusals.push(RefusedRow {
+                            key,
+                            dimensions,
+                            split: None,
+                        });
                         recorded.push(Verdict::Quarantined { reason });
                         continue;
                     }
@@ -939,6 +956,7 @@ pub async fn sync_broker(
             Err(rejection) => {
                 tracing::debug!(phase = "map", row_index, reason = %rejection_sentence(&rejection), "broker journal row rejected");
                 let row = RefusedRow {
+                    split: None,
                     key: SourceRowKey {
                         source: channel.source,
                         row: submitted
@@ -1463,6 +1481,7 @@ fn refused_row(
         }
     };
     RefusedRow {
+        split: None,
         key: SourceRowKey { source, row },
         dimensions: coverage_gap::operation_dimensions(&operation.kind),
     }

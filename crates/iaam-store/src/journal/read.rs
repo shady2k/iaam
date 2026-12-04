@@ -470,6 +470,7 @@ fn load_coverage_gap_sources(
             source: row.get("source")?,
             row_name_kind: row.get("row_name_kind")?,
             row_name_value: row.get("row_name_value")?,
+            split_json: row.get("split_json")?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>()
@@ -1094,14 +1095,15 @@ mod tests {
     fn insert_coverage_gap_source(conn: &rusqlite::Connection, row: &CoverageGapSourceRow) {
         conn.execute(
             "INSERT INTO event_coverage_gap_rows
-                 (event, ordinal, source, row_name_kind, row_name_value)
-             VALUES (?1,?2,?3,?4,?5)",
+                 (event, ordinal, source, row_name_kind, row_name_value, split_json)
+             VALUES (?1,?2,?3,?4,?5,?6)",
             params![
                 row.event,
                 row.ordinal,
                 row.source,
                 row.row_name_kind,
                 row.row_name_value,
+                row.split_json,
             ],
         )
         .expect("insert coverage gap source row");
@@ -1258,6 +1260,7 @@ mod tests {
                                 row: RowName::Given(format!("OP-{i}")),
                             },
                             dimensions: BTreeSet::from([Dimension::Cash]),
+                            split: None,
                         }],
                     },
                     vec![],

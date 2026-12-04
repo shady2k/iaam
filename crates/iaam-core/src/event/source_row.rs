@@ -9,8 +9,9 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::SourceId;
+use crate::ids::{InstrumentId, SourceId};
 use crate::reconciliation::Dimension;
+use time::Date;
 
 /// How a refused row is named.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -33,6 +34,26 @@ pub struct SourceRowKey {
 pub struct RefusedRow {
     pub key: SourceRowKey,
     pub dimensions: BTreeSet<Dimension>,
+    /// A sourced unit boundary that could not be posted for this instrument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SplitRefusal>,
+}
+
+/// The instrument and exchange boundary affected by a refused split row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SplitRefusal {
+    pub instrument: InstrumentId,
+    pub effective_date: Date,
+    pub reason: SplitRefusalReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitRefusalReason {
+    Unknown,
+    QuantityNotRepresentable,
+    LotNotRepresentable,
+    EquivalentInvalidated,
 }
 
 #[cfg(test)]

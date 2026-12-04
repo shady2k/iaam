@@ -244,6 +244,7 @@ pub(crate) struct CoverageGapSourceRow {
     pub source: String,
     pub row_name_kind: String,
     pub row_name_value: String,
+    pub split_json: Option<String>,
 }
 
 /// One row of `event_coverage_gap_row_dimensions`.

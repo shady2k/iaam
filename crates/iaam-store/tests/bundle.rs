@@ -12,6 +12,9 @@ use iaam_core::event::kind::{EventKind, IncomeKind};
 use iaam_core::event::leg::Leg;
 use iaam_core::event::offer::{OfferExerciseAction, OfferSubmissionId, OfferWindowId};
 use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash, RuleSettlement};
+use iaam_core::event::source_row::{
+    RefusedRow, RowName, SourceRowKey, SplitRefusal, SplitRefusalReason,
+};
 use iaam_core::event::{Confidence, Event, Relation};
 use iaam_core::ids::{
     AccountId, ClassificationRuleId, CustodyId, EventId, ImportSessionId, InstrumentId, OwnerId,
@@ -20,6 +23,8 @@ use iaam_core::ids::{
 use iaam_core::instrument::{AliasInterval, AliasNamespace, CurrencyRoles, Lineage, LineageReason};
 use iaam_core::money::{CurrencyCode, Money, PerUnitAmount, PostedMinor, Quantity};
 use iaam_core::numeric::decimal::Dec;
+use iaam_core::reconciliation::Dimension;
+use iaam_core::reconciliation::claim::AssertionPeriod;
 use iaam_core::reconciliation::evidence::IdentityScope;
 use iaam_core::retirement::AccountRetirement;
 use iaam_store::broker_operation_kinds::BrokerOperationKind;
@@ -663,6 +668,86 @@ fn iss_split_round_trips_for_two_accounts_and_remains_retracted_after_restore() 
             inserted: 0,
             duplicates: 5
         }
+    );
+}
+
+#[test]
+fn a_split_boundary_refusal_survives_the_same_v8_bundle_as_plain_refused_rows() {
+    let (mut source, owner, account, _) = populated();
+    let refs = BondReferenceData::new();
+    refs.register_in(&source, owner);
+    let day = date!(2026 - 06 - 15);
+    let row = |name: &str, split| RefusedRow {
+        key: SourceRowKey {
+            source: MOEX_ISS_SPLIT_SOURCE,
+            row: RowName::Given(name.to_owned()),
+        },
+        dimensions: [Dimension::Positions].into(),
+        split,
+    };
+    for (sequence, refused) in [
+        (2, row("plain", None)),
+        (
+            3,
+            row(
+                "dated",
+                Some(SplitRefusal {
+                    instrument: refs.instrument,
+                    effective_date: day,
+                    reason: SplitRefusalReason::LotNotRepresentable,
+                }),
+            ),
+        ),
+    ] {
+        let mut event = bond_event(
+            owner,
+            account,
+            sequence,
+            EventKind::ImportCoverageGap {
+                period: AssertionPeriod::between(day, day).unwrap(),
+                dimensions: [Dimension::Positions].into(),
+                refused: 1,
+                rows: vec![refused],
+            },
+            vec![],
+        );
+        event.dates = EventDates::empty();
+        event.validate_structure().unwrap();
+        source
+            .append_event_in_order(&event, IdentityScope::Source)
+            .unwrap();
+    }
+
+    let encoded = serde_json::to_value(source.export_bundle(owner).unwrap()).unwrap();
+    assert_eq!(encoded["bundle_version"], 8);
+    let gap_rows: Vec<_> = encoded["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["kind"]["ImportCoverageGap"]["rows"].as_array())
+        .flatten()
+        .collect();
+    assert_eq!(gap_rows.len(), 2);
+    assert_eq!(
+        gap_rows
+            .iter()
+            .filter(|row| row.get("split").is_some())
+            .count(),
+        1,
+        "only the dated refusal may change the legacy checksum representation"
+    );
+
+    let mut restored = SqliteStore::open_in_memory().unwrap();
+    let bundle: Bundle = serde_json::from_value(encoded).unwrap();
+    assert_eq!(
+        bundle.instruments.len(),
+        1,
+        "the refusal is the only reference"
+    );
+    restored.import_bundle(&bundle).unwrap();
+    assert_eq!(
+        restored.load_events(owner).unwrap(),
+        source.load_events(owner).unwrap()
     );
 }
 

@@ -12,8 +12,10 @@ use iaam_app::error::AppError;
 use iaam_app::ports::{
     AccountView, AliasUpsert, BrokerAccountDescription, BrokerChannel, BrokerError,
     BrokerRequestContext, Clock, InstrumentUpsert, OutboundHttp, OutboundResponse,
-    ParsedOperations, PortfolioAsOf, PortfolioSnapshot, Principal, Scope,
+    ParsedOperations, PortfolioAsOf, PortfolioPositionObservation, PortfolioPositionTime,
+    PortfolioSnapshot, Principal, Scope,
 };
+use iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot;
 use iaam_app::scenarios::correction::{CorrectionRequest, correct_events};
 use iaam_app::scenarios::reports::{HeldScope, ReturnsQuery, asset_snapshot, returns};
 use iaam_app::sync::{BrokerSyncRequest, SyncOutcome, sync_broker};
@@ -22,6 +24,7 @@ use iaam_core::dates::{CashPostedDate, TradeDate};
 use iaam_core::event::corporate_action::{CorporateAction, MOEX_ISS_SPLIT_SOURCE, SplitRatio};
 use iaam_core::event::kind::EventKind;
 use iaam_core::event::provenance::ParserVersion;
+use iaam_core::event::source_row::{SplitRefusal, SplitRefusalReason};
 use iaam_core::event::{Event, Relation};
 use iaam_core::ids::{AccountId, InstrumentId, OwnerId, SourceId};
 use iaam_core::instrument::{AliasInterval, AliasNamespace, CurrencyRoles};
@@ -60,6 +63,8 @@ struct FakeBroker {
     channel: SourceChannel,
     operations: Vec<SubmittedOperation>,
     observed_at: Option<SystemTime>,
+    position_time: Option<PortfolioPositionTime>,
+    positions: Vec<PortfolioPositionObservation>,
 }
 
 #[async_trait]
@@ -121,13 +126,13 @@ impl BrokerChannel for FakeBroker {
         _context: BrokerRequestContext<'_>,
     ) -> Result<PortfolioSnapshot, BrokerError> {
         Ok(PortfolioSnapshot {
-            as_of: PortfolioAsOf::Current,
+            as_of: PortfolioAsOf::Observation,
             claims: Vec::new(),
             refused: Vec::new(),
             observed_on: None,
-            positions: Vec::new(),
+            positions: self.positions.clone(),
             observed_at: self.observed_at,
-            position_time: None,
+            position_time: self.position_time,
         })
     }
 }
@@ -266,6 +271,8 @@ impl Case {
                 },
                 operations: Vec::new(),
                 observed_at: None,
+                position_time: None,
+                positions: Vec::new(),
             },
         }
     }
@@ -1077,4 +1084,309 @@ async fn a_failed_split_batch_rolls_back_movements_and_alias_without_publishing_
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn snapshot_compares_at_the_brokers_original_cut_not_the_later_sale() {
+    for (secid, isin, day, opening_units, terms, observed) in [
+        (
+            "PLZL",
+            "RU000A0JNAA8",
+            date!(2025 - 03 - 27),
+            2,
+            (1, 10),
+            units(20),
+        ),
+        (
+            "VTBR",
+            "XX0000000001",
+            date!(2024 - 07 - 15),
+            5001,
+            (5000, 1),
+            Quantity(Dec::new(Decimal::new(10002, 4))),
+        ),
+    ] {
+        let mut case = Case::new(
+            secid,
+            isin,
+            day,
+            serde_json::json!([[day.to_string(), secid, terms.0, terms.1]]),
+        );
+        if secid == "VTBR" {
+            case.services
+                .directory
+                .record_alias(AliasUpsert {
+                    namespace: AliasNamespace::MoexSecid,
+                    value: secid.to_owned(),
+                    instrument: case.instrument,
+                    interval: AliasInterval {
+                        valid_from: day,
+                        valid_to: Some(case.after),
+                    },
+                    source: MOEX_ISS_SPLIT_SOURCE,
+                })
+                .await
+                .unwrap();
+        }
+        let opening = case.operation(
+            "opening",
+            case.before,
+            time!(17:00),
+            OperationKind::OpeningPosition {
+                instrument: case.instrument,
+                custody: None,
+                quantity: units(opening_units).0,
+                cost_basis_minor: Some(10_000),
+                currency: CurrencyCode::Rub,
+                assertions: None,
+            },
+        );
+        let mut sale = case.operation(
+            "later-sale",
+            day,
+            time!(12:00),
+            OperationKind::Sell {
+                instrument: case.instrument,
+                custody: None,
+                quantity: units(1).0,
+                gross_minor: 500,
+                fee_minor: None,
+                basis_fee: None,
+                accrued_interest_minor: None,
+                currency: CurrencyCode::Rub,
+            },
+        );
+        sale.dates.settled = Some(day);
+        sale.dates.cash_posted = Some(day);
+        case.broker.operations = vec![sale, opening];
+        let cut = day.with_time(time!(09:00)).assume_utc(); // 12:00 Moscow; the sale is at 15:00.
+        let receipt = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(u64::try_from(cut.unix_timestamp()).unwrap() + 4 * 3600);
+        let row = PortfolioPositionObservation {
+            instrument: case.instrument,
+            instrument_type: Some("share".to_owned()),
+            quantity: observed,
+            quantity_lots: None,
+            blocked: None,
+            blocked_lots: None,
+            current_price: None,
+            accrued_coupon: None,
+        };
+        case.broker.position_time = Some(PortfolioPositionTime::At(cut));
+        case.broker.observed_at = Some(receipt);
+        case.broker.positions = vec![row.clone()];
+        let sync = case.sync().await;
+        assert_eq!(sync.set_aside, 0, "{:?}", sync.recorded);
+        assert_eq!(sync.assertions, 0, "an observation is not a closing claim");
+        let journal = case.events().await;
+        case.assert_split(&journal, terms, secid, isin);
+        assert_eq!(
+            case.position(&case.project(&journal, day)),
+            Quantity(observed.0.checked_sub(units(1).0).unwrap())
+        );
+        let snapshot = read_broker_snapshot(&case).await;
+        assert_eq!(
+            snapshot.source,
+            case.broker.channel.source.inner().to_string()
+        );
+        assert_eq!(snapshot.position_time, Some(PortfolioPositionTime::At(cut)));
+        assert_eq!(
+            snapshot.observed_at.unwrap().unix_timestamp(),
+            cut.unix_timestamp() + 4 * 3600
+        );
+        assert_eq!(snapshot.journal_as_of, Some(day));
+        let comparison = &snapshot.comparisons[&case.instrument];
+        assert_eq!(
+            (comparison.expected, comparison.observed),
+            (Some(observed), Some(observed))
+        );
+        if secid == "VTBR" {
+            assert_eq!(comparison.status.code(), "discrepancy");
+            assert_eq!(comparison.status.reason(), Some("fractional_remainder"));
+        } else {
+            assert_eq!(comparison.status.code(), "matched");
+            let original = *comparison;
+            // A repeat retains the broker's proof of the original cut.
+            case.sync().await;
+            assert_eq!(
+                read_broker_snapshot(&case).await.comparisons[&case.instrument],
+                original
+            );
+
+            case.broker.positions.clear();
+            case.broker.observed_at = Some(receipt + Duration::from_secs(1));
+            case.sync().await;
+            let no_row = read_broker_snapshot(&case).await;
+            assert!(no_row.report.positions.is_empty());
+            let missing = &no_row.comparisons[&case.instrument];
+            assert_eq!((missing.expected, missing.observed), (None, None));
+            assert_eq!(missing.status.code(), "incomparable");
+            assert_eq!(missing.status.reason(), Some("missing_broker_position"));
+
+            case.broker.positions = vec![row];
+            case.broker.position_time = None;
+            case.broker.observed_at = Some(receipt + Duration::from_secs(2));
+            case.sync().await;
+            let no_cut = read_broker_snapshot(&case).await;
+            assert_eq!(no_cut.position_time, None);
+            let missing = &no_cut.comparisons[&case.instrument];
+            assert_eq!((missing.expected, missing.observed), (None, Some(observed)));
+            assert_eq!(missing.status.code(), "incomparable");
+            assert_eq!(missing.status.reason(), Some("missing_broker_time_proof"));
+        }
+    }
+}
+
+async fn read_broker_snapshot(
+    case: &Case,
+) -> iaam_app::scenarios::broker_snapshot::BrokerSnapshotOutcome {
+    broker_portfolio_snapshot(&case.services, &case.principal, case.account, "tinkoff")
+        .await
+        .expect("read the retained broker observation")
+}
+
+#[tokio::test]
+async fn rejected_lot_split_stays_partial_until_the_history_is_corrected_and_iss_returns() {
+    let day = date!(2025 - 05 - 15);
+    let rows = serde_json::json!([["2025-05-15", "THIRDS", 3, 1]]);
+    let mut case = Case::new("THIRDS", "XX0000000003", day, rows.clone());
+    case.services
+        .directory
+        .record_alias(AliasUpsert {
+            namespace: AliasNamespace::MoexSecid,
+            value: "THIRDS".to_owned(),
+            instrument: case.instrument,
+            interval: AliasInterval {
+                valid_from: day,
+                valid_to: Some(case.after),
+            },
+            source: MOEX_ISS_SPLIT_SOURCE,
+        })
+        .await
+        .unwrap();
+    let contour =
+        ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [case.account]);
+    let contour_id = contour.id();
+    case.services
+        .store
+        .insert_contour_version(
+            case.principal.owner,
+            contour,
+            "Invented portfolio".to_owned(),
+            vec![case.account],
+        )
+        .await
+        .unwrap();
+    case.broker.operations = vec![
+        case.buy("lot-one", time!(17:00), 1),
+        case.buy("lot-two", time!(18:00), 2),
+    ];
+    let refused = case.sync().await;
+    assert_eq!(refused.set_aside, 1, "{:?}", refused.recorded);
+    let journal = case.events().await;
+    assert!(!journal.iter().any(|event| matches!(
+        event.kind,
+        EventKind::CorporateAction {
+            action: CorporateAction::Split { .. }
+        }
+    )));
+    let marker = journal
+        .iter()
+        .find(|event| match &event.kind {
+            EventKind::ImportCoverageGap { rows, .. } => rows.iter().any(|row| {
+                row.key.source == MOEX_ISS_SPLIT_SOURCE
+                    && row.dimensions.contains(&Dimension::Positions)
+                    && row.split
+                        == Some(SplitRefusal {
+                            instrument: case.instrument,
+                            effective_date: day,
+                            reason: SplitRefusalReason::LotNotRepresentable,
+                        })
+            }),
+            _ => false,
+        })
+        .expect("the journal keeps the typed lot refusal");
+    assert_eq!(marker.account, case.account);
+    let marker_id = marker.id;
+    for omit in [false, true] {
+        if omit {
+            case.iss.set_rows(serde_json::json!([]));
+            case.sync().await;
+        }
+        let partial = asset_snapshot(
+            &case.services,
+            &case.principal,
+            contour_id,
+            None,
+            case.after,
+            &HeldScope::None,
+        )
+        .await
+        .expect("the report remains usable")
+        .snapshot;
+        assert!(partial.positions.holdings.is_empty());
+        assert!(partial.positions.totals.is_empty());
+        let [refusal] = partial.positions.split_refusals.as_slice() else {
+            panic!(
+                "expected exactly one partial position: {:?}",
+                partial.positions.split_refusals
+            );
+        };
+        assert_eq!(refusal.event, marker_id);
+        assert_eq!(refusal.reason.code(), "split_lot_not_representable");
+        assert_eq!(
+            refusal.reason.split_boundary(),
+            Some((MOEX_ISS_SPLIT_SOURCE, day))
+        );
+    }
+
+    let source_event = |name| {
+        journal
+            .iter()
+            .find(|event| event.provenance.source_operation_id() == Some(name))
+            .unwrap()
+            .id
+    };
+    // Correct the actual recorded lots, not the marker. The register has to
+    // return and the ratio has to be valid for the corrected lot on replay.
+    let mut corrected = case.buy("corrected-single-lot", time!(17:00), 3);
+    corrected.idempotency_key = Some("replace-lot-one-with-three".to_owned());
+    correct_events(
+        &case.services,
+        &case.principal,
+        true,
+        &[
+            CorrectionRequest::Reversal {
+                target: source_event("lot-two"),
+            },
+            CorrectionRequest::Replacement {
+                target: source_event("lot-one"),
+                operation: Box::new(corrected),
+            },
+        ],
+    )
+    .await
+    .expect("correct the lot history");
+    case.broker.operations.clear();
+    case.iss.set_rows(rows);
+    let clean = case.sync().await;
+    assert_eq!(clean.set_aside, 0, "{:?}", clean.recorded);
+    let resolved = case.events().await;
+    case.assert_split(&resolved, (3, 1), "THIRDS", "XX0000000003");
+    assert!(resolved.iter().any(
+        |event| matches!(event.relation, Relation::Reversal { target } if target == marker_id)
+    ));
+    let assets = asset_snapshot(
+        &case.services,
+        &case.principal,
+        contour_id,
+        None,
+        case.after,
+        &HeldScope::None,
+    )
+    .await
+    .expect("the corrected assets report")
+    .snapshot;
+    assert!(assets.positions.split_refusals.is_empty());
+    assert_eq!(assets.positions.holdings[0].quantity, units(1));
 }

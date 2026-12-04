@@ -6669,6 +6669,7 @@ fn add_coverage_gap(
             dimensions: std::collections::BTreeSet::from([Dimension::Cash]),
             refused: 1,
             rows: vec![iaam_core::event::source_row::RefusedRow {
+                split: None,
                 key: iaam_core::event::source_row::SourceRowKey {
                     source,
                     row: iaam_core::event::source_row::RowName::Given("row-17".to_owned()),

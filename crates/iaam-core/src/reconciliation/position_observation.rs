@@ -190,8 +190,10 @@ pub fn compare_positions(
     if !cut.complete || start > end || start_day < cut.covered_from || end_day > cut.covered_through
         || effective.iter().any(|event| {
             event.account == account && matches!(&event.kind,
-                EventKind::ImportCoverageGap { period, dimensions, .. }
-                    if period.from <= end_day && period.to >= cut.covered_from && dimensions.contains(&Dimension::Positions))
+                EventKind::ImportCoverageGap { period, dimensions, rows, .. }
+                    if period.from <= end_day && period.to >= cut.covered_from
+                        && dimensions.contains(&Dimension::Positions)
+                        && rows.iter().any(|row| row.split.is_none() && row.dimensions.contains(&Dimension::Positions)))
         })
     {
         return unavailable(IncomparableReason::IncompleteCoverage);
@@ -337,8 +339,16 @@ fn affected(event: &Event, account: AccountId) -> impl Iterator<Item = Instrumen
         } if event.account == account => Some(instrument),
         _ => None,
     };
+    let refused = quantity::split_refusals(event)
+        .iter()
+        .filter_map(move |row| {
+            row.split
+                .filter(|_| event.account == account)
+                .map(|split| split.instrument)
+        });
     split
         .into_iter()
+        .chain(refused)
         .chain(event.legs.iter().filter_map(move |leg| {
             if leg.account == account && leg.quantity.is_some() {
                 leg.instrument

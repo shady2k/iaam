@@ -9,8 +9,10 @@ use iaam_core::event::corporate_action::{
 };
 use iaam_core::event::kind::EventKind;
 use iaam_core::event::quantity;
+use iaam_core::event::source_row::{SplitRefusal as BoundaryRefusal, SplitRefusalReason};
 use iaam_core::instrument::{AliasInterval, AliasNamespace};
 use iaam_core::money::Quantity;
+use iaam_core::projection::lots::PositionFailure;
 use iaam_core::projection::{ProjectionContext, QuantityFold, balances::PositionKey, lots::LotKey};
 use iaam_core::rules::{LotRuleVersion, RuleRegistry};
 use iaam_market::moex::{StockSplit, parse_splits, splits_request};
@@ -73,6 +75,7 @@ pub(super) struct SplitRefusal {
     pub date: Date,
     pub reason: String,
     pub raw: String,
+    pub(crate) position: Option<BoundaryRefusal>,
 }
 
 impl SplitRefusal {
@@ -82,6 +85,7 @@ impl SplitRefusal {
             date: row.trade_date(),
             reason: reason.into(),
             raw: row.raw_row().to_owned(),
+            position: None,
         }
     }
 }
@@ -90,6 +94,7 @@ pub(super) type MovementVerdict = Result<Recorded, String>;
 
 pub(super) struct BatchResult {
     pub binding_recorded: bool,
+    pub position_confirmation_blocked: bool,
     pub movements: HashMap<EventId, MovementVerdict>,
     pub splits: Vec<Recorded>,
     pub refusals: Vec<SplitRefusal>,
@@ -104,6 +109,98 @@ struct Candidate<'a> {
 
 type AliasIndex<'a> = BTreeMap<(AliasNamespace, &'a str), Vec<&'a AliasUpsert>>;
 type Slot = (InstrumentId, Date);
+type RefusalKey = (String, InstrumentId, Date);
+
+fn gap_marker(event: &Event) -> Option<RefusalKey> {
+    let EventKind::ImportCoverageGap { rows, .. } = &event.kind else {
+        return None;
+    };
+    let [row] = rows.as_slice() else {
+        return None;
+    };
+    let split = row.split?;
+    let RowName::Given(name) = &row.key.row else {
+        return None;
+    };
+    Some((name.clone(), split.instrument, split.effective_date))
+}
+
+fn key_for(row: &StockSplit, instrument: InstrumentId) -> RefusalKey {
+    (
+        format!("{}:{}", row.secid(), row.trade_date()),
+        instrument,
+        row.trade_date(),
+    )
+}
+
+fn gap_event(
+    batch: &Batch,
+    row: &StockSplit,
+    split: BoundaryRefusal,
+    previous: Option<EventId>,
+) -> Event {
+    let (row_key, instrument, day) = key_for(row, split.instrument);
+    let idempotency = format!(
+        "moex-split-refused/{}/{}/{row_key}/{:?}/{previous:?}",
+        batch.account.inner(),
+        instrument.inner(),
+        split.reason
+    );
+    let provenance = Provenance::new(
+        MOEX_ISS_SPLIT_SOURCE,
+        raw_hash(row.raw_row()),
+        ParserVersion(PARSER.to_owned()),
+    )
+    .with_declared_by(batch.declared_by);
+    coverage_gap::gap_event(
+        coverage_gap::GapTarget {
+            owner: batch.owner,
+            account: batch.account,
+            period: iaam_core::reconciliation::claim::AssertionPeriod {
+                from: day,
+                to: batch.through,
+            },
+        },
+        vec![RefusedRow {
+            key: SourceRowKey {
+                source: MOEX_ISS_SPLIT_SOURCE,
+                row: RowName::Given(row_key),
+            },
+            dimensions: [Dimension::Positions, Dimension::TaxBasis]
+                .into_iter()
+                .collect(),
+            split: Some(split),
+        }],
+        provenance,
+        idempotency,
+    )
+    .expect("a split refusal taints positions")
+}
+
+fn raw_hash(raw: &str) -> RawHash {
+    let digest = Sha256::digest(raw.as_bytes());
+    let hex = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    RawHash::parse(&hex).expect("SHA-256 is a valid raw hash")
+}
+
+fn resolve_gap(event: &Event, declared_by: PrincipalId) -> Event {
+    let key = format!("moex-split-refused/resolved/{}", event.id.inner());
+    Event {
+        id: EventId::new_random(),
+        idempotency_key: Some(key.clone()),
+        relation: Relation::Reversal { target: event.id },
+        provenance: Provenance::new(
+            MOEX_ISS_SPLIT_SOURCE,
+            raw_hash(&key),
+            ParserVersion(PARSER.to_owned()),
+        )
+        .with_declared_by(declared_by),
+        ..event.clone()
+    }
+}
 
 fn at<'a>(
     index: &AliasIndex<'a>,
@@ -215,15 +312,9 @@ fn split_event(
     identity: Option<SplitIdentity>,
 ) -> Event {
     let date = row.trade_date();
-    let digest = Sha256::digest(row.raw_row().as_bytes());
-    let digest = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let raw_hash = RawHash::parse(&digest).expect("SHA-256 is a valid raw hash");
     let mut provenance = Provenance::new(
         MOEX_ISS_SPLIT_SOURCE,
-        raw_hash,
+        raw_hash(row.raw_row()),
         ParserVersion(PARSER.to_owned()),
     )
     .with_declared_by(batch.declared_by);
@@ -339,6 +430,7 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
         iaam_core::event::correction::resolve(&history).map_err(AppError::Correction)?;
     let mut result = BatchResult {
         binding_recorded: false,
+        position_confirmation_blocked: false,
         movements: HashMap::new(),
         splits: Vec::new(),
         refusals: Vec::new(),
@@ -370,10 +462,29 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
         .iter()
         .filter(|event| event.account == account)
         .collect();
+    let mut active_refusals = BTreeMap::<RefusalKey, &Event>::new();
+    let mut historical_refusals = BTreeMap::<RefusalKey, EventId>::new();
+    let mut pending_by_instrument = BTreeMap::<InstrumentId, BTreeSet<(Date, String)>>::new();
+    for event in historical.iter().copied() {
+        if !matches!(event.relation, Relation::Reversal { .. })
+            && let Some(key) = gap_marker(event)
+        {
+            historical_refusals.insert(key.clone(), event.id);
+            if effective_ids.contains(&event.id) {
+                pending_by_instrument
+                    .entry(key.1)
+                    .or_default()
+                    .insert((key.2, key.0.clone()));
+                active_refusals.insert(key, event);
+            }
+        }
+    }
+    let mut extra_events = Vec::new();
     let mut possible_instruments = BTreeSet::new();
     for event in effective.iter().copied().chain(proposed.iter().copied()) {
         possible_instruments.extend(position_instruments(event));
     }
+    possible_instruments.extend(active_refusals.keys().map(|key| key.1));
     let mut candidates = Vec::new();
     let mut uncertain_all = false;
     if let Some(register) = &batch.register {
@@ -403,6 +514,7 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
                     date: batch.through,
                     reason: format!("MOEX ISS split register unavailable or malformed: {reason}"),
                     raw: String::new(),
+                    position: None,
                 });
             }
             Ok(rows) => {
@@ -457,17 +569,13 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
                                 let same = matches!(prior.kind, EventKind::CorporateAction { action: CorporateAction::Split {
                                     instrument: old_instrument, ratio, identity: Some(ref old_identity), ..
                                 } } if instrument == old_instrument && ratio == row.ratio() && identity.isin == old_identity.isin);
-                                if same && effective_ids.contains(&prior.id) {
-                                    result
-                                        .splits
-                                        .push(Recorded::Duplicate { existing: prior.id });
-                                    continue;
+                                if !same || !effective_ids.contains(&prior.id) {
+                                    refusal = Some(if same {
+                                        "ISS split was retracted or superseded; explicit correction required"
+                                    } else {
+                                        "ISS split changed terms or dated identity; explicit correction required"
+                                    });
                                 }
-                                refusal = Some(if same {
-                                    "ISS split was retracted or superseded; explicit correction required"
-                                } else {
-                                    "ISS split changed terms or dated identity; explicit correction required"
-                                });
                                 if let Some((old, _)) = action_slot(prior)
                                     && old != instrument
                                 {
@@ -552,7 +660,10 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
         .iter()
         .copied()
         .chain(proposed.iter().copied())
-        .filter(|event| quantity::has_effect(event) || incoming.contains(&event.id))
+        .filter(|event| {
+            gap_marker(event).is_none()
+                && (quantity::has_effect(event) || incoming.contains(&event.id))
+        })
         .chain(candidates.iter().map(|candidate| &candidate.event))
         .collect();
     let mut boundary_movements = BTreeSet::new();
@@ -568,7 +679,9 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
             }
         }
     }
-    quantity::sort(&mut ordered);
+    quantity::sort_with_pending(&mut ordered, |event| {
+        incoming.contains(&event.id) || prospective.contains_key(&event.id)
+    });
     let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
     let rules = RuleRegistry::with_defaults();
     let ctx = ProjectionContext {
@@ -578,6 +691,12 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
     };
     let mut fold = QuantityFold::new(&ctx);
     let mut rejected_units = BTreeSet::new();
+    let remove_pending =
+        |key: &RefusalKey, pending: &mut BTreeMap<InstrumentId, BTreeSet<(Date, String)>>| {
+            if let Some(rows) = pending.get_mut(&key.1) {
+                rows.remove(&(key.2, key.0.clone()));
+            }
+        };
     let mut append = Vec::new();
     for event in ordered {
         if let Some(candidate) = prospective.get(&event.id) {
@@ -586,6 +705,11 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
                 account,
                 instrument,
             };
+            let marker_key = key_for(candidate.row, instrument);
+            let pending_prior = pending_by_instrument
+                .get(&instrument)
+                .and_then(|rows| rows.first())
+                .is_some_and(|(first, _)| *first < day);
             let current = fold
                 .balances()
                 .position(&key)
@@ -595,10 +719,15 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let had_slot = historical_slots.contains(&(instrument, day));
-            if current.0.is_zero() && !had_slot && !rejected_units.contains(&instrument) {
+            if current.0.is_zero()
+                && !had_slot
+                && !rejected_units.contains(&instrument)
+                && !active_refusals.contains_key(&marker_key)
+            {
                 continue;
             }
             let mut reason = candidate.refusal.map(str::to_owned);
+            let mut typed = SplitRefusalReason::Unknown;
             if reason.is_none() {
                 if active.len() > 1
                     || candidate_slots
@@ -624,16 +753,38 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
                                     .map_err(AppError::from_projection)?
                         }
                     };
-                    if same {
+                    if same && !active_refusals.contains_key(&marker_key) {
                         result.splits.push(Recorded::Duplicate {
                             existing: active.id,
                         });
                         continue;
                     }
+                    if same
+                        && !pending_prior
+                        && !rejected_units.contains(&instrument)
+                        && !untimed_boundary.contains(&(instrument, day))
+                        && fold
+                            .preflight_split(event)
+                            .map_err(AppError::from_projection)?
+                            .is_none()
+                    {
+                        if let Some(old) = active_refusals.remove(&marker_key) {
+                            extra_events.push(resolve_gap(old, batch.declared_by));
+                            remove_pending(&marker_key, &mut pending_by_instrument);
+                        }
+                        result.splits.push(Recorded::Duplicate {
+                            existing: active.id,
+                        });
+                        continue;
+                    }
+                    typed = SplitRefusalReason::EquivalentInvalidated;
                     reason = Some("existing adjustment overlaps the split boundary; explicit correction required".to_owned());
                 } else if had_slot {
                     reason = Some("a prior adjustment was retracted or superseded; explicit correction required".to_owned());
-                } else if rejected_units.contains(&instrument) || !current.0.is_positive() {
+                } else if pending_prior
+                    || rejected_units.contains(&instrument)
+                    || !current.0.is_positive()
+                {
                     reason = Some("position before split is not established".to_owned());
                 } else if untimed_boundary.contains(&(instrument, day)) {
                     reason = Some(
@@ -644,15 +795,44 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
                     .preflight_split(event)
                     .map_err(AppError::from_projection)?
                 {
-                    reason = Some(format!("split quantity is unsupported: {:?}", failure));
+                    typed = match failure {
+                        PositionFailure::SplitQuantityNotRepresentable { .. } => {
+                            SplitRefusalReason::QuantityNotRepresentable
+                        }
+                        PositionFailure::SplitLotNotRepresentable { .. } => {
+                            SplitRefusalReason::LotNotRepresentable
+                        }
+                        PositionFailure::SplitEquivalentInvalidated { .. } => {
+                            SplitRefusalReason::EquivalentInvalidated
+                        }
+                        _ => SplitRefusalReason::Unknown,
+                    };
+                    reason = Some(format!("split quantity is unsupported: {failure:?}"));
                 }
             }
             if let Some(reason) = reason {
                 rejected_units.insert(instrument);
-                result
-                    .refusals
-                    .push(SplitRefusal::from_row(candidate.row, reason));
+                let detail = BoundaryRefusal {
+                    instrument,
+                    effective_date: day,
+                    reason: typed,
+                };
+                let mut finding = SplitRefusal::from_row(candidate.row, reason);
+                finding.position = Some(detail);
+                result.refusals.push(finding);
+                if !active_refusals.contains_key(&marker_key) {
+                    extra_events.push(gap_event(
+                        &batch,
+                        candidate.row,
+                        detail,
+                        historical_refusals.get(&marker_key).copied(),
+                    ));
+                }
                 continue;
+            }
+            if let Some(old) = active_refusals.remove(&marker_key) {
+                extra_events.push(resolve_gap(old, batch.declared_by));
+                remove_pending(&marker_key, &mut pending_by_instrument);
             }
             if let Some(alias) = &candidate.alias {
                 tx.record_alias(alias.clone())?;
@@ -682,6 +862,10 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
                         .position(&key)
                         .unwrap_or_else(Quantity::zero);
                     let unknown = uncertain_all
+                        || pending_by_instrument
+                            .get(&instrument)
+                            .and_then(|rows| rows.first())
+                            .is_some_and(|(boundary, _)| *boundary <= quantity::day(event))
                         || rejected_units.contains(&instrument)
                         || fold
                             .book()
@@ -710,10 +894,16 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
             }
         }
     }
-    let events: Vec<_> = append.iter().map(|(event, _)| (*event).clone()).collect();
+    result.position_confirmation_blocked = active_refusals.keys().any(|key| key.2 <= batch.through);
+    let events: Vec<_> = append
+        .iter()
+        .map(|(event, _)| (*event).clone())
+        .chain(extra_events)
+        .collect();
+    let appended_expected = events.len();
     crate::scenarios::ingest::refuse_malformed(&events)?;
     let appended = tx.append_events_in_order(events, batch.scope)?;
-    if appended.len() != append.len() {
+    if appended.len() != appended_expected {
         return Err(AppError::Store(
             "wrong number of split batch append results".to_owned(),
         ));

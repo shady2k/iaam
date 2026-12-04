@@ -1186,6 +1186,8 @@ pub const INSTRUMENT_REFERENCE_COLUMNS: &[(&str, &str)] = &[
 /// that test, not by construction, the same way the custody guard in that
 /// file holds `journal::CUSTODY_REFERENCE_COLUMNS` to the schema without
 /// re-deriving `Event::referenced_custodies` from it.
+/// A typed split refusal also names an instrument in its optional row details;
+/// this is evidence, not a foreign key from a posting.
 ///
 /// `lineage_parent` is walked transitively in the final `UNION`, because an
 /// instrument's row alone does not explain itself without its parent — and
@@ -1214,6 +1216,8 @@ pub const REFERENCE_CLOSURE_SQL: &str = "
           JOIN events e ON e.id = a.event WHERE e.owner = ?1 AND a.successor IS NOT NULL
         UNION SELECT o.instrument FROM event_offer_exercise o
           JOIN events e ON e.id = o.event WHERE e.owner = ?1 AND o.instrument IS NOT NULL
+        UNION SELECT json_extract(g.split_json, '$.instrument') FROM event_coverage_gap_rows g
+          JOIN events e ON e.id = g.event WHERE e.owner = ?1 AND g.split_json IS NOT NULL
         UNION SELECT n.lineage_parent FROM instruments n
           JOIN reached r ON n.id = r.id WHERE n.lineage_parent IS NOT NULL
     )

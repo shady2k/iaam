@@ -475,19 +475,28 @@ and is settled by a later sheet in the same way; any other refusal is a gap
 that this run does not claim. A range that ends on a weekend ends at its last
 business day, because a weekend carries no sheet to ask for.
 
-The queue runs its targets one after another, once per Moscow day at
+The queue runs its targets one after another, once per Moscow slot at
 `IAAM_MARKET_SYNC_AT`, and between runs it reads neither the journal nor the
-catalogue: the day's slot and the day's settled pass are checked first. A
-target that failed is left until the next day, because that day's run covers
-the missed window; a series another process holds under its lease is the one
-case retried the same day, after the lease runs out. The CBR series do not
-depend on the MOEX ones: an instance with no journal yet still fetches the
-daily sheet, and a MOEX derivation that fails costs the MOEX targets alone.
-Each target logs one line with the series, the range, the outcome and a reason
-code; a response body and a secret never appear in it. Shutdown stops the
-queue before it takes the next target, lets the one under way finish, and the
-queue starts only after the listening address is bound, so an instance that
-could not start opens no source and writes nothing.
+catalogue: the last slot that has come and the slot's settled pass are checked
+first. A process that starts before the evening still owes the slot that came
+last, so a server that was down at 19:05 makes one catching-up pass at startup
+and then waits for tonight's slot (ALX-2590); that pass reads the journal once,
+and the slot's later ticks reuse the same plan. A target that failed is left
+until the next slot, because that slot's run covers the missed window. A series
+another process holds under its lease is retried once the lease runs out, and
+the retry touches only the targets still waiting: a settled or ordinarily
+refused target is not sent to the network again, and a busy market series does
+not restart a broker half that already answered. The CBR series do not depend
+on the MOEX ones: an instance with no journal yet still fetches the daily
+sheet, and a MOEX derivation that fails costs the MOEX targets alone. A market
+target's range ends on the slot's Moscow day; the broker range ends on the
+channel's own (UTC) day at the launch, so at 00:30 MSK both channels are asked
+through yesterday and a fresh snapshot still affirms it. Each target logs one
+line with the series, the range, the outcome and a reason code; a response
+body, a secret and a broker account number never appear in it. Shutdown stops
+the queue before it takes the next target, lets the one under way finish, and
+the queue starts only after the listening address is bound, so an instance
+that could not start opens no source and writes nothing.
 
 ```console
 $ IAAM_MARKET_SYNC_SERIES=moex:stock:shares,cbr_key_rate \
@@ -519,9 +528,13 @@ Each broker target logs the pass time, the configured range, the outcome
 (`success`, `partial`, `failure` or `skipped`) and a stable reason or limit code
 — for example `out_of_interval_trade`, `source_refused` or
 `sync_request_ceiling`. A broker number, a response body and a secret never
-appear. A target that fails does not stop the next one. A pass another run
-holds is `skipped` with `sync_in_progress` and the day stays open for a later
-tick. Rolling the broker half back means unsetting `IAAM_BROKER_SYNC_FROM` and
+appear: the Finam account number in `/v1/accounts/{number}/transactions` is
+masked in the gateway's call lines as well as in the queue's own. A target that
+fails does not stop the next one. A target another run holds is `skipped` with
+`sync_in_progress` and the slot stays open for a later tick, which then sends
+only that waiting target. The range ends on the channel's UTC day at the launch,
+not on the Moscow date, because both channels date their snapshots in UTC.
+Rolling the broker half back means unsetting `IAAM_BROKER_SYNC_FROM` and
 restarting; the facts already recorded stay.
 
 A local profile whose `id` matches one the image ships does **not** shadow it: it

@@ -439,6 +439,13 @@ impl ApiFailure {
                 StatusCode::CONFLICT,
                 ApiError::simple("already_exists", what.clone()),
             ),
+            // The same 409 the manual sync has always answered when another
+            // run holds its account: the claim is in this process, so there is
+            // no lease to name in Retry-After and no store fault to report.
+            AppError::AccountSyncInProgress { .. } => Self::new(
+                StatusCode::CONFLICT,
+                ApiError::simple(error.code(), error.to_string()),
+            ),
             AppError::NotFound { what, ref id } => Self::new(
                 StatusCode::NOT_FOUND,
                 ApiError::simple("not_found", format!("not found: {what} {id}")),
@@ -643,6 +650,17 @@ mod tests {
     fn a_wait_under_a_second_is_never_published_as_none() {
         assert_eq!(retry_after_seconds(Duration::ZERO), 1);
         assert_eq!(retry_after_seconds(Duration::from_millis(300)), 1);
+    }
+
+    /// The in-process account claim keeps the answer the manual sync has
+    /// always given: a conflict, not a fault, and the same `already_exists`
+    /// code — the cause is now typed, the HTTP answer is unchanged.
+    #[test]
+    fn a_held_account_is_still_the_conflict_the_manual_sync_answered() {
+        let failure = ApiFailure::from(AppError::AccountSyncInProgress {
+            account: "invented-account-id".to_owned(),
+        });
+        assert_eq!(failure.status, StatusCode::CONFLICT);
     }
 
     /// A series another sync is running on is a conflict with a wait, not a

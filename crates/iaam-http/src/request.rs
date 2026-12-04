@@ -21,6 +21,10 @@ const QUERY: &AsciiSet = &NON_ALPHANUMERIC
 /// `TICKER@MIC` (iaam-vg8te.1.3). Everything else outside the unreserved
 /// set is encoded, exactly as [`QUERY`]'s account-path rule does.
 const SYMBOL_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'@');
+
+/// What [`HttpRequest::logged_url`] prints where a private path segment was.
+/// The gateway uses the same spelling when it cuts a secret out of a value.
+const REDACTED_SEGMENT: &str = "<redacted>";
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use zeroize::Zeroizing;
@@ -167,6 +171,9 @@ pub struct HttpRequest {
     method: HttpMethod,
     path: String,
     wire_path: Option<String>,
+    /// The path as a log may print it: a segment carrying an account number
+    /// is replaced by a placeholder, while the route stays visible.
+    log_path: Option<String>,
     query: Vec<(String, String)>,
     body: Option<RequestBody>,
     bearer: Option<Secret>,
@@ -209,7 +216,32 @@ impl HttpRequest {
         segment: &str,
         suffix: &str,
     ) -> Self {
-        Self::get_with_encoded_segment(destination, prefix, segment, suffix, NON_ALPHANUMERIC)
+        Self::get_with_encoded_segment(destination, prefix, segment, suffix, NON_ALPHANUMERIC, None)
+    }
+
+    /// Build a GET whose one caller-supplied path segment is an identifier
+    /// that must not enter a log: the wire and the policy spelling carry the
+    /// value, while [`Self::logged_url`] prints a placeholder in its place.
+    ///
+    /// A broker's account number is asked for through the path
+    /// (`/v1/accounts/{number}/transactions`), and the gateway logs the URL of
+    /// every call it answers. The route stays readable; only the number is
+    /// withheld.
+    #[must_use]
+    pub fn get_with_private_path_segment(
+        destination: Destination,
+        prefix: &str,
+        segment: &str,
+        suffix: &str,
+    ) -> Self {
+        Self::get_with_encoded_segment(
+            destination,
+            prefix,
+            segment,
+            suffix,
+            NON_ALPHANUMERIC,
+            Some(REDACTED_SEGMENT),
+        )
     }
 
     /// Build a GET whose caller-supplied symbol segment is encoded on the
@@ -224,7 +256,7 @@ impl HttpRequest {
         prefix: &str,
         symbol: &str,
     ) -> Self {
-        Self::get_with_encoded_segment(destination, prefix, symbol, "", SYMBOL_SEGMENT)
+        Self::get_with_encoded_segment(destination, prefix, symbol, "", SYMBOL_SEGMENT, None)
     }
 
     fn get_with_encoded_segment(
@@ -233,12 +265,14 @@ impl HttpRequest {
         segment: &str,
         suffix: &str,
         set: &'static AsciiSet,
+        log_segment: Option<&str>,
     ) -> Self {
         let path = format!("{prefix}{segment}{suffix}");
         let encoded = utf8_percent_encode(segment, set);
         let wire_path = format!("{prefix}{encoded}{suffix}");
         let mut request = Self::get(destination, &path);
         request.wire_path = Some(wire_path);
+        request.log_path = log_segment.map(|mask| format!("{prefix}{mask}{suffix}"));
         request
     }
 
@@ -253,6 +287,7 @@ impl HttpRequest {
             method,
             path: path.to_owned(),
             wire_path: None,
+            log_path: None,
             query: Vec::new(),
             body,
             bearer: None,
@@ -439,8 +474,37 @@ impl HttpRequest {
     /// Complete request URL.
     #[must_use]
     pub fn url(&self) -> String {
-        let base = self.destination.base_url().trim_end_matches('/');
         let path = self.wire_path.as_deref().unwrap_or(&self.path);
+        self.url_for(path)
+    }
+
+    /// The path as a log may print it: the route with a private segment
+    /// replaced by `<redacted>`.
+    ///
+    /// [`Self::path`] stays the real spelling the policy checks and the
+    /// transport use; only a line an operator reads uses this one.
+    #[must_use]
+    pub fn logged_path(&self) -> &str {
+        self.log_path.as_deref().unwrap_or(&self.path)
+    }
+
+    /// The request URL as a log may print it: the route, the query and the
+    /// destination, with a private path segment replaced by `<redacted>`.
+    ///
+    /// [`Self::url`] stays the real address the transport sends and the
+    /// policy checks name; only a line an operator reads uses this one.
+    #[must_use]
+    pub fn logged_url(&self) -> String {
+        let path = self
+            .log_path
+            .as_deref()
+            .or(self.wire_path.as_deref())
+            .unwrap_or(&self.path);
+        self.url_for(path)
+    }
+
+    fn url_for(&self, path: &str) -> String {
+        let base = self.destination.base_url().trim_end_matches('/');
         let path = path.trim_start_matches('/');
         let mut url = format!("{base}/{path}");
         if !self.query.is_empty() {
@@ -752,5 +816,42 @@ mod tests {
                 "{destination:?} does not use HTTPS"
             );
         }
+    }
+
+    #[test]
+    fn a_private_path_segment_is_asked_for_whole_and_logged_masked() {
+        let request = HttpRequest::get_with_private_path_segment(
+            Destination::FinamApi,
+            "/v1/accounts/",
+            "invented-account",
+            "/transactions",
+        )
+        .with_query("limit", "1000");
+
+        assert_eq!(
+            request.url(),
+            "https://api.finam.ru/v1/accounts/invented%2Daccount/transactions?limit=1000"
+        );
+        assert_eq!(
+            request.logged_url(),
+            "https://api.finam.ru/v1/accounts/<redacted>/transactions?limit=1000"
+        );
+        assert_eq!(
+            request.path(),
+            "/v1/accounts/invented-account/transactions",
+            "the policy sees the real path"
+        );
+        assert!(!request.logged_url().contains("invented-account"));
+    }
+
+    #[test]
+    fn a_symbol_path_segment_stays_in_the_log() {
+        let request = HttpRequest::get_with_symbol_path_segment(
+            Destination::FinamApi,
+            "/v1/assets/",
+            "SBER@MISX",
+        );
+        assert_eq!(request.logged_url(), request.url());
+        assert!(request.logged_url().contains("SBER@MISX"));
     }
 }

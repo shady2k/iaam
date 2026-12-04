@@ -6,6 +6,7 @@
 //! sleeps past a notified hand-off, reaches the network or needs a real
 //! instance.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,8 @@ use async_trait::async_trait;
 use iaam_app::adapters::sqlite::SqliteAdapter;
 use iaam_app::error::AppError;
 use iaam_app::jobs::{
-    BrokerTargetStatus, MarketPlan, MarketSchedule, MarketScheduler, default_queue_time,
+    BrokerTargetStatus, MarketPlan, MarketSchedule, MarketScheduler, MarketSeries,
+    default_queue_time,
 };
 use iaam_app::ports::{
     AccountView, BrokerChannel, BrokerChannelFactory, BrokerEnvironment, BrokerError,
@@ -73,12 +75,18 @@ impl Outbound for SilentGateway {
 struct TestBroker {
     source: SourceChannel,
     calls: AtomicUsize,
+    /// Holds the first traversal open, so a manual run can occupy the account
+    /// while the queue ticks; later traversals answer immediately.
     hold: AtomicBool,
     fail_first: AtomicBool,
-    late: AtomicBool,
+    /// The broker numbers whose traversal is refused on every call.
+    fail_accounts: Mutex<BTreeSet<String>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     accounts: Mutex<Vec<String>>,
+    /// The range each traversal was asked for, in launch order.
+    ranges: Mutex<Vec<(Date, Date)>>,
+    calls_by_account: Mutex<BTreeMap<String, usize>>,
     operations: Mutex<Vec<SubmittedOperation>>,
 }
 
@@ -93,10 +101,12 @@ impl TestBroker {
             calls: AtomicUsize::new(0),
             hold: AtomicBool::new(false),
             fail_first: AtomicBool::new(false),
-            late: AtomicBool::new(false),
+            fail_accounts: Mutex::new(BTreeSet::new()),
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
             accounts: Mutex::new(Vec::new()),
+            ranges: Mutex::new(Vec::new()),
+            calls_by_account: Mutex::new(BTreeMap::new()),
             operations: Mutex::new(Vec::new()),
         }
     }
@@ -114,8 +124,31 @@ impl TestBroker {
         broker
     }
 
+    fn failing_for(&self, broker_account: &str) {
+        self.fail_accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(broker_account.to_owned());
+    }
+
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    fn calls_for(&self, broker_account: &str) -> usize {
+        self.calls_by_account
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(broker_account)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn ranges(&self) -> Vec<(Date, Date)> {
+        self.ranges
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     fn release(&self) {
@@ -165,8 +198,8 @@ impl BrokerChannel for TestBroker {
         &self,
         _account: AccountId,
         broker_account: &str,
-        _from: Date,
-        _to: Date,
+        from: Date,
+        to: Date,
         _context: BrokerRequestContext<'_>,
     ) -> Result<ParsedOperations, BrokerError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -174,18 +207,38 @@ impl BrokerChannel for TestBroker {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(broker_account.to_owned());
+        self.ranges
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((from, to));
+        *self
+            .calls_by_account
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(broker_account.to_owned())
+            .or_insert(0) += 1;
         if self.fail_first.load(Ordering::SeqCst) && call == 1 {
             return Err(BrokerError::Refused {
                 broker: self.source.source.inner().to_string(),
                 detail: "invented refusal".to_owned(),
             });
         }
-        if self.hold.load(Ordering::SeqCst) {
+        if self
+            .fail_accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(broker_account)
+        {
+            return Err(BrokerError::Refused {
+                broker: self.source.source.inner().to_string(),
+                detail: "invented account refusal".to_owned(),
+            });
+        }
+        if self.hold.load(Ordering::SeqCst) && call == 1 {
             self.entered.notify_one();
             self.release.notified().await;
         }
         Ok(ParsedOperations {
-            has_out_of_interval_trade: self.late.load(Ordering::SeqCst),
             accepted: self
                 .operations
                 .lock()
@@ -338,11 +391,43 @@ fn plan(from: Date) -> MarketPlan {
 
 /// 19:05 Moscow time, the queue's default slot.
 fn slot(day: Date) -> OffsetDateTime {
+    moscow(day, 19, 5)
+}
+
+/// A moment on the Moscow clock.
+fn moscow(day: Date, hour: u8, minute: u8) -> OffsetDateTime {
     OffsetDateTime::new_in_offset(
         day,
-        Time::from_hms(16, 5, 0).expect("valid time"),
-        time::UtcOffset::UTC,
+        Time::from_hms(hour, minute, 0).expect("valid time"),
+        time::UtcOffset::from_hms(3, 0, 0).expect("Moscow is three hours ahead of UTC"),
     )
+}
+
+/// One invented cash deposit, so a traversal has a real row to date.
+fn deposit(account: AccountId, day: Date, id: &str) -> SubmittedOperation {
+    SubmittedOperation {
+        account,
+        kind: OperationKind::Deposit {
+            amount_minor: 1_000,
+            currency: CurrencyCode::Rub,
+        },
+        dates: OperationDates {
+            trade: Some(day),
+            settled: None,
+            cash_posted: Some(day),
+            paid: None,
+        },
+        source_time: None,
+        idempotency_key: None,
+        source_operation_id: Some(id.to_owned()),
+        source_position_id: None,
+        source_category: None,
+        owner_category: None,
+        source_code: None,
+        source_kind: None,
+        description: None,
+        counterparty: None,
+    }
 }
 
 #[tokio::test]
@@ -469,16 +554,58 @@ async fn a_manual_run_and_the_scheduled_pass_make_one_traversal() {
 
     broker.release();
     manual.await.expect("manual task").expect("manual sync");
+
+    // The slot was left open for the account the manual run held. The next
+    // tick sends that target and nothing else, and the slot then settles.
+    let retry = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert_eq!(retry.broker.len(), 1, "{retry:?}");
+    assert_eq!(retry.broker[0].status, BrokerTargetStatus::Success);
+    assert_eq!(broker.calls(), 2, "only the waiting account was sent");
+    assert_eq!(
+        broker.ranges(),
+        vec![
+            (date!(2026 - 08 - 01), date!(2026 - 08 - 26)),
+            (date!(2026 - 08 - 01), date!(2026 - 08 - 26)),
+        ]
+    );
+
+    let settled = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert!(settled.is_empty(), "{settled:?}");
+    assert_eq!(broker.calls(), 2);
 }
 
 #[tokio::test]
 async fn an_operation_outside_the_range_is_reported_as_partial() {
     let broker = Arc::new(TestBroker::new());
-    broker.late.store(true, Ordering::SeqCst);
     let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let account = account(&services, owner, "Broker").await;
     bind(&services, owner, account, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
+    // A real row dated before the configured start, not a ready-made flag:
+    // the scenario has to read the row's own date and withhold coverage.
+    broker.answer_with(SubmittedOperation {
+        account,
+        kind: OperationKind::Deposit {
+            amount_minor: 1_000,
+            currency: CurrencyCode::Rub,
+        },
+        dates: OperationDates {
+            trade: Some(date!(2026 - 07 - 31)),
+            settled: None,
+            cash_posted: Some(date!(2026 - 07 - 31)),
+            paid: None,
+        },
+        source_time: None,
+        idempotency_key: None,
+        source_operation_id: Some("invented-before-the-range".to_owned()),
+        source_position_id: None,
+        source_category: None,
+        owner_category: None,
+        source_code: None,
+        source_kind: None,
+        description: None,
+        counterparty: None,
+    });
 
     let scheduler = MarketScheduler::new(services);
     scheduler.set_plan(plan(date!(2026 - 08 - 01)));
@@ -488,6 +615,11 @@ async fn an_operation_outside_the_range_is_reported_as_partial() {
     assert_eq!(tick.broker.len(), 1, "{tick:?}");
     assert_eq!(tick.broker[0].status, BrokerTargetStatus::Partial);
     assert_eq!(tick.broker[0].reason_code, Some("out_of_interval_trade"));
+    assert_eq!(
+        broker.ranges(),
+        vec![(date!(2026 - 08 - 01), date!(2026 - 08 - 26))],
+        "the transport was asked for exactly the configured range"
+    );
 }
 
 #[tokio::test]
@@ -659,4 +791,289 @@ async fn an_unbound_broker_produces_no_target() {
     assert!(tick.is_empty(), "{tick:?}");
     assert_eq!(broker.calls(), 0);
     assert!(factory.opened().is_empty());
+}
+
+#[tokio::test]
+async fn a_repeat_tick_sends_only_the_account_a_manual_run_held() {
+    let broker = Arc::new(TestBroker::holding());
+    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let held = account(&services, owner, "Held").await;
+    let successful = account(&services, owner, "Successful").await;
+    let refused = account(&services, owner, "Refused").await;
+    for id in [held, successful, refused] {
+        bind(&services, owner, id, "tinkoff").await;
+    }
+    allow(&services, owner, "tinkoff").await;
+    broker.failing_for(&refused.inner().to_string());
+
+    let manual_services = services.clone();
+    let principal = Principal {
+        token_id: uuid::Uuid::new_v4(),
+        owner,
+        scope: Scope::Owner,
+    };
+    let manual_broker = broker.clone();
+    let manual = tokio::spawn(async move {
+        iaam_app::sync::sync_broker(
+            &manual_services,
+            &principal,
+            manual_broker.as_ref(),
+            iaam_app::sync::BrokerSyncRequest {
+                broker_code: broker_code("tinkoff"),
+                account: held,
+                from: date!(2026 - 08 - 01),
+                to: date!(2026 - 08 - 26),
+            },
+        )
+        .await
+    });
+    broker.wait_entered().await;
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+    let first = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+
+    assert_eq!(first.broker.len(), 3, "{first:?}");
+    assert_eq!(
+        first
+            .broker
+            .iter()
+            .filter(|result| result.status == BrokerTargetStatus::Skipped)
+            .count(),
+        1
+    );
+    assert_eq!(
+        first
+            .broker
+            .iter()
+            .filter(|result| result.status == BrokerTargetStatus::Failure)
+            .count(),
+        1
+    );
+    assert_eq!(
+        first
+            .broker
+            .iter()
+            .filter(|result| result.status == BrokerTargetStatus::Success)
+            .count(),
+        1
+    );
+    assert_eq!(broker.ranges().len(), 3, "manual + the two free accounts");
+
+    broker.release();
+    manual.await.expect("manual task").expect("manual sync");
+
+    // Only the account the manual run held is still waiting. The account
+    // that succeeded and the account that was refused are not sent again.
+    let retry = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert_eq!(retry.broker.len(), 1, "{retry:?}");
+    assert_eq!(retry.broker[0].account, held);
+    assert_eq!(retry.broker[0].status, BrokerTargetStatus::Success);
+    assert_eq!(broker.calls_for(&held.inner().to_string()), 2);
+    assert_eq!(broker.calls_for(&successful.inner().to_string()), 1);
+    assert_eq!(broker.calls_for(&refused.inner().to_string()), 1);
+    assert_eq!(broker.ranges().len(), 4);
+
+    let after = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert!(after.is_empty(), "{after:?}");
+    assert_eq!(broker.ranges().len(), 4);
+}
+
+#[tokio::test]
+async fn a_busy_market_series_does_not_restart_the_settled_broker_half() {
+    let broker = Arc::new(TestBroker::new());
+    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let account = account(&services, owner, "Broker").await;
+    bind(&services, owner, account, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+
+    let series = iaam_store::market::SeriesKey {
+        source_id: "cbr".to_owned(),
+        dataset: "fx".to_owned(),
+        series_key: iaam_market::cbr::fx::CBR_DAILY_SERIES.to_owned(),
+    };
+    let held = services
+        .store
+        .begin_market_run(
+            series.clone(),
+            date!(2026 - 08 - 01),
+            date!(2026 - 08 - 26),
+            time::OffsetDateTime::now_utc() + time::Duration::minutes(10),
+        )
+        .await
+        .expect("the other run holds the series");
+
+    let scheduler = MarketScheduler::new(services.clone());
+    scheduler.set_plan(
+        MarketPlan::new(
+            vec![MarketSeries::CbrDaily],
+            MarketSchedule::default().at(default_queue_time()),
+        )
+        .with_broker_sync(date!(2026 - 08 - 01)),
+    );
+    let first = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert_eq!(first.market.len(), 1, "{first:?}");
+    assert!(first.market[0].is_err(), "{first:?}");
+    assert_eq!(first.broker.len(), 1, "{first:?}");
+    assert_eq!(broker.calls(), 1);
+
+    // The slot is still open for the market series; the broker half already
+    // answered and must not be sent again.
+    let retry = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert_eq!(retry.market.len(), 1, "{retry:?}");
+    assert!(retry.market[0].is_err(), "{retry:?}");
+    assert!(retry.broker.is_empty(), "{retry:?}");
+    assert_eq!(broker.calls(), 1);
+
+    services
+        .store
+        .transact(Box::new(move |tx: &mut dyn iaam_app::ports::StoreTx| {
+            tx.finish_run(
+                &held,
+                iaam_store::market::RunOutcome::Failed {
+                    reason: "the other run gave up".to_owned(),
+                },
+                None,
+            )?;
+            Ok(Box::new(()) as iaam_app::ports::TxResult)
+        }))
+        .await
+        .expect("the other run closed");
+
+    let market = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert_eq!(market.market.len(), 1, "{market:?}");
+    assert!(market.broker.is_empty(), "{market:?}");
+    assert_eq!(broker.calls(), 1);
+
+    let settled = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert!(settled.is_empty(), "{settled:?}");
+    assert_eq!(broker.calls(), 1);
+}
+
+#[tokio::test]
+async fn the_broker_range_ends_on_the_channel_day_at_half_past_midnight() {
+    let broker = Arc::new(TestBroker::new());
+    let (services, factory, owner) = instance(date!(2026 - 12 - 04), broker.clone()).await;
+    let tinkoff = account(&services, owner, "T-Invest").await;
+    let finam = account(&services, owner, "Finam").await;
+    bind(&services, owner, tinkoff, "tinkoff").await;
+    bind(&services, owner, finam, "finam").await;
+    allow(&services, owner, "tinkoff").await;
+    allow(&services, owner, "finam").await;
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+
+    // 00:30 MSK on the 4th is still the 3rd in UTC, the calendar both
+    // channels date their snapshots by. The slot served is the 3rd's; the
+    // broker range must end on the channel's day, not the Moscow one.
+    let tick = scheduler
+        .tick_report(moscow(date!(2026 - 12 - 04), 0, 30))
+        .await;
+
+    assert_eq!(tick.broker.len(), 2, "{tick:?}");
+    assert!(
+        tick.broker
+            .iter()
+            .all(|result| result.status == BrokerTargetStatus::Success),
+        "{tick:?}"
+    );
+    assert_eq!(
+        broker.ranges(),
+        vec![
+            (date!(2026 - 08 - 01), date!(2026 - 12 - 03)),
+            (date!(2026 - 08 - 01), date!(2026 - 12 - 03)),
+        ],
+        "both channels were asked through their own day"
+    );
+    let mut opened = factory.opened();
+    opened.sort();
+    assert_eq!(opened, vec!["finam".to_owned(), "tinkoff".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_start_before_the_slot_catches_up_once_and_waits_for_tonight() {
+    let broker = Arc::new(TestBroker::new());
+    let (services, _factory, owner) = instance(date!(2026 - 12 - 04), broker.clone()).await;
+    let account = account(&services, owner, "Broker").await;
+    bind(&services, owner, account, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+
+    // The process was down at 19:05 on the 3rd and starts at 08:00 on the
+    // 4th: it serves the slot that came last, once.
+    let caught_up = scheduler
+        .tick_report(moscow(date!(2026 - 12 - 04), 8, 0))
+        .await;
+    assert_eq!(caught_up.broker.len(), 1, "{caught_up:?}");
+    assert_eq!(caught_up.broker[0].status, BrokerTargetStatus::Success);
+    assert_eq!(
+        broker.ranges(),
+        vec![(date!(2026 - 08 - 01), date!(2026 - 12 - 04))],
+        "the range ends on the channel's day at the catch-up launch"
+    );
+
+    let next_minute = scheduler
+        .tick_report(moscow(date!(2026 - 12 - 04), 8, 1))
+        .await;
+    assert!(next_minute.is_empty(), "{next_minute:?}");
+    assert_eq!(broker.ranges().len(), 1);
+
+    // Tonight's own slot is still served.
+    let tonight = scheduler
+        .tick_report(moscow(date!(2026 - 12 - 04), 19, 5))
+        .await;
+    assert_eq!(tonight.broker.len(), 1, "{tonight:?}");
+    assert_eq!(tonight.broker[0].status, BrokerTargetStatus::Success);
+    assert_eq!(broker.ranges().len(), 2);
+
+    let after = scheduler
+        .tick_report(moscow(date!(2026 - 12 - 04), 19, 6))
+        .await;
+    assert!(after.is_empty(), "{after:?}");
+    assert_eq!(broker.ranges().len(), 2);
+}
+
+#[tokio::test]
+async fn a_late_operation_inside_a_read_range_is_recorded_by_the_next_slot() {
+    let broker = Arc::new(TestBroker::new());
+    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let account = account(&services, owner, "Broker").await;
+    bind(&services, owner, account, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+    broker.answer_with(deposit(account, date!(2026 - 08 - 20), "invented-op-1"));
+
+    let scheduler = MarketScheduler::new(services.clone());
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+
+    let first = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert_eq!(first.broker[0].recorded, 1, "{first:?}");
+    assert_eq!(
+        broker.ranges(),
+        vec![(date!(2026 - 08 - 01), date!(2026 - 08 - 26))]
+    );
+
+    // A row arrives late, inside the range the first pass had already read.
+    broker.answer_with(deposit(account, date!(2026 - 08 - 21), "invented-op-2"));
+
+    let next = scheduler.tick_report(slot(date!(2026 - 08 - 27))).await;
+    // The first row is recognised as a duplicate; the late one is recorded.
+    assert_eq!(next.broker[0].recorded, 2, "{next:?}");
+    assert_eq!(next.broker[0].duplicates, 1, "{next:?}");
+    assert_eq!(
+        broker.ranges(),
+        vec![
+            (date!(2026 - 08 - 01), date!(2026 - 08 - 26)),
+            (date!(2026 - 08 - 01), date!(2026 - 08 - 27)),
+        ],
+        "each slot asks for the whole configured range on the transport"
+    );
+    let journal = services
+        .store
+        .load_events_through(owner, time::Date::MAX)
+        .await
+        .expect("journal");
+    assert_eq!(journal.len(), 2, "{journal:?}");
 }

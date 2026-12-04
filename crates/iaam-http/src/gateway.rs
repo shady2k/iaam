@@ -1882,7 +1882,7 @@ impl<T: Transport + 'static> Gateway<T> {
         request: &HttpRequest,
         deadline: Option<Instant>,
     ) -> Result<HttpResponse, GatewayError> {
-        let method = request.path();
+        let method = request.logged_path();
         let started = self.clock.now();
         let result = self.send_inner(request, deadline).await;
         if let Err(refusal) = &result {
@@ -1895,7 +1895,7 @@ impl<T: Transport + 'static> Gateway<T> {
                 tracing::warn!(
                     destination = ?request.destination(),
                     method,
-                    url = %request.url(),
+                    url = %request.logged_url(),
                     attempt = refusal.attempts(),
                     elapsed_ms,
                     wait_ms = millis(wait),
@@ -1920,7 +1920,7 @@ impl<T: Transport + 'static> Gateway<T> {
                 tracing::warn!(
                     destination = ?destination,
                     method,
-                    url = %request.url(),
+                    url = %request.logged_url(),
                     attempt = attempts,
                     elapsed_ms,
                     status,
@@ -1945,7 +1945,7 @@ impl<T: Transport + 'static> Gateway<T> {
     ) -> Result<HttpResponse, GatewayError> {
         let started = self.clock.now();
         let destination = request.destination();
-        let method = request.path();
+        let method = request.logged_path();
         let broker = is_broker_destination(destination);
         let retry = if broker {
             &self.retry
@@ -1983,7 +1983,7 @@ impl<T: Transport + 'static> Gateway<T> {
             tracing::info!(
                 destination = ?destination,
                 method,
-                url = %request.url(),
+                url = %request.logged_url(),
                 attempt = 0,
                 status = stored.status,
                 elapsed_ms = millis(self.clock.now() - started),
@@ -2214,7 +2214,7 @@ impl<T: Transport + 'static> Gateway<T> {
                         tracing::debug!(
                             destination = ?destination,
                             host = destination.base_url(),
-                            method = %rate_key,
+                            method = %native_rate_key(destination, request.logged_path()),
                             scope = if lane.named_wait(now) >= server_wait { "host" } else { "method" },
                             wait_ms = millis(named),
                             "outbound pause admission"
@@ -2411,7 +2411,7 @@ impl<T: Transport + 'static> Gateway<T> {
                                 tracing::warn!(
                                     destination = ?destination,
                                     host = destination.base_url(),
-                                    method = native_rate_key(destination, observed_request.path()),
+                                    method = native_rate_key(destination, observed_request.logged_path()),
                                     scope = if method_limited { "method" } else { "host" },
                                     status = observed.status,
                                     rate_reset = observed.rate_reset,
@@ -2420,8 +2420,8 @@ impl<T: Transport + 'static> Gateway<T> {
                             }
                             tracing::info!(
                                 destination = ?destination,
-                                method = observed_request.path(),
-                                url = %observed_request.url(),
+                                method = observed_request.logged_path(),
+                                url = %observed_request.logged_url(),
                                 status = observed.status,
                                 rate_limit = observed.rate_limit,
                                 rate_remaining = observed.rate_remaining,
@@ -2756,7 +2756,7 @@ impl<T: Transport + 'static> Gateway<T> {
                             tracing::info!(
                                 destination = ?destination,
                                 method,
-                                url = %request.url(),
+                                url = %request.logged_url(),
                                 attempt = attempts,
                                 status = response.status,
                                 elapsed_ms = millis(self.clock.now() - started),
@@ -7281,5 +7281,79 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("response cache"), "{message}");
         assert!(message.contains("does not exist"), "{message}");
+    }
+
+    /// The Finam account number travels in the path of the transactions read.
+    /// The gateway logs the route, the status and the destination, and never
+    /// the number: a successful answer and a refused one both leave a line an
+    /// operator can use without learning whose account it was.
+    #[tokio::test(start_paused = true)]
+    async fn an_account_number_in_the_path_reaches_no_log_line() {
+        let log = Log::capture();
+        let time = FakeTime::new();
+        let number = "invented-account-number";
+        let request = || {
+            HttpRequest::get_with_private_path_segment(
+                Destination::FinamApi,
+                "/v1/accounts/",
+                number,
+                "/transactions",
+            )
+            .with_query("limit", "1000")
+            .with_request_allowance(RequestAllowance::new(u32::MAX))
+        };
+
+        let answered = gateway(&time, Scripted::answering(&time, 200));
+        answered
+            .send(&request(), None)
+            .await
+            .expect("an answered call");
+        log.assert_line(
+            "INFO",
+            "outbound call answered",
+            &[
+                "url=https://api.finam.ru/v1/accounts/<redacted>/transactions?limit=1000",
+                "method=\"/v1/accounts/<redacted>/transactions\"",
+                "status=200",
+            ],
+        );
+
+        let refused = gateway(&time, Scripted::answering(&time, 404));
+        refused
+            .send(&request(), None)
+            .await
+            .expect_err("a refused call");
+        log.assert_line(
+            "WARN",
+            "outbound call refused",
+            &[
+                "url=https://api.finam.ru/v1/accounts/<redacted>/transactions?limit=1000",
+                "method=\"/v1/accounts/<redacted>/transactions\"",
+                "status=404",
+            ],
+        );
+
+        // The retry path reads the same route: a transient refusal is retried
+        // and its "outbound call retries" line names the masked method.
+        let retried = gateway(&time, Scripted::answering(&time, 200).then(Ok(status(500))));
+        retried
+            .send(&request(), None)
+            .await
+            .expect("the retry answers");
+        log.assert_line(
+            "WARN",
+            "outbound call retries",
+            &[
+                "method=\"/v1/accounts/<redacted>/transactions\"",
+                "status=500",
+            ],
+        );
+
+        let text = log.text();
+        assert!(
+            !text.contains(number),
+            "the account number reached the log:
+{text}"
+        );
     }
 }

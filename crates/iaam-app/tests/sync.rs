@@ -4867,11 +4867,13 @@ async fn a_second_sync_of_one_account_is_refused_at_once_and_sends_nothing() {
 
     first.unwrap_or_else(|error| panic!("the first sync proceeds: {error}"));
     match second {
-        Err(AppError::Conflict { what }) => assert!(
-            what.contains("sync of this account is already running"),
-            "{what}"
-        ),
-        other => panic!("the second sync must be refused as a conflict: {other:?}"),
+        // The refusal is typed, so a reworded sentence cannot turn a wait into
+        // a different answer; the account it names is our identifier, never
+        // the broker's number.
+        Err(AppError::AccountSyncInProgress { account: named }) => {
+            assert_eq!(named, account.inner().to_string());
+        }
+        other => panic!("the second sync must be refused as an account wait: {other:?}"),
     }
     assert_eq!(second_broker.calls(), 0, "the refused sync sent a request");
 }
@@ -10368,4 +10370,144 @@ async fn a_journal_row_moved_into_the_window_conflicts_with_its_later_recorded_d
             .len(),
         1
     );
+}
+
+// --- iaam-fq7qb: both channels' day at 00:30 Moscow ------------------------
+
+#[tokio::test]
+async fn a_tinvest_portfolio_at_half_past_midnight_keeps_the_utc_day() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    // The instance's own clock is already the 4th in Moscow; the channel's
+    // answer is dated the 3rd in UTC, which the queue must have asked for.
+    let services = services_with(date!(2026 - 12 - 04), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+    services
+        .store
+        .record_broker_account_binding(
+            owner,
+            account,
+            &broker_code(),
+            "invented-account".to_owned(),
+        )
+        .await
+        .expect("T-Invest binding");
+
+    let time = WallTime::at(SystemTime::from(datetime!(2026-12-03 21:30 UTC)));
+    let transport = CachedPortfolioTinvest {
+        operations: r#"{"hasNext":false,"items":[]}"#.to_owned(),
+        portfolio: format!(
+            r#"{{"positions":[{{"instrumentType":"share","quantity":{{"units":"1","nano":0}},"positionUid":"aaaaaaaa-0000-0000-0000-000000000001","instrumentUid":"{instrument_uid}","blocked":false}}]}}"#,
+            instrument_uid = instrument.inner(),
+        ),
+        portfolio_asked: Arc::new(AtomicUsize::new(0)),
+    };
+    let channel = tinkoff_channel_with_time(
+        transport,
+        SourceId::new_random(),
+        Arc::clone(&time),
+        &services,
+    );
+
+    let outcome = iaam_app::sync::sync_broker_scheduled(
+        &services,
+        owner,
+        &channel,
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: broker_code(),
+            account,
+            from: date!(2026 - 08 - 01),
+            // The channel's day at 00:30 MSK on the 4th.
+            to: date!(2026 - 12 - 03),
+        },
+    )
+    .await
+    .expect("the scheduled sync answers");
+
+    assert_eq!(
+        outcome.assertions_withheld, None,
+        "a fresh snapshot of the channel's own day is the requested day"
+    );
+    assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+}
+
+struct MidnightFinam;
+
+impl Transport for MidnightFinam {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        let body = if request.path().ends_with("/v1/sessions") {
+            r#"{"token":"invented-finam-session"}"#
+        } else if request.path().contains("/transactions") {
+            r#"{"transactions":[]}"#
+        } else if request.path().contains("/v1/accounts/") {
+            r#"{"cash":[{"units":"100","nanos":0,"currencyCode":"rub"}],"positions":[]}"#
+        } else {
+            panic!("unexpected Finam midnight request: {}", request.path());
+        };
+        Ok(HttpResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_finam_portfolio_at_half_past_midnight_keeps_the_utc_day() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let services = services_with(date!(2026 - 12 - 04), |store| {
+        seed_account(store, owner, account, "Main");
+    });
+    let code = iaam_store::documents::BrokerCode::parse("finam").expect("Finam code");
+    services
+        .store
+        .record_broker_account_binding(owner, account, &code, "invented-account".to_owned())
+        .await
+        .expect("Finam binding");
+
+    let time = WallTime::at(SystemTime::from(datetime!(2026-12-03 21:30 UTC)));
+    let gateway = Gateway::with_parts_for_database(
+        MidnightFinam,
+        BUDGETS,
+        Arc::clone(&time) as Arc<dyn GatewayClock>,
+        time as Arc<dyn Sleeper>,
+        iaam_http::BrokerEgress::On,
+        &broker_egress_database(),
+    )
+    .expect("gateway");
+    let key = Key::from_bytes([5; 32]);
+    let token = open(&key, &seal(&key, "invented-finam-token")).expect("token");
+    let (_, seed) = seed_for("finam").expect("Finam dictionary");
+    let (dictionary, unreadable) = OperationKindDictionary::build(seed.iter().copied());
+    assert!(unreadable.is_empty());
+    let channel = iaam_app::adapters::finam::FinamChannel::new(
+        iaam_broker::finam::FinamClient::new(token, Arc::new(gateway)),
+        SourceId::new_random(),
+        dictionary,
+        Arc::clone(&services.directory),
+    );
+
+    let outcome = iaam_app::sync::sync_broker_scheduled(
+        &services,
+        owner,
+        &channel,
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: code,
+            account,
+            from: date!(2026 - 08 - 01),
+            to: date!(2026 - 12 - 03),
+        },
+    )
+    .await
+    .expect("the scheduled Finam sync answers");
+
+    assert_eq!(
+        outcome.assertions_withheld, None,
+        "a fresh Finam snapshot of the channel's own day is the requested day"
+    );
+    assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
 }

@@ -378,7 +378,9 @@ impl FinamClient {
     ) -> Result<(String, Option<SystemTime>), FinamError> {
         let query = query.to_vec();
         self.authorized(allowance, move |token| {
-            let mut request = HttpRequest::get_with_encoded_path_segment(
+            // The account number is a private segment: it reaches the wire
+            // and the policy check, but never the log of the call.
+            let mut request = HttpRequest::get_with_private_path_segment(
                 Destination::FinamApi,
                 "/v1/accounts/",
                 account_id,
@@ -702,7 +704,9 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
     use iaam_http::gateway::{BUDGETS, Budget, Clock, MethodScope, Sleeper, Transport};
-    use iaam_http::{Destination, Gateway, GatewayError, HttpError, HttpRequest, HttpResponse};
+    use iaam_http::{
+        Destination, Gateway, GatewayError, HttpError, HttpRequest, HttpResponse, RequestAllowance,
+    };
     use time::format_description::well_known::Rfc3339;
     use time::macros::date;
     use time::{OffsetDateTime, Time};
@@ -1031,6 +1035,55 @@ mod tests {
             Arc::clone(time) as Arc<dyn Clock>,
             transactions_limit,
         )
+    }
+
+    /// The transactions read names the broker's account number in its path.
+    /// The request keeps that spelling for the wire and the policy check, and
+    /// offers a logged route with the number withheld: the gateway, which
+    /// logs every call, prints the second.
+    #[tokio::test]
+    async fn a_transactions_request_masks_the_account_number_only_in_its_logged_route() {
+        let endpoint = Arc::new(
+            Scripted::answering(200)
+                .then(200, &session_answer(JWT_ONE))
+                .then(200, r#"{"transactions":[]}"#),
+        );
+        let (client, _time) = client_over(BUDGETS, &endpoint);
+
+        client
+            .get_transactions(
+                "invented-account",
+                date!(2026 - 03 - 01),
+                date!(2026 - 03 - 01),
+                &RequestAllowance::new(10),
+            )
+            .await
+            .expect("an empty transactions answer");
+
+        let received = endpoint.received.lock().expect("received").clone();
+        let transactions = received
+            .iter()
+            .find(|request| request.path().contains("/transactions"))
+            .expect("the transactions request reached the transport");
+        assert!(
+            transactions.url().contains("invented%2Daccount")
+                && transactions.url().contains("/transactions"),
+            "the wire keeps the broker's number: {}",
+            transactions.url()
+        );
+        assert!(
+            transactions
+                .logged_url()
+                .contains("/v1/accounts/<redacted>/transactions"),
+            "the logged route withholds it: {}",
+            transactions.logged_url()
+        );
+        assert!(!transactions.logged_url().contains("invented-account"));
+        assert_eq!(
+            transactions.path(),
+            "/v1/accounts/invented-account/transactions",
+            "the policy check still sees the real path"
+        );
     }
 
     /// No refusal names a secret: neither the owner's, nor a session token.

@@ -56,7 +56,7 @@ pub(crate) fn log_broker_refusal(request: &HttpRequest, response: &HttpResponse,
     let header = |value: Option<&str>| value.map(|value| refusal_field(value, request));
     tracing::warn!(
         destination = ?request.destination(),
-        method = request.path(),
+        method = request.logged_path(),
         attempt,
         status = response.status,
         request_id = header(response.request_id.as_deref()).as_deref().unwrap_or("-"),

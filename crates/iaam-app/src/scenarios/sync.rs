@@ -233,11 +233,8 @@ impl RunningSyncs {
                 key: (owner, account),
             })
         } else {
-            Err(AppError::Conflict {
-                what: format!(
-                    "a sync of this account is already running: account {}",
-                    account.inner()
-                ),
+            Err(AppError::AccountSyncInProgress {
+                account: account.inner().to_string(),
             })
         }
     }

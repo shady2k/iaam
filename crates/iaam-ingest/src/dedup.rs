@@ -39,8 +39,13 @@
 use std::collections::BTreeMap;
 
 use iaam_core::dates::EventDates;
-use iaam_core::event::{Event, kind::EventKind, provenance::RawHash};
+use iaam_core::event::{
+    Event,
+    kind::{EventKind, TradeSide},
+    provenance::RawHash,
+};
 use iaam_core::ids::{AccountId, EventId, SourceId};
+use iaam_core::money::PostedMinor;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -308,6 +313,81 @@ impl RecordedFact {
             return amount == fresh_amount && origin == fresh_origin;
         }
         self.kind == fresh.kind
+    }
+
+    /// The recorded fill's own commission, when the record is this fill in
+    /// everything but how its order's commission was split across the fills.
+    ///
+    /// `basis_fee` and `basis_fee_exact` are left out, and left to a caller
+    /// that owns the order: the same posted commission can be rounded across
+    /// one order's fills in more than one way, and only the caller that holds
+    /// every fill and the order's stated total can prove that two splits are
+    /// that rounding (`iaam_core::rules::trade_allocation`). Everything here —
+    /// the account, the day, the side, the instrument, the quantity, the gross,
+    /// the separate fee and the accrued interest — must be equal for the proof
+    /// to be about a repeat at all.
+    ///
+    /// `None` is “not this fill beyond the split”. A fill the journal recorded
+    /// without `basis_fee` states a zero commission for it, which is what a
+    /// split of the order's total can hold.
+    #[must_use]
+    pub fn recorded_fill_commission(&self, fresh: &SubmittedOperation) -> Option<PostedMinor> {
+        if self.account != fresh.account || self.dates != fresh.dates.to_event_dates() {
+            return None;
+        }
+        let (side, instrument, quantity, gross, fee, accrued) = match &fresh.kind {
+            OperationKind::Buy {
+                instrument,
+                quantity,
+                gross_minor,
+                fee_minor,
+                accrued_interest_minor,
+                ..
+            } => (
+                TradeSide::Buy,
+                instrument,
+                quantity,
+                gross_minor,
+                fee_minor,
+                accrued_interest_minor,
+            ),
+            OperationKind::Sell {
+                instrument,
+                quantity,
+                gross_minor,
+                fee_minor,
+                accrued_interest_minor,
+                ..
+            } => (
+                TradeSide::Sell,
+                instrument,
+                quantity,
+                gross_minor,
+                fee_minor,
+                accrued_interest_minor,
+            ),
+            _ => return None,
+        };
+        let EventKind::Trade {
+            side: recorded_side,
+            instrument: recorded_instrument,
+            quantity: recorded_quantity,
+            gross: recorded_gross,
+            fee: recorded_fee,
+            basis_fee,
+            accrued_interest: recorded_accrued,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        let equal = *recorded_side == side
+            && *recorded_instrument == *instrument
+            && recorded_quantity.0 == *quantity
+            && recorded_gross.amount().raw() == *gross
+            && recorded_fee.map(|money| money.amount().raw()) == *fee
+            && recorded_accrued.map(|money| money.amount().raw()) == *accrued;
+        equal.then(|| basis_fee.map_or_else(|| PostedMinor::new(0), |money| money.amount()))
     }
 }
 

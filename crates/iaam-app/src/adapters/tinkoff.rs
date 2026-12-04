@@ -29,7 +29,7 @@ use iaam_core::rules::trade_allocation::{
     allocate_gross_minor, allocate_minor as core_allocate_minor,
 };
 use iaam_ingest::SubmittedOperation;
-use iaam_ingest::dedup::IdentityScope;
+use iaam_ingest::dedup::{IdentityScope, KnownRecord};
 use iaam_ingest::operation::{OperationDates, OperationKind};
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -870,6 +870,7 @@ impl BrokerChannel for TinkoffChannel {
             "broker sync phase complete"
         );
         *self.diagnostic_operations.lock().await = diagnostic_operations;
+        let recorded_fills = RecordedFills::of(context.known);
         let mut report_operations = Vec::new();
         let mut report_candidates = Vec::new();
         let mut recorded_facts = 0;
@@ -974,6 +975,21 @@ impl BrokerChannel for TinkoffChannel {
                     Ok(resolved) => operation = resolved,
                     Err(error) => operation.rejection = Some(error),
                 }
+            }
+            if restore_recorded_fill_commissions(
+                &mut operation,
+                account,
+                self.source,
+                &self.dictionary,
+                &currency_rows,
+                &recorded_fills,
+            ) {
+                tracing::debug!(
+                    phase = "map",
+                    operation_id = operation.operation_id,
+                    fills = operation.trades.len(),
+                    "recorded fill commissions restored: the order's split differs by rounding only"
+                );
             }
             checked[index] = operation;
         }
@@ -2680,6 +2696,182 @@ fn allocate_trade_commission(
         );
     }
     Ok(result)
+}
+
+/// The journal's recorded fills, indexed the way a repeat's order-level proof
+/// asks for them.
+///
+/// `fill_source_id` joins an order and one of its fills with the single `#` it
+/// escapes out of both parts, so the text before that `#` names the order and
+/// one order's fills answer in one lookup. One pass over the journal serves
+/// every order of the fetch: scanning the journal per order would multiply an
+/// already linear lookup by the number of fills.
+struct RecordedFills<'a> {
+    by_order: HashMap<&'a str, Vec<&'a KnownRecord>>,
+    by_source_operation_id: HashMap<&'a str, &'a KnownRecord>,
+    by_idempotency_key: HashMap<&'a str, &'a KnownRecord>,
+}
+
+impl<'a> RecordedFills<'a> {
+    fn of(known: &'a [KnownRecord]) -> Self {
+        let mut fills = Self {
+            by_order: HashMap::new(),
+            by_source_operation_id: HashMap::new(),
+            by_idempotency_key: HashMap::new(),
+        };
+        for record in known {
+            if let Some(key) = record.idempotency_key.as_deref() {
+                fills.by_idempotency_key.entry(key).or_insert(record);
+            }
+            let Some(id) = record.source_operation_id.as_deref() else {
+                continue;
+            };
+            fills.by_source_operation_id.entry(id).or_insert(record);
+            if let Some((order, _)) = id.split_once('#') {
+                fills.by_order.entry(order).or_default().push(record);
+            }
+        }
+        fills
+    }
+}
+
+/// Put back the journal's own split of this order's commission, when the only
+/// difference between the recorded fills and this mapping is how the order's
+/// total was rounded across them.
+///
+/// **Why.** One order's commission is stated once and allocated across its
+/// fills. A sync reads the broker's report when it has one for the day and
+/// falls back to the value allocation when it has not, and the two round the
+/// same total differently: a minor unit moves from one fill to another while
+/// the order's own total stands. A repeat that obtained the other evidence
+/// then read a change of every fill it had already recorded, and settled as a
+/// conflict a fact nothing had changed (`iaam-mkbfh.9.2`, PRA-001).
+///
+/// **Why it is not a tolerance.** The whole order must be the same: every fill
+/// recorded under this order, no fill extra or missing on either side, every
+/// other field of every fill equal, and both the recorded and this mapping's
+/// splits must be roundings of the same exact shares of the same stated total
+/// (`iaam_core::rules::trade_allocation::is_rounded_commission_split`). A real
+/// change of the total or of a fill's stated commission puts a figure outside
+/// that window, and the conflict stays for the owner to settle.
+///
+/// The recorded figures are restored as `broker_commission`, the field the
+/// report's own per-fill figure is written to, so what follows is the allocation
+/// the channel already knows how to make. The repeated fact is still judged
+/// inside the transaction against the journal as it stands there: this reading
+/// of the journal is the fetch's hint, as `report_admission`'s is.
+fn restore_recorded_fill_commissions(
+    operation: &mut ChannelOperation,
+    account: AccountId,
+    source: SourceId,
+    dictionary: &OperationKindDictionary,
+    currency_rows: &HashMap<String, iaam_broker::tinkoff::parse::CurrencyDescription>,
+    recorded: &RecordedFills<'_>,
+) -> bool {
+    let Some(currency) = operation.trades.first().map(|trade| trade.price.currency()) else {
+        return false;
+    };
+    let Ok(Some(total)) = posted_commission(operation.commission, currency) else {
+        return false;
+    };
+    if total == 0 || operation.operation_id.is_empty() {
+        return false;
+    }
+    // `fill_source_id` writes the escaped order before the one `#` it joins an
+    // order and a fill with, so the escaped order is what one order's fills
+    // were indexed under.
+    let order = escape_component(&operation.operation_id);
+    let Some(recorded_fills) = recorded.by_order.get(order.as_str()) else {
+        return false;
+    };
+    if recorded_fills.len() != operation.trades.len() {
+        return false;
+    }
+    let Ok((preview, _)) = adapt_operations_with_currencies(
+        account,
+        vec![operation.clone()],
+        dictionary,
+        currency_rows,
+    ) else {
+        return false;
+    };
+    if preview.accepted.len() != operation.trades.len() || !preview.quarantined.is_empty() {
+        return false;
+    }
+    let Ok(allocated) =
+        allocate_trade_commission(total, &operation.trades, &operation.operation_id)
+    else {
+        return false;
+    };
+    let Ok(grosses) = operation
+        .trades
+        .iter()
+        .map(|trade| iaam_core::money::gross_for_fill(trade.price, trade.quantity))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let mut recorded_split = Vec::with_capacity(operation.trades.len());
+    for (index, trade) in operation.trades.iter().enumerate() {
+        let identity = trade_fill_identity(
+            &operation.broker_account_id,
+            &operation.operation_id,
+            &trade.num,
+        );
+        let Some(fresh) = preview.accepted.iter().find(|fill| {
+            fill.source_operation_id.as_deref() == Some(identity.source_operation_id.as_str())
+        }) else {
+            return false;
+        };
+        let found = recorded
+            .by_source_operation_id
+            .get(identity.source_operation_id.as_str())
+            .filter(|record| record.account == account && record.source == source)
+            .copied()
+            .or_else(|| {
+                recorded
+                    .by_idempotency_key
+                    .get(identity.idempotency_key.as_str())
+                    .copied()
+            });
+        let Some(record) = found else {
+            return false;
+        };
+        if !recorded_fills
+            .iter()
+            .any(|child| child.event == record.event)
+        {
+            return false;
+        }
+        let Some(fee) = record
+            .fact
+            .as_ref()
+            .and_then(|fact| fact.recorded_fill_commission(fresh))
+        else {
+            return false;
+        };
+        recorded_split.push((index, fee));
+    }
+    let total = PostedMinor::new(total);
+    let rounding = |split: &[PostedMinor]| {
+        iaam_core::rules::trade_allocation::is_rounded_commission_split(total, &grosses, split)
+            .unwrap_or(false)
+    };
+    let recorded_amounts: Vec<_> = recorded_split.iter().map(|(_, fee)| *fee).collect();
+    let allocated_amounts: Vec<_> = allocated
+        .iter()
+        .map(|amount| PostedMinor::new(*amount))
+        .collect();
+    if !rounding(&recorded_amounts) || !rounding(&allocated_amounts) {
+        return false;
+    }
+    for (index, fee) in recorded_split {
+        operation.trades[index].broker_commission = Some(CalcMoney::new(
+            Dec::new(Decimal::new(fee.raw(), currency.minor_units())),
+            currency,
+        ));
+    }
+    true
 }
 
 fn allocate_minor(

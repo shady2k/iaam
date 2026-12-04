@@ -189,6 +189,58 @@ pub fn allocate_commission_minor(
         .collect())
 }
 
+/// Whether `split` only re-rounds the same order commission across `grosses`.
+///
+/// One order's posted commission is the same total however it is split, and two
+/// writers of that order can land a minor unit apart per fill while the total
+/// stands: the broker's report states a per-fill figure, while the value
+/// allocation rounds the remainder of the same total to another fill. A repeat
+/// of an already recorded order is not a change of its fills in that case.
+///
+/// **This is not a tolerance.** It is the whole order's arithmetic: every
+/// amount is that fill's exact share of the total floored or floored plus one,
+/// and the fills add up to the total, so only rounding of one calculation can
+/// produce them. A real correction of the total or of a stated fill commission
+/// puts an amount outside that window, and the caller keeps its conflict.
+///
+/// `grosses` are the weights the caller's allocation uses, in its own
+/// deterministic order; `split` is aligned with them.
+pub fn is_rounded_commission_split(
+    total: PostedMinor,
+    grosses: &[CalcMoney],
+    split: &[PostedMinor],
+) -> Result<bool, AllocationError> {
+    if grosses.len() != split.len()
+        || total.raw() < 0
+        || split.iter().any(|amount| amount.raw() < 0)
+    {
+        return Ok(false);
+    }
+    let weights = grosses
+        .iter()
+        .map(|gross| Quantity(Dec::new(gross.value().inner().abs())))
+        .collect::<Vec<_>>();
+    let quantity = crate::money::sum_quantities(&weights)?;
+    if quantity.0.is_zero() {
+        return Ok(total.raw() == 0 && split.iter().all(|amount| amount.raw() == 0));
+    }
+    let total_exact = Dec::new(rust_decimal::Decimal::from(total.raw()));
+    let mut posted = 0_i64;
+    for (weight, amount) in weights.iter().zip(split) {
+        let exact = total_exact.checked_mul(weight.0)?.checked_div(quantity.0)?;
+        let floor = i64::try_from(exact.inner().trunc().mantissa())
+            .map_err(|_| AllocationError::FloorOverflow)?;
+        let rounded = floor.checked_add(1).ok_or(AllocationError::Overflow)?;
+        if amount.raw() != floor && amount.raw() != rounded {
+            return Ok(false);
+        }
+        posted = posted
+            .checked_add(amount.raw())
+            .ok_or(AllocationError::TotalOverflow)?;
+    }
+    Ok(posted == total.raw())
+}
+
 /// Failure while distributing a posted order amount across fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AllocationError {
@@ -478,6 +530,98 @@ mod tests {
             Err(CommissionAllocationError::Allocation(
                 AllocationError::ZeroQuantity
             ))
+        );
+    }
+
+    #[test]
+    fn rounded_split_accepts_another_writer_rounding_the_same_total() {
+        // 6.00 across fills of 10.00 and 11.00: the exact shares are 2.857… and
+        // 3.142…, so the value allocation posts 2.86 and 3.14 while the
+        // broker's report states 2.85 and 3.15 for the same order total.
+        let grosses = [
+            CalcMoney::new(dec("10"), CurrencyCode::Rub),
+            CalcMoney::new(dec("11"), CurrencyCode::Rub),
+        ];
+        for split in [[285, 315], [286, 314]] {
+            assert_eq!(
+                is_rounded_commission_split(
+                    PostedMinor::new(600),
+                    &grosses,
+                    &split.map(PostedMinor::new),
+                ),
+                Ok(true),
+                "{split:?}"
+            );
+        }
+        // A correction states a figure rounding cannot produce, and a total
+        // nothing adds up to keeps the conflict.
+        for (total, split) in [
+            (600, [299, 301]),
+            (600, [284, 316]),
+            (601, [285, 315]),
+            (600, [285, 316]),
+            (600, [315, 285]),
+        ] {
+            assert_eq!(
+                is_rounded_commission_split(
+                    PostedMinor::new(total),
+                    &grosses,
+                    &split.map(PostedMinor::new),
+                ),
+                Ok(false),
+                "{total} {split:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rounded_split_handles_one_fill_and_a_zero_total() {
+        let grosses = [CalcMoney::new(dec("10.5"), CurrencyCode::Rub)];
+        assert_eq!(
+            is_rounded_commission_split(PostedMinor::new(13), &grosses, &[PostedMinor::new(13)],),
+            Ok(true)
+        );
+        assert_eq!(
+            is_rounded_commission_split(PostedMinor::new(13), &grosses, &[PostedMinor::new(12)]),
+            Ok(false)
+        );
+        assert_eq!(
+            is_rounded_commission_split(PostedMinor::new(0), &grosses, &[PostedMinor::new(0)],),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn rounded_split_refuses_negative_lengths_mismatch_and_zero_weights() {
+        let grosses = [CalcMoney::new(dec("1"), CurrencyCode::Rub); 2];
+        assert_eq!(
+            is_rounded_commission_split(PostedMinor::new(4), &grosses, &[PostedMinor::new(2)],),
+            Ok(false)
+        );
+        assert_eq!(
+            is_rounded_commission_split(
+                PostedMinor::new(4),
+                &grosses,
+                &[PostedMinor::new(2), PostedMinor::new(-2)],
+            ),
+            Ok(false)
+        );
+        let zero = [CalcMoney::new(dec("0"), CurrencyCode::Rub); 2];
+        assert_eq!(
+            is_rounded_commission_split(
+                PostedMinor::new(4),
+                &zero,
+                &[PostedMinor::new(2), PostedMinor::new(2)],
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            is_rounded_commission_split(
+                PostedMinor::new(0),
+                &zero,
+                &[PostedMinor::new(0), PostedMinor::new(0)],
+            ),
+            Ok(true)
         );
     }
 

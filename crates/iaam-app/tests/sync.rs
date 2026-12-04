@@ -8085,6 +8085,380 @@ async fn unconfirmed_reported_fills_leave_a_stable_cash_and_positions_gap() {
     }
 }
 
+/// One T-Invest order whose fills are already in the journal, as the cursor, the
+/// report and the instrument description answer a repeat of it.
+///
+/// The figures are invented for the shape PRA-001 found: the order's commission
+/// splits into per-fill shares whose exact values carry a fraction, so one
+/// writer rounds the remainder onto one fill and the broker's report states the
+/// other fill a minor unit away — the same order total either way.
+#[derive(Clone)]
+struct RepeatedOrderTinvest {
+    instrument: InstrumentId,
+    /// The fills the cursor returns: trade id, gross in minor units, quantity.
+    fills: Vec<(&'static str, i64, i64)>,
+    /// The order's own commission, in minor units.
+    order_commission: i64,
+    /// The per-fill commission the report states, in minor units, aligned with
+    /// `fills`; `None` states none and leaves the split to the allocation.
+    report_fees: Option<Vec<i64>>,
+    day: Date,
+    report_generations: Arc<AtomicUsize>,
+    report_reads: Arc<AtomicUsize>,
+}
+
+impl RepeatedOrderTinvest {
+    fn new(
+        instrument: InstrumentId,
+        fills: Vec<(&'static str, i64, i64)>,
+        order_commission: i64,
+        report_fees: Option<Vec<i64>>,
+    ) -> Self {
+        Self {
+            instrument,
+            fills,
+            order_commission,
+            report_fees,
+            day: date!(2026 - 03 - 15),
+            report_generations: Arc::default(),
+            report_reads: Arc::default(),
+        }
+    }
+
+    fn report_counts(&self) -> (usize, usize) {
+        (
+            self.report_generations.load(Ordering::SeqCst),
+            self.report_reads.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// A posted rouble figure in the broker's own `units`/`nano` shape.
+fn invented_roubles(minor: i64) -> serde_json::Value {
+    serde_json::json!({
+        "units": (minor / 100).to_string(),
+        "nano": (minor % 100) * 10_000_000,
+        "currency": "rub",
+    })
+}
+
+impl Transport for RepeatedOrderTinvest {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        let body = if request.path().ends_with("/GetOperationsByCursor") {
+            let quantity: i64 = self.fills.iter().map(|(_, _, quantity)| *quantity).sum();
+            let payment: i64 = self.fills.iter().map(|(_, gross, _)| *gross).sum();
+            let trades: Vec<_> = self
+                .fills
+                .iter()
+                .map(|(id, gross, quantity)| {
+                    serde_json::json!({
+                        "num": id,
+                        "date": format!("{}T10:00:00Z", self.day),
+                        "quantity": quantity.to_string(),
+                        "price": invented_roubles(gross / quantity),
+                    })
+                })
+                .collect();
+            serde_json::json!({"hasNext":false,"items":[{
+                "id":"repeat/order#1", "cursor":"repeat-cursor",
+                "brokerAccountId":"invented-account",
+                "date":format!("{}T10:00:00Z", self.day), "type":"OPERATION_TYPE_SELL",
+                "state":"OPERATION_STATE_EXECUTED",
+                "instrumentUid":self.instrument.inner().to_string(),
+                "figi":"INVENTEDREPEATFIGI", "positionUid":"invented-repeat-position",
+                "quantity":quantity.to_string(), "quantityDone":quantity.to_string(),
+                "quantityRest":"0",
+                "payment":invented_roubles(payment),
+                "commission":invented_roubles(self.order_commission),
+                "tradesInfo":{"trades":trades}
+            }]})
+            .to_string()
+        } else if request.path().ends_with("/GetBrokerReport") {
+            let payload: serde_json::Value =
+                serde_json::from_str(request.body().expect("report request body").payload())
+                    .expect("report request JSON");
+            if payload.get("generateBrokerReportRequest").is_some() {
+                self.report_generations.fetch_add(1, Ordering::SeqCst);
+                serde_json::json!({
+                    "generateBrokerReportResponse":{"taskId":"invented-repeat-task"}
+                })
+                .to_string()
+            } else {
+                self.report_reads.fetch_add(1, Ordering::SeqCst);
+                let rows: Vec<_> = self
+                    .fills
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (id, gross, quantity))| {
+                        let mut row = serde_json::json!({
+                            "tradeId": id, "figi": "INVENTEDREPEATFIGI",
+                            "quantity": quantity.to_string(),
+                            "tradeDatetime": format!("{}T10:00:00Z", self.day),
+                            "clearValueDate": "2026-03-16T10:00:00Z",
+                            "totalOrderAmount": invented_roubles(*gross),
+                        });
+                        if let Some(fees) = &self.report_fees {
+                            row["brokerCommission"] = invented_roubles(fees[index]);
+                        }
+                        row
+                    })
+                    .collect();
+                serde_json::json!({"getBrokerReportResponse":{
+                    "brokerReport": rows, "itemsCount": rows.len(), "pagesCount": 1, "page": 0
+                }})
+                .to_string()
+            }
+        } else if request.path().ends_with("/GetInstrumentBy") {
+            invented_description(request)
+        } else if request.path().ends_with("/GetPortfolio") {
+            r#"{"positions":[]}"#.to_owned()
+        } else {
+            panic!("unexpected repeated-order request: {}", request.path());
+        };
+        Ok(HttpResponse {
+            status: 200,
+            body: body.into_bytes(),
+            ..Default::default()
+        })
+    }
+}
+
+/// The recorded order of `repeated_order_tests`: two fills of one sale whose
+/// commission, 6.00, splits into exact shares of 2.857… and 3.142… The value
+/// allocation rounds those to 2.86 and 3.14; the report for the same order
+/// states 2.85 and 3.15.
+const REPEATED_ORDER_FILLS: [(&str, i64, i64); 2] =
+    [("repeat/fill-one", 1_000, 1), ("repeat/fill#two", 1_100, 1)];
+
+/// The book one invented recorded order is synced into.
+fn repeated_order_book() -> (AppServices, OwnerId, AccountId, InstrumentId) {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "REPEATORDER");
+    });
+    (services, owner, account, instrument)
+}
+
+async fn bind_repeated_order_account(services: &AppServices, owner: OwnerId, account: AccountId) {
+    services
+        .store
+        .record_broker_account_binding(
+            owner,
+            account,
+            &broker_code(),
+            "invented-account".to_owned(),
+        )
+        .await
+        .unwrap();
+}
+
+/// The recorded fills' own commissions, smallest first.
+///
+/// The journal orders two fills of one second by the hash of their contents, and
+/// the invented account and source are random in every run, so the fills arrive
+/// in either order: a test that fixed the order would pass or fail by luck.
+fn recorded_fees(events: &[Event]) -> Vec<i64> {
+    let mut fees: Vec<i64> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Trade {
+                basis_fee: Some(fee),
+                ..
+            } => Some(fee.amount().raw()),
+            _ => None,
+        })
+        .collect();
+    fees.sort_unstable();
+    fees
+}
+
+fn coverage_gaps(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. }))
+        .count()
+}
+
+/// Sync the invented order once with the report's own split, then again with the
+/// second answer: both syncs run the ordinary broker-sync path over the same
+/// channel identity.
+async fn sync_invented_order_twice(
+    first_report_fees: Option<Vec<i64>>,
+    repeat_fills: Vec<(&'static str, i64, i64)>,
+    repeat_commission: i64,
+    repeat_report_fees: Option<Vec<i64>>,
+) -> (
+    AppServices,
+    OwnerId,
+    iaam_app::sync::SyncOutcome,
+    iaam_app::sync::SyncOutcome,
+    Vec<Event>,
+    Vec<Event>,
+    (usize, usize),
+) {
+    let (services, owner, account, instrument) = repeated_order_book();
+    bind_repeated_order_account(&services, owner, account).await;
+    let source = SourceId::new_random();
+    let recorded = RepeatedOrderTinvest::new(
+        instrument,
+        REPEATED_ORDER_FILLS.to_vec(),
+        600,
+        first_report_fees,
+    );
+    let channel = channel_over_with(recorded.clone(), source, &services);
+    let first = sync_broker(
+        &services,
+        &principal(owner),
+        &channel,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap();
+    let before = load_all(&services, owner).await;
+    let repeat = RepeatedOrderTinvest::new(
+        instrument,
+        repeat_fills,
+        repeat_commission,
+        repeat_report_fees,
+    );
+    let channel = channel_over_with(repeat.clone(), source, &services);
+    let second = sync_broker(
+        &services,
+        &principal(owner),
+        &channel,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .unwrap();
+    let after = load_all(&services, owner).await;
+    (
+        services,
+        owner,
+        first,
+        second,
+        before,
+        after,
+        repeat.report_counts(),
+    )
+}
+
+#[tokio::test]
+async fn a_recorded_order_repeated_with_the_other_rounding_stays_duplicates() {
+    let (services, owner, first, second, before, after, report_counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        REPEATED_ORDER_FILLS.to_vec(),
+        600,
+        None,
+    )
+    .await;
+    // The first answer records the report's own split.
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    assert_eq!(first.duplicates, 0, "{first:?}");
+    assert_eq!(recorded_fees(&before), vec![285, 315]);
+    // The repeat rounds the same 6.00 to 2.86 and 3.14: the difference is the
+    // split, not the order, so the recorded facts stand and nothing is refused.
+    assert_eq!(report_counts, (1, 1));
+    assert_eq!(second.duplicates, 2, "{second:?}");
+    assert_eq!(second.set_aside, 0, "{second:?}");
+    assert_eq!(second.assertions, 0, "{second:?}");
+    assert!(
+        !second
+            .recorded
+            .iter()
+            .any(|verdict| matches!(verdict, Verdict::Quarantined { .. })),
+        "{second:?}"
+    );
+    assert_eq!(
+        recorded_fees(&after),
+        vec![285, 315],
+        "a repeat keeps the journal's own split"
+    );
+    assert_eq!(coverage_gaps(&after), coverage_gaps(&before));
+    assert_eq!(coverage_gaps(&after), 0);
+    let _ = (services, owner);
+}
+
+#[tokio::test]
+async fn a_repeat_that_changes_the_order_commission_keeps_the_conflict() {
+    let (_services, _owner, first, second, before, after, _counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        REPEATED_ORDER_FILLS.to_vec(),
+        601,
+        None,
+    )
+    .await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    // The order's total moved, so the fill whose share moved is set aside. The
+    // other fill states exactly what the journal holds and stays a duplicate.
+    assert_eq!(second.duplicates, 1, "{second:?}");
+    assert_eq!(second.set_aside, 1, "{second:?}");
+    assert!(
+        second.recorded.iter().any(|verdict| matches!(
+            verdict,
+            Verdict::Quarantined { reason } if reason.contains("different content")
+        )),
+        "{second:?}"
+    );
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+    assert!(coverage_gaps(&after) > coverage_gaps(&before));
+}
+
+#[tokio::test]
+async fn a_report_that_restates_a_fill_beyond_rounding_keeps_the_conflict() {
+    let (_services, _owner, first, second, before, after, _counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        REPEATED_ORDER_FILLS.to_vec(),
+        600,
+        Some(vec![299, 301]),
+    )
+    .await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    // The same order total, but a fill's stated commission moved outside the
+    // window rounding of the same shares can produce: the owner settles it.
+    assert_eq!(second.duplicates, 0, "{second:?}");
+    assert_eq!(second.set_aside, 2, "{second:?}");
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+}
+
+#[tokio::test]
+async fn a_repeat_that_changes_a_fill_keeps_the_conflict() {
+    let (_services, _owner, first, second, before, after, _counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        vec![("repeat/fill-one", 1_000, 1), ("repeat/fill#two", 1_200, 1)],
+        600,
+        None,
+    )
+    .await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    assert_eq!(second.duplicates, 0, "{second:?}");
+    assert_eq!(second.set_aside, 2, "{second:?}");
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+}
+
+#[tokio::test]
+async fn a_repeat_missing_a_recorded_fill_keeps_the_conflict() {
+    let (_services, _owner, first, second, before, after, _counts) = sync_invented_order_twice(
+        Some(vec![285, 315]),
+        vec![("repeat/fill-one", 1_000, 1)],
+        600,
+        None,
+    )
+    .await;
+    assert_eq!(first.set_aside, 0, "{first:?}");
+    // The order no longer states every fill the journal holds: its composition
+    // is unproven, so the repeat is a conflict even though the total stands.
+    assert_eq!(second.duplicates, 0, "{second:?}");
+    assert_eq!(second.set_aside, 1, "{second:?}");
+    assert_eq!(recorded_fees(&after), recorded_fees(&before));
+}
+
 struct ReportWithConcurrentFill {
     channel: TinkoffChannel,
     store: Arc<dyn Store>,

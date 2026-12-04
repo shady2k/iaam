@@ -52,7 +52,7 @@ impl OperationDates {
         self.to_event_dates().effective_date()
     }
 
-    fn to_event_dates(self) -> EventDates {
+    pub(crate) fn to_event_dates(self) -> EventDates {
         EventDates {
             trade: self.trade.map(TradeDate),
             settled: self.settled.map(SettledDate),

@@ -1100,3 +1100,108 @@ fn a_historical_fingerprint_requires_proof_from_the_recorded_fact() {
         );
     }
 }
+
+#[test]
+fn a_recorded_fill_states_its_commission_apart_from_the_order_split() {
+    use iaam_core::event::provenance::ParserVersion;
+    use iaam_core::ids::OwnerId;
+    use iaam_core::money::{CalcMoney, PostedMinor};
+    use iaam_core::numeric::decimal::Dec;
+    use iaam_ingest::dedup::RecordedFact;
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let normalization = NormalizationContext {
+        owner: OwnerId::new_random(),
+        source: SourceId::new_random(),
+        parser_version: ParserVersion("invented/1".to_owned()),
+    };
+    let fee = |minor: i64| {
+        CalcMoney::new(
+            Dec::new(rust_decimal::Decimal::new(minor, 2)),
+            CurrencyCode::Rub,
+        )
+    };
+    let fill = |basis_fee: Option<i64>, gross_minor: i64, quantity: u64, day: time::Date| {
+        SubmittedOperation {
+            account,
+            kind: OperationKind::Sell {
+                instrument,
+                custody: None,
+                quantity: Dec::new(rust_decimal::Decimal::from(quantity)),
+                gross_minor,
+                fee_minor: None,
+                basis_fee: basis_fee.map(fee),
+                accrued_interest_minor: None,
+                currency: CurrencyCode::Rub,
+            },
+            dates: OperationDates {
+                trade: Some(day),
+                ..OperationDates::default()
+            },
+            source_time: None,
+            idempotency_key: Some("invented-order#fill".to_owned()),
+            source_operation_id: Some("invented-order#fill".to_owned()),
+            source_position_id: None,
+            source_category: None,
+            owner_category: None,
+            source_code: None,
+            source_kind: None,
+            description: None,
+            counterparty: None,
+        }
+    };
+    let day = date!(2026 - 03 - 15);
+    let recorded = normalize(&fill(Some(285), 1_000, 1, day), &normalization)
+        .unwrap()
+        .event;
+    let fact = RecordedFact::of(&recorded);
+
+    // Another rounding of the same order commission is still this fill.
+    assert_eq!(
+        fact.recorded_fill_commission(&fill(Some(286), 1_000, 1, day)),
+        Some(PostedMinor::new(285))
+    );
+    // A fill recorded without a commission states a zero one.
+    assert_eq!(
+        fact.recorded_fill_commission(&fill(None, 1_000, 1, day)),
+        Some(PostedMinor::new(285))
+    );
+    let mut free_recorded = recorded.clone();
+    free_recorded.kind = normalize(&fill(None, 1_000, 1, day), &normalization)
+        .unwrap()
+        .event
+        .kind;
+    assert_eq!(
+        RecordedFact::of(&free_recorded).recorded_fill_commission(&fill(Some(0), 1_000, 1, day)),
+        Some(PostedMinor::new(0))
+    );
+
+    // Everything else about the fill must be equal, and only a fill answers.
+    let elsewhere = date!(2026 - 03 - 16);
+    for (fresh, why) in [
+        (fill(Some(285), 1_100, 1, day), "changed gross"),
+        (fill(Some(285), 1_000, 2, day), "changed quantity"),
+        (fill(Some(285), 1_000, 1, elsewhere), "changed day"),
+        (deposit(account, 1_000), "not a fill"),
+    ] {
+        assert_eq!(
+            fact.recorded_fill_commission(&fresh),
+            None,
+            "{why}: the record is not this fill beyond its order's split"
+        );
+    }
+    let mut buy = fill(Some(285), 1_000, 1, day);
+    buy.kind = OperationKind::Buy {
+        instrument,
+        custody: None,
+        quantity: Dec::new(rust_decimal::Decimal::from(1)),
+        gross_minor: 1_000,
+        fee_minor: None,
+        basis_fee: Some(fee(285)),
+        accrued_interest_minor: None,
+        currency: CurrencyCode::Rub,
+    };
+    assert_eq!(fact.recorded_fill_commission(&buy), None);
+}

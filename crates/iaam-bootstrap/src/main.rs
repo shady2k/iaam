@@ -610,9 +610,16 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     // plan is installed before the first pass so a started instance never
     // runs half of one.
     if config.market_sync.is_off() {
-        tracing::info!("market queue: off (IAAM_MARKET_SYNC_SERIES names no series)");
+        tracing::info!(
+            "daily queue: off (IAAM_MARKET_SYNC_SERIES names no series              and IAAM_BROKER_SYNC_FROM names no start date)"
+        );
     } else {
         let schedule = config.market_sync.schedule();
+        let broker_from = config
+            .market_sync
+            .broker_sync()
+            .map(|plan| plan.from().to_string())
+            .unwrap_or_else(|| "off".to_owned());
         tracing::info!(
             series = %config
                 .market_sync
@@ -621,9 +628,10 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                 .map(iaam_app::jobs::MarketSeries::text)
                 .collect::<Vec<_>>()
                 .join(","),
+            broker_from = %broker_from,
             at = %schedule.close_time(),
             offset_hours = schedule.offset().whole_hours(),
-            "market queue: enabled"
+            "daily queue: enabled"
         );
         state.schedule_market_sync(config.market_sync.clone());
     }
@@ -650,7 +658,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     scheduler.stop();
     scheduler.wait_idle().await;
     queue.abort();
-    tracing::info!("market queue: stopped");
+    tracing::info!("daily queue: stopped");
     served?;
     Ok(())
 }

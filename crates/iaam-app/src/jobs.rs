@@ -1,14 +1,15 @@
-//! Market series synchronisation scheduling subsystem.
+//! Daily-queue scheduling subsystem: market series and broker accounts.
 //!
-//! There is no general-purpose job engine here: only one type of work is
-//! scheduled — market synchronisation. The run policy itself is pure and therefore
-//! is tested without sleeping, network access or background threads.
+//! There is no general-purpose job engine here: only the daily queue is
+//! scheduled. The run policy itself is pure and therefore is tested without
+//! sleeping, network access or background threads.
 //!
-//! The queue is off until the deployment names its series ([`MarketPlan`]):
-//! `serve` installs the plan the operator configured, and the scheduler derives
-//! one target per series from the journal and the instrument catalogue. Nothing
-//! is registered by hand, and an instance that names no series reads no journal
-//! on the scheduler's behalf and opens no source.
+//! The queue is off until the deployment names a market series or a broker
+//! start date ([`MarketPlan`]): `serve` installs the plan the operator
+//! configured, and the scheduler derives market targets from the journal and
+//! the instrument catalogue and broker targets from the owner's bindings and
+//! active access. Nothing is registered by hand, and an instance that names
+//! neither reads no journal on the scheduler's behalf and opens no source.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use iaam_core::event::Event;
 use iaam_core::event::corporate_action::CorporateAction;
 use iaam_core::event::kind::EventKind;
-use iaam_core::ids::InstrumentId;
+use iaam_core::ids::{AccountId, InstrumentId, OwnerId};
 use iaam_core::instrument::InstrumentKind;
 use iaam_core::projection::active_instruments;
 use time::{Date, Duration, OffsetDateTime, Time, UtcOffset};
@@ -25,7 +26,10 @@ use time::{Date, Duration, OffsetDateTime, Time, UtcOffset};
 use crate::AppServices;
 use crate::error::AppError;
 use crate::ports::{AliasView, InstrumentView, SoleOwner};
-use crate::sync::{MarketSource, MarketSyncRequest, MarketSyncResult, sync_market};
+use crate::sync::{
+    BrokerSyncRequest, MarketSource, MarketSyncRequest, MarketSyncResult, sync_broker_scheduled,
+    sync_market,
+};
 
 /// Window during which the source may correct already published results.
 pub const CORRECTION_WINDOW_DAYS: i64 = 21;
@@ -354,15 +358,47 @@ impl MarketSeries {
     }
 }
 
+/// The broker half of the daily queue: every bound account whose access is
+/// active is synchronised from this start date through today, once a day.
+///
+/// The start date is the whole window on every pass. It is deliberately not a
+/// cursor: a pass that could not read the range says so, and the next pass
+/// asks for the same range again rather than advancing past the gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrokerSyncPlan {
+    from: Date,
+}
+
+impl BrokerSyncPlan {
+    /// The queue's broker targets run from `from` through the day of the pass.
+    #[must_use]
+    pub const fn new(from: Date) -> Self {
+        Self { from }
+    }
+
+    #[must_use]
+    pub const fn from(self) -> Date {
+        self.from
+    }
+
+    /// The range one pass reads, or `None` while the configured start is still
+    /// in the future.
+    #[must_use]
+    pub fn window(self, today: Date) -> Option<(Date, Date)> {
+        (self.from <= today).then_some((self.from, today))
+    }
+}
+
 /// What the daily queue synchronises, and when.
 ///
-/// Empty `series` is the default and means off: the queue then reads nothing
-/// and opens no source. The operator sets it, and one variable is the switch,
-/// so an instance that was never told about the queue cannot start calling
-/// sources by itself.
+/// An empty `series` and no broker plan is the default and means off: the
+/// queue then reads nothing and opens no source. The operator sets it, and one
+/// variable is the switch for each half, so an instance that was never told
+/// about the queue cannot start calling sources by itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarketPlan {
     series: Vec<MarketSeries>,
+    broker_sync: Option<BrokerSyncPlan>,
     schedule: MarketSchedule,
 }
 
@@ -370,6 +406,7 @@ impl Default for MarketPlan {
     fn default() -> Self {
         Self {
             series: Vec::new(),
+            broker_sync: None,
             schedule: MarketSchedule::default().at(default_queue_time()),
         }
     }
@@ -378,7 +415,18 @@ impl Default for MarketPlan {
 impl MarketPlan {
     #[must_use]
     pub fn new(series: Vec<MarketSeries>, schedule: MarketSchedule) -> Self {
-        Self { series, schedule }
+        Self {
+            series,
+            broker_sync: None,
+            schedule,
+        }
+    }
+
+    /// Add the broker half: bound accounts are synchronised from `from`.
+    #[must_use]
+    pub const fn with_broker_sync(mut self, from: Date) -> Self {
+        self.broker_sync = Some(BrokerSyncPlan::new(from));
+        self
     }
 
     /// The queue off, whatever the schedule says.
@@ -389,7 +437,12 @@ impl MarketPlan {
 
     #[must_use]
     pub fn is_off(&self) -> bool {
-        self.series.is_empty()
+        self.series.is_empty() && self.broker_sync.is_none()
+    }
+
+    #[must_use]
+    pub const fn broker_sync(&self) -> Option<BrokerSyncPlan> {
+        self.broker_sync
     }
 
     #[must_use]
@@ -780,11 +833,104 @@ impl MarketSyncJob {
     }
 }
 
-/// Scheduler for market series only. No other job types are added here.
+/// What one broker target did in a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerTargetStatus {
+    /// The broker answered and every row it stated was recorded.
+    Success,
+    /// The broker answered, but the requested interval is not wholly covered:
+    /// the reason code says which part is missing.
+    Partial,
+    /// The target was attempted and failed; nothing of that attempt was
+    /// written.
+    Failure,
+    /// No traversal was attempted here, because another run already held the
+    /// account. This is not a failure: the other run is the one that counts.
+    Skipped,
+}
+
+impl BrokerTargetStatus {
+    /// The word the log and the queue's answer use.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Partial => "partial",
+            Self::Failure => "failure",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// One broker target's answer in a pass.
+///
+/// No broker number, response body or secret is part of it: a reader can name
+/// the account by its iaam identifier, the broker by its code, the range and
+/// the outcome, and nothing else is needed to act.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerQueueResult {
+    pub account: AccountId,
+    pub broker: String,
+    pub from: Date,
+    pub to: Date,
+    pub status: BrokerTargetStatus,
+    /// Stable code: a coverage reason for `partial`, the refusal's code for
+    /// `failure`, and the wait's code for `skipped`. `None` on success.
+    pub reason_code: Option<&'static str>,
+    pub recorded: usize,
+    pub duplicates: usize,
+    pub set_aside: usize,
+}
+
+/// Everything one pass of the daily queue did.
+#[derive(Debug, Default)]
+pub struct QueueTick {
+    pub market: Vec<Result<MarketSyncResult, AppError>>,
+    pub broker: Vec<BrokerQueueResult>,
+}
+
+impl QueueTick {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.market.is_empty() && self.broker.is_empty()
+    }
+
+    #[must_use]
+    pub fn failed(&self) -> usize {
+        self.market.iter().filter(|result| result.is_err()).count()
+            + self
+                .broker
+                .iter()
+                .filter(|result| result.status == BrokerTargetStatus::Failure)
+                .count()
+    }
+}
+
+/// One broker target's line: the time, the range, the outcome and a reason
+/// or limit code. Never a broker number, a response body or a secret.
+fn log_broker_result(now: OffsetDateTime, result: &BrokerQueueResult) {
+    tracing::info!(
+        at = %now,
+        from = %result.from,
+        to = %result.to,
+        broker = %result.broker,
+        account = %result.account.inner(),
+        initiator = "schedule",
+        outcome = result.status.text(),
+        reason = result.reason_code.unwrap_or("none"),
+        recorded = result.recorded,
+        duplicates = result.duplicates,
+        set_aside = result.set_aside,
+        "broker target finished"
+    );
+}
+
+/// Scheduler for the daily queue: market series and bound broker accounts.
 ///
 /// The plan is the deployment's word on what to follow; the targets it runs
-/// are re-derived from the journal on every pass, so the queue follows the
-/// instruments the instance actually holds.
+/// are re-derived on every pass — market series from the journal, broker
+/// targets from the owner's bindings and active access — so the queue follows
+/// what the instance actually holds.
 pub struct MarketScheduler {
     services: Arc<AppServices>,
     plan: Mutex<MarketPlan>,
@@ -868,7 +1014,14 @@ impl MarketScheduler {
         &self,
         plan: &MarketPlan,
         now: OffsetDateTime,
-    ) -> Result<(Vec<Result<MarketSyncResult, AppError>>, bool), AppError> {
+    ) -> Result<
+        (
+            Vec<Result<MarketSyncResult, AppError>>,
+            Vec<BrokerQueueResult>,
+            bool,
+        ),
+        AppError,
+    > {
         let owner = match self.services.tokens.sole_owner().await? {
             SoleOwner::Single(owner) => owner,
             // No owner, or several: there is nothing one queue could follow.
@@ -877,7 +1030,7 @@ impl MarketScheduler {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clear();
-                return Ok((Vec::new(), false));
+                return Ok((Vec::new(), Vec::new(), false));
             }
         };
         let schedule = plan.schedule();
@@ -948,7 +1101,149 @@ impl MarketScheduler {
                 }
             }
         }
-        Ok((results, retry))
+        // A shutdown that arrived during the market half also stops the queue
+        // from taking the broker half.
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok((results, Vec::new(), retry));
+        }
+        let (broker, broker_retry) = self.broker_pass(plan, owner, today, now).await;
+        Ok((results, broker, retry || broker_retry))
+    }
+
+    /// The broker half of one pass: every bound account whose access is active,
+    /// one after another.
+    ///
+    /// The range is the configured start through today on every pass, never a
+    /// cursor. A target's failure is its own answer and does not stop the
+    /// next; a target another run holds is skipped, and the pass stays open so
+    /// a later tick may still make its run once the manual one ends.
+    async fn broker_pass(
+        &self,
+        plan: &MarketPlan,
+        owner: OwnerId,
+        today: Date,
+        now: OffsetDateTime,
+    ) -> (Vec<BrokerQueueResult>, bool) {
+        let Some(broker_plan) = plan.broker_sync() else {
+            return (Vec::new(), false);
+        };
+        let Some((from, to)) = broker_plan.window(today) else {
+            tracing::info!(
+                at = %now,
+                from = %broker_plan.from(),
+                to = %today,
+                outcome = "skipped",
+                reason = "range_not_open",
+                "broker queue: configured start is after today"
+            );
+            return (Vec::new(), false);
+        };
+        let targets = match self.services.store.broker_sync_targets(owner).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                tracing::warn!(
+                    at = %now,
+                    from = %from,
+                    to = %to,
+                    outcome = "failure",
+                    reason = error.code(),
+                    "broker queue: targets could not be read"
+                );
+                return (Vec::new(), false);
+            }
+        };
+        let mut results = Vec::with_capacity(targets.len());
+        let mut retry = false;
+        for target in targets {
+            if self.stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            let account = target.account;
+            let broker = target.broker;
+            let channel = match self
+                .services
+                .channels
+                .clone()
+                .open(owner, broker.as_str())
+                .await
+            {
+                Ok(channel) => channel,
+                Err(error) => {
+                    let result = BrokerQueueResult {
+                        account,
+                        broker: broker.as_str().to_owned(),
+                        from,
+                        to,
+                        status: BrokerTargetStatus::Failure,
+                        reason_code: Some(error.code()),
+                        recorded: 0,
+                        duplicates: 0,
+                        set_aside: 0,
+                    };
+                    log_broker_result(now, &result);
+                    results.push(result);
+                    continue;
+                }
+            };
+            let request = BrokerSyncRequest {
+                broker_code: broker.clone(),
+                account,
+                from,
+                to,
+            };
+            let outcome =
+                sync_broker_scheduled(&self.services, owner, channel.as_ref(), request).await;
+            let result = match outcome {
+                Ok(outcome) => {
+                    let partial = outcome.partial_reason();
+                    BrokerQueueResult {
+                        account,
+                        broker: broker.as_str().to_owned(),
+                        from,
+                        to,
+                        status: if partial.is_some() {
+                            BrokerTargetStatus::Partial
+                        } else {
+                            BrokerTargetStatus::Success
+                        },
+                        reason_code: partial,
+                        recorded: outcome.recorded.len(),
+                        duplicates: outcome.duplicates,
+                        set_aside: outcome.set_aside,
+                    }
+                }
+                Err(AppError::Conflict { what })
+                    if what.contains("sync of this account is already running") =>
+                {
+                    retry = true;
+                    BrokerQueueResult {
+                        account,
+                        broker: broker.as_str().to_owned(),
+                        from,
+                        to,
+                        status: BrokerTargetStatus::Skipped,
+                        reason_code: Some("sync_in_progress"),
+                        recorded: 0,
+                        duplicates: 0,
+                        set_aside: 0,
+                    }
+                }
+                Err(error) => BrokerQueueResult {
+                    account,
+                    broker: broker.as_str().to_owned(),
+                    from,
+                    to,
+                    status: BrokerTargetStatus::Failure,
+                    reason_code: Some(error.code()),
+                    recorded: 0,
+                    duplicates: 0,
+                    set_aside: 0,
+                },
+            };
+            log_broker_result(now, &result);
+            results.push(result);
+        }
+        (results, retry)
     }
 
     /// The MOEX targets the journal and the catalogue name, and their first
@@ -1014,13 +1309,20 @@ impl MarketScheduler {
             .collect()
     }
 
+    /// The market half's answer, kept for the callers written against it.
     pub async fn tick(&self, now: OffsetDateTime) -> Vec<Result<MarketSyncResult, AppError>> {
+        self.tick_report(now).await.market
+    }
+
+    /// One pass of the whole daily queue: the market targets, then the broker
+    /// targets.
+    pub async fn tick_report(&self, now: OffsetDateTime) -> QueueTick {
         if self.stopped.load(Ordering::SeqCst) {
-            return Vec::new();
+            return QueueTick::default();
         }
         let plan = self.plan();
         if plan.is_off() {
-            return Vec::new();
+            return QueueTick::default();
         }
         let schedule = plan.schedule();
         let today = schedule.local(now).date();
@@ -1029,30 +1331,33 @@ impl MarketScheduler {
         // Without them the queue re-derived its targets from the whole
         // journal every minute of the day for one run.
         if !schedule.opened(now) || self.day_is_settled(today) {
-            return Vec::new();
+            return QueueTick::default();
         }
         let _pass = self.pass.lock().await;
         // Re-checked under the lock: a shutdown that arrived while this tick
         // waited for the pass must still stop it before it writes.
         if self.stopped.load(Ordering::SeqCst) || self.day_is_settled(today) {
-            return Vec::new();
+            return QueueTick::default();
         }
         match self.pass(&plan, now).await {
-            Ok((results, retry)) => {
+            Ok((market, broker, retry)) => {
                 if !retry {
                     *self
                         .settled
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(today);
                 }
-                results
+                QueueTick { market, broker }
             }
             Err(error) => {
                 tracing::warn!(
                     reason = error.code(),
-                    "market queue: pass could not be prepared"
+                    "daily queue: pass could not be prepared"
                 );
-                vec![Err(error)]
+                QueueTick {
+                    market: vec![Err(error)],
+                    broker: Vec::new(),
+                }
             }
         }
     }
@@ -1076,17 +1381,16 @@ impl MarketScheduler {
                 if self.stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                let results = self.tick(OffsetDateTime::now_utc()).await;
-                // Each target logs its own outcome with its series, and a
-                // failure of the pass itself is logged where it is caught;
-                // this line is what a run of the queue leaves behind when it
-                // did something.
-                let failed = results.iter().filter(|result| result.is_err()).count();
+                let results = self.tick_report(OffsetDateTime::now_utc()).await;
+                // Each target logs its own outcome with its series or broker,
+                // and a failure of the pass itself is logged where it is
+                // caught; this line is what a run of the queue leaves behind
+                // when it did something.
                 if !results.is_empty() {
                     tracing::debug!(
-                        targets = results.len(),
-                        failed,
-                        "market queue: pass finished"
+                        targets = results.market.len() + results.broker.len(),
+                        failed = results.failed(),
+                        "daily queue: pass finished"
                     );
                 }
             }

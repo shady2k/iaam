@@ -1107,7 +1107,7 @@ fn a_recorded_fill_states_its_commission_apart_from_the_order_split() {
     use iaam_core::ids::OwnerId;
     use iaam_core::money::{CalcMoney, PostedMinor};
     use iaam_core::numeric::decimal::Dec;
-    use iaam_ingest::dedup::RecordedFact;
+    use iaam_ingest::dedup::matching_fill_commissions;
     use iaam_ingest::operation::{NormalizationContext, normalize};
 
     let account = AccountId::new_random();
@@ -1156,17 +1156,20 @@ fn a_recorded_fill_states_its_commission_apart_from_the_order_split() {
     let recorded = normalize(&fill(Some(285), 1_000, 1, day), &normalization)
         .unwrap()
         .event;
-    let fact = RecordedFact::of(&recorded);
+    let compare = |recorded: &iaam_core::event::Event, fresh: &SubmittedOperation| {
+        let fresh = normalize(fresh, &normalization).unwrap().event;
+        matching_fill_commissions(recorded, &fresh)
+    };
 
     // Another rounding of the same order commission is still this fill.
     assert_eq!(
-        fact.recorded_fill_commission(&fill(Some(286), 1_000, 1, day)),
-        Some(PostedMinor::new(285))
+        compare(&recorded, &fill(Some(286), 1_000, 1, day)),
+        Some((PostedMinor::new(285), PostedMinor::new(286)))
     );
     // A fill recorded without a commission states a zero one.
     assert_eq!(
-        fact.recorded_fill_commission(&fill(None, 1_000, 1, day)),
-        Some(PostedMinor::new(285))
+        compare(&recorded, &fill(None, 1_000, 1, day)),
+        Some((PostedMinor::new(285), PostedMinor::new(0)))
     );
     let mut free_recorded = recorded.clone();
     free_recorded.kind = normalize(&fill(None, 1_000, 1, day), &normalization)
@@ -1174,8 +1177,8 @@ fn a_recorded_fill_states_its_commission_apart_from_the_order_split() {
         .event
         .kind;
     assert_eq!(
-        RecordedFact::of(&free_recorded).recorded_fill_commission(&fill(Some(0), 1_000, 1, day)),
-        Some(PostedMinor::new(0))
+        compare(&free_recorded, &fill(Some(0), 1_000, 1, day)),
+        Some((PostedMinor::new(0), PostedMinor::new(0)))
     );
 
     // Everything else about the fill must be equal, and only a fill answers.
@@ -1187,7 +1190,7 @@ fn a_recorded_fill_states_its_commission_apart_from_the_order_split() {
         (deposit(account, 1_000), "not a fill"),
     ] {
         assert_eq!(
-            fact.recorded_fill_commission(&fresh),
+            compare(&recorded, &fresh),
             None,
             "{why}: the record is not this fill beyond its order's split"
         );
@@ -1203,5 +1206,5 @@ fn a_recorded_fill_states_its_commission_apart_from_the_order_split() {
         accrued_interest_minor: None,
         currency: CurrencyCode::Rub,
     };
-    assert_eq!(fact.recorded_fill_commission(&buy), None);
+    assert_eq!(compare(&recorded, &buy), None);
 }

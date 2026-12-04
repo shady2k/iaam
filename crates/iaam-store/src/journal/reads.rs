@@ -34,6 +34,14 @@ const PROJECTION_ORDER: &str = "ORDER BY effective_date,
      sequence,
      id";
 
+/// Broker identities to look up beyond the journal prefix read for a sync.
+pub struct BrokerJournalKeys<'a> {
+    pub operation_ids: &'a [&'a str],
+    pub idempotency_keys: &'a [&'a str],
+    /// The source and canonical prefixes of a complete order, each ending in '#'.
+    pub order_prefixes: &'a [(&'a str, &'a str)],
+}
+
 impl SqliteStore {
     /// The owner's entire log in `EffectiveOrder`.
     pub fn load_events(&self, owner: OwnerId) -> Result<Vec<Event>, StoreError> {
@@ -67,14 +75,21 @@ impl SqliteStore {
         owner: OwnerId,
         (source, account): (SourceId, Option<AccountId>),
         after: Date,
-        operation_ids: &[&str],
-        idempotency_keys: &[&str],
+        BrokerJournalKeys {
+            operation_ids,
+            idempotency_keys,
+            order_prefixes,
+        }: BrokerJournalKeys<'_>,
     ) -> Result<Vec<Event>, StoreError> {
         // Arrays bound as parameters keep the lookup to one query even for
         // histories larger than SQLite's bound-parameter limit.
         let operations = serde_json::to_string(operation_ids).map_err(StoreError::EventEncode)?;
         let idempotency =
             serde_json::to_string(idempotency_keys).map_err(StoreError::EventEncode)?;
+        let orders = serde_json::to_string(order_prefixes).map_err(StoreError::EventEncode)?;
+        // In binary order [prefix#, prefix$) covers exactly the literal
+        // prefix ending in '#', including keys containing percent or underscore.
+        // Walk the requested prefixes, then their indexed ranges.
         let ids = self.event_ids(
             "SELECT id FROM events
              WHERE owner = ?1 AND effective_date > ?2 AND source = ?3
@@ -83,7 +98,17 @@ impl SqliteStore {
              UNION
              SELECT id FROM events
              WHERE owner = ?1 AND effective_date > ?2
-               AND idempotency_key IN (SELECT value FROM json_each(?5))",
+               AND idempotency_key IN (SELECT value FROM json_each(?5))
+             UNION
+             SELECT e.id FROM json_each(?7) AS p CROSS JOIN events AS e INDEXED BY events_source_operation
+             WHERE e.owner = ?1 AND e.effective_date > ?2 AND e.source = ?3 AND e.account = ?6
+               AND e.source_operation_id >= (p.value ->> 0)
+               AND e.source_operation_id < (substr(p.value ->> 0, 1, length(p.value ->> 0) - 1) || '$')
+             UNION
+             SELECT e.id FROM json_each(?7) AS p CROSS JOIN events AS e INDEXED BY events_idempotency_key
+             WHERE e.owner = ?1 AND e.effective_date > ?2 AND e.source = ?3 AND e.account = ?6
+               AND e.idempotency_key >= (p.value ->> 1)
+               AND e.idempotency_key < (substr(p.value ->> 1, 1, length(p.value ->> 1) - 1) || '$')",
             params![
                 owner.inner().to_string(),
                 after.to_string(),
@@ -91,6 +116,7 @@ impl SqliteStore {
                 operations,
                 idempotency,
                 account.map(|account| account.inner().to_string()),
+                orders,
             ],
         )?;
         hydrate(&self.conn, &ids)

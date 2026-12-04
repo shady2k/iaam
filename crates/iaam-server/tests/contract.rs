@@ -108,6 +108,7 @@ impl BrokerChannel for EmptyChannel {
         Ok(ParsedOperations {
             has_out_of_interval_trade: false,
             report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: Vec::new(),
@@ -169,6 +170,7 @@ impl BrokerChannel for PopulatedChannel {
         Ok(ParsedOperations {
             has_out_of_interval_trade: false,
             report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: vec![SubmittedOperation {
@@ -12943,6 +12945,7 @@ impl BrokerChannel for TwinRowsChannel {
         Ok(ParsedOperations {
             has_out_of_interval_trade: false,
             report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: vec![row("twin-a"), row("twin-b")],
@@ -36896,6 +36899,7 @@ impl BrokerChannel for RecordingChannel {
         Ok(ParsedOperations {
             has_out_of_interval_trade: false,
             report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
             accepted: vec![SubmittedOperation {

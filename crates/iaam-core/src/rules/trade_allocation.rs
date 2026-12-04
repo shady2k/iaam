@@ -189,49 +189,56 @@ pub fn allocate_commission_minor(
         .collect())
 }
 
-/// Whether `split` only re-rounds the same order commission across `grosses`.
-///
-/// One order's posted commission is the same total however it is split, and two
-/// writers of that order can land a minor unit apart per fill while the total
-/// stands: the broker's report states a per-fill figure, while the value
-/// allocation rounds the remainder of the same total to another fill. A repeat
-/// of an already recorded order is not a change of its fills in that case.
-///
-/// **This is not a tolerance.** It is the whole order's arithmetic: every
-/// amount is that fill's exact share of the total floored or floored plus one,
-/// and the fills add up to the total, so only rounding of one calculation can
-/// produce them. A real correction of the total or of a stated fill commission
-/// puts an amount outside that window, and the caller keeps its conflict.
-///
-/// `grosses` are the weights the caller's allocation uses, in its own
-/// deterministic order; `split` is aligned with them.
+/// Whether a split consists of the floor or ceiling of every fill's exact
+/// share, and adds up to the stated order total. The caller must separately
+/// establish the provenance of the split and the order's membership.
 pub fn is_rounded_commission_split(
     total: PostedMinor,
-    grosses: &[CalcMoney],
+    fills: &[(CalcMoney, Quantity)],
     split: &[PostedMinor],
 ) -> Result<bool, AllocationError> {
-    if grosses.len() != split.len()
-        || total.raw() < 0
-        || split.iter().any(|amount| amount.raw() < 0)
+    if fills.len() != split.len() || total.raw() < 0 || split.iter().any(|amount| amount.raw() < 0)
     {
         return Ok(false);
     }
-    let weights = grosses
+    let weights = fills
         .iter()
-        .map(|gross| Quantity(Dec::new(gross.value().inner().abs())))
-        .collect::<Vec<_>>();
-    let quantity = crate::money::sum_quantities(&weights)?;
-    if quantity.0.is_zero() {
+        .map(|(price, quantity)| {
+            let price = price.value().inner().normalize();
+            let quantity = quantity.0.inner().normalize();
+            let mantissa = price
+                .mantissa()
+                .checked_mul(quantity.mantissa())
+                .and_then(i128::checked_abs)
+                .ok_or(AllocationError::Overflow)?;
+            Ok((mantissa, price.scale() + quantity.scale()))
+        })
+        .collect::<Result<Vec<_>, AllocationError>>()?;
+    let scale = weights.iter().map(|&(_, scale)| scale).max().unwrap_or(0);
+    let weights = weights
+        .into_iter()
+        .map(|(mantissa, places)| {
+            10_i128
+                .checked_pow(scale - places)
+                .and_then(|factor| mantissa.checked_mul(factor))
+                .ok_or(AllocationError::Overflow)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let weight_total = weights.iter().try_fold(0_i128, |sum, weight| {
+        sum.checked_add(*weight).ok_or(AllocationError::Overflow)
+    })?;
+    if weight_total == 0 {
         return Ok(total.raw() == 0 && split.iter().all(|amount| amount.raw() == 0));
     }
-    let total_exact = Dec::new(rust_decimal::Decimal::from(total.raw()));
+
     let mut posted = 0_i64;
-    for (weight, amount) in weights.iter().zip(split) {
-        let exact = total_exact.checked_mul(weight.0)?.checked_div(quantity.0)?;
-        let floor = i64::try_from(exact.inner().trunc().mantissa())
-            .map_err(|_| AllocationError::FloorOverflow)?;
-        let rounded = floor.checked_add(1).ok_or(AllocationError::Overflow)?;
-        if amount.raw() != floor && amount.raw() != rounded {
+    for (weight, amount) in weights.into_iter().zip(split) {
+        let numerator = i128::from(total.raw())
+            .checked_mul(weight)
+            .ok_or(AllocationError::Overflow)?;
+        let floor = numerator / weight_total;
+        let ceiling = floor + i128::from(numerator % weight_total != 0);
+        if i128::from(amount.raw()) != floor && i128::from(amount.raw()) != ceiling {
             return Ok(false);
         }
         posted = posted
@@ -546,7 +553,7 @@ mod tests {
             assert_eq!(
                 is_rounded_commission_split(
                     PostedMinor::new(600),
-                    &grosses,
+                    &grosses.map(|gross| (gross, Quantity(dec("1")))),
                     &split.map(PostedMinor::new),
                 ),
                 Ok(true),
@@ -565,7 +572,7 @@ mod tests {
             assert_eq!(
                 is_rounded_commission_split(
                     PostedMinor::new(total),
-                    &grosses,
+                    &grosses.map(|gross| (gross, Quantity(dec("1")))),
                     &split.map(PostedMinor::new),
                 ),
                 Ok(false),
@@ -578,15 +585,27 @@ mod tests {
     fn rounded_split_handles_one_fill_and_a_zero_total() {
         let grosses = [CalcMoney::new(dec("10.5"), CurrencyCode::Rub)];
         assert_eq!(
-            is_rounded_commission_split(PostedMinor::new(13), &grosses, &[PostedMinor::new(13)],),
+            is_rounded_commission_split(
+                PostedMinor::new(13),
+                &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(13)],
+            ),
             Ok(true)
         );
         assert_eq!(
-            is_rounded_commission_split(PostedMinor::new(13), &grosses, &[PostedMinor::new(12)]),
+            is_rounded_commission_split(
+                PostedMinor::new(13),
+                &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(12)]
+            ),
             Ok(false)
         );
         assert_eq!(
-            is_rounded_commission_split(PostedMinor::new(0), &grosses, &[PostedMinor::new(0)],),
+            is_rounded_commission_split(
+                PostedMinor::new(0),
+                &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(0)],
+            ),
             Ok(true)
         );
     }
@@ -595,13 +614,17 @@ mod tests {
     fn rounded_split_refuses_negative_lengths_mismatch_and_zero_weights() {
         let grosses = [CalcMoney::new(dec("1"), CurrencyCode::Rub); 2];
         assert_eq!(
-            is_rounded_commission_split(PostedMinor::new(4), &grosses, &[PostedMinor::new(2)],),
+            is_rounded_commission_split(
+                PostedMinor::new(4),
+                &grosses.map(|gross| (gross, Quantity(dec("1")))),
+                &[PostedMinor::new(2)],
+            ),
             Ok(false)
         );
         assert_eq!(
             is_rounded_commission_split(
                 PostedMinor::new(4),
-                &grosses,
+                &grosses.map(|gross| (gross, Quantity(dec("1")))),
                 &[PostedMinor::new(2), PostedMinor::new(-2)],
             ),
             Ok(false)
@@ -610,7 +633,7 @@ mod tests {
         assert_eq!(
             is_rounded_commission_split(
                 PostedMinor::new(4),
-                &zero,
+                &zero.map(|gross| (gross, Quantity(dec("1")))),
                 &[PostedMinor::new(2), PostedMinor::new(2)],
             ),
             Ok(false)
@@ -618,7 +641,7 @@ mod tests {
         assert_eq!(
             is_rounded_commission_split(
                 PostedMinor::new(0),
-                &zero,
+                &zero.map(|gross| (gross, Quantity(dec("1")))),
                 &[PostedMinor::new(0), PostedMinor::new(0)],
             ),
             Ok(true)

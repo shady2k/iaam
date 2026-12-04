@@ -32,7 +32,7 @@ use iaam_store::documents::BrokerCode;
 // The store mints `recorded_at` from its own clock, so a port copy of the pair
 // would be the same two fields written twice — and the retyping is where the
 // two could come to disagree about which moment the stamp names.
-pub use iaam_store::journal::{RecordedEvent, Removal};
+pub use iaam_store::journal::{BrokerJournalKeys, RecordedEvent, Removal};
 // The grouping label deliberately does not live in `iaam-core`: the core is
 // where rules live, and nothing may branch on it.
 pub use iaam_core::report::balances::NegativeBalanceExpectation;
@@ -110,13 +110,14 @@ pub trait StoreTx {
     ) -> Result<Vec<Event>, AppError>;
 
     /// Stable broker identities dated after the journal read in this transaction.
+    /// Order prefixes also find unseen fills within the given source and account.
+    /// Each pair ends at the literal separator in the source and canonical keys.
     fn load_events_by_broker_keys_after(
         &mut self,
         owner: OwnerId,
         channel: (SourceId, Option<AccountId>),
         after: Date,
-        operation_ids: &[&str],
-        idempotency_keys: &[&str],
+        keys: BrokerJournalKeys<'_>,
     ) -> Result<Vec<Event>, AppError>;
 
     /// How the owner's corrections left one recorded fact, inside the caller's
@@ -2835,10 +2836,33 @@ pub struct ParsedOperations {
     pub has_out_of_interval_trade: bool,
     /// Idempotency keys of executions whose payment was confirmed by the report.
     pub report_backed_fills: std::collections::BTreeSet<String>,
+    /// T-Invest orders with a stated total and a complete set of executions.
+    pub fill_commission_orders: Vec<FillCommissionOrder>,
     pub accepted: Vec<SubmittedOperation>,
     pub journal: Vec<iaam_ingest::SubmittedJournalEvent>,
     pub pending_redemptions: Vec<PendingFullRedemption>,
     pub quarantined: Vec<Quarantined>,
+}
+
+/// Transient evidence from a single T-Invest sync. The journal does not
+/// encode where each execution's commission came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillCommissionOrder {
+    pub broker_account: String,
+    pub source_prefix: String,
+    pub idempotency_prefix: String,
+    pub total: iaam_core::money::Money,
+    pub fills: Vec<FillCommissionEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillCommissionEvidence {
+    /// The escaped execution ID following either key prefix.
+    pub key_suffix: String,
+    pub price: iaam_core::money::CalcMoney,
+    pub quantity: iaam_core::money::Quantity,
+    /// An explicit report commission, including zero. Absent means allocated.
+    pub reported_commission: Option<iaam_core::money::CalcMoney>,
 }
 
 /// What a channel's portfolio answer describes.

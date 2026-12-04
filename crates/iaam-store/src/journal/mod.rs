@@ -45,7 +45,7 @@ pub use chain::{
 };
 pub use query::{JournalCursor, JournalQuery, SourceCategoryQuery};
 pub(crate) use read::hydrate;
-pub use reads::{AccountActivityRecord, ControlAssertionRecord};
+pub use reads::{AccountActivityRecord, BrokerJournalKeys, ControlAssertionRecord};
 // `CUSTODY_REFERENCE_COLUMNS` alone, not the rest of `write`'s API: the
 // schema-coverage test (`tests/schema_coverage.rs`) needs the ground-truth
 // list to check the schema against, and nothing else in `write` is meant to

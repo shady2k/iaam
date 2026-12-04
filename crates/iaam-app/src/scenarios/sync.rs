@@ -7,8 +7,9 @@ use crate::AppServices;
 use crate::actions::row_name_text;
 use crate::error::AppError;
 use crate::ports::{
-    BrokerChannel, BrokerRequestContext, PendingFullRedemption, PortfolioAsOf, PortfolioSnapshot,
-    Principal, Quarantined, Recorded, Store, StoreTx, SyncRefusalFilter, TxResult,
+    BrokerChannel, BrokerJournalKeys, BrokerRequestContext, FillCommissionOrder,
+    PendingFullRedemption, PortfolioAsOf, PortfolioSnapshot, Principal, Quarantined, Recorded,
+    Store, StoreTx, SyncRefusalFilter, TxResult,
 };
 use crate::scenarios::coverage_gap;
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
@@ -46,6 +47,9 @@ use std::time::Duration;
 use time::Date;
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+#[path = "sync/fee_rounding.rs"]
+mod fee_rounding;
 
 /// Why no control assertion was recorded, when none was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +436,7 @@ pub async fn sync_broker(
         today: services.clock.today(),
         accepted,
         report_backed_fills: parsed.report_backed_fills,
+        fill_commission_orders: parsed.fill_commission_orders,
         quarantined: parsed.quarantined,
         journal: journal_rows(parsed.journal, enrichments, parsed.pending_redemptions),
         snapshot,
@@ -497,6 +502,7 @@ struct SyncWrite {
     today: Date,
     accepted: Vec<iaam_ingest::operation::SubmittedOperation>,
     report_backed_fills: BTreeSet<String>,
+    fill_commission_orders: Vec<FillCommissionOrder>,
     quarantined: Vec<Quarantined>,
     /// Journal facts and pending redemptions, in the order they are resolved.
     journal: Vec<JournalRow>,
@@ -592,6 +598,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         today,
         mut accepted,
         report_backed_fills,
+        fill_commission_orders,
         quarantined,
         journal,
         snapshot,
@@ -620,6 +627,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
     let mut journal_read = SyncJournal::new(tx.load_events_through(owner, journal_bound)?);
     let mut known = known_records(journal_read.through(journal_bound));
     let (mut operation_ids, mut idempotency_keys) = (BTreeSet::new(), BTreeSet::new());
+    let mut repeated_keys = HashSet::new();
     let keys = accepted
         .iter()
         .map(|row| {
@@ -639,22 +647,72 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             ),
         }));
     for (operation_id, idempotency_key) in keys {
-        operation_ids.extend(operation_id);
-        idempotency_keys.extend(idempotency_key);
+        if let Some(key) = operation_id
+            && !operation_ids.insert(key)
+        {
+            repeated_keys.insert(key);
+        }
+        if let Some(key) = idempotency_key
+            && !idempotency_keys.insert(key)
+        {
+            repeated_keys.insert(key);
+        }
     }
-    if !operation_ids.is_empty() || !idempotency_keys.is_empty() {
-        let later = tx.load_events_by_broker_keys_after(
-            owner,
+    let commission_candidates: Vec<_> = fill_commission_orders
+        .iter()
+        .filter(|order| {
+            identity_scope == IdentityScope::Account
+                && order.broker_account == broker_account
+                && order
+                    .fills
+                    .iter()
+                    .all(|fill| fill.reported_commission.is_none())
+        })
+        .collect();
+    let order_prefixes: Vec<_> = commission_candidates
+        .iter()
+        .map(|order| {
             (
-                channel.source,
-                (identity_scope == IdentityScope::Account).then_some(account),
-            ),
-            journal_bound,
-            &operation_ids.into_iter().collect::<Vec<_>>(),
-            &idempotency_keys.into_iter().collect::<Vec<_>>(),
-        )?;
-        known.extend(known_records(&later));
-    }
+                order.source_prefix.as_str(),
+                order.idempotency_prefix.as_str(),
+            )
+        })
+        .collect();
+    let later =
+        if operation_ids.is_empty() && idempotency_keys.is_empty() && order_prefixes.is_empty() {
+            Vec::new()
+        } else {
+            tx.load_events_by_broker_keys_after(
+                owner,
+                (
+                    channel.source,
+                    (identity_scope == IdentityScope::Account).then_some(account),
+                ),
+                journal_bound,
+                BrokerJournalKeys {
+                    operation_ids: &operation_ids.iter().copied().collect::<Vec<_>>(),
+                    idempotency_keys: &idempotency_keys.iter().copied().collect::<Vec<_>>(),
+                    order_prefixes: &order_prefixes,
+                },
+            )?
+        };
+    // Extra hits for order membership do not participate in ordinary dedup.
+    known.extend(
+        later
+            .iter()
+            .filter(|event| {
+                event.provenance.source_operation_id().is_some_and(|key| {
+                    event.provenance.source() == channel.source
+                        && (identity_scope != IdentityScope::Account || event.account == account)
+                        && operation_ids.contains(key)
+                }) || event
+                    .idempotency_key
+                    .as_deref()
+                    .is_some_and(|key| idempotency_keys.contains(key))
+            })
+            .map(|event| known_record(event, event.id)),
+    );
+
     // The binding is rechecked for the same reason. A number another request
     // bound while this sync was on the network is not the number this sync
     // asked for, so the facts it holds are about another account's access and
@@ -687,6 +745,19 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         }
         None => false,
     };
+    let normalization = NormalizationContext {
+        owner,
+        source: channel.source,
+        parser_version: channel.parser_version.clone(),
+    };
+    let rounding_repeats = fee_rounding::prove_repeats(
+        &commission_candidates,
+        journal_read.through(journal_bound).iter().chain(&later),
+        &accepted,
+        &repeated_keys,
+        &normalization,
+        account,
+    );
     tracing::info!(
         phase = "map",
         status = "start",
@@ -777,19 +848,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             broker_api_source: Some(channel.source),
             identity_scope,
         };
-        let normalized = match normalize(
-            &operation,
-            &NormalizationContext {
-                owner,
-                source: channel.source,
-                // What read the broker's response, as the channel records it.
-                // Stated here rather than stamped over the event afterwards:
-                // the rebuild that used to do it also silently discarded every
-                // other provenance field the normaliser had filled
-                // (`iaam-h69n`).
-                parser_version: channel.parser_version.clone(),
-            },
-        ) {
+        let normalized = match normalize(&operation, &normalization) {
             Ok(normalized) => normalized,
             Err(rejection) => {
                 tracing::debug!(
@@ -847,6 +906,21 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             dedup::assess_report_execution(&operation, &context, &known, Some(&event))
         } else {
             dedup::assess_operation(&operation, &context, &known, Some(&event))
+        };
+        let (decision, rule) = match decision {
+            DedupDecision::Conflict { key, existing }
+                if operation
+                    .idempotency_key
+                    .as_ref()
+                    .and_then(|key| rounding_repeats.get(key))
+                    == Some(&existing) =>
+            {
+                (
+                    DedupDecision::Duplicate { key, existing },
+                    dedup::DedupRule::KeyMatchCommissionRounding,
+                )
+            }
+            decision => (decision, rule),
         };
         trace_dedup_decision(
             row_index,

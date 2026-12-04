@@ -148,6 +148,7 @@ impl BrokerChannel for FixtureChannel {
         Ok(ParsedOperations {
             has_out_of_interval_trade: false,
             report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
             accepted: vec![
                 self.purchase(0, "SYNC-BUY-1", date!(2026 - 03 - 10)),
                 self.purchase(1, "SYNC-BUY-2", date!(2026 - 03 - 12)),

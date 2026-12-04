@@ -267,17 +267,10 @@ impl StoreTx for TransactionHandle<'_> {
         owner: OwnerId,
         channel: (SourceId, Option<AccountId>),
         after: Date,
-        operation_ids: &[&str],
-        idempotency_keys: &[&str],
+        keys: crate::ports::BrokerJournalKeys<'_>,
     ) -> Result<Vec<Event>, AppError> {
         self.store
-            .load_events_by_broker_keys_after(
-                owner,
-                channel,
-                after,
-                operation_ids,
-                idempotency_keys,
-            )
+            .load_events_by_broker_keys_after(owner, channel, after, keys)
             .map_err(store_error)
     }
 

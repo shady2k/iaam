@@ -46,8 +46,8 @@ pub use iaam_store::broker_snapshot::{
 pub use iaam_store::market::{
     AccruedInterestRow, Coverage, FxRow, KeyRateRow, PriceRow, RunHandle, RunOutcome, SeriesKey,
 };
-pub use iaam_store::reference::{BrokerSyncTarget, BrokerSyncTargets};
 pub use iaam_store::reference::CashAssetClass;
+pub use iaam_store::reference::{BrokerSyncTarget, BrokerSyncTargets};
 pub use iaam_store::sync_refusals::{SyncRefusalFilter, SyncRefusalRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1624,8 +1624,7 @@ pub trait Store: Send + Sync {
     /// The owner's bound accounts whose broker access is still active: the
     /// daily queue's broker targets. No broker number and no secret is part of
     /// the answer.
-    async fn broker_sync_targets(&self, owner: OwnerId)
-        -> Result<BrokerSyncTargets, AppError>;
+    async fn broker_sync_targets(&self, owner: OwnerId) -> Result<BrokerSyncTargets, AppError>;
 
     async fn list_accounts(&self, owner: OwnerId) -> Result<Vec<AccountView>, AppError>;
     async fn list_account_activity(

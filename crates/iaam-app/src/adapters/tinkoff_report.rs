@@ -389,7 +389,9 @@ fn trace_report_response(
 ) {
     let (status, code) = match response {
         Ok(_) => (Some(200), None),
-        Err(TinkoffError::UnexpectedStatus { status, body }) => (Some(*status), report_error_code(body)),
+        Err(TinkoffError::UnexpectedStatus { status, body }) => {
+            (Some(*status), report_error_code(body))
+        }
         Err(TinkoffError::Unreachable { status, .. }) => (*status, None),
         Err(TinkoffError::InvalidToken) => (Some(401), None),
         Err(_) => (None, None),
@@ -528,18 +530,19 @@ mod tests {
         assert!(matches!(result, Err(BrokerError::Refused { .. })));
         assert_eq!(requests.lock().expect("requests").len(), 1);
         let logs = String::from_utf8(writer.0.lock().expect("report log").clone()).expect("UTF-8");
-        for field in [
-            "generate",
-            "invented-report-account",
-            "2025-12-30",
-            "2026-01-02",
-            "400",
-            "30064",
-            "Invented report failure",
-        ] {
+        for field in ["generate", "2025-12-30", "2026-01-02", "400", "30064"] {
             assert!(logs.contains(field), "missing {field}: {logs}");
         }
-        for excluded in ["private-extra", "payment", "invented-report-token"] {
+        // The account the report was asked for and the gateway's own message
+        // are the broker's data: the line keeps the stage, the range, the
+        // status and the published code, and leaves both out (iaam-fq7qb).
+        for excluded in [
+            "invented-report-account",
+            "Invented report failure",
+            "private-extra",
+            "payment",
+            "invented-report-token",
+        ] {
             assert!(!logs.contains(excluded), "leaked {excluded}: {logs}");
         }
     }

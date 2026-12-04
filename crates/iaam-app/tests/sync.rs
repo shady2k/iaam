@@ -3090,9 +3090,10 @@ impl Transport for QuotingFinam {
                     r#"{{"message":"Invalid arguments: account_id {QUOTED_ACCOUNT} is not known","code":"40002"}}"#
                 )
                 .into_bytes(),
-                location: Some(format!(
+                location: Some(
                     "https://api.finam.ru/v1/accounts/INV%2D42%2D7/assets/INVENTED%40MISX"
-                )),
+                        .to_owned(),
+                ),
                 content_type: Some("application/json".to_owned()),
                 ..Default::default()
             });
@@ -3182,7 +3183,8 @@ async fn a_finam_asset_read_and_its_refusal_keep_the_account_out_of_the_log() {
     assert!(
         requests
             .iter()
-            .any(|url| url.contains("/v1/assets/INVENTED@MISX?account_id=") && url.contains("INV-42")),
+            .any(|url| url.contains("/v1/assets/INVENTED@MISX?account_id=")
+                && url.contains("INV-42")),
         "the account number reaches the wire in the asset query: {requests:?}"
     );
 

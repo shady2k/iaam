@@ -85,6 +85,9 @@ impl Outbound for SilentGateway {
     }
 }
 
+/// What a test runs at each traversal's start, with that traversal's ordinal.
+type CallHook = Arc<dyn Fn(usize) + Send + Sync>;
+
 /// A broker that counts its traversal and can hold it open, fail its first
 /// call, or report an operation outside the requested interval.
 struct TestBroker {
@@ -107,7 +110,7 @@ struct TestBroker {
     ranges: Mutex<Vec<(Date, Date)>>,
     /// Runs at each traversal's start with its ordinal: a test that needs the
     /// channel's day to move between two targets moves the clock here.
-    on_call: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
+    on_call: Mutex<Option<CallHook>>,
     calls_by_account: Mutex<BTreeMap<String, usize>>,
     operations: Mutex<Vec<SubmittedOperation>>,
 }
@@ -135,8 +138,11 @@ impl TestBroker {
         }
     }
 
-    fn at_each_call(&self, hook: Arc<dyn Fn(usize) + Send + Sync>) {
-        *self.on_call.lock().unwrap_or_else(|error| error.into_inner()) = Some(hook);
+    fn at_each_call(&self, hook: CallHook) {
+        *self
+            .on_call
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(hook);
     }
 
     fn answer_with(&self, operation: SubmittedOperation) {
@@ -1331,7 +1337,8 @@ async fn each_target_reads_the_channel_day_at_its_own_launch() {
 #[tokio::test]
 async fn a_slot_waits_for_an_owner_who_claims_after_the_plan_started() {
     let broker = Arc::new(TestBroker::new());
-    let (services, _factory, _clock) = nameless_instance(date!(2026 - 12 - 04), broker.clone()).await;
+    let (services, _factory, _clock) =
+        nameless_instance(date!(2026 - 12 - 04), broker.clone()).await;
 
     let scheduler = MarketScheduler::new(services.clone());
     scheduler.set_plan(plan(date!(2026 - 08 - 01)));

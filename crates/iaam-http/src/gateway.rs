@@ -997,8 +997,6 @@ fn encoded_byte_at(haystack: &[char], at: usize) -> Option<char> {
     u8::try_from(high * 16 + low).ok().map(char::from)
 }
 
-
-
 /// `bytes` with every occurrence of each secret cut out, else the bytes
 /// as they were. No secret, or an empty one, leaves the bytes as they
 /// were. The byte-level redaction of the crate: a refusal body kept for
@@ -3100,12 +3098,15 @@ mod tests {
         let secret = Secret::new("INV-42/7");
         let masked = without_private_values(
             "Location: https://api.finam.ru/v1/accounts/INV-42%2f7/x IN-42/7 LITERAL INV-42/7",
-            &[secret.clone()],
+            std::slice::from_ref(&secret),
         );
         assert!(!masked.contains("INV-42%2f7"), "{masked}");
         assert!(!masked.contains("INV-42%2F7"), "{masked}");
         assert!(!masked.contains("INV-42/7"), "{masked}");
-        assert!(masked.contains("IN-42/7"), "only the account is cut: {masked}");
+        assert!(
+            masked.contains("IN-42/7"),
+            "only the account is cut: {masked}"
+        );
         assert_eq!(
             redacted_bytes(b"{\"account\":\"INV-42%2F7\"}", [&secret]),
             BRACKETED_REDACTED,

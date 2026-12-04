@@ -3,7 +3,9 @@ pub mod contract;
 pub mod dictionary_seed;
 pub mod parse;
 
-pub use client::{GetOperationsByCursorRequest, InstrumentIdType, TinkoffClient, TinkoffError};
+pub use client::{
+    GetOperationsByCursorRequest, InstrumentIdType, ReportRead, TinkoffClient, TinkoffError,
+};
 pub use parse::{
     BrokerReportPage, ChannelMoney, ChannelOperation, ChannelOperationKind, ChannelOrderState,
     ChannelPortfolioPosition, ChannelTrade, OperationsPage, ParseError, ParsedPortfolio,

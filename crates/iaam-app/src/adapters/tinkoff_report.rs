@@ -2,7 +2,7 @@
 
 use super::*;
 use iaam_broker::tinkoff::{
-    needs_report_payment, parse_broker_report_page, parse_broker_report_task,
+    ReportRead, needs_report_payment, parse_broker_report_page, parse_broker_report_task,
     resolve_report_payment,
 };
 
@@ -11,6 +11,13 @@ const REPORT_PERIOD_DAYS: i64 = 31;
 const REPORT_OPERATION_MARGIN_DAYS: i64 = 15;
 // Also bound callers that have no sync deadline.
 const REPORT_PENDING_RETRIES: u32 = 8;
+
+#[derive(Default)]
+pub(super) struct SettlementReport {
+    pub rows: Vec<serde_json::Value>,
+    pub windows: Vec<(Date, Date)>,
+    pub refusals: HashMap<usize, String>,
+}
 
 /// Read near affected operations, rather than replaying the full sync history.
 pub(super) fn report_windows(dates: &[Date], from: Date, to: Date) -> Vec<(Date, Date)> {
@@ -78,55 +85,73 @@ impl TinkoffChannel {
         from: Date,
         to: Date,
         context: BrokerRequestContext<'_>,
-    ) -> Result<Vec<serde_json::Value>, BrokerError> {
+    ) -> Result<SettlementReport, BrokerError> {
         let dates: Vec<_> = operations
             .iter()
             .filter(|operation| needs_report_payment(operation))
             .filter_map(|operation| operation.date)
             .collect();
-        let mut rows = Vec::new();
-        let windows = report_windows(&dates, from, to);
+        let mut report = SettlementReport {
+            windows: report_windows(&dates, from, to),
+            ..SettlementReport::default()
+        };
         tracing::debug!(
             phase = "resolve_report_payment", affected_dates = ?dates,
-            window_count = windows.len(), windows = ?windows,
+            window_count = report.windows.len(), windows = ?report.windows,
             "planned broker settlement report windows"
         );
-        for (from, to) in windows {
+        let mut completed = 0;
+        for &window in &report.windows {
             match self
-                .read_settlement_report(account, from, to, context)
+                .read_report_window(account, window, context, false, ReportRead::Fresh)
                 .await
             {
-                Ok(window_rows) => rows.extend(window_rows),
+                Ok(window_rows) => {
+                    report.rows.extend(window_rows);
+                    completed += 1;
+                }
                 Err(BrokerError::Refused { .. } | BrokerError::Unparsable { .. }) => {
                     tracing::warn!(
                         phase = "resolve_report_payment",
                         "broker report unavailable; subminor payments remain refused"
                     );
-                    return Ok(rows);
+                    break;
                 }
                 Err(error) => return Err(error),
             }
         }
-        for operation in operations
-            .iter_mut()
-            .filter(|operation| needs_report_payment(operation))
-        {
-            match resolve_report_payment(operation, &rows) {
+        for (index, operation) in operations.iter_mut().enumerate() {
+            if !needs_report_payment(operation) {
+                continue;
+            }
+            let evidence = if operation.date.is_some_and(|date| {
+                report.windows[..completed]
+                    .iter()
+                    .any(|&(from, to)| from <= date && date <= to)
+            }) {
+                resolve_report_payment(operation, &report.rows)
+            } else {
+                Err("settlement report for the trade date is unavailable or incomplete".to_owned())
+            };
+            match evidence {
                 Ok(mut resolved) => {
                     resolved
                         .instrument_uid
                         .clone_from(&operation.instrument_uid);
                     *operation = resolved;
                 }
-                Err(reason) => tracing::warn!(
-                    phase = "resolve_report_payment",
-                    operation_id = operation.operation_id,
-                    reason,
-                    "trade payment remains refused"
-                ),
+                Err(reason) => {
+                    tracing::warn!(
+                        phase = "resolve_report_payment",
+                        operation_id = operation.operation_id,
+                        reason,
+                        "trade payment remains refused"
+                    );
+                    report.refusals.insert(index, reason);
+                }
             }
         }
-        Ok(rows)
+        Ok(report)
     }
 
     pub(super) async fn read_settlement_report(
@@ -139,7 +164,7 @@ impl TinkoffChannel {
         let mut rows = Vec::new();
         for (from, to) in split_report_period(from, to) {
             rows.extend(
-                self.read_report_window(account, (from, to), context, false)
+                self.read_report_window(account, (from, to), context, false, ReportRead::Cached)
                     .await?,
             );
         }
@@ -156,7 +181,7 @@ impl TinkoffChannel {
         let mut rows = Vec::new();
         for (from, to) in split_report_period(from, to) {
             rows.extend(
-                self.read_report_window(account, (from, to), context, true)
+                self.read_report_window(account, (from, to), context, true, ReportRead::Cached)
                     .await?,
             );
         }
@@ -169,6 +194,7 @@ impl TinkoffChannel {
         period: (Date, Date),
         context: BrokerRequestContext<'_>,
         diagnostic: bool,
+        read: ReportRead,
     ) -> Result<Vec<serde_json::Value>, BrokerError> {
         let (from, to) = period;
         if (diagnostic
@@ -193,10 +219,10 @@ impl TinkoffChannel {
             .client
             .generate_broker_report(
                 account,
-                &rfc3339_midnight(from),
-                &rfc3339_operation_end(to),
+                (&rfc3339_midnight(from), &rfc3339_operation_end(to)),
                 context.deadline,
                 context.allowance,
+                read,
             )
             .await;
         trace_report_response("generate", None, account, period, &response);
@@ -240,7 +266,13 @@ impl TinkoffChannel {
                 );
                 let response = self
                     .client
-                    .get_broker_report(&task, page_number, context.deadline, context.allowance)
+                    .get_broker_report(
+                        &task,
+                        page_number,
+                        context.deadline,
+                        context.allowance,
+                        read,
+                    )
                     .await;
                 trace_report_response("get", Some(page_number), account, period, &response);
                 match response {
@@ -589,6 +621,7 @@ mod tests {
                         known: &[],
                     },
                     diagnostic,
+                    ReportRead::Cached,
                 )
                 .await
                 .expect("report after method reset");

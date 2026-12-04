@@ -582,8 +582,8 @@ async fn adapt_operations(
         }
     }
     Ok(ParsedOperations {
-        duplicates: Vec::new(),
         has_out_of_interval_trade: false,
+        report_backed_fills: Default::default(),
         journal: Vec::new(),
         pending_redemptions: Vec::new(),
         accepted,

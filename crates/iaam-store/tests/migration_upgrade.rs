@@ -20,13 +20,29 @@ use iaam_store::schema::{SCHEMA_VERSION, migrate};
 use iaam_store::sync_refusals::{SyncRefusalFilter, SyncRefusalRecord};
 use uuid::Uuid;
 
-fn rewind_tax_and_redemption_columns(conn: &rusqlite::Connection) {
+/// Wind a current database back to the shape a version-1 build left behind.
+///
+/// Everything a migration after the first added and a catch-up `migrate` must
+/// therefore add again: the tables, the columns and the rebuilt
+/// `event_corporate_action`. A database opened by `SqliteStore::open` already
+/// holds all of it, and `migrate` would stop on the first `CREATE TABLE`,
+/// `ADD COLUMN` or rebuild naming something that is there — so **every
+/// migration that adds a column or a table belongs here too**, in the same
+/// commit as the migration.
+fn rewind_later_migrations(conn: &rusqlite::Connection) {
     conn.execute_batch(
         "DROP TABLE broker_blocked_arrivals; \
          DROP TABLE broker_portfolio_positions; \
          DROP TABLE broker_portfolio_snapshots;",
     )
     .expect("remove version-20 broker portfolio snapshots");
+    conn.execute_batch(
+        "ALTER TABLE import_observations DROP COLUMN intake_receipt; \
+         ALTER TABLE import_questions DROP COLUMN answer_receipt; \
+         ALTER TABLE import_sessions DROP COLUMN commit_revision; \
+         ALTER TABLE import_sessions DROP COLUMN commit_receipt;",
+    )
+    .expect("remove the import receipts of migrations 0022 and 0023");
     conn.execute_batch("DROP TABLE instrument_broker_blocks;")
         .expect("remove version-18 broker handle evidence");
     conn.execute_batch("ALTER TABLE instruments DROP COLUMN blocked_tca_flag;")
@@ -146,6 +162,57 @@ fn version_twenty_preserves_arrivals_when_their_original_snapshot_is_deleted() {
             "recorded".to_owned()
         )
     );
+}
+
+/// A database written before the import kept its answers gains that place, and
+/// one written by the build that shipped the broker snapshot gains it too: the
+/// deployment's schema and the older one both reach the same shape.
+#[test]
+fn an_older_database_gains_the_saved_import_responses() {
+    for (from, label) in [
+        (19, "the deployment's previous schema"),
+        (21, "after PR #28"),
+    ] {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for (version, sql) in iaam_store::schema::MIGRATIONS {
+            if version <= from {
+                conn.execute_batch(sql).unwrap();
+            }
+        }
+        conn.execute_batch(&format!(
+            "PRAGMA user_version = {from};
+             INSERT INTO import_sessions (id, owner, state, opened_at)
+             VALUES ('s', 'o', 'committed', '2026-12-03T00:00:00Z');
+             INSERT INTO import_observations (session, row, concluded, payload)
+             VALUES ('s', 1, 0, '{{}}');"
+        ))
+        .unwrap();
+        migrate(&conn).unwrap();
+        // Nothing is back-filled: rows written before the migration keep
+        // silence rather than claiming an answer nobody gave.
+        let kept: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT commit_revision, commit_receipt FROM import_sessions WHERE id = 's'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            kept,
+            (None, None),
+            "a reopened session records no answer ({label})"
+        );
+        conn.execute(
+            "UPDATE import_sessions SET commit_revision = 'r', commit_receipt = '{}' WHERE id = 's'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE import_observations SET intake_receipt = '{}' WHERE session = 's' AND row = 1",
+            [],
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -344,7 +411,7 @@ fn a_database_left_at_version_one_gains_the_counterparty_column() {
         "a database this build created is at this build's version"
     );
 
-    rewind_tax_and_redemption_columns(store.connection());
+    rewind_later_migrations(store.connection());
     store
         .connection()
         .execute_batch(
@@ -481,7 +548,7 @@ fn the_events_rebuild_carries_a_populated_journal_and_its_children() {
     // `SCHEMA_VERSION` afterwards, and migrations 0004 to 0009 would otherwise
     // find the column and the tables already there from the initial
     // `open_in_memory` and fail on a name that already exists.
-    rewind_tax_and_redemption_columns(connection);
+    rewind_later_migrations(connection);
     connection
         .execute_batch(
             "DROP TABLE event_stated_securities_value; \
@@ -545,7 +612,7 @@ fn a_version_eight_database_gains_the_sync_refusals_table() {
 
     // The shape a version-8 build actually leaves behind: everything of
     // migrations 1 to 8, nothing of 0009, and the version number it wrote.
-    rewind_tax_and_redemption_columns(store.connection());
+    rewind_later_migrations(store.connection());
     store
         .connection()
         .execute_batch(
@@ -628,7 +695,7 @@ fn a_version_eight_database_gains_the_sync_refusals_table() {
 fn version_ten_redemption_rows_survive_optional_custody_migration() {
     let store = SqliteStore::open_in_memory().expect("open");
     let conn = store.connection();
-    rewind_tax_and_redemption_columns(conn);
+    rewind_later_migrations(conn);
     conn.execute_batch(
         "INSERT INTO accounts (id, owner, title, created_at) VALUES ('a', 'o', 'Account', '2026-01-01T00:00:00Z');
          INSERT INTO instruments (id, kind, symbol, title, denomination_currency, settlement_currency, quote_currency, created_at) VALUES ('i', 'bond', 'BOND', 'Bond', 'RUB', 'RUB', 'RUB', '2026-01-01T00:00:00Z');
@@ -820,4 +887,140 @@ fn version_eleven_income_rows_and_rule_history_survive_the_widened_checks() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, SCHEMA_VERSION);
+}
+
+/// The deployment's schema 21 carrying what PR #28 wrote into it: a broker
+/// portfolio answer, its positions and the blocked-arrival history beside them,
+/// and an import that had already recorded rows and asked one question. The
+/// upgrade to 23 must keep every one of those rows: the receipt columns it adds
+/// are nullable and nothing is back-filled, so a filled database gains silence
+/// where it gained a place to keep answers (`iaam-mkbfh.9`, ALX-2712 finding 6).
+#[test]
+fn a_filled_schema_twenty_one_keeps_its_rows_across_the_upgrade() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for (version, sql) in iaam_store::schema::MIGRATIONS {
+        if version <= 21 {
+            conn.execute_batch(sql).unwrap();
+        }
+    }
+    // The same invented account, instrument and operation key throughout: this
+    // file never held a real broker answer.
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO broker_portfolio_snapshots
+             (id, owner, account, broker, source, as_of, observed_on, observed_at,
+              recorded_at, range_from, range_to)
+         VALUES ('snap', 'o', 'a', 'tinkoff', 'src', 'current', '2026-03-03', 1,
+                 '2026-03-03T00:00:00Z', '2026-03-01', '2026-03-03');
+         INSERT INTO broker_portfolio_positions
+             (snapshot, instrument, instrument_type, quantity, quantity_lots,
+              blocked, blocked_lots, current_price, current_price_currency)
+         VALUES ('snap', 'i', 'bond', '10', '1', 1, '4', '125.5', 'RUB');
+         INSERT INTO broker_blocked_arrivals
+             (owner, account, broker, instrument, operation_key,
+              withdrawal_operation_id, redemption_operation_id, outcome, code,
+              detail, recorded_at)
+         VALUES ('o', 'a', 'tinkoff', 'i', 'withdrawal/w', 'w', 'r',
+                 'set_aside', 'instrument_not_blocked', 'invented detail',
+                 '2026-03-03T00:00:00Z');
+         INSERT INTO import_sessions (id, owner, state, opened_at)
+         VALUES ('s', 'o', 'committed', '2026-03-02T00:00:00Z');
+         INSERT INTO import_observations (session, row, concluded, payload)
+         VALUES ('s', 1, 1, '{}');
+         INSERT INTO import_questions
+             (id, session, row, question, alternatives, prompt, asked_at)
+         VALUES ('q', 's', 2, 'invented-question', '[]', 'Invented prompt',
+                 '2026-03-02T00:00:00Z');
+         PRAGMA user_version = 21;",
+    )
+    .expect("the filled schema-21 database holds what PR #28 wrote");
+
+    migrate(&conn).expect("the upgrade reaches the current schema");
+    let version: u32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+
+    let snapshot: (String, String, String) = conn
+        .query_row(
+            "SELECT as_of, range_from, range_to FROM broker_portfolio_snapshots WHERE id = 'snap'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("the broker's answer survives the upgrade");
+    assert_eq!(
+        snapshot,
+        (
+            "current".to_owned(),
+            "2026-03-01".to_owned(),
+            "2026-03-03".to_owned()
+        )
+    );
+    let position: (String, Option<i64>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT quantity, blocked, blocked_lots, current_price
+             FROM broker_portfolio_positions WHERE snapshot = 'snap' AND instrument = 'i'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("the position beside it survives");
+    assert_eq!(
+        position,
+        (
+            "10".to_owned(),
+            Some(1),
+            Some("4".to_owned()),
+            Some("125.5".to_owned())
+        )
+    );
+    let arrival: (String, String, String, Option<String>) = conn
+        .query_row(
+            "SELECT operation_key, withdrawal_operation_id, outcome, code
+             FROM broker_blocked_arrivals
+             WHERE owner = 'o' AND account = 'a' AND broker = 'tinkoff' AND instrument = 'i'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("the arrival history survives");
+    assert_eq!(
+        arrival,
+        (
+            "withdrawal/w".to_owned(),
+            "w".to_owned(),
+            "set_aside".to_owned(),
+            Some("instrument_not_blocked".to_owned())
+        )
+    );
+    let import: (String, String, String) = conn
+        .query_row(
+            "SELECT s.state, o.payload, q.prompt
+             FROM import_sessions s
+             JOIN import_observations o ON o.session = s.id
+             JOIN import_questions q ON q.session = s.id
+             WHERE s.id = 's' AND o.row = 1 AND q.id = 'q'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("the imported observation and its question survive");
+    assert_eq!(
+        import,
+        (
+            "committed".to_owned(),
+            "{}".to_owned(),
+            "Invented prompt".to_owned()
+        )
+    );
+
+    let receipts: (Option<String>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT s.commit_receipt, o.intake_receipt, q.answer_receipt
+             FROM import_sessions s
+             JOIN import_observations o ON o.session = s.id
+             JOIN import_questions q ON q.session = s.id
+             WHERE s.id = 's' AND o.row = 1 AND q.id = 'q'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("the old import rows have no receipts");
+    assert_eq!(receipts, (None, None, None));
 }

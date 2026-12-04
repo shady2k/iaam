@@ -1407,15 +1407,20 @@ to distinguish a source observation from a defensive control.
 Report-backed question diagnostics (`iaam-gawg`, `iaam-jsvd`, `iaam-m7hy`)
 are off by default. Set `IAAM_TINVEST_QUESTION_REPORTS=1` before starting the
 service to enable them explicitly. Local timestamp, commission and calendar
-counts do not need this flag. Enrichment and optional report comparisons only
-consider operations not already recorded according to the sync's deduplication
-verdicts for mapped facts, not the number or identifiers of raw operation rows.
-Multi-fill orders are assessed per mapped fill; fees, taxes and cash rows use
-their own mapped keys. Source-operation keys and canonical idempotency keys
-use the same fallback as storage. Reduced and no-execution rows do not become
-report candidates. An already-recorded full-history re-sync requests no broker reports.
-Fresh mapped trades can still fetch reports for authoritative fill commissions
-or sub-kopeck settlement; the flag does not disable those accounting rules.
+counts do not need this flag. Ordinary trade enrichment and optional report
+comparisons use the deduplication verdicts for mapped facts. A repeat with
+fully matching operations and no report-backed payments requests no broker
+reports. Multi-fill orders are assessed per execution, with the source
+operation key checked before the canonical idempotency key. Reduced and
+no-execution rows do not become report candidates.
+
+Trades whose payment needs the settlement report reread only the affected
+report windows through the gateway. Each repeat compares the payable facts
+with the journal using the current report, including the execution commissions
+needed to establish equality. If the report cannot establish a fact, the sync
+reports the refusal and the gap in cash and position coverage. The report flag
+applies to optional diagnostics. Settlement payment and commission enrichment
+use the same accounting rules with either flag setting.
 
 For T-Invest commission enrichment, `GetBrokerReport` windows cover at most
 31 days inclusive. They spend the method's small native allowance as well

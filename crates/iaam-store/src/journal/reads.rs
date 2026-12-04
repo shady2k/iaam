@@ -11,7 +11,7 @@ use iaam_core::event::Event;
 use iaam_core::event::kind::{
     CASH_TRANSFER_KIND, CONTROL_ASSERTION_KIND, EventKind, IMPORT_COVERAGE_GAP_KIND,
 };
-use iaam_core::ids::{AccountId, EventId, OwnerId};
+use iaam_core::ids::{AccountId, EventId, OwnerId, SourceId};
 use iaam_core::reconciliation::Dimension;
 use iaam_core::reconciliation::claim::{AssertionPeriod, BalancePoint, ControlClaim};
 use rusqlite::params;
@@ -55,6 +55,43 @@ impl SqliteStore {
         let ids = self.event_ids(
             &sql,
             params![owner.inner().to_string(), through.to_string()],
+        )?;
+        hydrate(&self.conn, &ids)
+    }
+
+    /// Read the queued broker keys that could match past the journal prefix.
+    /// The source ID is scoped like the append lookup, and idempotency is
+    /// owner-wide so a legacy operation ID cannot hide a reserved key.
+    pub fn load_events_by_broker_keys_after(
+        &self,
+        owner: OwnerId,
+        (source, account): (SourceId, Option<AccountId>),
+        after: Date,
+        operation_ids: &[&str],
+        idempotency_keys: &[&str],
+    ) -> Result<Vec<Event>, StoreError> {
+        // Arrays bound as parameters keep the lookup to one query even for
+        // histories larger than SQLite's bound-parameter limit.
+        let operations = serde_json::to_string(operation_ids).map_err(StoreError::EventEncode)?;
+        let idempotency =
+            serde_json::to_string(idempotency_keys).map_err(StoreError::EventEncode)?;
+        let ids = self.event_ids(
+            "SELECT id FROM events
+             WHERE owner = ?1 AND effective_date > ?2 AND source = ?3
+               AND source_operation_id IN (SELECT value FROM json_each(?4))
+               AND (?6 IS NULL OR account = ?6)
+             UNION
+             SELECT id FROM events
+             WHERE owner = ?1 AND effective_date > ?2
+               AND idempotency_key IN (SELECT value FROM json_each(?5))",
+            params![
+                owner.inner().to_string(),
+                after.to_string(),
+                source.inner().to_string(),
+                operations,
+                idempotency,
+                account.map(|account| account.inner().to_string()),
+            ],
         )?;
         hydrate(&self.conn, &ids)
     }

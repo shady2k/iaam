@@ -148,6 +148,13 @@ pub enum InstrumentIdType {
     PositionUid,
 }
 
+/// Whether a report read can reuse the gateway's cached response.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReportRead {
+    Cached,
+    Fresh,
+}
+
 impl InstrumentIdType {
     const fn code(self) -> &'static str {
         match self {
@@ -238,6 +245,7 @@ impl TinkoffClient {
             ReadCall {
                 method: Method::Instrument,
                 path: "InstrumentsService/CurrencyBy",
+                fresh: false,
             },
             json!({ "idType": id_type.code(), "id": id }),
             deadline,
@@ -259,6 +267,7 @@ impl TinkoffClient {
             ReadCall {
                 method: Method::Instrument,
                 path: "InstrumentsService/FindInstrument",
+                fresh: false,
             },
             json!({ "query": query }),
             deadline,
@@ -344,13 +353,13 @@ impl TinkoffClient {
     pub async fn generate_broker_report(
         &self,
         account_id: &str,
-        from: &str,
-        to: &str,
+        (from, to): (&str, &str),
         deadline: Option<Instant>,
         allowance: &RequestAllowance,
+        read: ReportRead,
     ) -> Result<String, TinkoffError> {
         self.post(
-            BROKER_REPORT,
+            BROKER_REPORT.with_report_read(read),
             json!({"generateBrokerReportRequest": {
                 "accountId": account_id, "from": from, "to": to
             }}),
@@ -368,9 +377,10 @@ impl TinkoffClient {
         page: i32,
         deadline: Option<Instant>,
         allowance: &RequestAllowance,
+        read: ReportRead,
     ) -> Result<String, TinkoffError> {
         self.post(
-            BROKER_REPORT,
+            BROKER_REPORT.with_report_read(read),
             json!({"getBrokerReportRequest": {
                 "taskId": task_id, "page": page
             }}),
@@ -404,6 +414,11 @@ impl TinkoffClient {
             self.token.expose(),
             allowance.clone(),
         );
+        let request = if call.fresh {
+            request.without_response_cache()
+        } else {
+            request
+        };
         let response = self
             .gateway
             .send(&request, deadline)
@@ -440,36 +455,52 @@ impl TinkoffClient {
 struct ReadCall {
     method: Method,
     path: &'static str,
+    fresh: bool,
+}
+
+impl ReadCall {
+    fn with_report_read(self, read: ReportRead) -> Self {
+        Self {
+            fresh: read == ReportRead::Fresh,
+            ..self
+        }
+    }
 }
 
 const ACCOUNTS: ReadCall = ReadCall {
     method: Method::Accounts,
     path: "UsersService/GetAccounts",
+    fresh: false,
 };
 
 const PORTFOLIO: ReadCall = ReadCall {
     method: Method::Portfolio,
     path: "OperationsService/GetPortfolio",
+    fresh: false,
 };
 
 const INSTRUMENT: ReadCall = ReadCall {
     method: Method::Instrument,
     path: "InstrumentsService/GetInstrumentBy",
+    fresh: false,
 };
 
 const BROKER_REPORT: ReadCall = ReadCall {
     method: Method::BrokerReport,
     path: "OperationsService/GetBrokerReport",
+    fresh: false,
 };
 
 const LEGACY_OPERATIONS: ReadCall = ReadCall {
     method: Method::Operations,
     path: "OperationsService/GetOperations",
+    fresh: false,
 };
 
 const OPERATIONS: ReadCall = ReadCall {
     method: Method::Operations,
     path: "OperationsService/GetOperationsByCursor",
+    fresh: false,
 };
 
 /// The protobuf package every service lives in. The REST gateway serves a

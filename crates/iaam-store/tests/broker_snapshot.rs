@@ -290,3 +290,61 @@ fn a_concurrent_older_writer_checks_freshness_after_the_newer_writer_commits() {
     assert_eq!(stored.snapshot.observed_at_ns, 3_000);
     assert_eq!(stored.snapshot.id, initial.id);
 }
+
+#[test]
+fn a_snapshot_write_outside_the_callers_transaction_is_refused_by_name() {
+    // The sync keeps its answer, the arrival history and the facts they
+    // describe in one transaction (ADR 0042 point 1). Reached without one, this
+    // write would commit the portfolio row on its own and a later refusal of an
+    // arrival — the one naming neither identifier — would leave a position whose
+    // arrival was never recorded. So it refuses instead, and writes nothing.
+    let mut store = SqliteStore::open_in_memory().expect("memory store");
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let header = snapshot(owner, account, 1_000, SnapshotAsOf::Current);
+    let refusal = store
+        .record_broker_portfolio_snapshot_within(
+            &header,
+            &[position(instrument, "1")],
+            &[arrival(instrument, "withdrawal-1")],
+        )
+        .expect_err("no transaction is open");
+    assert!(
+        matches!(&refusal, iaam_store::StoreError::NoTransaction { method }
+            if *method == "record_broker_portfolio_snapshot_within"),
+        "{refusal}"
+    );
+    assert!(
+        store
+            .latest_broker_portfolio_snapshot(owner, account, "tinkoff")
+            .expect("read")
+            .is_none(),
+        "the refused call wrote no answer"
+    );
+    assert!(
+        store
+            .broker_blocked_arrivals(owner, account, "tinkoff", instrument)
+            .expect("read")
+            .is_empty(),
+        "and no arrival"
+    );
+
+    // Inside the caller's transaction the same write lands, so the refusal is
+    // about the missing transaction and not about the values.
+    store
+        .with_immediate_transaction(std::convert::identity, |store| {
+            store.record_broker_portfolio_snapshot_within(
+                &header,
+                &[position(instrument, "1")],
+                &[arrival(instrument, "withdrawal-1")],
+            )
+        })
+        .expect("inside the caller's transaction it is the same write");
+    assert!(
+        store
+            .latest_broker_portfolio_snapshot(owner, account, "tinkoff")
+            .expect("read")
+            .is_some()
+    );
+}

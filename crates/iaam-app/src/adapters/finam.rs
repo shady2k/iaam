@@ -344,11 +344,15 @@ impl Symbols<'_> {
         let result = self.resolve_instrument(symbol, on).await;
         let (resolved, unresolved, failed) = match &result {
             Ok(Resolution::Resolved(_)) => (1, 0, 0),
-            Ok(Resolution::Unresolved(reason)) => {
+            Ok(Resolution::Unresolved(_)) => {
+                // The row's own reason — which quotes what Finam answered —
+                // travels with the row it set aside, never with this line: a
+                // daily pass writes one line per unresolved symbol, and the
+                // answer's words are not this log's to print.
                 tracing::debug!(
                     phase = "resolve_instruments",
                     symbol,
-                    reason,
+                    reason = "unresolved_symbol",
                     "broker instrument refused"
                 );
                 (0, 1, 0)
@@ -471,7 +475,15 @@ impl FinamChannel {
                 "broker catalogue description"
             ),
             Err(error) => {
-                tracing::debug!(phase = "describe_instrument", symbol, reason = %error, "broker instrument description failed")
+                // The code, not the error: a refusal's detail is Finam's own
+                // answer, and the response it was cut from may name the
+                // account the request asked about.
+                tracing::debug!(
+                    phase = "describe_instrument",
+                    symbol,
+                    reason = error.code(),
+                    "broker instrument description failed"
+                )
             }
         }
         // Row-local failures are remembered too; source outages and budget

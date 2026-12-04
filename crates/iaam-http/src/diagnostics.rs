@@ -1,6 +1,6 @@
 //! Bounded, allowlisted diagnostics for a broker's refused response.
 
-use crate::gateway::without_secrets;
+use crate::gateway::{redaction_of, without_secrets};
 use crate::{Destination, HttpRequest, HttpResponse};
 
 fn millis(wait: std::time::Duration) -> u64 {
@@ -10,28 +10,21 @@ fn millis(wait: std::time::Duration) -> u64 {
 /// Broker refusals expose only selected error fields, never an arbitrary body.
 /// Redact before bounding a field so a token crossing the cut cannot leak.
 fn refusal_field(value: &str, request: &HttpRequest) -> String {
-    without_secrets(
-        Some(value),
-        request
-            .bearer()
-            .into_iter()
-            .chain(request.cache_identity())
-            .chain(request.redaction_words().iter()),
-    )
-    .unwrap_or_default()
-    .chars()
-    .map(|character| {
-        if character.is_control() {
-            ' '
-        } else {
-            character
-        }
-    })
-    .scan(0, |bytes, character| {
-        *bytes += character.len_utf8();
-        (*bytes <= 128).then_some(character)
-    })
-    .collect()
+    without_secrets(Some(value), redaction_of(request))
+        .unwrap_or_default()
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .scan(0, |bytes, character| {
+            *bytes += character.len_utf8();
+            (*bytes <= 128).then_some(character)
+        })
+        .collect()
 }
 
 fn refusal_fields(body: &[u8], request: &HttpRequest) -> [Option<String>; 3] {
@@ -56,7 +49,7 @@ pub(crate) fn log_broker_refusal(request: &HttpRequest, response: &HttpResponse,
     let header = |value: Option<&str>| value.map(|value| refusal_field(value, request));
     tracing::warn!(
         destination = ?request.destination(),
-        method = request.path(),
+        method = request.logged_path(),
         attempt,
         status = response.status,
         request_id = header(response.request_id.as_deref()).as_deref().unwrap_or("-"),

@@ -503,11 +503,13 @@ async fn an_instrument_the_catalogue_cannot_name_is_not_synchronised() {
     assert_eq!(source.total(), 0);
 }
 
-/// The queue reads the journal only when its day has opened and has not been
-/// served: a minute-by-minute tick must not turn one evening's run into a
+/// A process that starts before the evening still owes the slot that came
+/// last: at 08:00 Moscow on the 26th it serves the 25th once, the minutes
+/// before the 26th's own slot read nothing, and 19:05 serves the 26th
+/// (ALX-2590). A minute-by-minute tick must not turn one slot's run into a
 /// thousand journal loads through the connection the API answers reads on.
 #[tokio::test]
-async fn a_pass_runs_once_a_day_and_reads_nothing_before_the_slot() {
+async fn a_process_that_starts_before_the_slot_catches_up_once() {
     let instrument = InstrumentId::new_random();
     let (services, source) = instance(
         QueueSource::new(),
@@ -517,17 +519,30 @@ async fn a_pass_runs_once_a_day_and_reads_nothing_before_the_slot() {
     let scheduler = MarketScheduler::new(services);
     scheduler.set_plan(plan(shares()));
 
-    // 18:00 Moscow: the market has not closed, so the pass is not even
-    // derived.
-    let before = scheduler.tick(datetime!(2026-08-26 15:00 UTC)).await;
-    assert!(before.is_empty(), "{before:?}");
-    assert_eq!(
-        source.total(),
-        0,
-        "the queue opened a source before its slot"
+    // 08:00 Moscow on the 26th: yesterday's 19:05 was missed, so the pass
+    // serves the 25th and asks the exchange through the 25th, not through a
+    // day the market has not finished.
+    let caught_up = scheduler.tick(datetime!(2026-08-26 05:00 UTC)).await;
+    assert_eq!(caught_up.len(), 1, "{caught_up:?}");
+    let asked = source.urls();
+    assert!(
+        asked
+            .last()
+            .is_some_and(|url| url.contains("till=2026-08-25")),
+        "the catch-up asks for the slot's own day: {asked:?}"
     );
+    assert_eq!(source.count("/iss/history"), 1);
 
-    // 19:05 to 23:59 Moscow, one tick a minute.
+    // The minutes between the catch-up and the evening's own slot read
+    // nothing.
+    for minute in 1..=64 {
+        let now = datetime!(2026-08-26 05:00 UTC) + time::Duration::minutes(minute);
+        let results = scheduler.tick(now).await;
+        assert!(results.is_empty(), "tick {minute}: {results:?}");
+    }
+    assert_eq!(source.count("/iss/history"), 1);
+
+    // 19:05 to 23:59 Moscow, one tick a minute: the 26th runs once.
     for minute in 0..=354 {
         let now = datetime!(2026-08-26 16:05 UTC) + time::Duration::minutes(minute);
         let results = scheduler.tick(now).await;
@@ -537,7 +552,7 @@ async fn a_pass_runs_once_a_day_and_reads_nothing_before_the_slot() {
             assert!(results.is_empty(), "tick {minute}: {results:?}");
         }
     }
-    assert_eq!(source.count("/iss/history"), 1, "one pass, one read");
+    assert_eq!(source.count("/iss/history"), 2, "one pass per slot");
 }
 
 /// The Central Bank's daily sheet needs a date, not a journal: an instance

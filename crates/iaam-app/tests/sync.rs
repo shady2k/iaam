@@ -1086,6 +1086,8 @@ async fn a_refused_position_reaches_the_owner_counted_and_gapped() {
     );
     // The answer counts every row set aside.
     assert_eq!(outcome.set_aside, 1);
+    // And the queue's stable reason names that, not the rows themselves.
+    assert_eq!(outcome.partial_reason(), Some("rows_set_aside"));
     // The readable claim still imported.
     assert_eq!(outcome.assertions, 1);
     // And the row stands in the journal as a coverage gap naming positions.
@@ -3040,6 +3042,172 @@ async fn finam_securities_lending_income_without_symbol_is_persisted_as_gross_ca
     );
 }
 
+// --- iaam-fq7qb review: the account number stays out of the adapter's log ---
+
+/// The real Finam adapter over a synthetic transport: the asset read takes the
+/// account scope in its query, and its refusal quotes the number back — in the
+/// body literally and in `Location` percent-encoded. Every request the transport
+/// saw is kept, so the test can prove the number did reach the wire.
+#[derive(Clone)]
+struct QuotingFinam {
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+/// The invented broker account of this test. A dash keeps Finam's path rules
+/// happy and still has two spellings — the literal `INV-42-7` and the encoded
+/// `INV%2D42%2D7` a `Location` header carries — which is the case the
+/// literal-only cut missed.
+const QUOTED_ACCOUNT: &str = "INV-42-7";
+
+impl Transport for QuotingFinam {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(request.url());
+        if request.path().ends_with("/v1/sessions") {
+            return Ok(HttpResponse {
+                status: 200,
+                body: br#"{"token":"invented-finam-session"}"#.to_vec(),
+                ..Default::default()
+            });
+        }
+        if request.path().contains("/transactions") {
+            return Ok(HttpResponse {
+                status: 200,
+                body: br#"{"transactions":[{"id":"cccccccc-0000-0000-0000-000000000009",
+                    "timestamp":"2026-03-15T10:00:00Z", "category":"DIVIDEND",
+                    "symbol":"INVENTED@MISX",
+                    "change":{"units":"25","nanos":0,"currencyCode":"rub"}}]}"#
+                    .to_vec(),
+                ..Default::default()
+            });
+        }
+        if request.path().contains("/assets/") {
+            // The refusal Finam gives an asset read it will not answer, quoting
+            // the account it was asked about in both spellings.
+            return Ok(HttpResponse {
+                status: 404,
+                body: format!(
+                    r#"{{"message":"Invalid arguments: account_id {QUOTED_ACCOUNT} is not known","code":"40002"}}"#
+                )
+                .into_bytes(),
+                location: Some(
+                    "https://api.finam.ru/v1/accounts/INV%2D42%2D7/assets/INVENTED%40MISX"
+                        .to_owned(),
+                ),
+                content_type: Some("application/json".to_owned()),
+                ..Default::default()
+            });
+        }
+        panic!("unexpected Finam request: {}", request.path());
+    }
+}
+
+#[tokio::test]
+async fn a_finam_asset_read_and_its_refusal_keep_the_account_out_of_the_log() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+    });
+    let time = Arc::new(FakeTime {
+        now: Mutex::new(Instant::now()),
+        wall: Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_774_958_400)),
+    });
+    let transport = QuotingFinam {
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let gateway = Gateway::with_parts_for_database(
+        transport.clone(),
+        BUDGETS,
+        Arc::clone(&time) as Arc<dyn GatewayClock>,
+        time as Arc<dyn Sleeper>,
+        iaam_http::BrokerEgress::On,
+        &broker_egress_database(),
+    )
+    .expect("gateway");
+    let key = Key::from_bytes([5; 32]);
+    let token = open(&key, &seal(&key, "invented-finam-token")).expect("token");
+    let (_, seed) = seed_for("finam").expect("Finam dictionary");
+    let (dictionary, unreadable) = OperationKindDictionary::build(seed.iter().copied());
+    assert!(unreadable.is_empty());
+    let channel = iaam_app::adapters::finam::FinamChannel::new(
+        iaam_broker::finam::FinamClient::new(token, Arc::new(gateway)),
+        SourceId::new_random(),
+        dictionary,
+        Arc::clone(&services.directory),
+    );
+
+    let writer = AccountingLogWriter::default();
+    let captured = writer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let parsed = channel
+        .fetch_operations(
+            account,
+            QUOTED_ACCOUNT,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+            BrokerRequestContext {
+                deadline: None,
+                allowance: &RequestAllowance::new(16),
+                known: &[],
+            },
+        )
+        .await
+        .expect("the page is read even when one row is set aside");
+    drop(_subscriber);
+
+    assert_eq!(
+        parsed.quarantined.len(),
+        1,
+        "the row whose symbol could not be described is set aside: {parsed:?}"
+    );
+    assert!(
+        parsed.quarantined[0]
+            .reason
+            .contains("not resolved to an instrument"),
+        "{:?}",
+        parsed.quarantined[0].reason
+    );
+
+    let requests = transport
+        .requests
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert!(
+        requests
+            .iter()
+            .any(|url| url.contains("/v1/assets/INVENTED@MISX?account_id=")
+                && url.contains("INV-42")),
+        "the account number reaches the wire in the asset query: {requests:?}"
+    );
+
+    let log = String::from_utf8(captured.0.lock().expect("log buffer").clone())
+        .expect("UTF-8 tracing output");
+    for spelling in ["INV-42-7", "INV%2D42%2D7", "INV%2d42%2d7", "INV-42"] {
+        assert!(
+            !log.contains(spelling),
+            "the account number {spelling} reached the log:\n{log}"
+        );
+    }
+    assert!(
+        !log.contains(&format!("account_id {QUOTED_ACCOUNT}")),
+        "the refusal body reached the log with the account in it:\n{log}"
+    );
+    assert!(
+        log.contains("broker instrument refused") || log.contains("description failed"),
+        "the refusal is still reported as a code:\n{log}"
+    );
+}
+
 struct CatalogueFinam;
 
 impl Transport for CatalogueFinam {
@@ -4867,11 +5035,13 @@ async fn a_second_sync_of_one_account_is_refused_at_once_and_sends_nothing() {
 
     first.unwrap_or_else(|error| panic!("the first sync proceeds: {error}"));
     match second {
-        Err(AppError::Conflict { what }) => assert!(
-            what.contains("sync of this account is already running"),
-            "{what}"
-        ),
-        other => panic!("the second sync must be refused as a conflict: {other:?}"),
+        // The refusal is typed, so a reworded sentence cannot turn a wait into
+        // a different answer; the account it names is our identifier, never
+        // the broker's number.
+        Err(AppError::AccountSyncInProgress { account: named }) => {
+            assert_eq!(named, account.inner().to_string());
+        }
+        other => panic!("the second sync must be refused as an account wait: {other:?}"),
     }
     assert_eq!(second_broker.calls(), 0, "the refused sync sent a request");
 }
@@ -9665,6 +9835,58 @@ async fn broker_account_listing_refuses_read_only_scope_before_opening_a_channel
 }
 
 #[tokio::test]
+async fn broker_sync_refuses_read_only_scope_before_reading_the_broker() {
+    // The scope is a safety barrier, not a hint: a token that may not submit
+    // must not reach the broker at all, so the refusal comes before the first
+    // read rather than after a traversal.
+    let services = services();
+    let owner = OwnerId::new_random();
+    let mut caller = principal(owner);
+    caller.scope = Scope::ReadOnly;
+    let broker = failing_broker(BrokerError::Refused {
+        broker: "tinkoff".to_owned(),
+        detail: "invented refusal".to_owned(),
+    });
+    let result = iaam_app::sync::sync_broker(
+        &services,
+        &caller,
+        &broker,
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: broker_code(),
+            account: AccountId::new_random(),
+            from: date!(2026 - 03 - 01),
+            to: date!(2026 - 03 - 31),
+        },
+    )
+    .await;
+    match result {
+        Err(AppError::Invalid {
+            field,
+            expected,
+            actual,
+        }) => {
+            assert_eq!(field, "scope");
+            assert_eq!(expected, "permission to synchronise the broker");
+            assert_eq!(actual, "read_only");
+        }
+        other => panic!("expected a read-only scope refusal, got {other:?}"),
+    }
+    assert_eq!(
+        broker.accounts_requests.load(Ordering::SeqCst),
+        0,
+        "the broker was asked what the access sees"
+    );
+    assert!(
+        broker
+            .requested_numbers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty(),
+        "the refused sync traversed the account"
+    );
+}
+
+#[tokio::test]
 async fn default_account_descriptions_preserve_every_discovered_account_and_metadata() {
     let allowance = RequestAllowance::new(10);
     let descriptions = AccountListingBroker
@@ -10368,4 +10590,144 @@ async fn a_journal_row_moved_into_the_window_conflicts_with_its_later_recorded_d
             .len(),
         1
     );
+}
+
+// --- iaam-fq7qb: both channels' day at 00:30 Moscow ------------------------
+
+#[tokio::test]
+async fn a_tinvest_portfolio_at_half_past_midnight_keeps_the_utc_day() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    // The instance's own clock is already the 4th in Moscow; the channel's
+    // answer is dated the 3rd in UTC, which the queue must have asked for.
+    let services = services_with(date!(2026 - 12 - 04), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+    services
+        .store
+        .record_broker_account_binding(
+            owner,
+            account,
+            &broker_code(),
+            "invented-account".to_owned(),
+        )
+        .await
+        .expect("T-Invest binding");
+
+    let time = WallTime::at(SystemTime::from(datetime!(2026-12-03 21:30 UTC)));
+    let transport = CachedPortfolioTinvest {
+        operations: r#"{"hasNext":false,"items":[]}"#.to_owned(),
+        portfolio: format!(
+            r#"{{"positions":[{{"instrumentType":"share","quantity":{{"units":"1","nano":0}},"positionUid":"aaaaaaaa-0000-0000-0000-000000000001","instrumentUid":"{instrument_uid}","blocked":false}}]}}"#,
+            instrument_uid = instrument.inner(),
+        ),
+        portfolio_asked: Arc::new(AtomicUsize::new(0)),
+    };
+    let channel = tinkoff_channel_with_time(
+        transport,
+        SourceId::new_random(),
+        Arc::clone(&time),
+        &services,
+    );
+
+    let outcome = iaam_app::sync::sync_broker_scheduled(
+        &services,
+        owner,
+        &channel,
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: broker_code(),
+            account,
+            from: date!(2026 - 08 - 01),
+            // The channel's day at 00:30 MSK on the 4th.
+            to: date!(2026 - 12 - 03),
+        },
+    )
+    .await
+    .expect("the scheduled sync answers");
+
+    assert_eq!(
+        outcome.assertions_withheld, None,
+        "a fresh snapshot of the channel's own day is the requested day"
+    );
+    assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+}
+
+struct MidnightFinam;
+
+impl Transport for MidnightFinam {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        let body = if request.path().ends_with("/v1/sessions") {
+            r#"{"token":"invented-finam-session"}"#
+        } else if request.path().contains("/transactions") {
+            r#"{"transactions":[]}"#
+        } else if request.path().contains("/v1/accounts/") {
+            r#"{"cash":[{"units":"100","nanos":0,"currencyCode":"rub"}],"positions":[]}"#
+        } else {
+            panic!("unexpected Finam midnight request: {}", request.path());
+        };
+        Ok(HttpResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_finam_portfolio_at_half_past_midnight_keeps_the_utc_day() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let services = services_with(date!(2026 - 12 - 04), |store| {
+        seed_account(store, owner, account, "Main");
+    });
+    let code = iaam_store::documents::BrokerCode::parse("finam").expect("Finam code");
+    services
+        .store
+        .record_broker_account_binding(owner, account, &code, "invented-account".to_owned())
+        .await
+        .expect("Finam binding");
+
+    let time = WallTime::at(SystemTime::from(datetime!(2026-12-03 21:30 UTC)));
+    let gateway = Gateway::with_parts_for_database(
+        MidnightFinam,
+        BUDGETS,
+        Arc::clone(&time) as Arc<dyn GatewayClock>,
+        time as Arc<dyn Sleeper>,
+        iaam_http::BrokerEgress::On,
+        &broker_egress_database(),
+    )
+    .expect("gateway");
+    let key = Key::from_bytes([5; 32]);
+    let token = open(&key, &seal(&key, "invented-finam-token")).expect("token");
+    let (_, seed) = seed_for("finam").expect("Finam dictionary");
+    let (dictionary, unreadable) = OperationKindDictionary::build(seed.iter().copied());
+    assert!(unreadable.is_empty());
+    let channel = iaam_app::adapters::finam::FinamChannel::new(
+        iaam_broker::finam::FinamClient::new(token, Arc::new(gateway)),
+        SourceId::new_random(),
+        dictionary,
+        Arc::clone(&services.directory),
+    );
+
+    let outcome = iaam_app::sync::sync_broker_scheduled(
+        &services,
+        owner,
+        &channel,
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: code,
+            account,
+            from: date!(2026 - 08 - 01),
+            to: date!(2026 - 12 - 03),
+        },
+    )
+    .await
+    .expect("the scheduled Finam sync answers");
+
+    assert_eq!(
+        outcome.assertions_withheld, None,
+        "a fresh Finam snapshot of the channel's own day is the requested day"
+    );
+    assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
 }

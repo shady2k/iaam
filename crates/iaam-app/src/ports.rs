@@ -47,6 +47,7 @@ pub use iaam_store::market::{
     AccruedInterestRow, Coverage, FxRow, KeyRateRow, PriceRow, RunHandle, RunOutcome, SeriesKey,
 };
 pub use iaam_store::reference::CashAssetClass;
+pub use iaam_store::reference::{BrokerSyncTarget, BrokerSyncTargets};
 pub use iaam_store::sync_refusals::{SyncRefusalFilter, SyncRefusalRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1620,6 +1621,11 @@ pub trait Store: Send + Sync {
         instrument: InstrumentId,
     ) -> Result<Vec<BrokerBlockedArrivalRecord>, AppError>;
 
+    /// The owner's bound accounts whose broker access is still active: the
+    /// daily queue's broker targets. No broker number and no secret is part of
+    /// the answer.
+    async fn broker_sync_targets(&self, owner: OwnerId) -> Result<BrokerSyncTargets, AppError>;
+
     async fn list_accounts(&self, owner: OwnerId) -> Result<Vec<AccountView>, AppError>;
     async fn list_account_activity(
         &self,
@@ -2795,6 +2801,28 @@ pub enum BrokerError {
     Adapter { broker: String, detail: String },
 }
 
+impl BrokerError {
+    /// The stable code a log line prints instead of the whole error.
+    ///
+    /// `Refused` and `Unparsable` carry a detail the broker wrote — its refusal
+    /// body, its answer — and a daily pass that printed it would put a
+    /// destination's words in the log. The code names the kind of failure; the
+    /// detail stays where the caller needs it: in the refusal a row is set
+    /// aside with.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::NoAccess { .. } => "no_access",
+            Self::ScopeNotReadOnly { .. } => "scope_not_read_only",
+            Self::Refused { .. } => "refused",
+            Self::Unreachable { .. } => "unreachable",
+            Self::RequestCeiling { .. } => "request_ceiling",
+            Self::Unparsable { .. } => "unparsable",
+            Self::Adapter { .. } => "adapter",
+        }
+    }
+}
+
 /// A channel operation that cannot be accepted into the journal.
 ///
 /// The original JSON is preserved without conversion to another domain type:
@@ -3241,6 +3269,73 @@ mod tests {
         assert_eq!(Scope::Owner.code(), "owner");
         assert_eq!(Scope::Agent.code(), "agent");
         assert_eq!(Scope::ReadOnly.code(), "read_only");
+    }
+
+    /// The queue logs a broker error by this code instead of its sentence: a
+    /// refusal carries the destination's own words, and those must not reach
+    /// the operator's log. Every variant therefore answers, with a code of its
+    /// own, and none of them with the detail it may store.
+    #[test]
+    fn every_broker_error_names_its_kind_and_never_its_detail() {
+        let secret = "invented-refusal-body";
+        let cases = [
+            (
+                BrokerError::NoAccess {
+                    broker: "tinkoff".to_owned(),
+                },
+                "no_access",
+            ),
+            (
+                BrokerError::ScopeNotReadOnly {
+                    broker: "tinkoff".to_owned(),
+                },
+                "scope_not_read_only",
+            ),
+            (
+                BrokerError::Refused {
+                    broker: "tinkoff".to_owned(),
+                    detail: secret.to_owned(),
+                },
+                "refused",
+            ),
+            (
+                BrokerError::Unreachable {
+                    broker: "tinkoff".to_owned(),
+                    detail: secret.to_owned(),
+                    retry_after: None,
+                },
+                "unreachable",
+            ),
+            (
+                BrokerError::RequestCeiling {
+                    broker: "tinkoff".to_owned(),
+                    ceiling: 3,
+                },
+                "request_ceiling",
+            ),
+            (
+                BrokerError::Unparsable {
+                    broker: "tinkoff".to_owned(),
+                    detail: secret.to_owned(),
+                },
+                "unparsable",
+            ),
+            (
+                BrokerError::Adapter {
+                    broker: "tinkoff".to_owned(),
+                    detail: secret.to_owned(),
+                },
+                "adapter",
+            ),
+        ];
+        for (error, code) in cases {
+            assert_eq!(error.code(), code);
+            assert!(
+                !error.code().contains(secret),
+                "the code carries the detail: {}",
+                error.code()
+            );
+        }
     }
 
     /// `admits` is the reading side of the two predicates above, and it must

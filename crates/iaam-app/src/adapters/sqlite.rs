@@ -14,16 +14,16 @@ use crate::ports::{
     AccountScopeExclusionView, AccountTransferStatementView, AccountView, AliasUpsert, AliasView,
     AnswerRule, BrokerAccessView, BrokerBlockedArrivalRecord, BrokerChannel, BrokerChannelFactory,
     BrokerEnvironment, BrokerPortfolioPositionRecord, BrokerPortfolioSnapshot,
-    BrokerPortfolioSnapshotRecord, BrokerVault, CategoryGroupView, CategoryRuleUpsert,
-    CategoryRuleView, CategoryStore, CategoryView, ClassificationRuleStore, ClassificationRuleView,
-    ContourView, ControlAssertionView, CustodyUpsert, CustodyView, DecisionQuery, DecisionRecord,
-    Declared, DeclinedAccountNameView, DocumentToKeep, HeldImportRow, ImportCommitReceipt,
-    ImportObservationView, ImportPlanReads, ImportQuestionView, ImportSessionState,
-    ImportSessionSummaryView, ImportSessionView, InstrumentDirectory, InstrumentUpsert,
-    InstrumentView, IssuedToken, JournalQuery, JournalSourceCategoryQuery, NewImportQuestion,
-    Principal, Recorded, RecordedEvent, Removal, Scope, SoleOwner, Store, StoreTx,
-    SyncRefusalFilter, SyncRefusalRecord, TokenAdmin, TokenView, TransactionalWork, TxResult,
-    UnresolvedAccountSourceView, UnresolvedAccountView,
+    BrokerPortfolioSnapshotRecord, BrokerSyncTargets, BrokerVault, CategoryGroupView,
+    CategoryRuleUpsert, CategoryRuleView, CategoryStore, CategoryView, ClassificationRuleStore,
+    ClassificationRuleView, ContourView, ControlAssertionView, CustodyUpsert, CustodyView,
+    DecisionQuery, DecisionRecord, Declared, DeclinedAccountNameView, DocumentToKeep,
+    HeldImportRow, ImportCommitReceipt, ImportObservationView, ImportPlanReads, ImportQuestionView,
+    ImportSessionState, ImportSessionSummaryView, ImportSessionView, InstrumentDirectory,
+    InstrumentUpsert, InstrumentView, IssuedToken, JournalQuery, JournalSourceCategoryQuery,
+    NewImportQuestion, Principal, Recorded, RecordedEvent, Removal, Scope, SoleOwner, Store,
+    StoreTx, SyncRefusalFilter, SyncRefusalRecord, TokenAdmin, TokenView, TransactionalWork,
+    TxResult, UnresolvedAccountSourceView, UnresolvedAccountView,
 };
 use crate::ports::{
     AccruedInterestRow, Coverage, FxRow, KeyRateRow, PriceRow, RunHandle, RunOutcome, SeriesKey,
@@ -1601,6 +1601,11 @@ impl Store for SqliteAdapter {
                 .map_err(store_error)
         })
         .await
+    }
+
+    async fn broker_sync_targets(&self, owner: OwnerId) -> Result<BrokerSyncTargets, AppError> {
+        self.blocking(move |store| store.broker_sync_targets(owner).map_err(store_error))
+            .await
     }
 
     async fn list_accounts(&self, owner: OwnerId) -> Result<Vec<AccountView>, AppError> {

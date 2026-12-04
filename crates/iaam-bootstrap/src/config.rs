@@ -289,24 +289,35 @@ impl Config {
     }
 }
 
-/// The daily market queue the deployment asks for.
+/// The daily queue the deployment asks for.
 ///
-/// `IAAM_MARKET_SYNC_SERIES` is the switch and the content; `IAAM_MARKET_SYNC_AT`
-/// moves the time of day and defaults to a few minutes after the MOEX close.
-/// Both are read here and nowhere else, so "what does this instance follow"
-/// has one answer.
+/// `IAAM_MARKET_SYNC_SERIES` and `IAAM_BROKER_SYNC_FROM` are the two switches
+/// and their content; `IAAM_MARKET_SYNC_AT` moves the time of day for both and
+/// defaults to a few minutes after the MOEX close. They are read here and
+/// nowhere else, so "what does this instance follow and when" has one answer.
 fn market_plan<F>(get: &F) -> Result<MarketPlan, ConfigError>
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    let Some(value) = get("IAAM_MARKET_SYNC_SERIES") else {
+    let series_value = get("IAAM_MARKET_SYNC_SERIES")
+        .map(|value| {
+            value.into_string().map_err(|bytes| ConfigError::Invalid {
+                name: "IAAM_MARKET_SYNC_SERIES",
+                value: bytes.to_string_lossy().into_owned(),
+                allowed: SERIES_ALLOWED,
+            })
+        })
+        .transpose()?;
+    let broker_from = text_setting(
+        "IAAM_BROKER_SYNC_FROM",
+        get("IAAM_BROKER_SYNC_FROM"),
+        "a calendar date YYYY-MM-DD",
+    )?
+    .map(|text| parse_calendar_date("IAAM_BROKER_SYNC_FROM", &text))
+    .transpose()?;
+    if series_value.is_none() && broker_from.is_none() {
         return Ok(MarketPlan::off());
-    };
-    let value = value.into_string().map_err(|bytes| ConfigError::Invalid {
-        name: "IAAM_MARKET_SYNC_SERIES",
-        value: bytes.to_string_lossy().into_owned(),
-        allowed: SERIES_ALLOWED,
-    })?;
+    }
     let at = text_setting(
         "IAAM_MARKET_SYNC_AT",
         get("IAAM_MARKET_SYNC_AT"),
@@ -314,17 +325,47 @@ where
     )?
     .map_or_else(|| Ok(default_queue_time()), |text| parse_queue_time(&text))?;
     let mut series = Vec::new();
-    for item in value.split(',') {
-        let series_item = parse_series(item.trim()).ok_or_else(|| ConfigError::Invalid {
-            name: "IAAM_MARKET_SYNC_SERIES",
-            value: value.clone(),
-            allowed: SERIES_ALLOWED,
-        })?;
-        if !series.contains(&series_item) {
-            series.push(series_item);
+    if let Some(value) = &series_value {
+        for item in value.split(',') {
+            let series_item = parse_series(item.trim()).ok_or_else(|| ConfigError::Invalid {
+                name: "IAAM_MARKET_SYNC_SERIES",
+                value: value.clone(),
+                allowed: SERIES_ALLOWED,
+            })?;
+            if !series.contains(&series_item) {
+                series.push(series_item);
+            }
         }
     }
-    Ok(MarketPlan::new(series, MarketSchedule::default().at(at)))
+    let mut plan = MarketPlan::new(series, MarketSchedule::default().at(at));
+    if let Some(from) = broker_from {
+        plan = plan.with_broker_sync(from);
+    }
+    Ok(plan)
+}
+
+/// A configured calendar date, `YYYY-MM-DD`, parsed without the `time`
+/// crate's optional parsing feature.
+fn parse_calendar_date(name: &'static str, text: &str) -> Result<time::Date, ConfigError> {
+    let invalid = || ConfigError::Invalid {
+        name,
+        value: text.to_owned(),
+        allowed: "a calendar date YYYY-MM-DD",
+    };
+    let mut parts = text.split('-');
+    let (Some(year), Some(month), Some(day), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    if year.len() != 4 || month.len() != 2 || day.len() != 2 {
+        return Err(invalid());
+    }
+    let year: i32 = year.parse().map_err(|_| invalid())?;
+    let month: u8 = month.parse().map_err(|_| invalid())?;
+    let day: u8 = day.parse().map_err(|_| invalid())?;
+    let month = time::Month::try_from(month).map_err(|_| invalid())?;
+    time::Date::from_calendar_date(year, month, day).map_err(|_| invalid())
 }
 
 const SERIES_ALLOWED: &str =
@@ -668,6 +709,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_non_utf8_series_variable_is_refused_by_its_own_name() {
+        // The operating system can carry a byte that is not UTF-8; the
+        // variable is refused by name, rather than read as an empty plan.
+        let raw = OsString::from_vec(vec![0x62, 0xff]);
+        let error = Config::from_lookup(raw_values(&[
+            ("IAAM_MARKET_SYNC_SERIES", &raw),
+            ("HOME", &OsString::from("/home/dev")),
+        ]))
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                ConfigError::Invalid {
+                    name: "IAAM_MARKET_SYNC_SERIES",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
     /// The serve settings of a deployment that names a database and a key
     /// place, so a test about the queue does not depend on a home directory.
     fn serving(values: &[(&str, &str)]) -> Config {
@@ -768,6 +832,58 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_broker_start_date_turns_the_queue_on_by_itself() {
+        let config = serving(&[("IAAM_BROKER_SYNC_FROM", "2026-08-01")]);
+
+        assert!(!config.market_sync.is_off());
+        assert!(config.market_sync.series().is_empty());
+        assert_eq!(
+            config
+                .market_sync
+                .broker_sync()
+                .expect("the broker half is configured")
+                .from(),
+            time::macros::date!(2026 - 08 - 01)
+        );
+        assert_eq!(
+            config.market_sync.schedule().close_time(),
+            iaam_app::jobs::default_queue_time()
+        );
+    }
+
+    #[test]
+    fn the_broker_start_date_shares_the_queue_time() {
+        let config = serving(&[
+            ("IAAM_BROKER_SYNC_FROM", "2026-08-01"),
+            ("IAAM_MARKET_SYNC_SERIES", "cbr_key_rate"),
+            ("IAAM_MARKET_SYNC_AT", "07:30"),
+        ]);
+
+        assert_eq!(
+            config.market_sync.schedule().close_time(),
+            time::Time::from_hms(7, 30, 0).unwrap()
+        );
+        assert_eq!(
+            config
+                .market_sync
+                .broker_sync()
+                .expect("the broker half is configured")
+                .from(),
+            time::macros::date!(2026 - 08 - 01)
+        );
+    }
+
+    #[test]
+    fn an_invalid_broker_start_date_is_refused_naming_the_variable() {
+        for text in ["", "2026-8-1", "01-08-2026", "2026-02-30", "tomorrow"] {
+            let error = serving_lookup(&[("IAAM_BROKER_SYNC_FROM", text)]).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("IAAM_BROKER_SYNC_FROM"), "{message}");
+            assert!(message.contains("YYYY-MM-DD"), "{message}");
+        }
     }
 
     #[test]

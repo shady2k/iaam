@@ -234,6 +234,31 @@ macro_rules! define_verdict_code {
 verdict_vocabulary!(define_verdict_code);
 
 impl Verdict {
+    /// Whether this verdict wrote a **new** fact, as opposed to finding one
+    /// already recorded.
+    ///
+    /// [`Self::is_recorded`] answers «is there a fact behind this row», which a
+    /// duplicate also answers yes to. A count of what a sync added is the other
+    /// question, and the queue reported it wrong: one repeat of a known row
+    /// beside one new row said two facts were recorded while the journal grew
+    /// by one.
+    #[must_use]
+    pub const fn records_new_fact(&self) -> bool {
+        match self {
+            Self::Accepted { .. }
+            | Self::Provisional { .. }
+            | Self::Discrepancy { .. }
+            | Self::PossibleDuplicate { .. } => true,
+            Self::Duplicate { .. }
+            | Self::NeedsReconciliation { .. }
+            | Self::NeedsClassification { .. }
+            | Self::Unsupported { .. }
+            | Self::Rejected { .. }
+            | Self::Quarantined { .. }
+            | Self::NoFact { .. } => false,
+        }
+    }
+
     /// Whether the row was recorded in the journal.
     ///
     /// The line the type-level comment above draws: a discrepancy is a

@@ -15,6 +15,35 @@ use time::format_description::well_known::Iso8601;
 
 use crate::{ResolveError, SqliteStore, StoreError, documents::BrokerCode, now};
 
+/// One of the owner's accounts that a broker sync may follow, as the daily
+/// queue derives it: a binding exists and the broker's stored access is still
+/// active.
+///
+/// A binding without an active access is not a target: the queue would open a
+/// channel it cannot open and report a configuration refusal every evening.
+/// A broker number is deliberately absent — the target says which account and
+/// which broker, and nothing a log may print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerSyncTarget {
+    pub account: AccountId,
+    pub broker: BrokerCode,
+}
+
+/// The daily queue's broker targets, and how many stored bindings could not
+/// be read as one.
+///
+/// A row whose account or broker code does not parse is set aside by name
+/// nowhere — its own words are what failed — and counted instead. It may not
+/// answer for the rows beside it: one corrupted binding in the store used to
+/// make the whole query fail, which the queue read as «no broker targets» and
+/// settled the day with, so no healthy account was synchronised and fixing the
+/// row within the day changed nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrokerSyncTargets {
+    pub targets: Vec<BrokerSyncTarget>,
+    pub unreadable: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRecord {
     pub id: AccountId,
@@ -1389,6 +1418,49 @@ impl SqliteStore {
         withdrawn
             .map(|value| parse_uuid(&value, "contour").map(ContourId))
             .transpose()
+    }
+
+    /// The owner's bound accounts whose broker access is still active, in a
+    /// stable order: the daily queue's broker targets.
+    ///
+    /// A binding is the owner's word about which broker account one of his
+    /// accounts is. The access is the other half: a broker whose stored access
+    /// was revoked or never provisioned cannot be reached, so its binding is
+    /// not a target. The query returns no number: a target says what to
+    /// synchronise, never what to send.
+    pub fn broker_sync_targets(&self, owner: OwnerId) -> Result<BrokerSyncTargets, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT bindings.account, bindings.broker
+             FROM broker_account_bindings bindings
+             WHERE bindings.owner = ?1
+               AND EXISTS (
+                   SELECT 1 FROM broker_access access
+                   WHERE access.owner = bindings.owner
+                     AND access.broker = bindings.broker
+                     AND access.revoked_at IS NULL
+               )
+             ORDER BY bindings.broker, bindings.account",
+        )?;
+        let rows = statement.query_map([owner.inner().to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut read = BrokerSyncTargets::default();
+        for row in rows {
+            let (account, broker) = row?;
+            let parsed = parse_uuid(&account, "account")
+                .ok()
+                .zip(BrokerCode::parse(&broker));
+            match parsed {
+                Some((account, broker)) => read.targets.push(BrokerSyncTarget {
+                    account: AccountId(account),
+                    broker,
+                }),
+                // The row is set aside and counted; the healthy targets it was
+                // stored beside are still followed.
+                None => read.unreadable += 1,
+            }
+        }
+        Ok(read)
     }
 
     /// The broker's own account number one of the owner's accounts is bound

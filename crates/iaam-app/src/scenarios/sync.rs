@@ -67,6 +67,38 @@ impl AssertionsWithheld {
     }
 }
 
+/// What initiated one broker synchronisation.
+///
+/// The manual route presents a token, and every fact records that credential.
+/// The daily queue presents none: the instance acts on the owner's standing
+/// words, and recording a made-up token identifier would name a credential
+/// nobody presented. `Schedule` therefore stamps no `declared_by` at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOrigin {
+    /// A caller's token, stamped on every fact it declared.
+    Token(PrincipalId),
+    /// The daily queue, which presents no credential.
+    Schedule,
+}
+
+impl SyncOrigin {
+    /// How the log names the origin: never a token, never the owner's id.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Token(_) => "token",
+            Self::Schedule => "schedule",
+        }
+    }
+
+    fn declare(self, provenance: Provenance) -> Provenance {
+        match self {
+            Self::Token(principal) => provenance.with_declared_by(principal),
+            Self::Schedule => provenance,
+        }
+    }
+}
+
 /// Result of synchronising one channel for one interval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncOutcome {
@@ -84,6 +116,28 @@ pub struct SyncOutcome {
     /// the access saw exactly one account, and it was taken. The binding
     /// itself is read through the account's own route, not repeated here.
     pub binding_recorded: bool,
+    /// True when the channel reported a trade whose settlement evidence falls
+    /// outside the requested interval. The fact is kept, but the interval is
+    /// not covered: a scheduled run reports this instead of claiming a whole
+    /// read.
+    pub out_of_interval_trade: bool,
+}
+
+impl SyncOutcome {
+    /// Why the requested interval is not fully covered, or `None` when it is.
+    ///
+    /// The code is stable and carries no row, no account number and no body:
+    /// it is what the daily queue logs beside its range and outcome.
+    #[must_use]
+    pub fn partial_reason(&self) -> Option<&'static str> {
+        if self.out_of_interval_trade {
+            Some("out_of_interval_trade")
+        } else if self.set_aside > 0 {
+            Some("rows_set_aside")
+        } else {
+            self.assertions_withheld.map(AssertionsWithheld::code)
+        }
+    }
 }
 
 /// How long a whole broker sync may take, from its start.
@@ -171,6 +225,17 @@ pub async fn list_broker_accounts(
 pub struct RunningSyncs(Mutex<HashSet<(OwnerId, AccountId)>>);
 
 impl RunningSyncs {
+    /// Whether some run holds `(owner, account)` right now.
+    ///
+    /// The daily queue asks before it opens a channel: an account a manual sync
+    /// occupies needs no connection, no access read and no dictionary write,
+    /// and opening one only to be refused put the queue's writes beside the
+    /// sync's own for every minute of the hold.
+    #[must_use]
+    pub fn is_held(&self, owner: OwnerId, account: AccountId) -> bool {
+        self.running().contains(&(owner, account))
+    }
+
     /// Claims `(owner, account)` for one sync, or refuses while another holds it.
     fn claim(&self, owner: OwnerId, account: AccountId) -> Result<SyncClaim<'_>, AppError> {
         if self.running().insert((owner, account)) {
@@ -179,11 +244,8 @@ impl RunningSyncs {
                 key: (owner, account),
             })
         } else {
-            Err(AppError::Conflict {
-                what: format!(
-                    "a sync of this account is already running: account {}",
-                    account.inner()
-                ),
+            Err(AppError::AccountSyncInProgress {
+                account: account.inner().to_string(),
             })
         }
     }
@@ -234,6 +296,50 @@ pub struct BrokerSyncRequest {
     pub to: Date,
 }
 
+/// One broker synchronisation presented by a caller's token.
+///
+/// The credential's scope is checked here, and the token's identifier is what
+/// every fact this sync records names. The daily queue does not come through
+/// this door: it presents no token, and
+/// [`sync_broker_scheduled`] says so.
+pub async fn sync_broker(
+    services: &AppServices,
+    principal: &Principal,
+    broker: &dyn BrokerChannel,
+    request: BrokerSyncRequest,
+) -> Result<SyncOutcome, AppError> {
+    if !principal.scope.may_submit() {
+        return Err(AppError::Invalid {
+            field: "scope".to_owned(),
+            expected: "permission to synchronise the broker".to_owned(),
+            actual: principal.scope.code().to_owned(),
+        });
+    }
+    sync_broker_as(
+        services,
+        principal.owner,
+        SyncOrigin::Token(PrincipalId(principal.token_id)),
+        broker,
+        request,
+    )
+    .await
+}
+
+/// One broker synchronisation presented by the daily queue.
+///
+/// The same scenario, the same account lock and the same atomic write as the
+/// HTTP route; only the initiator differs. No token is forged: the facts name
+/// no `declared_by`, which is the honest answer for an instance acting on its
+/// owner's standing words.
+pub async fn sync_broker_scheduled(
+    services: &AppServices,
+    owner: OwnerId,
+    broker: &dyn BrokerChannel,
+    request: BrokerSyncRequest,
+) -> Result<SyncOutcome, AppError> {
+    sync_broker_as(services, owner, SyncOrigin::Schedule, broker, request).await
+}
+
 /// Retrieves the broker's operations and portfolio and records new facts.
 #[tracing::instrument(
     name = "broker_sync",
@@ -243,12 +349,13 @@ pub struct BrokerSyncRequest {
         account = %request.account.inner(),
         from = %request.from,
         to = %request.to,
-        broker_account = tracing::field::Empty
+        initiator = origin.code()
     )
 )]
-pub async fn sync_broker(
+async fn sync_broker_as(
     services: &AppServices,
-    principal: &Principal,
+    owner: OwnerId,
+    origin: SyncOrigin,
     broker: &dyn BrokerChannel,
     request: BrokerSyncRequest,
 ) -> Result<SyncOutcome, AppError> {
@@ -258,16 +365,13 @@ pub async fn sync_broker(
         from,
         to,
     } = request;
-    if !principal.scope.may_submit() {
-        return Err(AppError::Invalid {
-            field: "scope".to_owned(),
-            expected: "permission to synchronise the broker".to_owned(),
-            actual: principal.scope.code().to_owned(),
-        });
-    }
 
-    tracing::info!(phase = "start", "broker sync started");
-    let _claim = services.running_syncs.claim(principal.owner, account)?;
+    tracing::info!(
+        phase = "start",
+        initiator = origin.code(),
+        "broker sync started"
+    );
+    let _claim = services.running_syncs.claim(owner, account)?;
     // Gateway timers and this deadline must share Tokio's clock, including
     // when the runtime clock is paused independently of real setup time.
     let deadline = Some(tokio::time::Instant::now().into_std() + SYNC_DEADLINE);
@@ -280,12 +384,7 @@ pub async fn sync_broker(
     // stands there, because a sync that fetched for minutes would otherwise
     // decide from a reading taken before its first network call (ADR 0042
     // point 2).
-    let initial_known = known_records(
-        &services
-            .store
-            .load_events_through(principal.owner, Date::MAX)
-            .await?,
-    );
+    let initial_known = known_records(&services.store.load_events_through(owner, Date::MAX).await?);
     let broker_context = BrokerRequestContext {
         deadline,
         allowance: &allowance,
@@ -301,7 +400,7 @@ pub async fn sync_broker(
     // fetched for the interval or written to the journal.
     let binding = services
         .store
-        .broker_account_binding(principal.owner, account, &broker_code)
+        .broker_account_binding(owner, account, &broker_code)
         .await?;
     let (broker_account, pending_binding) = match binding {
         Some(number) => (number, None),
@@ -330,7 +429,6 @@ pub async fn sync_broker(
         }
     };
 
-    tracing::Span::current().record("broker_account", broker_account.as_str());
     tracing::info!(
         phase = "fetch_operations",
         status = "start",
@@ -425,8 +523,8 @@ pub async fn sync_broker(
     let enrichments =
         journal_enrichments(services, &parsed.journal, OffsetDateTime::now_utc()).await?;
     let write = SyncWrite {
-        owner: principal.owner,
-        declared_by: PrincipalId(principal.token_id),
+        owner,
+        origin,
         account,
         from,
         to,
@@ -443,6 +541,7 @@ pub async fn sync_broker(
         pending_binding,
         broker_account: broker_account.clone(),
         deadline: broker_context.deadline,
+        out_of_interval_trade: has_out_of_interval_trade,
     };
     let work = move |tx: &mut dyn StoreTx| -> Result<TxResult, AppError> {
         let written = write_sync(tx, write)?;
@@ -490,8 +589,8 @@ pub async fn sync_broker(
 /// the store's transaction does not cover.
 struct SyncWrite {
     owner: OwnerId,
-    /// The token that declared these rows.
-    declared_by: PrincipalId,
+    /// What presented these rows: a caller's token, or the daily queue.
+    origin: SyncOrigin,
     account: AccountId,
     from: Date,
     to: Date,
@@ -517,6 +616,9 @@ struct SyncWrite {
     broker_account: String,
     /// The sync's deadline, so the audit stops before it as the diagnostics do.
     deadline: Option<std::time::Instant>,
+    /// Whether the channel reported a trade whose settlement evidence falls
+    /// outside the requested interval.
+    out_of_interval_trade: bool,
 }
 
 /// One journal row in the write's order: a fact with the schedule enrichment
@@ -588,7 +690,7 @@ fn journal_rows(
 fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, AppError> {
     let SyncWrite {
         owner,
-        declared_by,
+        origin,
         account,
         from,
         to,
@@ -605,6 +707,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         pending_binding,
         broker_account,
         deadline,
+        out_of_interval_trade,
     } = write;
 
     // The journal the write is decided against is read **here**, inside the
@@ -874,7 +977,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             }
         };
         let mut event = normalized.event;
-        event.provenance = event.provenance.with_declared_by(declared_by);
+        event.provenance = origin.declare(event.provenance);
         if let Some(rejection) = crate::scenarios::ingest::structural_rejection(&event, "operation")
         {
             tracing::debug!(
@@ -1186,7 +1289,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                         &mut journal_read,
                         tx,
                         owner,
-                        declared_by,
+                        origin,
                         &channel,
                         &pending,
                     )? {
@@ -1327,7 +1430,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                 continue;
             }
         };
-        event.provenance = event.provenance.with_declared_by(declared_by);
+        event.provenance = origin.declare(event.provenance);
         let (decision, rule) = dedup::assess_journal_event(&event, &context, &known);
         trace_dedup_decision(
             row_index,
@@ -1498,7 +1601,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             duplicates += 1;
             recorded.push(Verdict::Duplicate { existing });
         } else {
-            gap.provenance = gap.provenance.with_declared_by(declared_by);
+            gap.provenance = origin.declare(gap.provenance);
             let result = crate::scenarios::ingest::append_checked_within(
                 tx,
                 vec![gap.clone()],
@@ -1579,6 +1682,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                 assertions: 0,
                 assertions_withheld: None,
                 binding_recorded,
+                out_of_interval_trade,
             },
             diagnostic_instruments,
             missing_fund_units,
@@ -1621,6 +1725,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                 assertions: 0,
                 assertions_withheld,
                 binding_recorded,
+                out_of_interval_trade,
             },
             diagnostic_instruments,
             missing_fund_units,
@@ -1642,7 +1747,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             &channel,
             index as u32 + 1,
         );
-        event.provenance = event.provenance.with_declared_by(declared_by);
+        event.provenance = origin.declare(event.provenance);
         let key = event.idempotency_key.clone();
         if let Some(existing) = known.iter().find_map(|record| {
             (record.idempotency_key.as_deref() == key.as_deref()).then_some(record.event)
@@ -1690,6 +1795,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             assertions,
             assertions_withheld: None,
             binding_recorded,
+            out_of_interval_trade,
         },
         diagnostic_instruments,
         missing_fund_units,
@@ -2271,7 +2377,7 @@ fn derived_blocked_arrival(
     journal: &mut SyncJournal,
     tx: &mut dyn StoreTx,
     owner: OwnerId,
-    declared_by: PrincipalId,
+    origin: SyncOrigin,
     channel: &SourceChannel,
     pending: &PendingFullRedemption,
 ) -> Result<BlockedArrivalDerivation, AppError> {
@@ -2403,7 +2509,7 @@ fn derived_blocked_arrival(
     })?
     .event;
     event.confidence = Confidence::Estimated;
-    event.provenance = event.provenance.with_declared_by(declared_by);
+    event.provenance = origin.declare(event.provenance);
     if let Some(rejection) =
         crate::scenarios::ingest::structural_rejection(&event, "derived_arrival")
     {
@@ -3593,6 +3699,36 @@ async fn close_run(
         }))
         .await
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    fn provenance() -> Provenance {
+        Provenance::new(
+            SourceId::new_random(),
+            RawHash::parse(&"c".repeat(64)).expect("hash"),
+            ParserVersion("queue-test/1".to_owned()),
+        )
+    }
+
+    /// The scheduled pass presents no credential, and it must not invent one:
+    /// a made-up token id would be indistinguishable in the journal from a
+    /// token somebody actually held.
+    #[test]
+    fn the_daily_queue_stamps_no_declared_by() {
+        let stamped = SyncOrigin::Schedule.declare(provenance());
+        assert_eq!(stamped.declared_by(), None);
+    }
+
+    /// The manual route keeps the credential that presented the facts.
+    #[test]
+    fn a_token_origin_keeps_its_attribution() {
+        let principal = PrincipalId::new_random();
+        let stamped = SyncOrigin::Token(principal).declare(provenance());
+        assert_eq!(stamped.declared_by(), Some(principal));
+    }
 }
 
 #[cfg(test)]

@@ -267,8 +267,9 @@ open breakers are still lost on restart.
 | `IAAM_RATE_LIMIT` | optional | `120` | `serve` |
 | `IAAM_RATE_WINDOW_SECONDS` | optional | `60` | `serve` |
 | `IAAM_SOURCE_PROFILES` | path to a read-only directory | none | `serve` |
-| `IAAM_MARKET_SYNC_SERIES` | comma-separated series: `cbr_daily`, `cbr_key_rate`, `moex:<engine>:<market>` | none, and the queue is off | `serve` |
-| `IAAM_MARKET_SYNC_AT` | time of day `HH:MM`, Moscow time | `19:05`, a few minutes after the MOEX close | `serve`, and only together with the list above |
+| `IAAM_MARKET_SYNC_SERIES` | comma-separated series: `cbr_daily`, `cbr_key_rate`, `moex:<engine>:<market>` | none, and the queue is off unless the broker start date is set | `serve` |
+| `IAAM_BROKER_SYNC_FROM` | calendar date `YYYY-MM-DD`: the start of every broker pass | none, and the broker half is off | `serve` |
+| `IAAM_MARKET_SYNC_AT` | time of day `HH:MM`, Moscow time | `19:05`, a few minutes after the MOEX close | `serve`, and only together with one of the two above |
 | `RUST_LOG` | optional | `info` | `serve` |
 
 With no `HOME` and no override, a command refuses and names the variables
@@ -421,12 +422,19 @@ that list after changing the directory. A profile that merely failed to load
 looks exactly like one nobody wrote, and the symptom a month later is an export
 answered "no profile recognises this document".
 
-`IAAM_MARKET_SYNC_SERIES` turns on the **daily market queue** inside
-`iaam serve`: quotes, exchange rates and key rates then refresh themselves once
-a day instead of waiting for someone to call `POST /v1/market/sync`. Unset, the
-queue is off and the server reads no journal on its behalf and opens no source;
-an empty value is refused rather than read as off, because a setting that was
-silently ignored looks exactly like one that was never read.
+`IAAM_MARKET_SYNC_SERIES` and `IAAM_BROKER_SYNC_FROM` turn on the **daily
+queue** inside `iaam serve`: market series and bound broker accounts then
+refresh themselves once a day instead of waiting for a manual call. Either
+setting turns the queue on; with neither, the queue is off, the server reads no
+journal on its behalf and opens no source. An empty value of either is refused
+rather than read as off, because a setting that was silently ignored looks
+exactly like one that was never read.
+
+`IAAM_MARKET_SYNC_AT` is the one time of day for both halves, in Moscow time.
+`IAAM_BROKER_SYNC_FROM` is the start of every broker pass; the pass reads from
+it through today on every run. It is deliberately not a cursor: a pass that
+cannot read the whole range reports the gap and the next pass asks again,
+rather than advancing past it.
 
 The three series shapes are the whole vocabulary:
 
@@ -467,32 +475,67 @@ and is settled by a later sheet in the same way; any other refusal is a gap
 that this run does not claim. A range that ends on a weekend ends at its last
 business day, because a weekend carries no sheet to ask for.
 
-The queue runs its targets one after another, once per Moscow day at
+The queue runs its targets one after another, once per Moscow slot at
 `IAAM_MARKET_SYNC_AT`, and between runs it reads neither the journal nor the
-catalogue: the day's slot and the day's settled pass are checked first. A
-target that failed is left until the next day, because that day's run covers
-the missed window; a series another process holds under its lease is the one
-case retried the same day, after the lease runs out. The CBR series do not
-depend on the MOEX ones: an instance with no journal yet still fetches the
-daily sheet, and a MOEX derivation that fails costs the MOEX targets alone.
-Each target logs one line with the series, the range, the outcome and a reason
-code; a response body and a secret never appear in it. Shutdown stops the
-queue before it takes the next target, lets the one under way finish, and the
-queue starts only after the listening address is bound, so an instance that
-could not start opens no source and writes nothing.
+catalogue: the last slot that has come and the slot's settled pass are checked
+first. A process that starts before the evening still owes the slot that came
+last, so a server that was down at 19:05 makes one catching-up pass at startup
+and then waits for tonight's slot (ALX-2590); that pass reads the journal once,
+and the slot's later ticks reuse the same plan. A target that failed is left
+until the next slot, because that slot's run covers the missed window. A series
+another process holds under its lease is retried once the lease runs out, and
+the retry touches only the targets still waiting: a settled or ordinarily
+refused target is not sent to the network again, and a busy market series does
+not restart a broker half that already answered. The CBR series do not depend
+on the MOEX ones: an instance with no journal yet still fetches the daily
+sheet, and a MOEX derivation that fails costs the MOEX targets alone. A market
+target's range ends on the slot's Moscow day; the broker range ends on the
+channel's own (UTC) day at the launch, so at 00:30 MSK both channels are asked
+through yesterday and a fresh snapshot still affirms it. Each target logs one
+line with the series, the range, the outcome and a reason code; a response
+body, a secret and a broker account number never appear in it. Shutdown stops
+the queue before it takes the next target, lets the one under way finish, and
+the queue starts only after the listening address is bound, so an instance
+that could not start opens no source and writes nothing.
 
 ```console
 $ IAAM_MARKET_SYNC_SERIES=moex:stock:shares,cbr_key_rate \
+  IAAM_BROKER_SYNC_FROM=2026-08-01 \
   IAAM_MARKET_SYNC_AT=19:05 iaam serve
-… market queue: enabled series="moex:stock:shares,cbr_key_rate" at=19:05:00 offset_hours=3
+… daily queue: enabled series="moex:stock:shares,cbr_key_rate" broker_from=2026-08-01 at=19:05:00 offset_hours=3
 … market series synchronised series=moex:stock:shares:TQBR:SBER from=2026-07-27 to=2026-12-03 outcome=succeeded reason=none rows=91
 … market series synchronised series=cbr_daily from=2026-12-03 to=2026-12-03 outcome=partial reason=source_http_status rows=0
+… broker target finished at=2026-12-03T19:05:00+03:00 from=2026-08-01 to=2026-12-03 broker=tinkoff account=… outcome=success reason=none
 ```
 
-To roll back, unset `IAAM_MARKET_SYNC_SERIES` and restart: the queue is off,
-manual `POST /v1/market/sync` calls still work, and the facts already recorded
-stay. The queue adds no route and no permission — an `agent` token never needed
-one for these sources, and `GET /v1/broker-access` stays owner-only.
+To roll back the market half, unset `IAAM_MARKET_SYNC_SERIES` and restart: that
+half is off, manual `POST /v1/market/sync` calls still work, and the facts
+already recorded stay. The queue adds no route and no permission — an `agent`
+token never needed one for these sources, and `GET /v1/broker-access` stays
+owner-only.
+
+The broker half follows only accounts the owner has already bound: a target is
+one `broker_account_bindings` row whose broker still holds an active access.
+An unbound account is not guessed, and a broker whose access was revoked is not
+opened. The pass uses the same scenario as
+`POST /v1/brokers/{broker}/sync`, including the in-process owner/account lock:
+a manual sync and the scheduled pass of one target make exactly one traversal,
+and the lock is taken before any network call. The scheduled pass presents no
+token; the facts it writes therefore name no `declared_by`, while a manual call
+still names the caller's credential.
+
+Each broker target logs the pass time, the configured range, the outcome
+(`success`, `partial`, `failure` or `skipped`) and a stable reason or limit code
+— for example `out_of_interval_trade`, `source_refused` or
+`sync_request_ceiling`. A broker number, a response body and a secret never
+appear: the Finam account number in `/v1/accounts/{number}/transactions` is
+masked in the gateway's call lines as well as in the queue's own. A target that
+fails does not stop the next one. A target another run holds is `skipped` with
+`sync_in_progress` and the slot stays open for a later tick, which then sends
+only that waiting target. The range ends on the channel's UTC day at the launch,
+not on the Moscow date, because both channels date their snapshots in UTC.
+Rolling the broker half back means unsetting `IAAM_BROKER_SYNC_FROM` and
+restarting; the facts already recorded stay.
 
 A local profile whose `id` matches one the image ships does **not** shadow it: it
 is refused, and published as refused, for the same reason.

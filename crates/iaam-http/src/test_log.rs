@@ -47,6 +47,13 @@ impl Log {
                 .finish();
             tracing::subscriber::set_global_default(subscriber)
                 .expect("no other test installs a subscriber");
+            // A callsite is registered on its first hit, and its interest is
+            // cached then. Every test that ran before this one cached "never"
+            // for the lines it passed through, and `set_global_default` does
+            // not re-evaluate that cache: without this rebuild their log lines
+            // would stay disabled for the rest of the process, and how much of
+            // the log a run covers would be a matter of test order.
+            tracing::callsite::rebuild_interest_cache();
         });
         CAPTURED.with(|captured| *captured.borrow_mut() = Some(Vec::new()));
         Self

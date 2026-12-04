@@ -196,6 +196,13 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         destination: Destination::FinamApi,
+        scope: MethodScope::Named("AccountsService.Trades"),
+        documented: Some(200),
+        used: 100,
+        window: MINUTE,
+    },
+    Budget {
+        destination: Destination::FinamApi,
         scope: MethodScope::Named("AssetsService.GetAsset"),
         documented: Some(200),
         used: 100,
@@ -863,7 +870,7 @@ fn scrub_reading_answer(mut response: HttpResponse, request: &HttpRequest) -> Ht
     if matches!(request.destination(), Destination::FinamApi) && request.path() == "/v1/sessions" {
         return response;
     }
-    let secrets: Vec<&Secret> = redaction_of(request).collect();
+    let secrets: Vec<&Secret> = credentials_of(request).collect();
     if secrets.is_empty() {
         return response;
     }
@@ -874,11 +881,21 @@ fn scrub_reading_answer(mut response: HttpResponse, request: &HttpRequest) -> Ht
 }
 
 /// Every secret a logged value must be cut of before it reaches the log:
-/// the presented credential, the bound cache identity, and each
-/// body-carried redaction word the request names — a Finam exchange names
-/// its own secret, which travels only in the body and so has no
-/// `Authorization` header of its own to scrub.
-fn redaction_of(request: &HttpRequest) -> impl Iterator<Item = &Secret> {
+/// the presented credential, the bound cache identity, each body-carried
+/// redaction word the request names — a Finam exchange names its own secret,
+/// which travels only in the body and so has no `Authorization` header of its
+/// own to scrub — and a private path segment, which is not a credential but
+/// must not be printed either.
+pub(crate) fn redaction_of(request: &HttpRequest) -> impl Iterator<Item = &Secret> {
+    credentials_of(request)
+        .chain(request.private_path_segment())
+        .chain(request.private_query_values().iter())
+}
+
+/// The credentials alone: what a successful reading answer is cut of. A
+/// private path segment stays out — a parser needs the account number the
+/// route carries, and withholding it from the answer would break the read.
+fn credentials_of(request: &HttpRequest) -> impl Iterator<Item = &Secret> {
     request
         .bearer()
         .into_iter()
@@ -905,14 +922,79 @@ where
     I: IntoIterator<Item = &'a Secret>,
 {
     let value = value?;
+    Some(without_private_values(value, secrets))
+}
+
+/// `value` with every occurrence of each private value cut out.
+///
+/// A destination that quotes a value back need not spell it the way the
+/// request did: a `Location` header carries the account number
+/// percent-encoded, and a replacement that looked only for the literal
+/// spelling left that copy in the log. Every spelling of each value — the
+/// literal one and the encoded ones — is replaced by [`REDACTED_TEXT`].
+pub(crate) fn without_private_values<'a, I>(value: &str, secrets: I) -> String
+where
+    I: IntoIterator<Item = &'a Secret>,
+{
     let mut kept = value.to_owned();
     for secret in secrets {
         let exposed = secret.expose();
         if !exposed.is_empty() {
-            kept = kept.replace(exposed, REDACTED_TEXT);
+            kept = redact_value(&kept, exposed);
         }
     }
-    Some(kept)
+    kept
+}
+
+/// `value` with every occurrence of `secret` replaced by [`REDACTED_TEXT`],
+/// each character of the secret matching either its literal spelling or its
+/// percent-encoded one in either case.
+///
+/// A destination quotes a value the way its own writer chose: a `Location` may
+/// encode one character and leave the next literal (`INV-42%2F7`), so replacing
+/// whole *spellings* of the value misses every mixed form. Matching character
+/// by character catches them all, and the longest match wins only where it must:
+/// a literal character is preferred, and an encoded one needs its `%XX` pair.
+fn redact_value(value: &str, secret: &str) -> String {
+    let wanted: Vec<char> = secret.chars().collect();
+    let haystack: Vec<char> = value.chars().collect();
+    let mut kept = String::with_capacity(value.len());
+    let mut index = 0;
+    'outer: while index < haystack.len() {
+        if haystack[index] == wanted[0] || encoded_byte_at(&haystack, index) == Some(wanted[0]) {
+            let mut at = index;
+            for wanted_char in &wanted {
+                if at >= haystack.len() {
+                    break;
+                }
+                if haystack[at] == *wanted_char {
+                    at += 1;
+                } else if encoded_byte_at(&haystack, at) == Some(*wanted_char) {
+                    at += 3;
+                } else {
+                    kept.push(haystack[index]);
+                    index += 1;
+                    continue 'outer;
+                }
+            }
+            kept.push_str(REDACTED_TEXT);
+            index = at;
+            continue;
+        }
+        kept.push(haystack[index]);
+        index += 1;
+    }
+    kept
+}
+
+/// The byte a `%XX` triple at `at` spells, when one is there.
+fn encoded_byte_at(haystack: &[char], at: usize) -> Option<char> {
+    if haystack.get(at) != Some(&'%') {
+        return None;
+    }
+    let high = haystack.get(at + 1)?.to_digit(16)?;
+    let low = haystack.get(at + 2)?.to_digit(16)?;
+    u8::try_from(high * 16 + low).ok().map(char::from)
 }
 
 /// `bytes` with every occurrence of each secret cut out, else the bytes
@@ -927,7 +1009,39 @@ where
 {
     let mut kept = bytes.to_vec();
     for secret in secrets {
-        kept = redact_secret_from(&kept, secret.expose().as_bytes());
+        let exposed = secret.expose();
+        if exposed.is_empty() {
+            continue;
+        }
+        // A body that is UTF-8 gets the same per-character cut a header does,
+        // so a mixed spelling (`INV-42%2F7`) loses the whole value and not just
+        // the escape inside it.
+        if let Ok(text) = std::str::from_utf8(&kept) {
+            kept = redact_value(text, exposed).into_bytes();
+            continue;
+        }
+        kept = redact_secret_from(&kept, exposed.as_bytes());
+        // The spellings a logged header is cut of: a body may quote the value
+        // percent-encoded, in either case, and a literal-only cut kept that
+        // copy. One encoded byte at a time, so a mixed form is cut too.
+        for byte in exposed.bytes() {
+            if byte.is_ascii_alphanumeric() {
+                continue;
+            }
+            kept = redact_encoded_bytes(&kept, byte);
+        }
+    }
+    kept
+}
+
+/// `bytes` with every percent-encoded spelling of `byte` — upper and lower
+/// case — replaced by [`REDACTED`]. Used for one byte at a time on a whole
+/// secret already matched literally: only an escape of a character the secret
+/// itself contains is removed, never another value's escape of a different one.
+fn redact_encoded_bytes(bytes: &[u8], byte: u8) -> Vec<u8> {
+    let mut kept = bytes.to_vec();
+    for escape in [format!("%{byte:02X}"), format!("%{byte:02x}")] {
+        kept = redact_secret_from(&kept, escape.as_bytes());
     }
     kept
 }
@@ -1167,6 +1281,10 @@ fn broker_budget_key(destination: Destination, path: &str) -> Option<&'static st
             if let Some(account) = account_path.strip_suffix("/transactions") {
                 return (!account.is_empty() && !account.contains('/'))
                     .then_some("AccountsService.Transactions");
+            }
+            if let Some(account) = account_path.strip_suffix("/trades") {
+                return (!account.is_empty() && !account.contains('/'))
+                    .then_some("AccountsService.Trades");
             }
             (!account_path.is_empty() && !account_path.contains('/'))
                 .then_some("AccountsService.GetAccount")
@@ -1882,7 +2000,7 @@ impl<T: Transport + 'static> Gateway<T> {
         request: &HttpRequest,
         deadline: Option<Instant>,
     ) -> Result<HttpResponse, GatewayError> {
-        let method = request.path();
+        let method = request.logged_path();
         let started = self.clock.now();
         let result = self.send_inner(request, deadline).await;
         if let Err(refusal) = &result {
@@ -1895,7 +2013,7 @@ impl<T: Transport + 'static> Gateway<T> {
                 tracing::warn!(
                     destination = ?request.destination(),
                     method,
-                    url = %request.url(),
+                    url = %request.logged_url(),
                     attempt = refusal.attempts(),
                     elapsed_ms,
                     wait_ms = millis(wait),
@@ -1917,15 +2035,24 @@ impl<T: Transport + 'static> Gateway<T> {
                 // The destination's own "no" (a redirect, a 401 for a
                 // revoked token, a 404): where a redirect points, the
                 // body's type, and the request id its support asks for.
+                //
+                // The location is cut of every private value the request
+                // named, in each spelling: a redirect quotes the account
+                // percent-encoded, and printing it as it arrived put the
+                // number back in the log the URL beside it had just withheld.
+                let location = without_private_values(
+                    location.as_deref().unwrap_or("-"),
+                    redaction_of(request),
+                );
                 tracing::warn!(
                     destination = ?destination,
                     method,
-                    url = %request.url(),
+                    url = %request.logged_url(),
                     attempt = attempts,
                     elapsed_ms,
                     status,
                     request_id = request_id.as_deref().unwrap_or("-"),
-                    location = location.as_deref().unwrap_or("-"),
+                    location = ?location,
                     content_type = content_type.as_deref().unwrap_or("-"),
                     refusal = refusal.kind(),
                     "outbound call refused"
@@ -1945,7 +2072,7 @@ impl<T: Transport + 'static> Gateway<T> {
     ) -> Result<HttpResponse, GatewayError> {
         let started = self.clock.now();
         let destination = request.destination();
-        let method = request.path();
+        let method = request.logged_path();
         let broker = is_broker_destination(destination);
         let retry = if broker {
             &self.retry
@@ -1983,7 +2110,7 @@ impl<T: Transport + 'static> Gateway<T> {
             tracing::info!(
                 destination = ?destination,
                 method,
-                url = %request.url(),
+                url = %request.logged_url(),
                 attempt = 0,
                 status = stored.status,
                 elapsed_ms = millis(self.clock.now() - started),
@@ -2214,7 +2341,7 @@ impl<T: Transport + 'static> Gateway<T> {
                         tracing::debug!(
                             destination = ?destination,
                             host = destination.base_url(),
-                            method = %rate_key,
+                            method = %native_rate_key(destination, request.logged_path()),
                             scope = if lane.named_wait(now) >= server_wait { "host" } else { "method" },
                             wait_ms = millis(named),
                             "outbound pause admission"
@@ -2411,7 +2538,7 @@ impl<T: Transport + 'static> Gateway<T> {
                                 tracing::warn!(
                                     destination = ?destination,
                                     host = destination.base_url(),
-                                    method = native_rate_key(destination, observed_request.path()),
+                                    method = native_rate_key(destination, observed_request.logged_path()),
                                     scope = if method_limited { "method" } else { "host" },
                                     status = observed.status,
                                     rate_reset = observed.rate_reset,
@@ -2420,8 +2547,8 @@ impl<T: Transport + 'static> Gateway<T> {
                             }
                             tracing::info!(
                                 destination = ?destination,
-                                method = observed_request.path(),
-                                url = %observed_request.url(),
+                                method = observed_request.logged_path(),
+                                url = %observed_request.logged_url(),
                                 status = observed.status,
                                 rate_limit = observed.rate_limit,
                                 rate_remaining = observed.rate_remaining,
@@ -2756,7 +2883,7 @@ impl<T: Transport + 'static> Gateway<T> {
                             tracing::info!(
                                 destination = ?destination,
                                 method,
-                                url = %request.url(),
+                                url = %request.logged_url(),
                                 attempt = attempts,
                                 status = response.status,
                                 elapsed_ms = millis(self.clock.now() - started),
@@ -2853,7 +2980,7 @@ impl<T: Transport + 'static> Gateway<T> {
                     }
                 }
                 Retry::GiveUp => {
-                    let body = RejectedBody::without_secret(&body, redaction_of(request));
+                    let body = RejectedBody::without_secret(&body, credentials_of(request));
                     return Err(self.refusal(destination, attempts, outcome, body, answered));
                 }
             }
@@ -2964,6 +3091,73 @@ mod tests {
     use crate::test_log::Log;
 
     #[test]
+    fn a_quoted_account_is_cut_from_a_header_in_every_spelling() {
+        // A refusal may quote the account back: literally in a body, and
+        // percent-encoded in a `Location`. Replacing only the literal
+        // spelling left the encoded copy in the log.
+        let secret = Secret::new("INV-42/7");
+        let masked = without_private_values(
+            "Location: https://api.finam.ru/v1/accounts/INV-42%2f7/x IN-42/7 LITERAL INV-42/7",
+            std::slice::from_ref(&secret),
+        );
+        assert!(!masked.contains("INV-42%2f7"), "{masked}");
+        assert!(!masked.contains("INV-42%2F7"), "{masked}");
+        assert!(!masked.contains("INV-42/7"), "{masked}");
+        assert!(
+            masked.contains("IN-42/7"),
+            "only the account is cut: {masked}"
+        );
+        assert_eq!(
+            redacted_bytes(b"{\"account\":\"INV-42%2F7\"}", [&secret]),
+            BRACKETED_REDACTED,
+            "a body is cut of the encoded spelling too"
+        );
+    }
+
+    /// A body is not always text. A binary answer keeps its bytes, and the
+    /// secret is still cut out of it: the literal spelling, the percent-encoded
+    /// one in either case, and the escapes of the characters the secret itself
+    /// contains. A cut that only looked for the literal spelling left both the
+    /// escaped copies and the mixed forms behind.
+    #[test]
+    fn a_body_that_is_not_text_loses_the_secret_in_every_spelling() {
+        let secret = Secret::new("INV-42/7");
+        // The leading byte is not UTF-8, so the per-character cut cannot run.
+        let body =
+            b"\xff{\"literal\":\"INV-42/7\",\"upper\":\"INV-42%2F7\",\"lower\":\"INV-42%2f7\"}";
+        let cut = redacted_bytes(body, std::slice::from_ref(&secret));
+        let text = String::from_utf8_lossy(&cut);
+        for spelling in ["INV-42/7", "INV-42%2F7", "INV-42%2f7"] {
+            assert!(!text.contains(spelling), "{spelling} survived in {text}");
+        }
+        assert!(
+            text.starts_with('\u{fffd}'),
+            "the bytes that are not the secret are kept: {text}"
+        );
+        assert_eq!(
+            text.matches(REDACTED_TEXT.trim()).count(),
+            3,
+            "every spelling is cut: {text}"
+        );
+    }
+
+    /// A destination may encode the secret's first character too. Matching a
+    /// literal first character only would miss the whole escaped value.
+    #[test]
+    fn a_secret_whose_first_character_arrives_escaped_is_still_cut() {
+        let secret = Secret::new("INV-42/7");
+        let masked = without_private_values(
+            "Location: https://api.finam.ru/v1/accounts/%49NV-42/7/x and INV-42/7",
+            std::slice::from_ref(&secret),
+        );
+        assert!(!masked.contains("NV-42/7"), "{masked}");
+        assert!(masked.contains(REDACTED_TEXT.trim()), "{masked}");
+    }
+
+    /// What a scrubbed body of the test above must read as.
+    const BRACKETED_REDACTED: &[u8] = b"{\"account\":\"<redacted>\"}";
+
+    #[test]
     fn broker_egress_refusals_are_distinguished_from_other_gateway_errors() {
         assert!(GatewayError::BrokerEgressOff.is_broker_egress_refusal());
         assert!(
@@ -3048,6 +3242,9 @@ mod tests {
         script: StdMutex<VecDeque<Result<HttpResponse, HttpError>>>,
         default_status: u16,
         sent: StdMutex<Vec<(Destination, Instant)>>,
+        /// The URL each request asked the transport to send, so a test can
+        /// show the wire carried the real spelling while the log did not.
+        urls: StdMutex<Vec<String>>,
         in_flight: AtomicUsize,
         most_in_flight: AtomicUsize,
         /// How long each request stays in flight, on the paused timer.
@@ -3064,6 +3261,7 @@ mod tests {
                 script: StdMutex::new(VecDeque::new()),
                 default_status,
                 sent: StdMutex::new(Vec::new()),
+                urls: StdMutex::new(Vec::new()),
                 in_flight: AtomicUsize::new(0),
                 most_in_flight: AtomicUsize::new(0),
                 latency: Duration::ZERO,
@@ -3096,6 +3294,10 @@ mod tests {
         fn sent_count(&self) -> usize {
             self.sent.lock().expect("sent").len()
         }
+
+        fn urls(&self) -> Vec<String> {
+            self.urls.lock().expect("urls").clone()
+        }
     }
 
     impl Transport for Scripted {
@@ -3104,6 +3306,7 @@ mod tests {
                 .lock()
                 .expect("sent")
                 .push((request.destination(), self.time.now()));
+            self.urls.lock().expect("urls").push(request.url());
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_in_flight.fetch_max(now, Ordering::SeqCst);
             // Give a concurrent call every chance to start while this one is
@@ -3450,6 +3653,35 @@ mod tests {
             broker_budget_key(Destination::FinamApi, "/v1/assets/SBER@MISX"),
             Some("AssetsService.GetAsset")
         );
+    }
+
+    /// Both account reads travel under their own service name, and the
+    /// operations read is not the trades read: the two draw on separate
+    /// documented budgets, so a trades path must not be billed to operations.
+    #[test]
+    fn a_finam_account_path_is_budgeted_by_the_read_it_names() {
+        for (path, method) in [
+            (
+                "/v1/accounts/INV-1/transactions",
+                "AccountsService.Transactions",
+            ),
+            ("/v1/accounts/INV-1/trades", "AccountsService.Trades"),
+            ("/v1/accounts/INV-1", "AccountsService.GetAccount"),
+        ] {
+            assert_eq!(
+                broker_budget_key(Destination::FinamApi, path),
+                Some(method),
+                "{path}"
+            );
+        }
+        // A second segment is not an account read of either kind.
+        for path in ["/v1/accounts/INV-1/trades/extra", "/v1/accounts//trades"] {
+            assert_eq!(
+                broker_budget_key(Destination::FinamApi, path),
+                None,
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -7281,5 +7513,155 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("response cache"), "{message}");
         assert!(message.contains("does not exist"), "{message}");
+    }
+
+    /// The Finam account number travels in the path of the transactions read.
+    /// The gateway logs the route, the status and the destination, and never
+    /// the number: a successful answer, a refused one and a retried one all
+    /// leave lines an operator can use without learning whose account it was.
+    /// A broker that echoes the number back in its body or its headers is cut
+    /// out of every diagnostic field, while the wire and the parser keep the
+    /// real spelling.
+    #[tokio::test(start_paused = true)]
+    async fn an_account_number_in_the_path_reaches_no_log_line() {
+        let log = Log::capture();
+        let time = FakeTime::new();
+        // Letters only: the path encoder leaves them unchanged, so the wire URL
+        // is the real spelling and nothing else.
+        let number = "inventedaccountnumber";
+        let request = || {
+            HttpRequest::get_with_private_path_segment(
+                Destination::FinamApi,
+                "/v1/accounts/",
+                number,
+                "/transactions",
+            )
+            .with_query("limit", "1000")
+            .with_request_allowance(RequestAllowance::new(u32::MAX))
+        };
+        let real_url = format!("https://api.finam.ru/v1/accounts/{number}/transactions?limit=1000");
+        // The destination echoes the number in every value the refusal and
+        // answer diagnostics read back.
+        fn echoing(number: &str, status: u16) -> HttpResponse {
+            HttpResponse {
+                status,
+                body: format!(
+                    r#"{{"code":80002,"message":"{number} needs attention","description":"account {number} was not found"}}"#
+                )
+                .into_bytes(),
+                location: Some(format!(
+                    "https://api.finam.ru/v1/accounts/{number}/transactions?limit=1000"
+                )),
+                content_type: Some("application/json".to_owned()),
+                request_id: Some(format!("req-{number}")),
+                ..Default::default()
+            }
+        }
+
+        // A successful read: the caller's parser keeps the number the route
+        // names, while every logged value shows the mask.
+        let answered = gateway(
+            &time,
+            Scripted::answering(&time, 200).then(Ok(echoing(number, 200))),
+        );
+        let answer = answered
+            .send(&request(), None)
+            .await
+            .expect("an answered call");
+        log.assert_line(
+            "INFO",
+            "outbound call answered",
+            &[
+                "url=https://api.finam.ru/v1/accounts/<redacted>/transactions?limit=1000",
+                "method=\"/v1/accounts/<redacted>/transactions\"",
+                "status=200",
+                "request_id=\"req-<redacted>\"",
+            ],
+        );
+        assert!(
+            std::str::from_utf8(&answer.body)
+                .expect("the answer is a document")
+                .contains(number),
+            "the parser lost the account number"
+        );
+        assert_eq!(
+            answered.transport.urls(),
+            vec![real_url.clone()],
+            "the transport must send the real segment"
+        );
+
+        // A refusal: the destination's own error fields and headers echo the
+        // number, and neither the refusal line nor the diagnostics line may
+        // print it.
+        let refused = gateway(
+            &time,
+            Scripted::answering(&time, 200).then(Ok(echoing(number, 404))),
+        );
+        refused
+            .send(&request(), None)
+            .await
+            .expect_err("a refused call");
+        log.assert_line(
+            "WARN",
+            "outbound call refused",
+            &[
+                "url=https://api.finam.ru/v1/accounts/<redacted>/transactions?limit=1000",
+                "method=\"/v1/accounts/<redacted>/transactions\"",
+                "status=404",
+                "request_id=\"req-<redacted>\"",
+                "location=\"https://api.finam.ru/v1/accounts/<redacted>/transactions?limit=1000\"",
+                "content_type=\"application/json\"",
+            ],
+        );
+        log.assert_line(
+            "WARN",
+            "broker response refused",
+            &[
+                "status=404",
+                "request_id=\"req-<redacted>\"",
+                "content_type=\"application/json\"",
+                "error_message=\"<redacted> needs attention\"",
+                "error_description=\"account <redacted> was not found\"",
+            ],
+        );
+        assert_eq!(refused.transport.urls(), vec![real_url.clone()]);
+
+        // A transient refusal that is retried: the retry line names the route,
+        // and the answer that follows keeps the number for the parser.
+        let retried = gateway(
+            &time,
+            Scripted::answering(&time, 200)
+                .then(Ok(echoing(number, 500)))
+                .then(Ok(echoing(number, 200))),
+        );
+        let retried_answer = retried
+            .send(&request(), None)
+            .await
+            .expect("the retry answers");
+        log.assert_line(
+            "WARN",
+            "outbound call retries",
+            &[
+                "method=\"/v1/accounts/<redacted>/transactions\"",
+                "status=500",
+            ],
+        );
+        assert_eq!(
+            retried.transport.urls(),
+            vec![real_url.clone(), real_url],
+            "both attempts must send the real segment"
+        );
+        assert!(
+            std::str::from_utf8(&retried_answer.body)
+                .expect("the answer is a document")
+                .contains(number),
+            "the parser lost the account number"
+        );
+
+        let text = log.text();
+        assert!(
+            !text.contains(number),
+            "the account number reached the log:\n{text}"
+        );
     }
 }

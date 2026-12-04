@@ -183,6 +183,17 @@ pub enum AppError {
     /// answer changes.
     #[error("the answer from {origin} could not be read: {detail}")]
     SourceUnreadable { origin: String, detail: String },
+    /// Another sync in this process holds the account, so nothing of this
+    /// attempt was sent or written.
+    ///
+    /// Typed rather than a [`Self::Conflict`] carrying a sentence because the
+    /// daily queue decides whether the target is merely waiting or has failed
+    /// by the cause, not by prose: rewording the message must not turn a wait
+    /// into a failure that is left until tomorrow. The public HTTP answer
+    /// keeps the 409 and the `already_exists` code the manual route has always
+    /// answered; `account` is the iaam identifier, never the broker's number.
+    #[error("a sync of this account is already running: account {account}")]
+    AccountSyncInProgress { account: String },
     /// A sync of this series is already running and holds its lease.
     ///
     /// Separate from `Conflict` («the record already exists: revoke it») and
@@ -391,7 +402,7 @@ impl AppError {
             Self::Correction(_) => "corrections_do_not_resolve",
             Self::NotConfigured { .. } => "not_configured",
             Self::Random(_) => "random_unavailable",
-            Self::Conflict { .. } => "already_exists",
+            Self::Conflict { .. } | Self::AccountSyncInProgress { .. } => "already_exists",
             Self::SourceUnreachable { .. } => "source_unavailable",
             Self::SyncRequestCeiling { .. } => "sync_request_ceiling",
             Self::SourceRefused { .. } => "source_refused",

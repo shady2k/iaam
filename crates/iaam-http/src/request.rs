@@ -21,6 +21,10 @@ const QUERY: &AsciiSet = &NON_ALPHANUMERIC
 /// `TICKER@MIC` (iaam-vg8te.1.3). Everything else outside the unreserved
 /// set is encoded, exactly as [`QUERY`]'s account-path rule does.
 const SYMBOL_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'@');
+
+/// What [`HttpRequest::logged_url`] prints where a private path segment was.
+/// The gateway uses the same spelling when it cuts a secret out of a value.
+const REDACTED_SEGMENT: &str = "<redacted>";
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use zeroize::Zeroizing;
@@ -167,6 +171,17 @@ pub struct HttpRequest {
     method: HttpMethod,
     path: String,
     wire_path: Option<String>,
+    /// The path as a log may print it: a segment carrying an account number
+    /// is replaced by a placeholder, while the route stays visible.
+    log_path: Option<String>,
+    /// The private segment itself, kept so every logged field can be cut of
+    /// it. Not a credential: a successful answer must keep the value the
+    /// parser needs, so this never joins the credentials a body is scrubbed of.
+    private_path_segment: Option<Secret>,
+    /// Query values that must not enter a log, kept whole for the same reason
+    /// as the private path segment: a route that asks its account in the query
+    /// (`?account_id=…`) has nowhere else to withhold the number.
+    private_query_values: Vec<Secret>,
     query: Vec<(String, String)>,
     body: Option<RequestBody>,
     bearer: Option<Secret>,
@@ -209,7 +224,33 @@ impl HttpRequest {
         segment: &str,
         suffix: &str,
     ) -> Self {
-        Self::get_with_encoded_segment(destination, prefix, segment, suffix, NON_ALPHANUMERIC)
+        Self::get_with_encoded_segment(destination, prefix, segment, suffix, NON_ALPHANUMERIC, None)
+    }
+
+    /// Build a GET whose one caller-supplied path segment is an identifier
+    /// that must not enter a log: the wire and the policy spelling carry the
+    /// value, while [`Self::logged_url`] prints a placeholder in its place.
+    ///
+    /// A broker's account number is asked for through the path
+    /// (`/v1/accounts/{number}/transactions`), and the gateway logs the URL of
+    /// every call it answers. The route stays readable; only the number is
+    /// withheld — from the logged URL and from every diagnostic value a broker
+    /// echoes back — while the wire and the parser keep it.
+    #[must_use]
+    pub fn get_with_private_path_segment(
+        destination: Destination,
+        prefix: &str,
+        segment: &str,
+        suffix: &str,
+    ) -> Self {
+        Self::get_with_encoded_segment(
+            destination,
+            prefix,
+            segment,
+            suffix,
+            NON_ALPHANUMERIC,
+            Some(REDACTED_SEGMENT),
+        )
     }
 
     /// Build a GET whose caller-supplied symbol segment is encoded on the
@@ -224,7 +265,7 @@ impl HttpRequest {
         prefix: &str,
         symbol: &str,
     ) -> Self {
-        Self::get_with_encoded_segment(destination, prefix, symbol, "", SYMBOL_SEGMENT)
+        Self::get_with_encoded_segment(destination, prefix, symbol, "", SYMBOL_SEGMENT, None)
     }
 
     fn get_with_encoded_segment(
@@ -233,12 +274,15 @@ impl HttpRequest {
         segment: &str,
         suffix: &str,
         set: &'static AsciiSet,
+        log_segment: Option<&str>,
     ) -> Self {
         let path = format!("{prefix}{segment}{suffix}");
         let encoded = utf8_percent_encode(segment, set);
         let wire_path = format!("{prefix}{encoded}{suffix}");
         let mut request = Self::get(destination, &path);
         request.wire_path = Some(wire_path);
+        request.log_path = log_segment.map(|mask| format!("{prefix}{mask}{suffix}"));
+        request.private_path_segment = log_segment.map(|_| Secret::new(segment));
         request
     }
 
@@ -253,6 +297,9 @@ impl HttpRequest {
             method,
             path: path.to_owned(),
             wire_path: None,
+            log_path: None,
+            private_path_segment: None,
+            private_query_values: Vec::new(),
             query: Vec::new(),
             body,
             bearer: None,
@@ -272,6 +319,20 @@ impl HttpRequest {
     #[must_use]
     pub fn with_query(mut self, key: &str, value: &str) -> Self {
         self.query.push((key.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Mark one query value as an identifier a log may not print.
+    ///
+    /// A broker that wants its account number as a query parameter
+    /// (`/v1/assets/{symbol}?account_id=…`) has no path segment to withhold:
+    /// the gateway logs the URL of every call it answers, and the query is part
+    /// of it. The value stays on the wire and in [`Self::url`], and
+    /// [`Self::logged_url`] prints `<redacted>` in its place; the gateway cuts
+    /// it out of every diagnostic header and body the destination quotes back.
+    #[must_use]
+    pub fn with_private_query_value(mut self, value: &str) -> Self {
+        self.private_query_values.push(Secret::new(value));
         self
     }
 
@@ -439,8 +500,51 @@ impl HttpRequest {
     /// Complete request URL.
     #[must_use]
     pub fn url(&self) -> String {
-        let base = self.destination.base_url().trim_end_matches('/');
         let path = self.wire_path.as_deref().unwrap_or(&self.path);
+        self.url_for(path)
+    }
+
+    /// The path as a log may print it: the route with a private segment
+    /// replaced by `<redacted>`.
+    ///
+    /// [`Self::path`] stays the real spelling the policy checks and the
+    /// transport use; only a line an operator reads uses this one.
+    #[must_use]
+    pub fn logged_path(&self) -> &str {
+        self.log_path.as_deref().unwrap_or(&self.path)
+    }
+
+    /// The private path segment a logged value must be cut of, when the
+    /// route carries one. Not a credential: it is withheld from every line
+    /// an operator reads, and never from the answer the caller parses.
+    #[must_use]
+    pub fn private_path_segment(&self) -> Option<&Secret> {
+        self.private_path_segment.as_ref()
+    }
+
+    /// The query values a logged line must not print, as presented.
+    #[must_use]
+    pub fn private_query_values(&self) -> &[Secret] {
+        &self.private_query_values
+    }
+
+    /// The request URL as a log may print it: the route, the query and the
+    /// destination, with a private path segment replaced by `<redacted>`.
+    ///
+    /// [`Self::url`] stays the real address the transport sends and the
+    /// policy checks name; only a line an operator reads uses this one.
+    #[must_use]
+    pub fn logged_url(&self) -> String {
+        let path = self
+            .log_path
+            .as_deref()
+            .or(self.wire_path.as_deref())
+            .unwrap_or(&self.path);
+        crate::gateway::without_private_values(&self.url_for(path), &self.private_query_values)
+    }
+
+    fn url_for(&self, path: &str) -> String {
+        let base = self.destination.base_url().trim_end_matches('/');
         let path = path.trim_start_matches('/');
         let mut url = format!("{base}/{path}");
         if !self.query.is_empty() {
@@ -752,5 +856,65 @@ mod tests {
                 "{destination:?} does not use HTTPS"
             );
         }
+    }
+
+    #[test]
+    fn a_private_path_segment_is_asked_for_whole_and_logged_masked() {
+        let request = HttpRequest::get_with_private_path_segment(
+            Destination::FinamApi,
+            "/v1/accounts/",
+            "invented-account",
+            "/transactions",
+        )
+        .with_query("limit", "1000");
+
+        assert_eq!(
+            request.url(),
+            "https://api.finam.ru/v1/accounts/invented%2Daccount/transactions?limit=1000"
+        );
+        assert_eq!(
+            request.logged_url(),
+            "https://api.finam.ru/v1/accounts/<redacted>/transactions?limit=1000"
+        );
+        assert_eq!(
+            request.path(),
+            "/v1/accounts/invented-account/transactions",
+            "the policy sees the real path"
+        );
+        assert!(!request.logged_url().contains("invented-account"));
+    }
+
+    #[test]
+    fn a_private_query_value_is_asked_for_whole_and_logged_masked() {
+        // Finam's asset read carries the account scope in the query, so the
+        // number has no path segment to hide in: the whole URL a log may print
+        // must be cut of it, on the wire it must stay.
+        let request = HttpRequest::get(Destination::FinamApi, "/v1/assets/SBER@MISX")
+            .with_query("account_id", "INV-42/7")
+            .with_private_query_value("INV-42/7");
+
+        assert_eq!(
+            request.url(),
+            "https://api.finam.ru/v1/assets/SBER@MISX?account_id=INV-42%2F7",
+            "the wire carries the number"
+        );
+        assert_eq!(
+            request.logged_url(),
+            "https://api.finam.ru/v1/assets/SBER@MISX?account_id=<redacted>",
+            "the log does not, in either spelling"
+        );
+        assert!(!request.logged_url().contains("INV-42"));
+        assert!(!request.logged_url().contains("INV-42%2F7"));
+    }
+
+    #[test]
+    fn a_symbol_path_segment_stays_in_the_log() {
+        let request = HttpRequest::get_with_symbol_path_segment(
+            Destination::FinamApi,
+            "/v1/assets/",
+            "SBER@MISX",
+        );
+        assert_eq!(request.logged_url(), request.url());
+        assert!(request.logged_url().contains("SBER@MISX"));
     }
 }

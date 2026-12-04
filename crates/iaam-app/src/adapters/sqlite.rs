@@ -14,7 +14,7 @@ use crate::ports::{
     AccountScopeExclusionView, AccountTransferStatementView, AccountView, AliasUpsert, AliasView,
     AnswerRule, BrokerAccessView, BrokerBlockedArrivalRecord, BrokerChannel, BrokerChannelFactory,
     BrokerEnvironment, BrokerPortfolioPositionRecord, BrokerPortfolioSnapshot,
-    BrokerPortfolioSnapshotRecord, BrokerSyncTarget, BrokerVault, CategoryGroupView,
+    BrokerPortfolioSnapshotRecord, BrokerSyncTargets, BrokerVault, CategoryGroupView,
     CategoryRuleUpsert, CategoryRuleView, CategoryStore, CategoryView, ClassificationRuleStore,
     ClassificationRuleView, ContourView, ControlAssertionView, CustodyUpsert, CustodyView,
     DecisionQuery, DecisionRecord, Declared, DeclinedAccountNameView, DocumentToKeep,
@@ -1603,7 +1603,7 @@ impl Store for SqliteAdapter {
         .await
     }
 
-    async fn broker_sync_targets(&self, owner: OwnerId) -> Result<Vec<BrokerSyncTarget>, AppError> {
+    async fn broker_sync_targets(&self, owner: OwnerId) -> Result<BrokerSyncTargets, AppError> {
         self.blocking(move |store| store.broker_sync_targets(owner).map_err(store_error))
             .await
     }

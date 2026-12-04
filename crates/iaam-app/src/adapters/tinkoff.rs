@@ -1655,14 +1655,18 @@ fn adapt_operations_with_currencies(
             continue;
         }
         if matches!(kind, ChannelOperationKind::SecuritiesTransferOut) {
+            // The row's own words stay in the quarantined record beside the
+            // original JSON; the line prints the stage, the operation and the
+            // conclusion only. Its description and both account fields are the
+            // broker's data, and this path now runs on every daily pass.
             tracing::debug!(
                 phase = "map_operations",
                 operation_id,
-                description = ?raw.get("description"),
-                child_operation_ids = ?raw.get("childOperations").and_then(serde_json::Value::as_array).map(|children| children.iter().filter_map(|child| child.get("id").and_then(serde_json::Value::as_str)).collect::<Vec<_>>()),
-                child_descriptions = ?raw.get("childOperations").and_then(serde_json::Value::as_array).map(|children| children.iter().filter_map(|child| child.get("description").and_then(serde_json::Value::as_str)).collect::<Vec<_>>()),
-                destination_account = ?raw.get("destinationAccountId"),
-                recipient_account = ?raw.get("recipientAccountId"),
+                source_kind,
+                children = raw
+                    .get("childOperations")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len),
                 destination = "unpaired",
                 "T-Invest outbound securities evidence; no receiving account inferred"
             );

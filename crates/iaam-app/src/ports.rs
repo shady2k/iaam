@@ -46,7 +46,7 @@ pub use iaam_store::broker_snapshot::{
 pub use iaam_store::market::{
     AccruedInterestRow, Coverage, FxRow, KeyRateRow, PriceRow, RunHandle, RunOutcome, SeriesKey,
 };
-pub use iaam_store::reference::BrokerSyncTarget;
+pub use iaam_store::reference::{BrokerSyncTarget, BrokerSyncTargets};
 pub use iaam_store::reference::CashAssetClass;
 pub use iaam_store::sync_refusals::{SyncRefusalFilter, SyncRefusalRecord};
 use serde::{Deserialize, Serialize};
@@ -1624,7 +1624,8 @@ pub trait Store: Send + Sync {
     /// The owner's bound accounts whose broker access is still active: the
     /// daily queue's broker targets. No broker number and no secret is part of
     /// the answer.
-    async fn broker_sync_targets(&self, owner: OwnerId) -> Result<Vec<BrokerSyncTarget>, AppError>;
+    async fn broker_sync_targets(&self, owner: OwnerId)
+        -> Result<BrokerSyncTargets, AppError>;
 
     async fn list_accounts(&self, owner: OwnerId) -> Result<Vec<AccountView>, AppError>;
     async fn list_account_activity(
@@ -2799,6 +2800,28 @@ pub enum BrokerError {
     Unparsable { broker: String, detail: String },
     #[error("the {broker} adapter reached a state it excludes: {detail}")]
     Adapter { broker: String, detail: String },
+}
+
+impl BrokerError {
+    /// The stable code a log line prints instead of the whole error.
+    ///
+    /// `Refused` and `Unparsable` carry a detail the broker wrote — its refusal
+    /// body, its answer — and a daily pass that printed it would put a
+    /// destination's words in the log. The code names the kind of failure; the
+    /// detail stays where the caller needs it: in the refusal a row is set
+    /// aside with.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::NoAccess { .. } => "no_access",
+            Self::ScopeNotReadOnly { .. } => "scope_not_read_only",
+            Self::Refused { .. } => "refused",
+            Self::Unreachable { .. } => "unreachable",
+            Self::RequestCeiling { .. } => "request_ceiling",
+            Self::Unparsable { .. } => "unparsable",
+            Self::Adapter { .. } => "adapter",
+        }
+    }
 }
 
 /// A channel operation that cannot be accepted into the journal.

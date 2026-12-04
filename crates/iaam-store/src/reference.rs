@@ -29,6 +29,21 @@ pub struct BrokerSyncTarget {
     pub broker: BrokerCode,
 }
 
+/// The daily queue's broker targets, and how many stored bindings could not
+/// be read as one.
+///
+/// A row whose account or broker code does not parse is set aside by name
+/// nowhere — its own words are what failed — and counted instead. It may not
+/// answer for the rows beside it: one corrupted binding in the store used to
+/// make the whole query fail, which the queue read as «no broker targets» and
+/// settled the day with, so no healthy account was synchronised and fixing the
+/// row within the day changed nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrokerSyncTargets {
+    pub targets: Vec<BrokerSyncTarget>,
+    pub unreadable: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRecord {
     pub id: AccountId,
@@ -1413,7 +1428,7 @@ impl SqliteStore {
     /// was revoked or never provisioned cannot be reached, so its binding is
     /// not a target. The query returns no number: a target says what to
     /// synchronise, never what to send.
-    pub fn broker_sync_targets(&self, owner: OwnerId) -> Result<Vec<BrokerSyncTarget>, StoreError> {
+    pub fn broker_sync_targets(&self, owner: OwnerId) -> Result<BrokerSyncTargets, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT bindings.account, bindings.broker
              FROM broker_account_bindings bindings
@@ -1429,18 +1444,23 @@ impl SqliteStore {
         let rows = statement.query_map([owner.inner().to_string()], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
-        let mut targets = Vec::new();
+        let mut read = BrokerSyncTargets::default();
         for row in rows {
             let (account, broker) = row?;
-            targets.push(BrokerSyncTarget {
-                account: AccountId(parse_uuid(&account, "account")?),
-                broker: BrokerCode::parse(&broker).ok_or_else(|| StoreError::InvalidValue {
-                    field: "broker",
-                    value: broker,
-                })?,
-            });
+            let parsed = parse_uuid(&account, "account")
+                .ok()
+                .zip(BrokerCode::parse(&broker));
+            match parsed {
+                Some((account, broker)) => read.targets.push(BrokerSyncTarget {
+                    account: AccountId(account),
+                    broker,
+                }),
+                // The row is set aside and counted; the healthy targets it was
+                // stored beside are still followed.
+                None => read.unreadable += 1,
+            }
         }
-        Ok(targets)
+        Ok(read)
     }
 
     /// The broker's own account number one of the owner's accounts is bound

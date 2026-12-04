@@ -42,11 +42,24 @@ use iaam_store::documents::BrokerCode;
 use time::macros::date;
 use time::{Date, OffsetDateTime, Time};
 
-struct FixedClock(Date);
+/// The instance's clock, held by the test so it can be moved across the UTC
+/// midnight a pass may cross: `Clock::today` is the channel's own calendar.
+struct FixedClock(Mutex<Date>);
+
+impl FixedClock {
+    fn at(day: Date) -> Self {
+        Self(Mutex::new(day))
+    }
+
+    /// The channel's day moves on: the queue reads it at each target's launch.
+    fn set(&self, day: Date) {
+        *self.0.lock().expect("clock") = day;
+    }
+}
 
 impl Clock for FixedClock {
     fn today(&self) -> Date {
-        self.0
+        *self.0.lock().expect("clock")
     }
 }
 
@@ -92,6 +105,9 @@ struct TestBroker {
     accounts: Mutex<Vec<String>>,
     /// The range each traversal was asked for, in launch order.
     ranges: Mutex<Vec<(Date, Date)>>,
+    /// Runs at each traversal's start with its ordinal: a test that needs the
+    /// channel's day to move between two targets moves the clock here.
+    on_call: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
     calls_by_account: Mutex<BTreeMap<String, usize>>,
     operations: Mutex<Vec<SubmittedOperation>>,
 }
@@ -113,9 +129,14 @@ impl TestBroker {
             release: tokio::sync::Notify::new(),
             accounts: Mutex::new(Vec::new()),
             ranges: Mutex::new(Vec::new()),
+            on_call: Mutex::new(None),
             calls_by_account: Mutex::new(BTreeMap::new()),
             operations: Mutex::new(Vec::new()),
         }
+    }
+
+    fn at_each_call(&self, hook: Arc<dyn Fn(usize) + Send + Sync>) {
+        *self.on_call.lock().unwrap_or_else(|error| error.into_inner()) = Some(hook);
     }
 
     fn answer_with(&self, operation: SubmittedOperation) {
@@ -218,6 +239,14 @@ impl BrokerChannel for TestBroker {
         _context: BrokerRequestContext<'_>,
     ) -> Result<ParsedOperations, BrokerError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let hook = self
+            .on_call
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(call);
+        }
         self.accounts
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -336,34 +365,57 @@ fn broker_code(name: &str) -> BrokerCode {
     BrokerCode::parse(name).expect("invented broker code")
 }
 
-async fn instance(
+async fn nameless_instance(
     today: Date,
     broker: Arc<TestBroker>,
-) -> (Arc<iaam_app::AppServices>, Arc<TestFactory>, OwnerId) {
+) -> (
+    Arc<iaam_app::AppServices>,
+    Arc<TestFactory>,
+    Arc<FixedClock>,
+) {
     let adapter = Arc::new(SqliteAdapter::with_broker_key(
         SqliteStore::open_in_memory().expect("application database"),
         Some(Key::from_bytes([7; 32])),
         Arc::new(SilentGateway),
     ));
+    let clock = Arc::new(FixedClock::at(today));
     let mut services = iaam_app::AppServices::new(
         adapter.clone(),
         adapter.clone(),
         adapter.clone(),
         adapter,
-        Arc::new(FixedClock(today)),
+        clock.clone(),
     );
     let factory = Arc::new(TestFactory::new(broker));
     services.channels = factory.clone();
+    (Arc::new(services), factory, clock)
+}
+
+async fn instance(
+    today: Date,
+    broker: Arc<TestBroker>,
+) -> (
+    Arc<iaam_app::AppServices>,
+    Arc<TestFactory>,
+    OwnerId,
+    Arc<FixedClock>,
+) {
+    let (services, factory, clock) = nameless_instance(today, broker).await;
+    let owner = claim_owner(&services).await;
+    (services, factory, owner, clock)
+}
+
+/// The one owner claims his token: before this, the queue has nobody to follow.
+async fn claim_owner(services: &iaam_app::AppServices) -> OwnerId {
     services
         .tokens
         .claim_owner("owner".to_owned())
         .await
         .expect("one owner");
-    let owner = match services.tokens.sole_owner().await.expect("owner") {
+    match services.tokens.sole_owner().await.expect("owner") {
         iaam_app::ports::SoleOwner::Single(owner) => owner,
         other => panic!("one owner expected: {other:?}"),
-    };
-    (Arc::new(services), factory, owner)
+    }
 }
 
 async fn account(services: &iaam_app::AppServices, owner: OwnerId, title: &str) -> AccountId {
@@ -462,7 +514,7 @@ fn deposit(account: AccountId, day: Date, id: &str) -> SubmittedOperation {
 #[tokio::test]
 async fn an_instance_without_a_broker_start_opens_no_broker() {
     let broker = Arc::new(TestBroker::new());
-    let (services, factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, factory, owner, _clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let account = account(&services, owner, "Broker").await;
     bind(&services, owner, account, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
@@ -544,7 +596,7 @@ async fn a_market_only_plan_reads_no_broker_bindings() {
         adapter.clone(),
         adapter.clone(),
         adapter,
-        Arc::new(FixedClock(date!(2026 - 08 - 26))),
+        Arc::new(FixedClock::at(date!(2026 - 08 - 26))),
     );
     let factory = Arc::new(TestFactory::new(broker.clone()));
     services.channels = factory.clone();
@@ -567,7 +619,9 @@ async fn a_market_only_plan_reads_no_broker_bindings() {
     allow(&services, owner, "tinkoff").await;
 
     // Corrupt both halves of the target query's join: a read now returns a
-    // row whose broker code cannot be parsed, so it must fail.
+    // row whose broker code cannot be parsed. The row is set aside and counted
+    // rather than answering for the other rows, and this market-only plan
+    // reads no binding at all.
     let mut store = SqliteStore::open(&path).expect("second connection");
     for statement in [
         "UPDATE broker_access SET broker = ''",
@@ -580,11 +634,13 @@ async fn a_market_only_plan_reads_no_broker_bindings() {
     }
     drop(store);
 
-    let read = services.store.broker_sync_targets(owner).await;
-    assert!(
-        read.is_err(),
-        "the corrupted binding must make every broker target read fail"
-    );
+    let read = services
+        .store
+        .broker_sync_targets(owner)
+        .await
+        .expect("a corrupted row must not fail the whole read");
+    assert_eq!(read.unreadable, 1, "the corrupted binding is counted");
+    assert!(read.targets.is_empty(), "{read:?}");
 
     let writer = LogWriter::default();
     let captured = writer.clone();
@@ -614,7 +670,7 @@ async fn a_market_only_plan_reads_no_broker_bindings() {
     let log = String::from_utf8(captured.0.lock().expect("log buffer").clone())
         .expect("UTF-8 tracing output");
     assert!(
-        !log.contains("broker queue: targets could not be read"),
+        !log.contains("broker queue: stored bindings set aside"),
         "a market-only pass read the broker bindings:\n{log}"
     );
 }
@@ -622,7 +678,7 @@ async fn a_market_only_plan_reads_no_broker_bindings() {
 #[tokio::test]
 async fn a_bound_account_with_disabled_access_is_not_a_target() {
     let broker = Arc::new(TestBroker::new());
-    let (services, factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, factory, owner, _clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let live = account(&services, owner, "Live").await;
     bind(&services, owner, live, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
@@ -650,7 +706,7 @@ async fn a_bound_account_with_disabled_access_is_not_a_target() {
 #[tokio::test]
 async fn one_pass_a_day_reads_the_configured_range_again() {
     let broker = Arc::new(TestBroker::new());
-    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, _factory, owner, clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let account = account(&services, owner, "Broker").await;
     bind(&services, owner, account, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
@@ -673,6 +729,9 @@ async fn one_pass_a_day_reads_the_configured_range_again() {
         "a second tick the same day sends nothing"
     );
 
+    // The channel's day is what the queue reads at each target's launch, so
+    // the test moves the clock with the slot; `to` follows the clock.
+    clock.set(date!(2026 - 08 - 27));
     let tomorrow = scheduler.tick_report(slot(date!(2026 - 08 - 27))).await;
     assert_eq!(tomorrow.broker.len(), 1, "{tomorrow:?}");
     assert_eq!(tomorrow.broker[0].to, date!(2026 - 08 - 27));
@@ -682,7 +741,7 @@ async fn one_pass_a_day_reads_the_configured_range_again() {
 #[tokio::test]
 async fn a_manual_run_and_the_scheduled_pass_make_one_traversal() {
     let broker = Arc::new(TestBroker::holding());
-    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, _factory, owner, _clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let account = account(&services, owner, "Broker").await;
     bind(&services, owner, account, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
@@ -748,7 +807,7 @@ async fn a_manual_run_and_the_scheduled_pass_make_one_traversal() {
 #[tokio::test]
 async fn an_operation_outside_the_range_is_reported_as_partial() {
     let broker = Arc::new(TestBroker::new());
-    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, _factory, owner, _clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let account = account(&services, owner, "Broker").await;
     bind(&services, owner, account, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
@@ -797,7 +856,7 @@ async fn an_operation_outside_the_range_is_reported_as_partial() {
 async fn one_target_failing_does_not_stop_the_next() {
     let broker = Arc::new(TestBroker::new());
     broker.fail_first.store(true, Ordering::SeqCst);
-    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, _factory, owner, _clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let first = account(&services, owner, "First").await;
     let second = account(&services, owner, "Second").await;
     bind(&services, owner, first, "tinkoff").await;
@@ -835,7 +894,7 @@ async fn one_target_failing_does_not_stop_the_next() {
 #[tokio::test]
 async fn a_rate_limited_target_is_reported_as_a_failed_sync_and_the_next_one_still_runs() {
     let broker = Arc::new(TestBroker::new());
-    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, _factory, owner, _clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let limited = account(&services, owner, "Limited").await;
     let other = account(&services, owner, "Other").await;
     bind(&services, owner, limited, "tinkoff").await;
@@ -895,7 +954,7 @@ async fn a_rate_limited_target_is_reported_as_a_failed_sync_and_the_next_one_sti
 async fn a_failed_pass_is_not_retried_the_same_day_but_runs_tomorrow() {
     let broker = Arc::new(TestBroker::new());
     broker.fail_first.store(true, Ordering::SeqCst);
-    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, _factory, owner, clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let account = account(&services, owner, "Broker").await;
     bind(&services, owner, account, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
@@ -917,6 +976,7 @@ async fn a_failed_pass_is_not_retried_the_same_day_but_runs_tomorrow() {
         "a failed target is left until the next day, not knocked on again"
     );
 
+    clock.set(date!(2026 - 08 - 27));
     let tomorrow = scheduler.tick_report(slot(date!(2026 - 08 - 27))).await;
     assert_eq!(tomorrow.broker.len(), 1, "{tomorrow:?}");
     assert_eq!(tomorrow.broker[0].status, BrokerTargetStatus::Success);
@@ -926,7 +986,7 @@ async fn a_failed_pass_is_not_retried_the_same_day_but_runs_tomorrow() {
 #[tokio::test]
 async fn the_scheduled_pass_names_no_token_and_a_repeat_is_a_duplicate() {
     let broker = Arc::new(TestBroker::new());
-    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, _factory, owner, clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let account = account(&services, owner, "Broker").await;
     bind(&services, owner, account, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
@@ -993,6 +1053,7 @@ async fn the_scheduled_pass_names_no_token_and_a_repeat_is_a_duplicate() {
         "the daily queue presents no token and fabricates none"
     );
 
+    clock.set(date!(2026 - 08 - 27));
     let second = scheduler.tick_report(slot(date!(2026 - 08 - 27))).await;
     assert_eq!(second.broker.len(), 1, "{second:?}");
     assert_eq!(second.broker[0].status, BrokerTargetStatus::Success);
@@ -1012,7 +1073,7 @@ async fn the_scheduled_pass_names_no_token_and_a_repeat_is_a_duplicate() {
 #[tokio::test]
 async fn an_unbound_broker_produces_no_target() {
     let broker = Arc::new(TestBroker::new());
-    let (services, factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, factory, owner, _clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     account(&services, owner, "Unbound").await;
     allow(&services, owner, "tinkoff").await;
 
@@ -1029,7 +1090,7 @@ async fn an_unbound_broker_produces_no_target() {
 #[tokio::test]
 async fn a_repeat_tick_sends_only_the_account_a_manual_run_held() {
     let broker = Arc::new(TestBroker::holding());
-    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, factory, owner, _clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let held = account(&services, owner, "Held").await;
     let successful = account(&services, owner, "Successful").await;
     let refused = account(&services, owner, "Refused").await;
@@ -1092,6 +1153,12 @@ async fn a_repeat_tick_sends_only_the_account_a_manual_run_held() {
         1
     );
     assert_eq!(broker.ranges().len(), 3, "manual + the two free accounts");
+    assert_eq!(
+        factory.opened().len(),
+        2,
+        "the account a manual run holds is not opened at all: its answer is \
+         the shared claim, not the channel's"
+    );
 
     broker.release();
     manual.await.expect("manual task").expect("manual sync");
@@ -1115,7 +1182,7 @@ async fn a_repeat_tick_sends_only_the_account_a_manual_run_held() {
 #[tokio::test]
 async fn a_busy_market_series_does_not_restart_the_settled_broker_half() {
     let broker = Arc::new(TestBroker::new());
-    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, _factory, owner, _clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let account = account(&services, owner, "Broker").await;
     bind(&services, owner, account, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
@@ -1186,7 +1253,9 @@ async fn a_busy_market_series_does_not_restart_the_settled_broker_half() {
 #[tokio::test]
 async fn the_broker_range_ends_on_the_channel_day_at_half_past_midnight() {
     let broker = Arc::new(TestBroker::new());
-    let (services, factory, owner) = instance(date!(2026 - 12 - 04), broker.clone()).await;
+    // The instance's clock reads the channel's day: 00:30 MSK on the 4th is
+    // the 3rd in UTC, which is what `Clock::today` answers here.
+    let (services, factory, owner, _clock) = instance(date!(2026 - 12 - 03), broker.clone()).await;
     let tinkoff = account(&services, owner, "T-Invest").await;
     let finam = account(&services, owner, "Finam").await;
     bind(&services, owner, tinkoff, "tinkoff").await;
@@ -1225,9 +1294,69 @@ async fn the_broker_range_ends_on_the_channel_day_at_half_past_midnight() {
 }
 
 #[tokio::test]
+async fn each_target_reads_the_channel_day_at_its_own_launch() {
+    let broker = Arc::new(TestBroker::new());
+    // The pass begins at 02:59 MSK on the 4th, so the channel's day is the
+    // 3rd in UTC; its first target answers after UTC midnight.
+    let (services, _factory, owner, clock) = instance(date!(2026 - 12 - 03), broker.clone()).await;
+    for title in ["First", "Second"] {
+        let id = account(&services, owner, title).await;
+        bind(&services, owner, id, "tinkoff").await;
+    }
+    allow(&services, owner, "tinkoff").await;
+    let advancing = clock.clone();
+    broker.at_each_call(Arc::new(move |call| {
+        if call == 1 {
+            advancing.set(date!(2026 - 12 - 04));
+        }
+    }));
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+    let tick = scheduler
+        .tick_report(moscow(date!(2026 - 12 - 04), 2, 59))
+        .await;
+
+    assert_eq!(tick.broker.len(), 2, "{tick:?}");
+    assert_eq!(
+        broker.ranges(),
+        vec![
+            (date!(2026 - 08 - 01), date!(2026 - 12 - 03)),
+            (date!(2026 - 08 - 01), date!(2026 - 12 - 04)),
+        ],
+        "the day is read at each target's launch, not once for the pass"
+    );
+}
+
+#[tokio::test]
+async fn a_slot_waits_for_an_owner_who_claims_after_the_plan_started() {
+    let broker = Arc::new(TestBroker::new());
+    let (services, _factory, _clock) = nameless_instance(date!(2026 - 12 - 04), broker.clone()).await;
+
+    let scheduler = MarketScheduler::new(services.clone());
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+
+    // The plan started at 19:05 and nobody had claimed the owner's token.
+    let early = scheduler.tick_report(slot(date!(2026 - 12 - 04))).await;
+    assert!(early.is_empty(), "{early:?}");
+    assert_eq!(broker.calls(), 0, "no owner, so no target was sent");
+
+    // The owner appears five minutes later: the slot is still owed to him.
+    let owner = claim_owner(&services).await;
+    let id = account(&services, owner, "Broker").await;
+    bind(&services, owner, id, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+
+    let catch_up = scheduler.tick_report(slot(date!(2026 - 12 - 04))).await;
+    assert_eq!(catch_up.broker.len(), 1, "{catch_up:?}");
+    assert_eq!(catch_up.broker[0].status, BrokerTargetStatus::Success);
+    assert_eq!(broker.calls(), 1);
+}
+
+#[tokio::test]
 async fn a_start_before_the_slot_catches_up_once_and_waits_for_tonight() {
     let broker = Arc::new(TestBroker::new());
-    let (services, _factory, owner) = instance(date!(2026 - 12 - 04), broker.clone()).await;
+    let (services, _factory, owner, _clock) = instance(date!(2026 - 12 - 04), broker.clone()).await;
     let account = account(&services, owner, "Broker").await;
     bind(&services, owner, account, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
@@ -1272,7 +1401,7 @@ async fn a_start_before_the_slot_catches_up_once_and_waits_for_tonight() {
 #[tokio::test]
 async fn a_late_operation_inside_a_read_range_is_recorded_by_the_next_slot() {
     let broker = Arc::new(TestBroker::new());
-    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let (services, _factory, owner, clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
     let account = account(&services, owner, "Broker").await;
     bind(&services, owner, account, "tinkoff").await;
     allow(&services, owner, "tinkoff").await;
@@ -1291,9 +1420,11 @@ async fn a_late_operation_inside_a_read_range_is_recorded_by_the_next_slot() {
     // A row arrives late, inside the range the first pass had already read.
     broker.answer_with(deposit(account, date!(2026 - 08 - 21), "invented-op-2"));
 
+    clock.set(date!(2026 - 08 - 27));
     let next = scheduler.tick_report(slot(date!(2026 - 08 - 27))).await;
-    // The first row is recognised as a duplicate; the late one is recorded.
-    assert_eq!(next.broker[0].recorded, 2, "{next:?}");
+    // The first row is recognised as a duplicate; only the late one is a new
+    // fact, and the count says what the journal gained.
+    assert_eq!(next.broker[0].recorded, 1, "{next:?}");
     assert_eq!(next.broker[0].duplicates, 1, "{next:?}");
     assert_eq!(
         broker.ranges(),

@@ -982,13 +982,6 @@ struct SlotPass {
     pending_broker: BTreeSet<BrokerTargetKey>,
 }
 
-/// The day the broker channel dates its answers by: UTC, the calendar both
-/// Finam and T-Invest stamp their snapshots in. The schedule itself is read
-/// in Moscow time, so at 00:30 MSK the channel's day is still yesterday's.
-fn channel_date(now: OffsetDateTime) -> Date {
-    now.to_offset(UtcOffset::UTC).date()
-}
-
 /// Scheduler for the daily queue: market series and bound broker accounts.
 ///
 /// The plan is the deployment's word on what to follow; the targets it runs
@@ -1102,8 +1095,9 @@ impl MarketScheduler {
     > {
         let owner = match self.services.tokens.sole_owner().await? {
             SoleOwner::Single(owner) => owner,
-            // No owner, or several: there is nothing one queue could follow.
-            SoleOwner::None | SoleOwner::Several => {
+            // Several owners: one queue has no owner to follow, and the pass
+            // says so once rather than every minute.
+            SoleOwner::Several => {
                 self.jobs
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1114,6 +1108,11 @@ impl MarketScheduler {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 return Ok((Vec::new(), Vec::new(), true));
             }
+            // No owner yet: nothing was read and nothing was asked, so the
+            // slot has **not** been served. An instance whose owner claimed
+            // his token at 08:05 still catches the 08:00 plan up; settling
+            // here was what made him wait for the evening's slot.
+            SoleOwner::None => return Ok((Vec::new(), Vec::new(), false)),
         };
         let slot_pass = self.slot_plan(plan, owner, slot, now).await?;
         let schedule = plan.schedule();
@@ -1187,7 +1186,21 @@ impl MarketScheduler {
         // Through the slot's day, not through `Date::MAX`: a sale agreed that
         // day for settlement the next has already left the position, and the
         // queue follows what was held then.
-        let events = self.services.store.load_events_through(owner, slot).await?;
+        //
+        // Read only when a target names a fact in it: the CBR's daily sheet
+        // needs a date and not a journal, and a broker-only plan reads the
+        // journal itself beside its deduplication. Loading and decoding every
+        // dated event for a plan that names no instrument was the queue's
+        // largest per-pass read and answered nothing (iaam-fq7qb review).
+        let needs_facts = plan
+            .series()
+            .iter()
+            .any(|series| !matches!(series, MarketSeries::CbrDaily));
+        let events = if needs_facts {
+            self.services.store.load_events_through(owner, slot).await?
+        } else {
+            Vec::new()
+        };
         let general = first_event_date(&events, None);
 
         // A map, not a vector: one target per key, and a lookup that does not
@@ -1232,18 +1245,25 @@ impl MarketScheduler {
         // pass has no broker target to name, and reading them would turn a
         // store fault into a warning about a half the owner did not enable.
         let broker_targets = match broker_from {
-            Some(_) => match self.services.store.broker_sync_targets(owner).await {
-                Ok(targets) => targets,
-                Err(error) => {
+            Some(_) => {
+                // A store that cannot answer is a failure of this pass, not
+                // «no targets»: an empty list settles the slot as served, so
+                // the queue would have reported a whole day covered while
+                // every bound account went unsynchronised.
+                let read = self.services.store.broker_sync_targets(owner).await?;
+                if read.unreadable > 0 {
+                    // One unreadable binding does not answer for the healthy
+                    // ones beside it; it is counted, and the rest are followed.
                     tracing::warn!(
                         at = %now,
-                        outcome = "failure",
-                        reason = error.code(),
-                        "broker queue: targets could not be read"
+                        outcome = "skipped",
+                        rows = read.unreadable,
+                        reason = "unreadable_binding",
+                        "broker queue: stored bindings set aside"
                     );
-                    Vec::new()
                 }
-            },
+                read.targets
+            }
             None => Vec::new(),
         };
         let pending_market = desired.keys().cloned().collect();
@@ -1300,9 +1320,11 @@ impl MarketScheduler {
             pending.clear();
             return Vec::new();
         };
-        // The moment this pass launches, read on the channel's calendar: at
-        // 00:30 MSK the channels still date their answers by yesterday.
-        let to = channel_date(now);
+        // Read on the channel's calendar: at 00:30 MSK the channels still
+        // date their answers by yesterday. Each target reads it again at its
+        // own launch below — a pass that began at 02:59 MSK reaches a broker
+        // target after 03:00 MSK, and that target's answer is dated today.
+        let to = self.channel_day();
         if from > to {
             tracing::info!(
                 at = %now,
@@ -1326,6 +1348,27 @@ impl MarketScheduler {
             }
             let account = target.account;
             let broker = target.broker.clone();
+            // Asked before the channel: opening it reads the stored access and
+            // writes the operation-kind dictionary, which is a write
+            // transaction. An account a manual sync holds needs none of that,
+            // and the answer is the same as the one the sync would give after
+            // opening — this just does not pay for it.
+            if self.services.running_syncs.is_held(owner, account) {
+                let result = BrokerQueueResult {
+                    account,
+                    broker: broker.as_str().to_owned(),
+                    from,
+                    to,
+                    status: BrokerTargetStatus::Skipped,
+                    reason_code: Some("sync_in_progress"),
+                    recorded: 0,
+                    duplicates: 0,
+                    set_aside: 0,
+                };
+                log_broker_result(now, &result);
+                results.push(result);
+                continue;
+            }
             let channel = match self
                 .services
                 .channels
@@ -1352,6 +1395,8 @@ impl MarketScheduler {
                     continue;
                 }
             };
+            // The channel's day at this target's launch, not the pass's.
+            let to = self.channel_day();
             let request = BrokerSyncRequest {
                 broker_code: broker.clone(),
                 account,
@@ -1375,7 +1420,11 @@ impl MarketScheduler {
                             BrokerTargetStatus::Success
                         },
                         reason_code: partial,
-                        recorded: outcome.recorded.len(),
+                        recorded: outcome
+                            .recorded
+                            .iter()
+                            .filter(|verdict| verdict.records_new_fact())
+                            .count(),
                         duplicates: outcome.duplicates,
                         set_aside: outcome.set_aside,
                     }
@@ -1530,6 +1579,17 @@ impl MarketScheduler {
                 }
             }
         }
+    }
+
+    /// The channel's day as the instance's clock reads it now.
+    ///
+    /// Read at each broker target's launch, not once per pass: a pass that
+    /// begins at 02:59 MSK and reaches its second target after 03:00 MSK would
+    /// otherwise ask for yesterday while that target's answer is dated today.
+    /// The clock's date is UTC, the calendar both broker channels stamp their
+    /// snapshots in.
+    fn channel_day(&self) -> Date {
+        self.services.clock.today()
     }
 
     fn slot_is_settled(&self, slot: Date) -> bool {

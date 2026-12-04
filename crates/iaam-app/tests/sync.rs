@@ -3040,6 +3040,170 @@ async fn finam_securities_lending_income_without_symbol_is_persisted_as_gross_ca
     );
 }
 
+// --- iaam-fq7qb review: the account number stays out of the adapter's log ---
+
+/// The real Finam adapter over a synthetic transport: the asset read takes the
+/// account scope in its query, and its refusal quotes the number back — in the
+/// body literally and in `Location` percent-encoded. Every request the transport
+/// saw is kept, so the test can prove the number did reach the wire.
+#[derive(Clone)]
+struct QuotingFinam {
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+/// The invented broker account of this test. A dash keeps Finam's path rules
+/// happy and still has two spellings — the literal `INV-42-7` and the encoded
+/// `INV%2D42%2D7` a `Location` header carries — which is the case the
+/// literal-only cut missed.
+const QUOTED_ACCOUNT: &str = "INV-42-7";
+
+impl Transport for QuotingFinam {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(request.url());
+        if request.path().ends_with("/v1/sessions") {
+            return Ok(HttpResponse {
+                status: 200,
+                body: br#"{"token":"invented-finam-session"}"#.to_vec(),
+                ..Default::default()
+            });
+        }
+        if request.path().contains("/transactions") {
+            return Ok(HttpResponse {
+                status: 200,
+                body: br#"{"transactions":[{"id":"cccccccc-0000-0000-0000-000000000009",
+                    "timestamp":"2026-03-15T10:00:00Z", "category":"DIVIDEND",
+                    "symbol":"INVENTED@MISX",
+                    "change":{"units":"25","nanos":0,"currencyCode":"rub"}}]}"#
+                    .to_vec(),
+                ..Default::default()
+            });
+        }
+        if request.path().contains("/assets/") {
+            // The refusal Finam gives an asset read it will not answer, quoting
+            // the account it was asked about in both spellings.
+            return Ok(HttpResponse {
+                status: 404,
+                body: format!(
+                    r#"{{"message":"Invalid arguments: account_id {QUOTED_ACCOUNT} is not known","code":"40002"}}"#
+                )
+                .into_bytes(),
+                location: Some(format!(
+                    "https://api.finam.ru/v1/accounts/INV%2D42%2D7/assets/INVENTED%40MISX"
+                )),
+                content_type: Some("application/json".to_owned()),
+                ..Default::default()
+            });
+        }
+        panic!("unexpected Finam request: {}", request.path());
+    }
+}
+
+#[tokio::test]
+async fn a_finam_asset_read_and_its_refusal_keep_the_account_out_of_the_log() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+    });
+    let time = Arc::new(FakeTime {
+        now: Mutex::new(Instant::now()),
+        wall: Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_774_958_400)),
+    });
+    let transport = QuotingFinam {
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let gateway = Gateway::with_parts_for_database(
+        transport.clone(),
+        BUDGETS,
+        Arc::clone(&time) as Arc<dyn GatewayClock>,
+        time as Arc<dyn Sleeper>,
+        iaam_http::BrokerEgress::On,
+        &broker_egress_database(),
+    )
+    .expect("gateway");
+    let key = Key::from_bytes([5; 32]);
+    let token = open(&key, &seal(&key, "invented-finam-token")).expect("token");
+    let (_, seed) = seed_for("finam").expect("Finam dictionary");
+    let (dictionary, unreadable) = OperationKindDictionary::build(seed.iter().copied());
+    assert!(unreadable.is_empty());
+    let channel = iaam_app::adapters::finam::FinamChannel::new(
+        iaam_broker::finam::FinamClient::new(token, Arc::new(gateway)),
+        SourceId::new_random(),
+        dictionary,
+        Arc::clone(&services.directory),
+    );
+
+    let writer = AccountingLogWriter::default();
+    let captured = writer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let parsed = channel
+        .fetch_operations(
+            account,
+            QUOTED_ACCOUNT,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+            BrokerRequestContext {
+                deadline: None,
+                allowance: &RequestAllowance::new(16),
+                known: &[],
+            },
+        )
+        .await
+        .expect("the page is read even when one row is set aside");
+    drop(_subscriber);
+
+    assert_eq!(
+        parsed.quarantined.len(),
+        1,
+        "the row whose symbol could not be described is set aside: {parsed:?}"
+    );
+    assert!(
+        parsed.quarantined[0]
+            .reason
+            .contains("not resolved to an instrument"),
+        "{:?}",
+        parsed.quarantined[0].reason
+    );
+
+    let requests = transport
+        .requests
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert!(
+        requests
+            .iter()
+            .any(|url| url.contains("/v1/assets/INVENTED@MISX?account_id=") && url.contains("INV-42")),
+        "the account number reaches the wire in the asset query: {requests:?}"
+    );
+
+    let log = String::from_utf8(captured.0.lock().expect("log buffer").clone())
+        .expect("UTF-8 tracing output");
+    for spelling in ["INV-42-7", "INV%2D42%2D7", "INV%2d42%2d7", "INV-42"] {
+        assert!(
+            !log.contains(spelling),
+            "the account number {spelling} reached the log:\n{log}"
+        );
+    }
+    assert!(
+        !log.contains(&format!("account_id {QUOTED_ACCOUNT}")),
+        "the refusal body reached the log with the account in it:\n{log}"
+    );
+    assert!(
+        log.contains("broker instrument refused") || log.contains("description failed"),
+        "the refusal is still reported as a code:\n{log}"
+    );
+}
+
 struct CatalogueFinam;
 
 impl Transport for CatalogueFinam {

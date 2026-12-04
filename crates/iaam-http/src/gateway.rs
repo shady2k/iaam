@@ -196,6 +196,13 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         destination: Destination::FinamApi,
+        scope: MethodScope::Named("AccountsService.Trades"),
+        documented: Some(200),
+        used: 100,
+        window: MINUTE,
+    },
+    Budget {
+        destination: Destination::FinamApi,
         scope: MethodScope::Named("AssetsService.GetAsset"),
         documented: Some(200),
         used: 100,
@@ -880,7 +887,9 @@ fn scrub_reading_answer(mut response: HttpResponse, request: &HttpRequest) -> Ht
 /// own to scrub — and a private path segment, which is not a credential but
 /// must not be printed either.
 pub(crate) fn redaction_of(request: &HttpRequest) -> impl Iterator<Item = &Secret> {
-    credentials_of(request).chain(request.private_path_segment())
+    credentials_of(request)
+        .chain(request.private_path_segment())
+        .chain(request.private_query_values().iter())
 }
 
 /// The credentials alone: what a successful reading answer is cut of. A
@@ -913,15 +922,82 @@ where
     I: IntoIterator<Item = &'a Secret>,
 {
     let value = value?;
+    Some(without_private_values(value, secrets))
+}
+
+/// `value` with every occurrence of each private value cut out.
+///
+/// A destination that quotes a value back need not spell it the way the
+/// request did: a `Location` header carries the account number
+/// percent-encoded, and a replacement that looked only for the literal
+/// spelling left that copy in the log. Every spelling of each value — the
+/// literal one and the encoded ones — is replaced by [`REDACTED_TEXT`].
+pub(crate) fn without_private_values<'a, I>(value: &str, secrets: I) -> String
+where
+    I: IntoIterator<Item = &'a Secret>,
+{
     let mut kept = value.to_owned();
     for secret in secrets {
         let exposed = secret.expose();
         if !exposed.is_empty() {
-            kept = kept.replace(exposed, REDACTED_TEXT);
+            kept = redact_value(&kept, exposed);
         }
     }
-    Some(kept)
+    kept
 }
+
+/// `value` with every occurrence of `secret` replaced by [`REDACTED_TEXT`],
+/// each character of the secret matching either its literal spelling or its
+/// percent-encoded one in either case.
+///
+/// A destination quotes a value the way its own writer chose: a `Location` may
+/// encode one character and leave the next literal (`INV-42%2F7`), so replacing
+/// whole *spellings* of the value misses every mixed form. Matching character
+/// by character catches them all, and the longest match wins only where it must:
+/// a literal character is preferred, and an encoded one needs its `%XX` pair.
+fn redact_value(value: &str, secret: &str) -> String {
+    let wanted: Vec<char> = secret.chars().collect();
+    let haystack: Vec<char> = value.chars().collect();
+    let mut kept = String::with_capacity(value.len());
+    let mut index = 0;
+    'outer: while index < haystack.len() {
+        if haystack[index] == wanted[0] || encoded_byte_at(&haystack, index) == Some(wanted[0]) {
+            let mut at = index;
+            for wanted_char in &wanted {
+                if at >= haystack.len() {
+                    break;
+                }
+                if haystack[at] == *wanted_char {
+                    at += 1;
+                } else if encoded_byte_at(&haystack, at) == Some(*wanted_char) {
+                    at += 3;
+                } else {
+                    kept.push(haystack[index]);
+                    index += 1;
+                    continue 'outer;
+                }
+            }
+            kept.push_str(REDACTED_TEXT);
+            index = at;
+            continue;
+        }
+        kept.push(haystack[index]);
+        index += 1;
+    }
+    kept
+}
+
+/// The byte a `%XX` triple at `at` spells, when one is there.
+fn encoded_byte_at(haystack: &[char], at: usize) -> Option<char> {
+    if haystack.get(at) != Some(&'%') {
+        return None;
+    }
+    let high = haystack.get(at + 1)?.to_digit(16)?;
+    let low = haystack.get(at + 2)?.to_digit(16)?;
+    u8::try_from(high * 16 + low).ok().map(char::from)
+}
+
+
 
 /// `bytes` with every occurrence of each secret cut out, else the bytes
 /// as they were. No secret, or an empty one, leaves the bytes as they
@@ -935,7 +1011,39 @@ where
 {
     let mut kept = bytes.to_vec();
     for secret in secrets {
-        kept = redact_secret_from(&kept, secret.expose().as_bytes());
+        let exposed = secret.expose();
+        if exposed.is_empty() {
+            continue;
+        }
+        // A body that is UTF-8 gets the same per-character cut a header does,
+        // so a mixed spelling (`INV-42%2F7`) loses the whole value and not just
+        // the escape inside it.
+        if let Ok(text) = std::str::from_utf8(&kept) {
+            kept = redact_value(text, exposed).into_bytes();
+            continue;
+        }
+        kept = redact_secret_from(&kept, exposed.as_bytes());
+        // The spellings a logged header is cut of: a body may quote the value
+        // percent-encoded, in either case, and a literal-only cut kept that
+        // copy. One encoded byte at a time, so a mixed form is cut too.
+        for byte in exposed.bytes() {
+            if byte.is_ascii_alphanumeric() {
+                continue;
+            }
+            kept = redact_encoded_bytes(&kept, byte);
+        }
+    }
+    kept
+}
+
+/// `bytes` with every percent-encoded spelling of `byte` — upper and lower
+/// case — replaced by [`REDACTED`]. Used for one byte at a time on a whole
+/// secret already matched literally: only an escape of a character the secret
+/// itself contains is removed, never another value's escape of a different one.
+fn redact_encoded_bytes(bytes: &[u8], byte: u8) -> Vec<u8> {
+    let mut kept = bytes.to_vec();
+    for escape in [format!("%{byte:02X}"), format!("%{byte:02x}")] {
+        kept = redact_secret_from(&kept, escape.as_bytes());
     }
     kept
 }
@@ -1175,6 +1283,10 @@ fn broker_budget_key(destination: Destination, path: &str) -> Option<&'static st
             if let Some(account) = account_path.strip_suffix("/transactions") {
                 return (!account.is_empty() && !account.contains('/'))
                     .then_some("AccountsService.Transactions");
+            }
+            if let Some(account) = account_path.strip_suffix("/trades") {
+                return (!account.is_empty() && !account.contains('/'))
+                    .then_some("AccountsService.Trades");
             }
             (!account_path.is_empty() && !account_path.contains('/'))
                 .then_some("AccountsService.GetAccount")
@@ -1925,6 +2037,15 @@ impl<T: Transport + 'static> Gateway<T> {
                 // The destination's own "no" (a redirect, a 401 for a
                 // revoked token, a 404): where a redirect points, the
                 // body's type, and the request id its support asks for.
+                //
+                // The location is cut of every private value the request
+                // named, in each spelling: a redirect quotes the account
+                // percent-encoded, and printing it as it arrived put the
+                // number back in the log the URL beside it had just withheld.
+                let location = without_private_values(
+                    location.as_deref().unwrap_or("-"),
+                    redaction_of(request),
+                );
                 tracing::warn!(
                     destination = ?destination,
                     method,
@@ -1933,7 +2054,7 @@ impl<T: Transport + 'static> Gateway<T> {
                     elapsed_ms,
                     status,
                     request_id = request_id.as_deref().unwrap_or("-"),
-                    location = location.as_deref().unwrap_or("-"),
+                    location = ?location,
                     content_type = content_type.as_deref().unwrap_or("-"),
                     refusal = refusal.kind(),
                     "outbound call refused"
@@ -2970,6 +3091,30 @@ mod tests {
     use crate::RequestAllowance;
     use crate::resilience::MAX_NAMED_WAIT;
     use crate::test_log::Log;
+
+    #[test]
+    fn a_quoted_account_is_cut_from_a_header_in_every_spelling() {
+        // A refusal may quote the account back: literally in a body, and
+        // percent-encoded in a `Location`. Replacing only the literal
+        // spelling left the encoded copy in the log.
+        let secret = Secret::new("INV-42/7");
+        let masked = without_private_values(
+            "Location: https://api.finam.ru/v1/accounts/INV-42%2f7/x IN-42/7 LITERAL INV-42/7",
+            &[secret.clone()],
+        );
+        assert!(!masked.contains("INV-42%2f7"), "{masked}");
+        assert!(!masked.contains("INV-42%2F7"), "{masked}");
+        assert!(!masked.contains("INV-42/7"), "{masked}");
+        assert!(masked.contains("IN-42/7"), "only the account is cut: {masked}");
+        assert_eq!(
+            redacted_bytes(b"{\"account\":\"INV-42%2F7\"}", [&secret]),
+            BRACKETED_REDACTED,
+            "a body is cut of the encoded spelling too"
+        );
+    }
+
+    /// What a scrubbed body of the test above must read as.
+    const BRACKETED_REDACTED: &[u8] = b"{\"account\":\"<redacted>\"}";
 
     #[test]
     fn broker_egress_refusals_are_distinguished_from_other_gateway_errors() {

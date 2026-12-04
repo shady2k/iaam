@@ -228,6 +228,10 @@ impl FinamClient {
                 // required in prod however the docs call it optional
                 // (found by the live walk, iaam-vg8te.1.3).
                 .with_query("account_id", account_id)
+                // The account scope rides the query, so the query is what a
+                // logged line would print: the number is withheld from it the
+                // same way the transaction route withholds its path segment.
+                .with_private_query_value(account_id)
                 .with_bare_token(token)
                 .with_request_allowance(allowance.clone())
             })

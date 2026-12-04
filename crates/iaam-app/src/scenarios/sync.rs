@@ -225,6 +225,17 @@ pub async fn list_broker_accounts(
 pub struct RunningSyncs(Mutex<HashSet<(OwnerId, AccountId)>>);
 
 impl RunningSyncs {
+    /// Whether some run holds `(owner, account)` right now.
+    ///
+    /// The daily queue asks before it opens a channel: an account a manual sync
+    /// occupies needs no connection, no access read and no dictionary write,
+    /// and opening one only to be refused put the queue's writes beside the
+    /// sync's own for every minute of the hold.
+    #[must_use]
+    pub fn is_held(&self, owner: OwnerId, account: AccountId) -> bool {
+        self.running().contains(&(owner, account))
+    }
+
     /// Claims `(owner, account)` for one sync, or refuses while another holds it.
     fn claim(&self, owner: OwnerId, account: AccountId) -> Result<SyncClaim<'_>, AppError> {
         if self.running().insert((owner, account)) {

@@ -203,7 +203,7 @@ impl TinkoffChannel {
             || (diagnostic && !self.client.diagnostic_report_allowed().await)
         {
             tracing::debug!(
-                phase = "broker_report", account, from = %from, to = %to,
+                phase = "broker_report", from = %from, to = %to,
                 status = "skipped", reason = "low_rate_capacity_or_host_pause",
                 "broker report deferred"
             );
@@ -212,7 +212,7 @@ impl TinkoffChannel {
             ));
         }
         tracing::debug!(
-            phase = "broker_report", step = "generate", account,
+            phase = "broker_report", step = "generate",
             from = %from, to = %to, "requesting broker settlement report"
         );
         let response = self
@@ -225,7 +225,7 @@ impl TinkoffChannel {
                 read,
             )
             .await;
-        trace_report_response("generate", None, account, period, &response);
+        trace_report_response("generate", None, period, &response);
         let body = response.map_err(tinkoff_error)?;
         let task = parse_broker_report_task(&body).map_err(|error| {
             tracing::warn!(
@@ -251,7 +251,7 @@ impl TinkoffChannel {
                     || (diagnostic && !self.client.diagnostic_report_allowed().await)
                 {
                     tracing::debug!(
-                        phase = "broker_report", account, from = %from, to = %to,
+                        phase = "broker_report", from = %from, to = %to,
                         page = page_number, status = "skipped", reason = "low_rate_capacity_or_host_pause",
                         "broker report deferred"
                     );
@@ -261,7 +261,7 @@ impl TinkoffChannel {
                 }
                 tracing::debug!(
                     phase = "broker_report", step = "get", page = page_number,
-                    account, from = %from, to = %to,
+                    from = %from, to = %to,
                     "requesting broker settlement report page"
                 );
                 let response = self
@@ -274,7 +274,7 @@ impl TinkoffChannel {
                         read,
                     )
                     .await;
-                trace_report_response("get", Some(page_number), account, period, &response);
+                trace_report_response("get", Some(page_number), period, &response);
                 match response {
                     Err(TinkoffError::UnexpectedStatus { status: 400, body })
                         if report_not_ready(&body) && polls < REPORT_PENDING_RETRIES =>
@@ -282,7 +282,7 @@ impl TinkoffChannel {
                         let delay = std::time::Duration::from_secs((1 << polls).min(30));
                         if !poll_fits_deadline(context.deadline, delay) {
                             tracing::debug!(
-                                phase = "broker_report", step = "get", account,
+                                phase = "broker_report", step = "get",
                                 from = %from, to = %to, page = page_number,
                                 wait_ms = delay.as_millis(), reason = "sync_deadline_before_poll",
                                 "broker report pending poll omitted"
@@ -293,7 +293,7 @@ impl TinkoffChannel {
                         }
                         polls += 1;
                         tracing::debug!(
-                            phase = "broker_report", step = "get", account,
+                            phase = "broker_report", step = "get",
                             from = %from, to = %to, page = page_number, poll = polls,
                             wait_ms = delay.as_millis(), reason = "report_task_not_ready",
                             "broker report pending poll waits"
@@ -329,7 +329,7 @@ impl TinkoffChannel {
                 ));
             }
             tracing::debug!(
-                phase = "broker_report", step = "get", account, from = %from, to = %to,
+                phase = "broker_report", step = "get", from = %from, to = %to,
                 page = page_number, received_rows = page.broker_report.len(),
                 "broker report page received"
             );
@@ -338,7 +338,7 @@ impl TinkoffChannel {
             rows.extend(page.broker_report);
             if rows.len() == page.items_count {
                 tracing::debug!(
-                    phase = "broker_report", account, from = %from, to = %to,
+                    phase = "broker_report", from = %from, to = %to,
                     received_rows = rows.len(), "broker report window complete"
                 );
                 return Ok(rows);
@@ -360,42 +360,39 @@ impl TinkoffChannel {
     }
 }
 
-/// Select only the gateway's documented error fields; never log its body.
-fn report_error_fields(body: &str) -> (Option<String>, Option<String>) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return (None, None);
-    };
-    let code = value
+/// Select only the gateway's documented error code; never its body and never
+/// its message. The code is the machine-readable part a log may print; the
+/// message is the broker's own prose, which may name the account or describe
+/// the report, so it stays in the response the adapter parses and out of every
+/// line an operator reads.
+fn report_error_code(body: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    value
         .get("code")
         .or_else(|| value.get("error_code"))
         .and_then(|code| {
             code.as_str()
                 .map(str::to_owned)
                 .or_else(|| code.as_u64().map(|code| code.to_string()))
-        });
-    let message = value
-        .get("message")
-        .and_then(|message| message.as_str())
-        .map(str::to_owned);
-    (code, message)
+        })
 }
 
+/// One report call's line: the stage, the page, the range, the status and the
+/// gateway's error code. Never the account number the report was asked for and
+/// never the broker's message text: this path runs on every daily pass, and a
+/// number or a response body in it is a number or a body in the log.
 fn trace_report_response(
     step: &str,
     page: Option<i32>,
-    account: &str,
     (from, to): (Date, Date),
     response: &Result<String, TinkoffError>,
 ) {
-    let (status, code, message) = match response {
-        Ok(_) => (Some(200), None, None),
-        Err(TinkoffError::UnexpectedStatus { status, body }) => {
-            let (code, message) = report_error_fields(body);
-            (Some(*status), code, message)
-        }
-        Err(TinkoffError::Unreachable { status, .. }) => (*status, None, None),
-        Err(TinkoffError::InvalidToken) => (Some(401), None, None),
-        Err(_) => (None, None, None),
+    let (status, code) = match response {
+        Ok(_) => (Some(200), None),
+        Err(TinkoffError::UnexpectedStatus { status, body }) => (Some(*status), report_error_code(body)),
+        Err(TinkoffError::Unreachable { status, .. }) => (*status, None),
+        Err(TinkoffError::InvalidToken) => (Some(401), None),
+        Err(_) => (None, None),
     };
     let failure = match response {
         Ok(_) => None,
@@ -416,12 +413,10 @@ fn trace_report_response(
                 phase = "broker_report",
                 step,
                 page,
-                account,
                 from = %from,
                 to = %to,
                 status,
                 broker_error_code = code.as_deref(),
-                broker_error_message = message.as_deref(),
                 succeeded = response.is_ok(),
                 failure,
                 "broker settlement report response"
@@ -805,15 +800,15 @@ mod tests {
     }
 
     #[test]
-    fn report_error_fields_accept_only_published_code_and_message() {
+    fn report_error_code_selects_only_the_published_code() {
         assert_eq!(
-            report_error_fields(r#"{"code":"30058","message":"Pending","details":"excluded"}"#),
-            (Some("30058".to_owned()), Some("Pending".to_owned()))
+            report_error_code(r#"{"code":"30058","message":"Pending","details":"excluded"}"#),
+            Some("30058".to_owned())
         );
-        assert_eq!(report_error_fields("invalid response"), (None, None));
+        assert_eq!(report_error_code("invalid response"), None);
         assert_eq!(
-            report_error_fields(r#"{"errorCode":30064,"errorMessage":"not published fields"}"#),
-            (None, None)
+            report_error_code(r#"{"errorCode":30064,"errorMessage":"not published fields"}"#),
+            None
         );
     }
 

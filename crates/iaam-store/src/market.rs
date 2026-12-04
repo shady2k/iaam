@@ -647,8 +647,7 @@ impl SqliteStore {
         window: MarketWindow<'_>,
     ) -> Result<Vec<PriceRow>, StoreError> {
         self.published_prices_between(
-            series,
-            &series.series_key,
+            (series, &series.series_key),
             instrument_id,
             venue,
             window,
@@ -693,8 +692,7 @@ impl SqliteStore {
             |row| row.get(0),
         )?;
         let rows = self.published_prices_between(
-            series,
-            legacy_series_key,
+            (series, legacy_series_key),
             instrument_id,
             venue,
             window,
@@ -709,8 +707,7 @@ impl SqliteStore {
 
     fn published_prices_between(
         &self,
-        series: &SeriesKey,
-        alternate_series_key: &str,
+        (series, alternate_series_key): (&SeriesKey, &str),
         instrument_id: &str,
         venue: &PriceVenue,
         window: MarketWindow<'_>,

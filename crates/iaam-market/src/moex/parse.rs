@@ -372,7 +372,7 @@ fn cursor_of(root: &Value) -> Option<(u32, u32)> {
     Some((value("INDEX")?, value("TOTAL")?))
 }
 
-fn column_names(block: &Value) -> Result<Vec<String>, MarketError> {
+pub(crate) fn column_names(block: &Value) -> Result<Vec<String>, MarketError> {
     block
         .get("columns")
         .and_then(Value::as_array)
@@ -386,11 +386,11 @@ fn column_names(block: &Value) -> Result<Vec<String>, MarketError> {
         .collect()
 }
 
-fn index_of(names: &[String], name: &str) -> Option<usize> {
+pub(crate) fn index_of(names: &[String], name: &str) -> Option<usize> {
     names.iter().position(|candidate| candidate == name)
 }
 
-fn parse_date(value: &str) -> Result<Date, MarketError> {
+pub(crate) fn parse_date(value: &str) -> Result<Date, MarketError> {
     Date::parse(value, &Iso8601::DATE)
         .map_err(|error| MarketError::Malformed(format!("date {value}: {error}")))
 }

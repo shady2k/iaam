@@ -8,6 +8,9 @@ pub mod bondization;
 pub mod description;
 pub mod dictionary_seed;
 pub mod parse;
+pub mod splits;
+
+pub use splits::{SecId, StockSplit, parse_splits, splits_request};
 
 use iaam_http::{Destination, HttpRequest};
 use time::Date;

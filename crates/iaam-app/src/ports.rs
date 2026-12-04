@@ -110,6 +110,15 @@ pub trait StoreTx {
         through: Date,
     ) -> Result<Vec<Event>, AppError>;
 
+    /// A superset for both accounting dates and exchange quantity dates,
+    /// including correction chains.
+    fn load_events(&mut self, owner: OwnerId) -> Result<Vec<Event>, AppError>;
+
+    /// A single sourced catalogue read for all candidate SECIDs and ISINs.
+    fn list_sourced_aliases(&mut self) -> Result<Vec<AliasUpsert>, AppError>;
+
+    fn record_alias(&mut self, alias: AliasUpsert) -> Result<(), AppError>;
+
     /// Stable broker identities dated after the journal read in this transaction.
     /// Order prefixes also find unseen fills within the given source and account.
     /// Each pair ends at the literal separator in the source and canonical keys.
@@ -2905,6 +2914,8 @@ pub enum PortfolioAsOf {
     Requested,
     /// The channel reports its current portfolio, whatever was requested.
     Current,
+    /// A present-tense observation, never a claim about a daily close.
+    Observation,
 }
 
 /// Portfolio claims together with the date semantics of the answer.
@@ -2937,10 +2948,17 @@ pub struct PortfolioSnapshot {
     /// A `Current` portfolio dated by it rather than by the sync's clock
     /// keeps the date the answer truly carries, so a snapshot fetched
     /// yesterday and served from the cache today is still dated yesterday
-    /// (`iaam-vg8te.1.1`). `None` when the transport gave no moment, and
-    /// the caller then keeps its own dating (`services.clock.today()`).
+    /// (`iaam-vg8te.1.1`). `None` when the transport gave no moment. This
+    /// is gateway receipt, not a position-effective date.
     pub observed_on: Option<Date>,
+    /// Broker-certified quantity coordinate. Gateway receipts and cache hits
+    /// do not supply this proof. The channel also attests settlement and units
+    /// are comparable to the journal's trade-date quantity dimension.
+    pub position_time: Option<PortfolioPositionTime>,
 }
+
+/// The broker-effective cut or original certified observation window.
+pub use iaam_core::reconciliation::position_observation::PositionTime as PortfolioPositionTime;
 
 /// One portfolio position as the broker stated it, before this system has an
 /// opinion about its value.
@@ -2993,6 +3011,11 @@ pub struct BrokerRequestContext<'a> {
 /// that sends anything to the broker, nor will there ever be one (§14).
 #[async_trait]
 pub trait BrokerChannel: Send + Sync {
+    /// This operation stream needs MOEX's exchange-day quantity processing.
+    fn uses_moex_splits(&self) -> bool {
+        false
+    }
+
     /// The accounts this access sees at the broker, with metadata supplied by the
     /// broker's own account listing (`iaam-xzz5.3.2`).
     ///

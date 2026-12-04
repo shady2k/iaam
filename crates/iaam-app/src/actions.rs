@@ -10181,6 +10181,7 @@ mod tests {
         let source = SourceId::new_random();
         let dimensions = BTreeSet::from([Dimension::Cash]);
         let row = RefusedRow {
+            split: None,
             key: SourceRowKey {
                 source,
                 row: RowName::Given("row-17".to_owned()),
@@ -10952,6 +10953,7 @@ mod tests {
 
     fn refused_row(source: SourceId, name: &str) -> RefusedRow {
         RefusedRow {
+            split: None,
             key: SourceRowKey {
                 source,
                 row: RowName::Given(name.to_owned()),

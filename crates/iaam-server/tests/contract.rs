@@ -131,6 +131,7 @@ impl BrokerChannel for EmptyChannel {
 
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         })
     }
 
@@ -213,6 +214,7 @@ impl BrokerChannel for PopulatedChannel {
 
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         })
     }
 
@@ -1269,9 +1271,8 @@ async fn health_is_public_and_reports_the_projection_version() {
     let (status, body) = call(&harness.router, get("/v1/health", None)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
-    // Version 9 retains income totals by account, kind and currency.
-    // Earlier snapshots must rebuild rather than omit historical income.
-    assert_eq!(body["projection_version"], 11);
+    // Version 12 replays quantities on the Moscow axis and preserves split units.
+    assert_eq!(body["projection_version"], 12);
 }
 
 #[tokio::test]
@@ -3080,6 +3081,10 @@ async fn the_openapi_document_enumerates_and_explains_position_failures() {
             "missing_position",
             "quantity_mismatch",
             "conversion_depends_on_unprojected_position",
+            "split_quantity_not_representable",
+            "split_lot_not_representable",
+            "split_units_unknown",
+            "split_equivalent_invalidated",
         ]
     );
     assert!(published_meaning(&spec, vocabulary, "quantity_mismatch").contains("entire position"));
@@ -6666,6 +6671,7 @@ fn add_coverage_gap(
             dimensions: std::collections::BTreeSet::from([Dimension::Cash]),
             refused: 1,
             rows: vec![iaam_core::event::source_row::RefusedRow {
+                split: None,
                 key: iaam_core::event::source_row::SourceRowKey {
                     source,
                     row: iaam_core::event::source_row::RowName::Given("row-17".to_owned()),
@@ -12968,6 +12974,7 @@ impl BrokerChannel for TwinRowsChannel {
 
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         })
     }
 
@@ -36946,6 +36953,7 @@ impl BrokerChannel for RecordingChannel {
 
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         })
     }
 
@@ -37471,6 +37479,11 @@ fn seed_broker_snapshot(
                 observed_at_ns: 1_787_000_000_000_000_000,
                 range_from: date!(2026 - 11 - 01),
                 range_to: date!(2026 - 12 - 03),
+                receipt_proven: true,
+                position_effective_at: None,
+                position_window_start: None,
+                position_window_end: None,
+                operation_coverage: false,
             },
             &[BrokerPortfolioPositionRecord {
                 instrument,

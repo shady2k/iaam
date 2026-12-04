@@ -11,6 +11,7 @@ pub mod check;
 pub mod claim;
 pub mod evidence;
 pub mod observed;
+pub mod position_observation;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,7 +25,7 @@ pub use anchor::{OpeningAnchor, OpeningAnchors, OpeningIncorporation};
 use check::{ClaimOutcome, ObservationBasis, check_claim, observation_basis};
 use claim::{AssertionPeriod, BalancePoint, ControlClaim};
 pub use evidence::{Evidence, Ground, IdentityScope, SourceChannel};
-use observed::{ObserveError, observe};
+use observed::ObserveError;
 
 /// The dimension whose completeness is being asserted (§10.3).
 ///
@@ -237,12 +238,27 @@ impl ReconciliationLedger {
         exceptions: &crate::perimeter::PerimeterExceptions,
     ) -> Result<Self, ObserveError> {
         let effective_events = resolve(events)?;
+        Self::build_effective(&effective_events, Date::MAX, exceptions)
+    }
+
+    /// Reconcile a resolved candidate set, with accounting and source
+    /// statements bounded independently from exchange quantity effects.
+    pub fn build_effective(
+        effective_events: &[&Event],
+        accounting_through: Date,
+        exceptions: &crate::perimeter::PerimeterExceptions,
+    ) -> Result<Self, ObserveError> {
+        let accounting: Vec<_> = effective_events
+            .iter()
+            .copied()
+            .filter(|event| event.order.date() <= accounting_through)
+            .collect();
         // The evidence is built from the effective set, exactly as the projection
         // is: a retracted assertion that still formed a group would keep
         // confirming the interval it was withdrawn from, and — a reversal
         // carrying the kind of its target — would assert its claim twice.
-        let groups = collect_groups(&effective_events);
-        let gaps = collect_coverage_gaps(&effective_events);
+        let groups = collect_groups(&accounting);
+        let gaps = collect_coverage_gaps(&accounting);
         let tainted: Vec<Vec<Taint>> = groups
             .iter()
             .map(|group| correlated_taints(group, &gaps))
@@ -255,7 +271,12 @@ impl ReconciliationLedger {
         // Step 1: reconcile each group against its projection.
         let mut checked: Vec<Vec<ClaimCheck>> = Vec::with_capacity(groups.len());
         for group in &groups {
-            let observed = observe(&effective_events, group.account, group.period)?;
+            let observed = observed::observe_with_quantity_candidates(
+                &accounting,
+                effective_events,
+                group.account,
+                group.period,
+            )?;
             checked.push(
                 group
                     .claims

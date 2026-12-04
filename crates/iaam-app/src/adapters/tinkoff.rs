@@ -663,6 +663,10 @@ fn received_by_type(operations: &[ChannelOperation]) -> std::collections::BTreeM
 
 #[async_trait]
 impl BrokerChannel for TinkoffChannel {
+    fn uses_moex_splits(&self) -> bool {
+        true
+    }
+
     async fn diagnose_instruments(
         &self,
         instruments: &[InstrumentId],
@@ -717,7 +721,10 @@ impl BrokerChannel for TinkoffChannel {
         // The broker is asked for its own account number; the returned rows
         // are stamped with the owner's account in this system.
         let mut request = GetOperationsByCursorRequest::new(broker_account.to_owned());
-        request.from = Some(rfc3339_midnight(from));
+        // The union of the UTC accounting interval and the Moscow quantity
+        // interval begins at the earlier Moscow midnight. UTC's closing edge
+        // is later and remains unchanged. Use the same pagination for both.
+        request.from = Some(moscow_operation_start(from));
         request.to = Some(rfc3339_operation_end(to));
         request.limit = Some(OPERATIONS_PAGE_LIMIT);
         let operations = fetch_operation_pages(request, |request| async move {
@@ -759,6 +766,24 @@ impl BrokerChannel for TinkoffChannel {
         let mut currency_rows = HashMap::new();
         let mut blocking_flags = HashMap::new();
         for (operation_index, mut operation) in operations.into_iter().enumerate() {
+            let kind = self.dictionary.kind_of(&operation.source_kind);
+            // The earlier Moscow edge is only needed for security quantities.
+            // A pure monetary row on the padded accounting day is not part of
+            // the requested interval. Unclassified rows must still be examined.
+            if operation.date.is_some_and(|day| day < from)
+                && matches!(
+                    kind,
+                    ChannelOperationKind::Deposit
+                        | ChannelOperationKind::Withdrawal
+                        | ChannelOperationKind::Tax
+                        | ChannelOperationKind::Commission
+                        | ChannelOperationKind::Dividend
+                        | ChannelOperationKind::Coupon
+                )
+                && operation.rejection.is_none()
+            {
+                continue;
+            }
             let has_identity = operation.instrument_uid.is_some()
                 || ["figi", "ticker", "isin", "positionUid"]
                     .into_iter()
@@ -769,7 +794,6 @@ impl BrokerChannel for TinkoffChannel {
                             .and_then(serde_json::Value::as_str)
                             .is_some_and(|value| !value.is_empty())
                     });
-            let kind = self.dictionary.kind_of(&operation.source_kind);
             let is_currency = operation
                 .raw
                 .get("instrumentKind")
@@ -782,6 +806,12 @@ impl BrokerChannel for TinkoffChannel {
                     == Some("currency");
             let currency_trade = is_currency
                 && matches!(kind, ChannelOperationKind::Buy | ChannelOperationKind::Sell);
+            if currency_trade
+                && operation.date.is_some_and(|day| day < from)
+                && operation.rejection.is_none()
+            {
+                continue;
+            }
             if currency_trade && operation.rejection.is_none() {
                 let identity = operation
                     .instrument_uid
@@ -899,8 +929,9 @@ impl BrokerChannel for TinkoffChannel {
                 }
                 ReportAdmission::Settlement => {
                     has_out_of_interval_trade |= operation.trades.iter().any(|trade| {
-                        let date = trade.at.to_offset(time::UtcOffset::UTC).date();
-                        date < from || date > to
+                        let utc = trade.at.to_offset(time::UtcOffset::UTC).date();
+                        let moscow = iaam_core::event::quantity::moscow_day(trade.at);
+                        !(from..=to).contains(&utc) && !(from..=to).contains(&moscow)
                     });
                     report_candidates.push((index, true));
                     report_operations.push(operation.clone());
@@ -1213,6 +1244,8 @@ impl BrokerChannel for TinkoffChannel {
             );
         }
         snapshot.refused.extend(refused);
+        // The parser's legacy claims are not evidence of the day's close.
+        // Sync gates them on the source coordinate, not receipt/cache time.
         Ok(snapshot)
     }
 
@@ -1326,12 +1359,16 @@ fn adapt_portfolio(
         .collect();
 
     Ok(PortfolioSnapshot {
-        as_of: PortfolioAsOf::Current,
+        as_of: PortfolioAsOf::Observation,
         claims,
         refused,
         positions: observations,
         observed_on,
         observed_at,
+        // GetPortfolio does not attest a position-effective time or that
+        // its read was live between the request and gateway receipt. A
+        // cached copy has no more proof than the original answer.
+        position_time: None,
     })
 }
 
@@ -2307,6 +2344,19 @@ fn operation_to_submitted(
         }
     };
 
+    let transfer_at = matches!(kind, OperationKind::SecuritiesTransferOut { .. })
+        .then(|| {
+            operation
+                .raw
+                .get("date")
+                .and_then(serde_json::Value::as_str)
+        })
+        .flatten()
+        .and_then(|stamp| {
+            OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .map(|at| at.to_offset(time::UtcOffset::UTC))
+        .filter(|at| Some(at.date()) == operation.date);
     Ok(SubmittedOperation {
         account,
         kind,
@@ -2314,7 +2364,9 @@ fn operation_to_submitted(
             trade: operation.date,
             ..OperationDates::default()
         },
-        source_time: operation.source_time,
+        source_time: transfer_at
+            .map(OffsetDateTime::time)
+            .or(operation.source_time),
         idempotency_key: Some(operation.deduplication_key),
         source_operation_id: Some(operation.operation_id),
         // Not a trade: no position handle applies here.
@@ -2849,6 +2901,10 @@ fn parse_instrument(value: &str) -> Result<InstrumentId, RowRefusal> {
 
 fn rfc3339_midnight(date: time::Date) -> String {
     format!("{date}T00:00:00Z")
+}
+
+fn moscow_operation_start(date: time::Date) -> String {
+    format!("{date}T00:00:00+03:00")
 }
 
 fn rfc3339_operation_end(date: time::Date) -> String {
@@ -6015,7 +6071,7 @@ mod tests {
         let snapshot =
             adapt_portfolio(&portfolio.to_string(), None, None).expect("portfolio adaptation");
 
-        assert_eq!(snapshot.as_of, PortfolioAsOf::Current);
+        assert_eq!(snapshot.as_of, PortfolioAsOf::Observation);
         assert!(snapshot.refused.is_empty());
     }
 

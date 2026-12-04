@@ -220,6 +220,7 @@ impl TestBroker {
             positions: Vec::new(),
             observed_at: None,
             observed_on: None,
+            position_time: None,
         }
     }
 }

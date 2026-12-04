@@ -199,6 +199,7 @@ impl BrokerChannel for FixtureChannel {
             }],
             observed_at: None,
             observed_on: None,
+            position_time: None,
         })
     }
 

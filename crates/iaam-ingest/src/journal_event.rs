@@ -210,6 +210,7 @@ fn corporate_action_legs(
     action: &CorporateAction,
 ) -> Result<Vec<Leg>, Rejection> {
     match action {
+        CorporateAction::Split { .. } => Ok(Vec::new()),
         // One `Principal` leg and no security legs: the number of securities
         // is unchanged by amortization (§6.5). There is no “Cash + Principal” pair —
         // `Principal` is already included in the monetary effect, and the pair would double

@@ -239,9 +239,10 @@ impl OpeningAnchors {
                 && let Some(instrument) = leg.instrument
             {
                 let key = (leg.account, instrument);
-                earliest(&mut self.first_security, key, date);
+                let day = crate::event::quantity::day(event);
+                earliest(&mut self.first_security, key, day);
                 if reconstructed {
-                    earliest(&mut self.reconstructed_position, key, date);
+                    earliest(&mut self.reconstructed_position, key, day);
                 }
             }
         }

@@ -20,6 +20,8 @@
 //! use it. Converting is a later step and belongs to the report that wants one
 //! number.
 
+use time::Date;
+
 use crate::rules::valuation::{SourcePriorityVersion, ValuationPolicyV1, ValuationRule};
 use crate::valuation::{
     InstrumentPrice, LegacyValuationOutcome, PriceBoard, PriceCandidate, PriceOrigin, PriceQuality,
@@ -100,6 +102,19 @@ impl PriceDecision {
 /// priority decides, and it is the same object in both reports.
 #[must_use]
 pub fn decide_price(inputs: PriceInputs<'_>, query: &PriceQuery) -> PriceDecision {
+    decide_price_in_units(inputs, query, None)
+}
+
+/// Select only observations in the security units at or after a proved split.
+/// Date-only journal estimates and generic quotes on the boundary itself are
+/// not sufficient. A dated MOEX share-session observation is in that session's
+/// exchange units, including on the effective trading day.
+#[must_use]
+pub fn decide_price_in_units(
+    inputs: PriceInputs<'_>,
+    query: &PriceQuery,
+    boundary: Option<Date>,
+) -> PriceDecision {
     let defaults = ValuationPolicyV1::default();
     let policy = ValuationPolicyV1 {
         carry_forward_limit: defaults.carry_forward_limit,
@@ -110,10 +125,31 @@ pub fn decide_price(inputs: PriceInputs<'_>, query: &PriceQuery) -> PriceDecisio
     let mut candidates = Vec::new();
     let mut legacy_quality = None;
     let mut newest_journal_price = None;
+    let mut incompatible = false;
     for price in inputs
         .board
         .observations_at_or_before(query.instrument, query.as_of)
     {
+        // After a split boundary a date-only journal quote cannot prove its
+        // units. `PreviousClose` records the day the price was *assigned to*,
+        // not the session it came from: after a Friday split the Monday quote
+        // may still be Thursday's close in the old units, so the calendar gap
+        // to the boundary proves nothing. Carried-forward and stale values are
+        // the same statement with a different name. Only a quality that states
+        // a price for its own date — an executable quote or the owner's
+        // estimate — survives the boundary.
+        if boundary.is_some_and(|day| {
+            price.as_of <= day
+                || matches!(
+                    price.quality,
+                    PriceQuality::CarriedForward
+                        | PriceQuality::Stale
+                        | PriceQuality::PreviousClose
+                )
+        }) {
+            incompatible = true;
+            continue;
+        }
         if newest_journal_price.is_none() {
             newest_journal_price = Some(*price);
         }
@@ -142,15 +178,29 @@ pub fn decide_price(inputs: PriceInputs<'_>, query: &PriceQuery) -> PriceDecisio
         }
     }
 
-    candidates.extend(
-        inputs
-            .market
-            .iter()
-            .filter(|candidate| {
-                candidate.instrument == query.instrument && candidate.trade_date <= query.as_of
-            })
-            .cloned(),
-    );
+    for candidate in inputs.market.iter().filter(|candidate| {
+        candidate.instrument == query.instrument && candidate.trade_date <= query.as_of
+    }) {
+        if boundary.is_some_and(|day| {
+            candidate.trade_date < day
+                || match &candidate.origin {
+                    PriceOrigin::Market { .. } => {
+                        candidate.basis_evidence != "iss:engines/stock/markets/shares"
+                            || candidate.basis != QuotationBasis::MoneyPerUnit
+                            || candidate.basis_evidence_contradicts
+                    }
+                    PriceOrigin::OwnerAsserted | PriceOrigin::ReportParsed { .. } => {
+                        candidate.trade_date == day
+                            || candidate.executability
+                                == SourceExecutability::IndicativePreviousClose
+                    }
+                }
+        }) {
+            incompatible = true;
+        } else {
+            candidates.push(candidate.clone());
+        }
+    }
 
     if candidates.is_empty() {
         return match legacy_quality {
@@ -158,6 +208,7 @@ pub fn decide_price(inputs: PriceInputs<'_>, query: &PriceQuery) -> PriceDecisio
                 quality,
                 price: newest_journal_price,
             },
+            None if incompatible => PriceDecision::Uncovered(UncoveredReason::IncompatibleUnits),
             None => PriceDecision::Uncovered(UncoveredReason::NoObservation),
         };
     }
@@ -271,6 +322,65 @@ mod tests {
             selected.candidate.origin,
             PriceOrigin::Market { .. }
         ));
+    }
+
+    #[test]
+    fn a_previous_close_quote_after_the_boundary_does_not_prove_new_units() {
+        // A split on Friday, and a Monday journal quote marked `PreviousClose`.
+        // That quality names the day the price was assigned to, not the session
+        // it came from: it may still be Thursday's close in the old units, and
+        // the calendar gap to the boundary proves nothing. Multiplying the new
+        // quantity by it would value the position at a price in the units it no
+        // longer holds.
+        let boundary = date!(2025 - 03 - 28);
+        let monday = date!(2025 - 03 - 31);
+        let price = |quality, as_of| {
+            let mut board = PriceBoard::new();
+            board.record(InstrumentPrice {
+                instrument: instrument(),
+                price: Dec::new(Decimal::from(100)),
+                currency: CurrencyCode::Rub,
+                quality,
+                as_of,
+            });
+            board
+        };
+        let decision = |board: &PriceBoard| {
+            decide_price_in_units(
+                PriceInputs {
+                    board,
+                    market: &[],
+                    source_priority: SourcePriorityVersion(1),
+                },
+                &PriceQuery {
+                    instrument: instrument(),
+                    as_of: monday,
+                    knowledge_as_of: KNOWN_AT,
+                },
+                Some(boundary),
+            )
+        };
+        assert_eq!(
+            decision(&price(PriceQuality::PreviousClose, monday)),
+            PriceDecision::Uncovered(UncoveredReason::IncompatibleUnits)
+        );
+        // A price stated for its own date is in that date's units.
+        assert!(
+            decision(&price(PriceQuality::Executable, monday))
+                .selected()
+                .is_some()
+        );
+        assert!(
+            decision(&price(PriceQuality::OwnerEstimate, monday))
+                .selected()
+                .is_some()
+        );
+        // A quote from before the boundary is in the units before it, whatever
+        // its quality: it stays unusable for a valuation after the boundary.
+        assert_eq!(
+            decision(&price(PriceQuality::Executable, date!(2025 - 03 - 26))),
+            PriceDecision::Uncovered(UncoveredReason::IncompatibleUnits)
+        );
     }
 
     #[test]

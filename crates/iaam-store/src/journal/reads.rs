@@ -45,9 +45,7 @@ pub struct BrokerJournalKeys<'a> {
 impl SqliteStore {
     /// The owner's entire log in `EffectiveOrder`.
     pub fn load_events(&self, owner: OwnerId) -> Result<Vec<Event>, StoreError> {
-        let sql = format!("SELECT id FROM events WHERE owner = ?1 {PROJECTION_ORDER}");
-        let ids = self.event_ids(&sql, params![owner.inner().to_string()])?;
-        hydrate(&self.conn, &ids)
+        load_owner_events(&self.conn, owner)
     }
 
     /// Owner ledger through and including the date. The report-date slice
@@ -60,7 +58,8 @@ impl SqliteStore {
         let sql = format!(
             "SELECT id FROM events WHERE owner = ?1 AND effective_date <= ?2 {PROJECTION_ORDER}"
         );
-        let ids = self.event_ids(
+        let ids = event_ids(
+            &self.conn,
             &sql,
             params![owner.inner().to_string(), through.to_string()],
         )?;
@@ -90,7 +89,8 @@ impl SqliteStore {
         // In binary order [prefix#, prefix$) covers exactly the literal
         // prefix ending in '#', including keys containing percent or underscore.
         // Walk the requested prefixes, then their indexed ranges.
-        let ids = self.event_ids(
+        let ids = event_ids(
+            &self.conn,
             "SELECT id FROM events
              WHERE owner = ?1 AND effective_date > ?2 AND source = ?3
                AND source_operation_id IN (SELECT value FROM json_each(?4))
@@ -121,20 +121,29 @@ impl SqliteStore {
         )?;
         hydrate(&self.conn, &ids)
     }
+}
 
-    fn event_ids(
-        &self,
-        sql: &str,
-        parameters: &[&dyn rusqlite::ToSql],
-    ) -> Result<Vec<EventId>, StoreError> {
-        let mut statement = self.conn.prepare(sql)?;
-        let rows = statement.query_map(parameters, |row| row.get::<_, String>(0))?;
-        let mut ids = Vec::new();
-        for row in rows {
-            ids.push(EventId(parse_uuid(&row?, "event")?));
-        }
-        Ok(ids)
+pub(crate) fn load_owner_events(
+    conn: &rusqlite::Connection,
+    owner: OwnerId,
+) -> Result<Vec<Event>, StoreError> {
+    let sql = format!("SELECT id FROM events WHERE owner = ?1 {PROJECTION_ORDER}");
+    let ids = event_ids(conn, &sql, params![owner.inner().to_string()])?;
+    hydrate(conn, &ids)
+}
+
+fn event_ids(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    parameters: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<EventId>, StoreError> {
+    let mut statement = conn.prepare(sql)?;
+    let rows = statement.query_map(parameters, |row| row.get::<_, String>(0))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(EventId(parse_uuid(&row?, "event")?));
     }
+    Ok(ids)
 }
 
 /// Activity bounds for one account, excluding bookkeeping events.

@@ -150,6 +150,8 @@ pub enum UncoveredReason {
     AmbiguousVenue,
     /// Multiple candidates remained after filtering.
     AmbiguousCandidate,
+    /// No observation was proved to use the same security units as the position.
+    IncompatibleUnits,
 }
 
 /// Plan-compatible name for the reason coverage is missing.

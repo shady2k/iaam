@@ -244,6 +244,7 @@ pub(crate) struct CoverageGapSourceRow {
     pub source: String,
     pub row_name_kind: String,
     pub row_name_value: String,
+    pub split_json: Option<String>,
 }
 
 /// One row of `event_coverage_gap_row_dimensions`.
@@ -288,6 +289,11 @@ pub(crate) struct CorporateActionRow {
     pub allocation_inputs_hash: Option<String>,
     pub allocation_known_as_of: Option<String>,
     pub allocation_algorithm: Option<i64>,
+    pub split_before: Option<i64>,
+    pub split_after: Option<i64>,
+    pub split_secid: Option<String>,
+    pub split_isin: Option<String>,
+    pub split_reference: Option<String>,
 }
 
 /// `event_offer_exercise`. `OfferExerciseAction`'s three variants share this

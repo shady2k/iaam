@@ -92,6 +92,12 @@ pub struct BrokerPortfolioSnapshotRecord {
     pub observed_on: Option<Date>,
     /// The instant the transport first saw the answer, Unix nanoseconds.
     pub observed_at_ns: i64,
+    /// Whether `observed_at_ns` is gateway receipt rather than a storage sort key.
+    pub receipt_proven: bool,
+    pub position_effective_at: Option<i64>,
+    pub position_window_start: Option<i64>,
+    pub position_window_end: Option<i64>,
+    pub operation_coverage: bool,
     /// The interval the sync covered, inclusive ends.
     pub range_from: Date,
     pub range_to: Date,
@@ -231,8 +237,10 @@ impl SqliteStore {
         self.conn.execute(
             "INSERT INTO broker_portfolio_snapshots
                  (id, owner, account, broker, source, as_of, observed_on,
-                  observed_at, recorded_at, range_from, range_to)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  observed_at, recorded_at, range_from, range_to, receipt_proven,
+                  position_effective_at, position_window_start, position_window_end,
+                  operation_coverage)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 snapshot.id.to_string(),
                 snapshot.owner.inner().to_string(),
@@ -245,6 +253,11 @@ impl SqliteStore {
                 now(),
                 date_text(snapshot.range_from)?,
                 date_text(snapshot.range_to)?,
+                snapshot.receipt_proven,
+                snapshot.position_effective_at,
+                snapshot.position_window_start,
+                snapshot.position_window_end,
+                snapshot.operation_coverage,
             ],
         )?;
         let mut statement = self.conn.prepare(
@@ -340,7 +353,9 @@ impl SqliteStore {
         let header = transaction
             .query_row(
                 "SELECT id, owner, account, broker, source, as_of, observed_on,
-                        observed_at, recorded_at, range_from, range_to
+                        observed_at, range_from, range_to, receipt_proven,
+                        position_effective_at, position_window_start, position_window_end,
+                        operation_coverage
                  FROM broker_portfolio_snapshots
                  WHERE owner = ?1 AND account = ?2 AND broker = ?3",
                 params![
@@ -360,7 +375,11 @@ impl SqliteStore {
                         row.get::<_, i64>(7)?,
                         row.get::<_, String>(8)?,
                         row.get::<_, String>(9)?,
-                        row.get::<_, String>(10)?,
+                        row.get::<_, bool>(10)?,
+                        row.get::<_, Option<i64>>(11)?,
+                        row.get::<_, Option<i64>>(12)?,
+                        row.get::<_, Option<i64>>(13)?,
+                        row.get::<_, bool>(14)?,
                     ))
                 },
             )
@@ -374,9 +393,13 @@ impl SqliteStore {
             as_of,
             observed_on,
             observed_at_ns,
-            _recorded_at,
             range_from,
             range_to,
+            receipt_proven,
+            position_effective_at,
+            position_window_start,
+            position_window_end,
+            operation_coverage,
         )) = header
         else {
             return Ok(None);
@@ -390,6 +413,11 @@ impl SqliteStore {
             as_of: SnapshotAsOf::parse(&as_of)?,
             observed_on: observed_on.map(|text| parse_date(&text)).transpose()?,
             observed_at_ns,
+            receipt_proven,
+            position_effective_at,
+            position_window_start,
+            position_window_end,
+            operation_coverage,
             range_from: parse_date(&range_from)?,
             range_to: parse_date(&range_to)?,
         };

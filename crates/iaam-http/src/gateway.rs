@@ -3114,6 +3114,46 @@ mod tests {
         );
     }
 
+    /// A body is not always text. A binary answer keeps its bytes, and the
+    /// secret is still cut out of it: the literal spelling, the percent-encoded
+    /// one in either case, and the escapes of the characters the secret itself
+    /// contains. A cut that only looked for the literal spelling left both the
+    /// escaped copies and the mixed forms behind.
+    #[test]
+    fn a_body_that_is_not_text_loses_the_secret_in_every_spelling() {
+        let secret = Secret::new("INV-42/7");
+        // The leading byte is not UTF-8, so the per-character cut cannot run.
+        let body =
+            b"\xff{\"literal\":\"INV-42/7\",\"upper\":\"INV-42%2F7\",\"lower\":\"INV-42%2f7\"}";
+        let cut = redacted_bytes(body, std::slice::from_ref(&secret));
+        let text = String::from_utf8_lossy(&cut);
+        for spelling in ["INV-42/7", "INV-42%2F7", "INV-42%2f7"] {
+            assert!(!text.contains(spelling), "{spelling} survived in {text}");
+        }
+        assert!(
+            text.starts_with('\u{fffd}'),
+            "the bytes that are not the secret are kept: {text}"
+        );
+        assert_eq!(
+            text.matches(REDACTED_TEXT.trim()).count(),
+            3,
+            "every spelling is cut: {text}"
+        );
+    }
+
+    /// A destination may encode the secret's first character too. Matching a
+    /// literal first character only would miss the whole escaped value.
+    #[test]
+    fn a_secret_whose_first_character_arrives_escaped_is_still_cut() {
+        let secret = Secret::new("INV-42/7");
+        let masked = without_private_values(
+            "Location: https://api.finam.ru/v1/accounts/%49NV-42/7/x and INV-42/7",
+            std::slice::from_ref(&secret),
+        );
+        assert!(!masked.contains("NV-42/7"), "{masked}");
+        assert!(masked.contains(REDACTED_TEXT.trim()), "{masked}");
+    }
+
     /// What a scrubbed body of the test above must read as.
     const BRACKETED_REDACTED: &[u8] = b"{\"account\":\"<redacted>\"}";
 
@@ -3613,6 +3653,35 @@ mod tests {
             broker_budget_key(Destination::FinamApi, "/v1/assets/SBER@MISX"),
             Some("AssetsService.GetAsset")
         );
+    }
+
+    /// Both account reads travel under their own service name, and the
+    /// operations read is not the trades read: the two draw on separate
+    /// documented budgets, so a trades path must not be billed to operations.
+    #[test]
+    fn a_finam_account_path_is_budgeted_by_the_read_it_names() {
+        for (path, method) in [
+            (
+                "/v1/accounts/INV-1/transactions",
+                "AccountsService.Transactions",
+            ),
+            ("/v1/accounts/INV-1/trades", "AccountsService.Trades"),
+            ("/v1/accounts/INV-1", "AccountsService.GetAccount"),
+        ] {
+            assert_eq!(
+                broker_budget_key(Destination::FinamApi, path),
+                Some(method),
+                "{path}"
+            );
+        }
+        // A second segment is not an account read of either kind.
+        for path in ["/v1/accounts/INV-1/trades/extra", "/v1/accounts//trades"] {
+            assert_eq!(
+                broker_budget_key(Destination::FinamApi, path),
+                None,
+                "{path}"
+            );
+        }
     }
 
     #[test]

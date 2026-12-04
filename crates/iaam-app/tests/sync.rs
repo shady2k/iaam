@@ -1086,6 +1086,8 @@ async fn a_refused_position_reaches_the_owner_counted_and_gapped() {
     );
     // The answer counts every row set aside.
     assert_eq!(outcome.set_aside, 1);
+    // And the queue's stable reason names that, not the rows themselves.
+    assert_eq!(outcome.partial_reason(), Some("rows_set_aside"));
     // The readable claim still imported.
     assert_eq!(outcome.assertions, 1);
     // And the row stands in the journal as a coverage gap naming positions.
@@ -9830,6 +9832,58 @@ async fn broker_account_listing_refuses_read_only_scope_before_opening_a_channel
         }
         _ => panic!("expected read-only scope refusal"),
     }
+}
+
+#[tokio::test]
+async fn broker_sync_refuses_read_only_scope_before_reading_the_broker() {
+    // The scope is a safety barrier, not a hint: a token that may not submit
+    // must not reach the broker at all, so the refusal comes before the first
+    // read rather than after a traversal.
+    let services = services();
+    let owner = OwnerId::new_random();
+    let mut caller = principal(owner);
+    caller.scope = Scope::ReadOnly;
+    let broker = failing_broker(BrokerError::Refused {
+        broker: "tinkoff".to_owned(),
+        detail: "invented refusal".to_owned(),
+    });
+    let result = iaam_app::sync::sync_broker(
+        &services,
+        &caller,
+        &broker,
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: broker_code(),
+            account: AccountId::new_random(),
+            from: date!(2026 - 03 - 01),
+            to: date!(2026 - 03 - 31),
+        },
+    )
+    .await;
+    match result {
+        Err(AppError::Invalid {
+            field,
+            expected,
+            actual,
+        }) => {
+            assert_eq!(field, "scope");
+            assert_eq!(expected, "permission to synchronise the broker");
+            assert_eq!(actual, "read_only");
+        }
+        other => panic!("expected a read-only scope refusal, got {other:?}"),
+    }
+    assert_eq!(
+        broker.accounts_requests.load(Ordering::SeqCst),
+        0,
+        "the broker was asked what the access sees"
+    );
+    assert!(
+        broker
+            .requested_numbers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty(),
+        "the refused sync traversed the account"
+    );
 }
 
 #[tokio::test]

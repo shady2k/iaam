@@ -1647,6 +1647,15 @@ mod tests {
     use iaam_core::numeric::decimal::Dec;
     use rust_decimal::Decimal;
 
+    /// The word the queue's answer and its log line use for each outcome.
+    #[test]
+    fn every_broker_target_status_names_its_word() {
+        assert_eq!(BrokerTargetStatus::Success.text(), "success");
+        assert_eq!(BrokerTargetStatus::Partial.text(), "partial");
+        assert_eq!(BrokerTargetStatus::Failure.text(), "failure");
+        assert_eq!(BrokerTargetStatus::Skipped.text(), "skipped");
+    }
+
     fn qty(n: i64) -> Quantity {
         Quantity(Dec::new(Decimal::from(n)))
     }

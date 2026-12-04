@@ -1448,3 +1448,262 @@ async fn a_late_operation_inside_a_read_range_is_recorded_by_the_next_slot() {
         .expect("journal");
     assert_eq!(journal.len(), 2, "{journal:?}");
 }
+
+/// Collects what the current thread logs, at the level the queue writes:
+/// the answer, the skip, the set-aside binding and the pass's own warning.
+///
+/// A scoped subscriber, not a global one, and the guard is dropped before
+/// the assertions read the buffer. `set_default` re-evaluates the interest
+/// cache when it is installed, so a callsite another test already hit is
+/// enabled again here.
+fn capture_log() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    let writer = LogWriter::default();
+    let captured = writer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    (
+        captured.0.clone(),
+        tracing::subscriber::set_default(subscriber),
+    )
+}
+
+fn logged(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
+    String::from_utf8(
+        buffer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone(),
+    )
+    .expect("UTF-8 tracing output")
+}
+
+#[tokio::test]
+async fn several_owners_leave_the_queue_nothing_to_follow() {
+    // A second owner token makes "whose portfolio this is" unanswerable. The
+    // queue must not choose one of them: it follows nobody, sends nothing,
+    // and settles the slot so it does not derive targets every minute.
+    let broker = Arc::new(TestBroker::new());
+    let (services, _factory, owner, _clock) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let account = account(&services, owner, "Broker").await;
+    bind(&services, owner, account, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+    services
+        .tokens
+        .issue_token(
+            OwnerId::new_random(),
+            "second owner".to_owned(),
+            Scope::Owner,
+        )
+        .await
+        .expect("a second owner token");
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+
+    let tick = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert!(tick.is_empty(), "{tick:?}");
+    assert_eq!(broker.calls(), 0, "a target was sent with no owner to name");
+
+    let repeat = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert!(repeat.is_empty(), "{repeat:?}");
+}
+
+#[tokio::test]
+async fn a_target_whose_channel_cannot_open_is_a_failure_and_settles_the_slot() {
+    // Opening the channel reads the stored access and writes the operation
+    // dictionary; a failure there is that target's answer alone. It is a
+    // failure, not a skip, and it must not be retried every minute of the day.
+    let broker = Arc::new(TestBroker::new());
+    let (mut services, _factory, _clock) =
+        nameless_instance(date!(2026 - 08 - 26), broker.clone()).await;
+    Arc::get_mut(&mut services)
+        .expect("the only reference")
+        .channels = Arc::new(iaam_app::ports::UnavailableBrokerChannelFactory);
+    let owner = claim_owner(&services).await;
+    let account = account(&services, owner, "Broker").await;
+    bind(&services, owner, account, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+    let (buffer, guard) = capture_log();
+    let tick = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    drop(guard);
+
+    assert_eq!(tick.broker.len(), 1, "{tick:?}");
+    assert_eq!(tick.broker[0].status, BrokerTargetStatus::Failure);
+    assert_eq!(tick.broker[0].reason_code, Some("not_configured"));
+    assert_eq!(broker.calls(), 0);
+    let log = logged(&buffer);
+    assert!(log.contains("broker target finished"), "{log}");
+
+    let repeat = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert!(repeat.is_empty(), "a failed target was retried: {repeat:?}");
+}
+
+#[tokio::test]
+async fn a_configured_start_after_the_channel_day_skips_the_broker_half() {
+    // A start date the channel has not reached yet is not a range: nothing is
+    // sent, and the slot settles so the queue does not ask again all day.
+    let broker = Arc::new(TestBroker::new());
+    let (services, _factory, owner, _clock) = instance(date!(2026 - 08 - 20), broker.clone()).await;
+    let account = account(&services, owner, "Broker").await;
+    bind(&services, owner, account, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(date!(2026 - 09 - 01)));
+    let (buffer, guard) = capture_log();
+    let tick = scheduler.tick_report(slot(date!(2026 - 08 - 20))).await;
+    drop(guard);
+
+    assert!(tick.broker.is_empty(), "{tick:?}");
+    assert_eq!(broker.calls(), 0);
+    let log = logged(&buffer);
+    assert!(
+        log.contains("configured start is after the channel's day"),
+        "{log}"
+    );
+
+    let repeat = scheduler.tick_report(slot(date!(2026 - 08 - 20))).await;
+    assert!(repeat.is_empty(), "{repeat:?}");
+}
+
+#[tokio::test]
+async fn an_unreadable_binding_is_set_aside_and_the_broker_half_still_answers() {
+    // One corrupted binding must not fail the whole read, and the pass must
+    // say that it set a row aside rather than leave the operator with an
+    // empty target list and no explanation.
+    let broker = Arc::new(TestBroker::new());
+    let directory = std::env::temp_dir().join(format!(
+        "iaam-broker-queue-unreadable-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&directory).expect("database directory");
+    let path = directory.join("iaam.sqlite");
+    let adapter = Arc::new(SqliteAdapter::with_broker_key(
+        SqliteStore::open(&path).expect("application database"),
+        Some(Key::from_bytes([7; 32])),
+        Arc::new(SilentGateway),
+    ));
+    let mut services = iaam_app::AppServices::new(
+        adapter.clone(),
+        adapter.clone(),
+        adapter.clone(),
+        adapter,
+        Arc::new(FixedClock::at(date!(2026 - 08 - 26))),
+    );
+    let factory = Arc::new(TestFactory::new(broker.clone()));
+    services.channels = factory.clone();
+    services
+        .tokens
+        .claim_owner("owner".to_owned())
+        .await
+        .expect("one owner");
+    let owner = match services.tokens.sole_owner().await.expect("owner") {
+        iaam_app::ports::SoleOwner::Single(owner) => owner,
+        other => panic!("one owner expected: {other:?}"),
+    };
+    let services = Arc::new(services);
+    let account = account(&services, owner, "Broker").await;
+    bind(&services, owner, account, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+
+    // Corrupt both halves of the target query's join: the row now names a
+    // broker code that cannot be parsed, and the join still matches it.
+    let mut store = SqliteStore::open(&path).expect("second connection");
+    for statement in [
+        "UPDATE broker_access SET broker = ''",
+        "UPDATE broker_account_bindings SET broker = ''",
+    ] {
+        store
+            .connection_mut()
+            .execute(statement, [])
+            .expect("corrupt the broker rows");
+    }
+    drop(store);
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+    let (buffer, guard) = capture_log();
+    let tick = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    drop(guard);
+
+    assert!(tick.broker.is_empty(), "{tick:?}");
+    assert_eq!(broker.calls(), 0, "a target the read set aside was sent");
+    let log = logged(&buffer);
+    assert!(
+        log.contains("broker queue: stored bindings set aside")
+            && log.contains("rows=1")
+            && log.contains("reason=\"unreadable_binding\""),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn a_pass_that_cannot_read_its_targets_is_reported_not_swallowed() {
+    // A store that cannot answer the bindings is a failure of the pass: an
+    // empty target list would settle the slot as served while every bound
+    // account went unsynchronised.
+    let broker = Arc::new(TestBroker::new());
+    let directory = std::env::temp_dir().join(format!(
+        "iaam-broker-queue-unreadable-targets-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&directory).expect("database directory");
+    let path = directory.join("iaam.sqlite");
+    let adapter = Arc::new(SqliteAdapter::with_broker_key(
+        SqliteStore::open(&path).expect("application database"),
+        Some(Key::from_bytes([7; 32])),
+        Arc::new(SilentGateway),
+    ));
+    let mut services = iaam_app::AppServices::new(
+        adapter.clone(),
+        adapter.clone(),
+        adapter.clone(),
+        adapter,
+        Arc::new(FixedClock::at(date!(2026 - 08 - 26))),
+    );
+    let factory = Arc::new(TestFactory::new(broker.clone()));
+    services.channels = factory.clone();
+    services
+        .tokens
+        .claim_owner("owner".to_owned())
+        .await
+        .expect("one owner");
+    let owner = match services.tokens.sole_owner().await.expect("owner") {
+        iaam_app::ports::SoleOwner::Single(owner) => owner,
+        other => panic!("one owner expected: {other:?}"),
+    };
+    let services = Arc::new(services);
+    let account = account(&services, owner, "Broker").await;
+    bind(&services, owner, account, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+
+    let mut store = SqliteStore::open(&path).expect("second connection");
+    store
+        .connection_mut()
+        .execute("DROP TABLE broker_account_bindings", [])
+        .expect("remove the binding table");
+    drop(store);
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+    let (buffer, guard) = capture_log();
+    let tick = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    drop(guard);
+
+    assert_eq!(tick.market.len(), 1, "{tick:?}");
+    assert!(tick.market[0].is_err(), "the pass hid a store failure");
+    assert!(tick.broker.is_empty(), "{tick:?}");
+    assert_eq!(broker.calls(), 0);
+    let log = logged(&buffer);
+    assert!(
+        log.contains("daily queue: pass could not be prepared"),
+        "{log}"
+    );
+}

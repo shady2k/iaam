@@ -709,6 +709,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_non_utf8_series_variable_is_refused_by_its_own_name() {
+        // The operating system can carry a byte that is not UTF-8; the
+        // variable is refused by name, rather than read as an empty plan.
+        let raw = OsString::from_vec(vec![0x62, 0xff]);
+        let error = Config::from_lookup(raw_values(&[
+            ("IAAM_MARKET_SYNC_SERIES", &raw),
+            ("HOME", &OsString::from("/home/dev")),
+        ]))
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                ConfigError::Invalid {
+                    name: "IAAM_MARKET_SYNC_SERIES",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
     /// The serve settings of a deployment that names a database and a key
     /// place, so a test about the queue does not depend on a home directory.
     fn serving(values: &[(&str, &str)]) -> Config {

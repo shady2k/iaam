@@ -3271,6 +3271,73 @@ mod tests {
         assert_eq!(Scope::ReadOnly.code(), "read_only");
     }
 
+    /// The queue logs a broker error by this code instead of its sentence: a
+    /// refusal carries the destination's own words, and those must not reach
+    /// the operator's log. Every variant therefore answers, with a code of its
+    /// own, and none of them with the detail it may store.
+    #[test]
+    fn every_broker_error_names_its_kind_and_never_its_detail() {
+        let secret = "invented-refusal-body";
+        let cases = [
+            (
+                BrokerError::NoAccess {
+                    broker: "tinkoff".to_owned(),
+                },
+                "no_access",
+            ),
+            (
+                BrokerError::ScopeNotReadOnly {
+                    broker: "tinkoff".to_owned(),
+                },
+                "scope_not_read_only",
+            ),
+            (
+                BrokerError::Refused {
+                    broker: "tinkoff".to_owned(),
+                    detail: secret.to_owned(),
+                },
+                "refused",
+            ),
+            (
+                BrokerError::Unreachable {
+                    broker: "tinkoff".to_owned(),
+                    detail: secret.to_owned(),
+                    retry_after: None,
+                },
+                "unreachable",
+            ),
+            (
+                BrokerError::RequestCeiling {
+                    broker: "tinkoff".to_owned(),
+                    ceiling: 3,
+                },
+                "request_ceiling",
+            ),
+            (
+                BrokerError::Unparsable {
+                    broker: "tinkoff".to_owned(),
+                    detail: secret.to_owned(),
+                },
+                "unparsable",
+            ),
+            (
+                BrokerError::Adapter {
+                    broker: "tinkoff".to_owned(),
+                    detail: secret.to_owned(),
+                },
+                "adapter",
+            ),
+        ];
+        for (error, code) in cases {
+            assert_eq!(error.code(), code);
+            assert!(
+                !error.code().contains(secret),
+                "the code carries the detail: {}",
+                error.code()
+            );
+        }
+    }
+
     /// `admits` is the reading side of the two predicates above, and it must
     /// agree with them in every combination rather than in the ones a caller
     /// happened to try.

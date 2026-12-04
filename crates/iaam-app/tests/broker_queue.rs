@@ -7,6 +7,7 @@
 //! instance.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,8 +21,8 @@ use iaam_app::jobs::{
 };
 use iaam_app::ports::{
     AccountView, BrokerChannel, BrokerChannelFactory, BrokerEnvironment, BrokerError,
-    BrokerRequestContext, Clock, ParsedOperations, PortfolioAsOf, PortfolioSnapshot, Principal,
-    Scope,
+    BrokerRequestContext, Clock, OutboundHttp, OutboundResponse, ParsedOperations, PortfolioAsOf,
+    PortfolioSnapshot, Principal, Scope,
 };
 use iaam_broker::credentials::Key;
 use iaam_core::event::provenance::ParserVersion;
@@ -446,6 +447,148 @@ async fn an_instance_without_a_broker_start_opens_no_broker() {
     assert!(tick.is_empty(), "{tick:?}");
     assert_eq!(broker.calls(), 0);
     assert!(factory.opened().is_empty(), "no channel was opened");
+}
+
+/// The CBR's daily sheet, as the source sends it, and the hash it arrived
+/// with. A market-only pass needs a real answer so the failure it reports is
+/// the broker one under test and not a source of the market half's own.
+const DAILY_SHEET: &[u8] = include_bytes!("../../../tests/fixtures/market/cbr-xml-daily.xml");
+const RAW_HASH: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+/// Counts the market reads it answers; the broker half of this test never
+/// reaches it.
+struct DailySheetSource {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl OutboundHttp for DailySheetSource {
+    async fn send(&self, request: HttpRequest) -> Result<OutboundResponse, AppError> {
+        assert!(
+            request.url().contains("/scripts/XML_daily.asp"),
+            "the market plan asked for {}",
+            request.url()
+        );
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(OutboundResponse {
+            status: 200,
+            body: DAILY_SHEET.to_vec(),
+            raw_hash: RAW_HASH.to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A market-only plan reads no broker bindings, even where the owner has a
+/// bound account with active access: the broker half is not enabled, so the
+/// store must not be asked for targets it would only discard. A binding
+/// corrupted so that any read must fail makes the difference observable as
+/// the warning `slot_plan` writes on a read fault.
+#[tokio::test]
+async fn a_market_only_plan_reads_no_broker_bindings() {
+    let broker = Arc::new(TestBroker::new());
+    let directory = std::env::temp_dir().join(format!(
+        "iaam-broker-queue-market-only-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&directory).expect("database directory");
+    let path = directory.join("iaam.sqlite");
+    let adapter = Arc::new(SqliteAdapter::with_broker_key(
+        SqliteStore::open(&path).expect("application database"),
+        Some(Key::from_bytes([7; 32])),
+        Arc::new(SilentGateway),
+    ));
+    let mut services = iaam_app::AppServices::new(
+        adapter.clone(),
+        adapter.clone(),
+        adapter.clone(),
+        adapter,
+        Arc::new(FixedClock(date!(2026 - 08 - 26))),
+    );
+    let factory = Arc::new(TestFactory::new(broker.clone()));
+    services.channels = factory.clone();
+    let source = Arc::new(DailySheetSource {
+        calls: AtomicUsize::new(0),
+    });
+    services.http = source.clone();
+    services
+        .tokens
+        .claim_owner("owner".to_owned())
+        .await
+        .expect("one owner");
+    let owner = match services.tokens.sole_owner().await.expect("owner") {
+        iaam_app::ports::SoleOwner::Single(owner) => owner,
+        other => panic!("one owner expected: {other:?}"),
+    };
+    let services = Arc::new(services);
+    let account = account(&services, owner, "Broker").await;
+    bind(&services, owner, account, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+
+    // Corrupt both halves of the target query's join: a read now returns a
+    // row whose broker code cannot be parsed, so it must fail.
+    let mut store = SqliteStore::open(&path).expect("second connection");
+    for statement in [
+        "UPDATE broker_access SET broker = ''",
+        "UPDATE broker_account_bindings SET broker = ''",
+    ] {
+        store
+            .connection_mut()
+            .execute(statement, [])
+            .expect("corrupt the broker rows");
+    }
+    drop(store);
+
+    let read = services.store.broker_sync_targets(owner).await;
+    assert!(
+        read.is_err(),
+        "the corrupted binding must make every broker target read fail"
+    );
+
+    let writer = LogWriter::default();
+    let captured = writer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(MarketPlan::new(
+        vec![MarketSeries::CbrDaily],
+        MarketSchedule::default().at(default_queue_time()),
+    ));
+    let tick = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    drop(_guard);
+
+    assert!(
+        source.calls.load(Ordering::SeqCst) > 0,
+        "the market half did not run: {tick:?}"
+    );
+    assert!(tick.broker.is_empty(), "{tick:?}");
+    assert_eq!(broker.calls(), 0);
+    assert!(factory.opened().is_empty(), "no broker channel was opened");
+    let log = String::from_utf8(captured.0.lock().expect("log buffer").clone())
+        .expect("UTF-8 tracing output");
+    assert!(
+        !log.contains("broker queue: targets could not be read"),
+        "a market-only pass read the broker bindings:\n{log}"
+    );
 }
 
 #[tokio::test]

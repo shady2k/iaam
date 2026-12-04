@@ -1228,17 +1228,23 @@ impl MarketScheduler {
         }
 
         let broker_from = plan.broker_sync().map(BrokerSyncPlan::from);
-        let broker_targets = match self.services.store.broker_sync_targets(owner).await {
-            Ok(targets) => targets,
-            Err(error) => {
-                tracing::warn!(
-                    at = %now,
-                    outcome = "failure",
-                    reason = error.code(),
-                    "broker queue: targets could not be read"
-                );
-                Vec::new()
-            }
+        // Only a plan with a broker half reads the bindings: a market-only
+        // pass has no broker target to name, and reading them would turn a
+        // store fault into a warning about a half the owner did not enable.
+        let broker_targets = match broker_from {
+            Some(_) => match self.services.store.broker_sync_targets(owner).await {
+                Ok(targets) => targets,
+                Err(error) => {
+                    tracing::warn!(
+                        at = %now,
+                        outcome = "failure",
+                        reason = error.code(),
+                        "broker queue: targets could not be read"
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
         };
         let pending_market = desired.keys().cloned().collect();
         let pending_broker = broker_targets.iter().map(BrokerTargetKey::of).collect();

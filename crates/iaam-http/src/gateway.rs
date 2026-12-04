@@ -863,7 +863,7 @@ fn scrub_reading_answer(mut response: HttpResponse, request: &HttpRequest) -> Ht
     if matches!(request.destination(), Destination::FinamApi) && request.path() == "/v1/sessions" {
         return response;
     }
-    let secrets: Vec<&Secret> = redaction_of(request).collect();
+    let secrets: Vec<&Secret> = credentials_of(request).collect();
     if secrets.is_empty() {
         return response;
     }
@@ -874,11 +874,19 @@ fn scrub_reading_answer(mut response: HttpResponse, request: &HttpRequest) -> Ht
 }
 
 /// Every secret a logged value must be cut of before it reaches the log:
-/// the presented credential, the bound cache identity, and each
-/// body-carried redaction word the request names — a Finam exchange names
-/// its own secret, which travels only in the body and so has no
-/// `Authorization` header of its own to scrub.
-fn redaction_of(request: &HttpRequest) -> impl Iterator<Item = &Secret> {
+/// the presented credential, the bound cache identity, each body-carried
+/// redaction word the request names — a Finam exchange names its own secret,
+/// which travels only in the body and so has no `Authorization` header of its
+/// own to scrub — and a private path segment, which is not a credential but
+/// must not be printed either.
+pub(crate) fn redaction_of(request: &HttpRequest) -> impl Iterator<Item = &Secret> {
+    credentials_of(request).chain(request.private_path_segment())
+}
+
+/// The credentials alone: what a successful reading answer is cut of. A
+/// private path segment stays out — a parser needs the account number the
+/// route carries, and withholding it from the answer would break the read.
+fn credentials_of(request: &HttpRequest) -> impl Iterator<Item = &Secret> {
     request
         .bearer()
         .into_iter()
@@ -2853,7 +2861,7 @@ impl<T: Transport + 'static> Gateway<T> {
                     }
                 }
                 Retry::GiveUp => {
-                    let body = RejectedBody::without_secret(&body, redaction_of(request));
+                    let body = RejectedBody::without_secret(&body, credentials_of(request));
                     return Err(self.refusal(destination, attempts, outcome, body, answered));
                 }
             }
@@ -3048,6 +3056,9 @@ mod tests {
         script: StdMutex<VecDeque<Result<HttpResponse, HttpError>>>,
         default_status: u16,
         sent: StdMutex<Vec<(Destination, Instant)>>,
+        /// The URL each request asked the transport to send, so a test can
+        /// show the wire carried the real spelling while the log did not.
+        urls: StdMutex<Vec<String>>,
         in_flight: AtomicUsize,
         most_in_flight: AtomicUsize,
         /// How long each request stays in flight, on the paused timer.
@@ -3064,6 +3075,7 @@ mod tests {
                 script: StdMutex::new(VecDeque::new()),
                 default_status,
                 sent: StdMutex::new(Vec::new()),
+                urls: StdMutex::new(Vec::new()),
                 in_flight: AtomicUsize::new(0),
                 most_in_flight: AtomicUsize::new(0),
                 latency: Duration::ZERO,
@@ -3096,6 +3108,10 @@ mod tests {
         fn sent_count(&self) -> usize {
             self.sent.lock().expect("sent").len()
         }
+
+        fn urls(&self) -> Vec<String> {
+            self.urls.lock().expect("urls").clone()
+        }
     }
 
     impl Transport for Scripted {
@@ -3104,6 +3120,7 @@ mod tests {
                 .lock()
                 .expect("sent")
                 .push((request.destination(), self.time.now()));
+            self.urls.lock().expect("urls").push(request.url());
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_in_flight.fetch_max(now, Ordering::SeqCst);
             // Give a concurrent call every chance to start while this one is
@@ -7285,13 +7302,18 @@ mod tests {
 
     /// The Finam account number travels in the path of the transactions read.
     /// The gateway logs the route, the status and the destination, and never
-    /// the number: a successful answer and a refused one both leave a line an
-    /// operator can use without learning whose account it was.
+    /// the number: a successful answer, a refused one and a retried one all
+    /// leave lines an operator can use without learning whose account it was.
+    /// A broker that echoes the number back in its body or its headers is cut
+    /// out of every diagnostic field, while the wire and the parser keep the
+    /// real spelling.
     #[tokio::test(start_paused = true)]
     async fn an_account_number_in_the_path_reaches_no_log_line() {
         let log = Log::capture();
         let time = FakeTime::new();
-        let number = "invented-account-number";
+        // Letters only: the path encoder leaves them unchanged, so the wire URL
+        // is the real spelling and nothing else.
+        let number = "inventedaccountnumber";
         let request = || {
             HttpRequest::get_with_private_path_segment(
                 Destination::FinamApi,
@@ -7302,9 +7324,32 @@ mod tests {
             .with_query("limit", "1000")
             .with_request_allowance(RequestAllowance::new(u32::MAX))
         };
+        let real_url = format!("https://api.finam.ru/v1/accounts/{number}/transactions?limit=1000");
+        // The destination echoes the number in every value the refusal and
+        // answer diagnostics read back.
+        fn echoing(number: &str, status: u16) -> HttpResponse {
+            HttpResponse {
+                status,
+                body: format!(
+                    r#"{{"code":80002,"message":"{number} needs attention","description":"account {number} was not found"}}"#
+                )
+                .into_bytes(),
+                location: Some(format!(
+                    "https://api.finam.ru/v1/accounts/{number}/transactions?limit=1000"
+                )),
+                content_type: Some("application/json".to_owned()),
+                request_id: Some(format!("req-{number}")),
+                ..Default::default()
+            }
+        }
 
-        let answered = gateway(&time, Scripted::answering(&time, 200));
-        answered
+        // A successful read: the caller's parser keeps the number the route
+        // names, while every logged value shows the mask.
+        let answered = gateway(
+            &time,
+            Scripted::answering(&time, 200).then(Ok(echoing(number, 200))),
+        );
+        let answer = answered
             .send(&request(), None)
             .await
             .expect("an answered call");
@@ -7315,10 +7360,28 @@ mod tests {
                 "url=https://api.finam.ru/v1/accounts/<redacted>/transactions?limit=1000",
                 "method=\"/v1/accounts/<redacted>/transactions\"",
                 "status=200",
+                "request_id=\"req-<redacted>\"",
             ],
         );
+        assert!(
+            std::str::from_utf8(&answer.body)
+                .expect("the answer is a document")
+                .contains(number),
+            "the parser lost the account number"
+        );
+        assert_eq!(
+            answered.transport.urls(),
+            vec![real_url.clone()],
+            "the transport must send the real segment"
+        );
 
-        let refused = gateway(&time, Scripted::answering(&time, 404));
+        // A refusal: the destination's own error fields and headers echo the
+        // number, and neither the refusal line nor the diagnostics line may
+        // print it.
+        let refused = gateway(
+            &time,
+            Scripted::answering(&time, 200).then(Ok(echoing(number, 404))),
+        );
         refused
             .send(&request(), None)
             .await
@@ -7330,13 +7393,33 @@ mod tests {
                 "url=https://api.finam.ru/v1/accounts/<redacted>/transactions?limit=1000",
                 "method=\"/v1/accounts/<redacted>/transactions\"",
                 "status=404",
+                "request_id=\"req-<redacted>\"",
+                "location=\"https://api.finam.ru/v1/accounts/<redacted>/transactions?limit=1000\"",
+                "content_type=\"application/json\"",
             ],
         );
+        log.assert_line(
+            "WARN",
+            "broker response refused",
+            &[
+                "status=404",
+                "request_id=\"req-<redacted>\"",
+                "content_type=\"application/json\"",
+                "error_message=\"<redacted> needs attention\"",
+                "error_description=\"account <redacted> was not found\"",
+            ],
+        );
+        assert_eq!(refused.transport.urls(), vec![real_url.clone()]);
 
-        // The retry path reads the same route: a transient refusal is retried
-        // and its "outbound call retries" line names the masked method.
-        let retried = gateway(&time, Scripted::answering(&time, 200).then(Ok(status(500))));
-        retried
+        // A transient refusal that is retried: the retry line names the route,
+        // and the answer that follows keeps the number for the parser.
+        let retried = gateway(
+            &time,
+            Scripted::answering(&time, 200)
+                .then(Ok(echoing(number, 500)))
+                .then(Ok(echoing(number, 200))),
+        );
+        let retried_answer = retried
             .send(&request(), None)
             .await
             .expect("the retry answers");
@@ -7348,12 +7431,22 @@ mod tests {
                 "status=500",
             ],
         );
+        assert_eq!(
+            retried.transport.urls(),
+            vec![real_url.clone(), real_url],
+            "both attempts must send the real segment"
+        );
+        assert!(
+            std::str::from_utf8(&retried_answer.body)
+                .expect("the answer is a document")
+                .contains(number),
+            "the parser lost the account number"
+        );
 
         let text = log.text();
         assert!(
             !text.contains(number),
-            "the account number reached the log:
-{text}"
+            "the account number reached the log:\n{text}"
         );
     }
 }

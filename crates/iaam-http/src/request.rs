@@ -174,6 +174,10 @@ pub struct HttpRequest {
     /// The path as a log may print it: a segment carrying an account number
     /// is replaced by a placeholder, while the route stays visible.
     log_path: Option<String>,
+    /// The private segment itself, kept so every logged field can be cut of
+    /// it. Not a credential: a successful answer must keep the value the
+    /// parser needs, so this never joins the credentials a body is scrubbed of.
+    private_path_segment: Option<Secret>,
     query: Vec<(String, String)>,
     body: Option<RequestBody>,
     bearer: Option<Secret>,
@@ -226,7 +230,8 @@ impl HttpRequest {
     /// A broker's account number is asked for through the path
     /// (`/v1/accounts/{number}/transactions`), and the gateway logs the URL of
     /// every call it answers. The route stays readable; only the number is
-    /// withheld.
+    /// withheld — from the logged URL and from every diagnostic value a broker
+    /// echoes back — while the wire and the parser keep it.
     #[must_use]
     pub fn get_with_private_path_segment(
         destination: Destination,
@@ -273,6 +278,7 @@ impl HttpRequest {
         let mut request = Self::get(destination, &path);
         request.wire_path = Some(wire_path);
         request.log_path = log_segment.map(|mask| format!("{prefix}{mask}{suffix}"));
+        request.private_path_segment = log_segment.map(|_| Secret::new(segment));
         request
     }
 
@@ -288,6 +294,7 @@ impl HttpRequest {
             path: path.to_owned(),
             wire_path: None,
             log_path: None,
+            private_path_segment: None,
             query: Vec::new(),
             body,
             bearer: None,
@@ -486,6 +493,14 @@ impl HttpRequest {
     #[must_use]
     pub fn logged_path(&self) -> &str {
         self.log_path.as_deref().unwrap_or(&self.path)
+    }
+
+    /// The private path segment a logged value must be cut of, when the
+    /// route carries one. Not a credential: it is withheld from every line
+    /// an operator reads, and never from the answer the caller parses.
+    #[must_use]
+    pub fn private_path_segment(&self) -> Option<&Secret> {
+        self.private_path_segment.as_ref()
     }
 
     /// The request URL as a log may print it: the route, the query and the

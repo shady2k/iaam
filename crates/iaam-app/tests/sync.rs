@@ -10032,7 +10032,29 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
     let mut broker = api(account, source, trade_without_custody(account, instrument));
     let mut observation = observed_portfolio(instrument, observed_at);
     observation.as_of = PortfolioAsOf::Observation;
+    observation.claims.push(ControlClaim::CashBalance {
+        currency: CurrencyCode::Rub,
+        amount: PostedMinor::new(1_000),
+        at: BalancePoint::Closing,
+    });
     broker.portfolio = Ok(observation);
+    let historical = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 30),
+    )
+    .await
+    .expect("historical sync");
+    assert_eq!(historical.assertions, 0, "{:?}", historical.recorded);
+    assert_eq!(
+        historical.assertions_withheld,
+        Some(AssertionsWithheld::PortfolioDescribesAnotherDay {
+            as_of: date!(2026 - 03 - 31),
+        })
+    );
     let outcome = sync_broker(
         &services,
         &principal(owner),
@@ -10043,7 +10065,7 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
     )
     .await
     .unwrap_or_else(|error| panic!("sync: {error}"));
-    assert_eq!(outcome.assertions, 0, "{:?}", outcome.recorded);
+    assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
     assert_eq!(
         outcome.assertions_withheld.map(AssertionsWithheld::code),
         Some("portfolio_observation_not_closing")

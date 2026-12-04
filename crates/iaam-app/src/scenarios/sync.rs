@@ -1950,8 +1950,14 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             missing_fund_units,
         });
     };
+    // A cached answer still describes the day it was observed. Only a
+    // transport that supplied no date falls back to the sync clock.
+    let observed_on = snapshot.observed_on.unwrap_or(today);
     let assertions_withheld = match snapshot.as_of {
         PortfolioAsOf::Requested => None,
+        PortfolioAsOf::Current | PortfolioAsOf::Observation if observed_on != to => {
+            Some(AssertionsWithheld::PortfolioDescribesAnotherDay { as_of: observed_on })
+        }
         PortfolioAsOf::Observation => {
             // A broker-certified intraday cut (if provided) can drive the
             // observation report, but is not an assertion of day's close.
@@ -1959,15 +1965,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                 as_of: snapshot.observed_on,
             })
         }
-        PortfolioAsOf::Current => {
-            // The portfolio is dated by the day its own answer was observed
-            // — a snapshot fetched yesterday and served from the cache
-            // today is still dated yesterday — and only when the transport
-            // gave no moment does the sync's own clock stand in
-            // (`iaam-vg8te.1.1`).
-            let as_of = snapshot.observed_on.unwrap_or(today);
-            (as_of != to).then_some(AssertionsWithheld::PortfolioDescribesAnotherDay { as_of })
-        }
+        PortfolioAsOf::Current => None,
     };
     // A live portfolio observation is not a statement about the day's closing
     // positions, but its cash figures are observations this sync did make.

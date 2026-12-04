@@ -17,6 +17,7 @@
 //! register. It does not decide what a ratio does to a lot: that is journal
 //! and projection policy, which lives in the core.
 
+use iaam_core::event::corporate_action::SplitRatio;
 use iaam_http::{Destination, HttpRequest};
 use serde_json::Value;
 use time::Date;
@@ -92,8 +93,8 @@ impl core::fmt::Display for SecId {
 pub struct StockSplit {
     secid: SecId,
     trade_date: Date,
-    before: u32,
-    after: u32,
+    ratio: SplitRatio,
+    raw_row: String,
     observed_at: ObservedAt,
 }
 
@@ -114,13 +115,24 @@ impl StockSplit {
     /// Securities held before the exchange date, per one old unit.
     #[must_use]
     pub fn before(&self) -> u32 {
-        self.before
+        self.ratio.before()
     }
 
     /// Securities held on the exchange date, per one old unit.
     #[must_use]
     pub fn after(&self) -> u32 {
-        self.after
+        self.ratio.after()
+    }
+
+    /// The row as supplied, including its unreduced terms.
+    #[must_use]
+    pub fn raw_row(&self) -> &str {
+        &self.raw_row
+    }
+
+    #[must_use]
+    pub const fn ratio(&self) -> SplitRatio {
+        self.ratio
     }
 
     /// When the register was read. Assigned by the system, never taken from
@@ -134,14 +146,14 @@ impl StockSplit {
     /// The position grows: one old security became more than one.
     #[must_use]
     pub fn is_forward(&self) -> bool {
-        self.after > self.before
+        self.after() > self.before()
     }
 
     /// The position shrinks: one old security became a fraction of one, so a
     /// holding may not divide evenly.
     #[must_use]
     pub fn is_consolidation(&self) -> bool {
-        self.after < self.before
+        self.after() < self.before()
     }
 }
 
@@ -172,6 +184,14 @@ pub fn parse_splits(body: &str, observed_at: ObservedAt) -> Result<Vec<StockSpli
         .get("splits")
         .ok_or_else(|| MarketError::Malformed("missing block splits".to_owned()))?;
     let names = column_names(block)?;
+    if names
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != names.len()
+    {
+        return Err(MarketError::Malformed("duplicate splits column".to_owned()));
+    }
     let column = |name: &str| {
         index_of(&names, name)
             .ok_or_else(|| MarketError::Malformed(format!("splits.columns has no {name}")))
@@ -185,12 +205,17 @@ pub fn parse_splits(body: &str, observed_at: ObservedAt) -> Result<Vec<StockSpli
         .and_then(Value::as_array)
         .ok_or_else(|| MarketError::Malformed("missing splits.data".to_owned()))?;
 
-    let mut register: std::collections::BTreeMap<(Date, SecId), (u32, u32)> =
+    let mut register: std::collections::BTreeMap<(Date, SecId), StockSplit> =
         std::collections::BTreeMap::new();
-    for row in rows {
-        let row = row
+    for raw in rows {
+        let row = raw
             .as_array()
             .ok_or_else(|| MarketError::Malformed("splits.data row is not an array".to_owned()))?;
+        if row.len() != names.len() {
+            return Err(MarketError::Malformed(
+                "splits row width differs from columns".to_owned(),
+            ));
+        }
         let field = |index: usize, name: &str| {
             row.get(index)
                 .ok_or_else(|| MarketError::Malformed(format!("splits row is missing {name}")))
@@ -207,38 +232,33 @@ pub fn parse_splits(body: &str, observed_at: ObservedAt) -> Result<Vec<StockSpli
         )?;
         let before = ratio(field(before, "before")?, "before")?;
         let after = ratio(field(after, "after")?, "after")?;
-        if before == after {
-            // 1→1 changes no units. Recording it would create a journal fact
-            // with no effect and let a replayed register look like it applied
-            // something; the register has no such row.
-            return Err(MarketError::Malformed(format!(
+        let ratio = SplitRatio::new(before, after).ok_or_else(|| {
+            MarketError::Malformed(format!(
                 "splits row {code} at {date} has the identity ratio {before}->{after}"
-            )));
-        }
+            ))
+        })?;
         match register.entry((date, code.clone())) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert((before, after));
+                entry.insert(StockSplit {
+                    secid: code,
+                    trade_date: date,
+                    ratio,
+                    raw_row: raw.to_string(),
+                    observed_at,
+                });
             }
-            std::collections::btree_map::Entry::Occupied(entry)
-                if *entry.get() == (before, after) => {}
+            std::collections::btree_map::Entry::Occupied(entry) if entry.get().ratio == ratio => {}
             std::collections::btree_map::Entry::Occupied(entry) => {
-                let (known_before, known_after) = entry.get();
+                let known = entry.get();
                 return Err(MarketError::Malformed(format!(
-                    "splits disagree on {code} at {date}: {known_before}->{known_after} and {before}->{after}"
+                    "splits disagree on {code} at {date}: {}->{} and {before}->{after}",
+                    known.before(),
+                    known.after()
                 )));
             }
         }
     }
-    Ok(register
-        .into_iter()
-        .map(|((trade_date, secid), (before, after))| StockSplit {
-            secid,
-            trade_date,
-            before,
-            after,
-            observed_at,
-        })
-        .collect())
+    Ok(register.into_values().collect())
 }
 
 /// One positive integer side of a ratio.
@@ -498,6 +518,18 @@ mod tests {
         ))
         .expect("the same fact twice is still one fact");
         assert_eq!(answer.len(), 1);
+    }
+
+    #[test]
+    fn equivalent_rows_collapse_without_rewriting_the_evidence() {
+        let rows = parsed(&body(
+            r#""tradedate","secid","before","after""#,
+            r#"["2025-03-27","PLZL",2,20],["2025-03-27","PLZL",1,10]"#,
+        ))
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].before(), rows[0].after()), (1, 10));
+        assert_eq!(rows[0].raw_row(), r#"["2025-03-27","PLZL",2,20]"#);
     }
 
     #[test]

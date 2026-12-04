@@ -9,9 +9,108 @@
 use serde::{Deserialize, Serialize};
 use time::Date;
 
-use crate::ids::{CustodyId, InstrumentId};
+use crate::ids::{CustodyId, InstrumentId, SourceId};
 use crate::money::{Money, PerUnitAmount, Quantity, ReturnedPrincipal};
 use crate::numeric::decimal::Dec;
+
+/// The public MOEX ISS split register, independent of any broker access.
+pub const MOEX_ISS_SPLIT_SOURCE: SourceId =
+    SourceId(uuid::uuid!("90c78a2f-a361-5a38-8f5d-fb630a6627e3"));
+
+/// Dated evidence tying the exchange code to a particular issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitIdentity {
+    pub secid: String,
+    pub isin: String,
+    pub reference: String,
+}
+
+impl SplitIdentity {
+    #[must_use]
+    pub fn row_key(&self, day: Date) -> String {
+        format!("{}:{day}", self.secid)
+    }
+
+    #[must_use]
+    pub fn idempotency_key(&self, account: crate::ids::AccountId, day: Date) -> String {
+        format!("moex-iss-split:{}:{}", account.inner(), self.row_key(day))
+    }
+}
+
+/// A positive non-identity ratio, stored in lowest terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitRatio {
+    before: u32,
+    after: u32,
+}
+
+impl SplitRatio {
+    #[must_use]
+    pub fn new(before: u32, after: u32) -> Option<Self> {
+        if before == 0 || after == 0 || before == after {
+            return None;
+        }
+        let factor = u32::try_from(gcd(u128::from(before), u128::from(after))).ok()?;
+        Some(Self {
+            before: before / factor,
+            after: after / factor,
+        })
+    }
+
+    #[must_use]
+    pub const fn before(self) -> u32 {
+        self.before
+    }
+
+    #[must_use]
+    pub const fn after(self) -> u32 {
+        self.after
+    }
+
+    /// Rescale without rounding. After cancellation, the denominator must
+    /// contain only factors of two and five for a finite decimal expansion.
+    #[must_use]
+    pub fn apply(self, quantity: Quantity) -> Option<Quantity> {
+        if Self::new(self.before, self.after) != Some(self) {
+            return None;
+        }
+        let value = quantity.0.inner().normalize();
+        let mut coefficient = value.mantissa().unsigned_abs() * u128::from(self.after);
+        let mut denominator = u128::from(self.before);
+        let common = gcd(coefficient, denominator);
+        coefficient /= common;
+        denominator /= common;
+        let mut scale = value.scale();
+        while denominator != 1 {
+            let factor = gcd(10, denominator);
+            if factor == 1 {
+                return None;
+            }
+            coefficient = coefficient.checked_mul(10 / factor)?;
+            denominator /= factor;
+            scale += 1;
+        }
+        while scale > 0 && coefficient.is_multiple_of(10) {
+            coefficient /= 10;
+            scale -= 1;
+        }
+        let coefficient = i128::try_from(coefficient).ok()?;
+        let signed = if value.is_sign_negative() {
+            -coefficient
+        } else {
+            coefficient
+        };
+        let exact = rust_decimal::Decimal::try_from_i128_with_scale(signed, scale).ok()?;
+        Some(Quantity(Dec::new(exact)))
+    }
+}
+
+fn gcd(mut left: u128, mut right: u128) -> u128 {
+    while right != 0 {
+        (left, right) = (right, left % right);
+    }
+    left
+}
 
 /// Corporate action for a security.
 ///
@@ -20,6 +119,13 @@ use crate::numeric::decimal::Dec;
 /// break the build wherever matching is incomplete (§15.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CorporateAction {
+    /// Change the units of the same security without a cash or custody leg.
+    Split {
+        instrument: InstrumentId,
+        effective_date: Date,
+        ratio: SplitRatio,
+        identity: Option<SplitIdentity>,
+    },
     /// Amortization: outstanding face value decreases, cash is received,
     /// **the number of securities does not change** (§6.5).
     PartialRedemption {
@@ -99,6 +205,7 @@ impl CorporateAction {
             Self::PartialRedemption { .. } => "partial_redemption",
             Self::Redemption { .. } => "redemption",
             Self::Conversion { .. } => "conversion",
+            Self::Split { .. } => "split",
         }
     }
 
@@ -109,6 +216,7 @@ impl CorporateAction {
         match self {
             Self::PartialRedemption { effective_date, .. }
             | Self::Redemption { effective_date, .. }
+            | Self::Split { effective_date, .. }
             | Self::Conversion { effective_date, .. } => *effective_date,
         }
     }
@@ -122,6 +230,7 @@ impl CorporateAction {
             Self::PartialRedemption { record_date, .. }
             | Self::Redemption { record_date, .. }
             | Self::Conversion { record_date, .. } => *record_date,
+            Self::Split { .. } => None,
         }
     }
 }
@@ -213,6 +322,32 @@ mod tests {
             grounds: None,
             basis_transfer: BasisTransferRule::CarryOver,
         }
+    }
+
+    #[test]
+    fn split_ratios_are_reduced_and_apply_exactly() {
+        assert_eq!(SplitRatio::new(1, 10), SplitRatio::new(2, 20));
+        assert_ne!(SplitRatio::new(1, 10), SplitRatio::new(1, 11));
+        for (before, after) in [(0, 10), (10, 0), (20, 20)] {
+            assert_eq!(SplitRatio::new(before, after), None);
+        }
+        let consolidate = SplitRatio::new(5000, 1).unwrap();
+        assert_eq!(
+            consolidate.apply(Quantity(dec("5001"))),
+            Some(Quantity(dec("1.0002")))
+        );
+        assert_eq!(
+            consolidate.apply(Quantity(dec("2500"))),
+            Some(Quantity(dec("0.5")))
+        );
+        let thirds = SplitRatio::new(3, 1).unwrap();
+        assert_eq!(thirds.apply(Quantity(dec("4"))), None);
+        assert_eq!(thirds.apply(Quantity(dec("-3"))), Some(Quantity(dec("-1"))));
+        let forward = SplitRatio::new(1, 10).unwrap();
+        assert_eq!(
+            forward.apply(Quantity(Dec::new(rust_decimal::Decimal::MAX))),
+            None
+        );
     }
 
     #[test]

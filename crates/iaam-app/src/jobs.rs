@@ -275,7 +275,8 @@ fn event_instruments(kind: &EventKind) -> Vec<InstrumentId> {
             ..
         } => vec![*instrument],
         EventKind::CorporateAction { action } => match action {
-            CorporateAction::PartialRedemption { instrument, .. }
+            CorporateAction::Split { instrument, .. }
+            | CorporateAction::PartialRedemption { instrument, .. }
             | CorporateAction::Redemption { instrument, .. } => vec![*instrument],
             CorporateAction::Conversion {
                 predecessor,

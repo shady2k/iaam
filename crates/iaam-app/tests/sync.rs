@@ -10051,8 +10051,8 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
     assert_eq!(historical.assertions, 0, "{:?}", historical.recorded);
     assert_eq!(
         historical.assertions_withheld,
-        Some(AssertionsWithheld::PortfolioDescribesAnotherDay {
-            as_of: date!(2026 - 03 - 31),
+        Some(AssertionsWithheld::PortfolioObservationNotClosing {
+            as_of: Some(date!(2026 - 03 - 31)),
         })
     );
     let outcome = sync_broker(

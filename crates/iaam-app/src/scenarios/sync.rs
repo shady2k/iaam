@@ -1953,11 +1953,8 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
     // A cached answer still describes the day it was observed. Only a
     // transport that supplied no date falls back to the sync clock.
     let observed_on = snapshot.observed_on.unwrap_or(today);
+    let describes_another_day = snapshot.as_of != PortfolioAsOf::Requested && observed_on != to;
     let assertions_withheld = match snapshot.as_of {
-        PortfolioAsOf::Requested => None,
-        PortfolioAsOf::Current | PortfolioAsOf::Observation if observed_on != to => {
-            Some(AssertionsWithheld::PortfolioDescribesAnotherDay { as_of: observed_on })
-        }
         PortfolioAsOf::Observation => {
             // A broker-certified intraday cut (if provided) can drive the
             // observation report, but is not an assertion of day's close.
@@ -1965,19 +1962,14 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                 as_of: snapshot.observed_on,
             })
         }
-        PortfolioAsOf::Current => None,
+        PortfolioAsOf::Current if describes_another_day => {
+            Some(AssertionsWithheld::PortfolioDescribesAnotherDay { as_of: observed_on })
+        }
+        PortfolioAsOf::Requested | PortfolioAsOf::Current => None,
     };
-    // A live portfolio observation is not a statement about the day's closing
-    // positions, but its cash figures are observations this sync did make.
-    // Withholding them too would drop a lawful cash record — the T-Invest
-    // currency row reaches here as one — merely because the position half
-    // cannot be certified. Only a portfolio that describes another day leaves
-    // nothing to assert.
-    let withhold_all = matches!(
-        assertions_withheld,
-        Some(AssertionsWithheld::PortfolioDescribesAnotherDay { .. })
-    );
-    if withhold_all {
+    // Same-day cash figures are part of the observations this sync did make.
+    // A portfolio read on a different day has no claims for this interval.
+    if describes_another_day {
         // As above: the operations and the gap were written, so the refused
         // rows are questions the owner can act on; only the assertions were
         // withheld. The withholding is exactly why nothing settles: the

@@ -41,7 +41,7 @@ use iaam_store::market::{
 };
 use iaam_store::sync_refusals::SyncRefusalRecord;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use time::Date;
@@ -1312,8 +1312,12 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         binding_recorded |= batch_result.binding_recorded;
         position_confirmation_blocked |=
             batch_result.position_confirmation_blocked || !batch_result.refusals.is_empty();
+        let mut inserted = HashMap::new();
         for (event, appended) in &batch_result.appended {
             journal_read.appended(event, std::slice::from_ref(appended));
+            if let Recorded::Inserted { id } = appended {
+                inserted.insert(*id, event);
+            }
         }
         for refusal in batch_result.refusals {
             let key = SourceRowKey {
@@ -1378,9 +1382,43 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                     continue;
                 }
             };
-            if matches!(result.first(), Some(Recorded::Duplicate { .. })) {
-                let reason =
-                    "storage reserved this row's identity but its content could not be verified";
+            if let Some(Recorded::Duplicate { existing }) = result.first() {
+                // Outbound transfers enter the dedup view only once the
+                // quantity guard has admitted them. A repeat in this batch
+                // can therefore match a transfer the earlier pass never saw.
+                let reason = if let Some(prior) = inserted.get(existing) {
+                    let context = DocumentContext {
+                        account: operation.account,
+                        document: None,
+                        sheet: None,
+                        row: None,
+                        broker_api_source: Some(channel.source),
+                        identity_scope,
+                    };
+                    let (decision, rule) = dedup::assess_operation(
+                        &operation,
+                        &context,
+                        &[known_record(prior, *existing)],
+                        Some(&event),
+                    );
+                    trace_dedup_decision(
+                        row_index,
+                        channel.source,
+                        operation.source_operation_id.as_deref().unwrap_or(""),
+                        &decision,
+                        rule,
+                    );
+                    if matches!(decision, DedupDecision::Duplicate { .. }) {
+                        duplicates += 1;
+                        recorded.push(Verdict::Duplicate {
+                            existing: *existing,
+                        });
+                        continue;
+                    }
+                    CHANGED_UNDER_RECORDED_IDENTITY
+                } else {
+                    "storage reserved this row's identity but its content could not be verified"
+                };
                 let row = refused_row(&operation, channel.source);
                 refusal_records.push(refusal_record(
                     &refusal_context,

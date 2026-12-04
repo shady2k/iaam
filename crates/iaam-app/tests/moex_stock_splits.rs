@@ -443,13 +443,16 @@ async fn first_sync_validates_transfer_in_post_split_units_and_retry_is_idempote
         serde_json::json!([["2025-03-27", "PLZL", 1, 10], ["2025-03-27", "PLZL", 2, 20]]),
     );
     // The timestamps use the same UTC date but straddle midnight in Moscow.
-    // The operation feed is deliberately newest first.
+    // The operation feed is deliberately newest first and repeats the withdrawal.
+    let withdrawal = case.outgoing("withdrawal", case.before, time!(21:00), 5);
     case.broker.operations = vec![
-        case.outgoing("withdrawal", case.before, time!(21:00), 5),
+        withdrawal.clone(),
+        withdrawal,
         case.buy("opening-buy", time!(20:59), 2),
     ];
     let first = case.sync().await;
     assert_eq!(first.set_aside, 0, "{:?}", first.recorded);
+    assert_eq!(first.duplicates, 1, "{:?}", first.recorded);
     let events = case.events().await;
     assert_eq!(
         case.assert_split(&events, (1, 10), "PLZL", isin),

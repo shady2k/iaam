@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use iaam_app::adapters::sqlite::SqliteAdapter;
@@ -82,6 +83,10 @@ struct TestBroker {
     fail_first: AtomicBool,
     /// The broker numbers whose traversal is refused on every call.
     fail_accounts: Mutex<BTreeSet<String>>,
+    /// The broker numbers whose traversal meets a rate limit: the pause the
+    /// gateway hands back as a wait, which a channel reports as
+    /// [`BrokerError::Unreachable`] with the moment it may ask again.
+    limited_accounts: Mutex<BTreeSet<String>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     accounts: Mutex<Vec<String>>,
@@ -103,6 +108,7 @@ impl TestBroker {
             hold: AtomicBool::new(false),
             fail_first: AtomicBool::new(false),
             fail_accounts: Mutex::new(BTreeSet::new()),
+            limited_accounts: Mutex::new(BTreeSet::new()),
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
             accounts: Mutex::new(Vec::new()),
@@ -127,6 +133,13 @@ impl TestBroker {
 
     fn failing_for(&self, broker_account: &str) {
         self.fail_accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(broker_account.to_owned());
+    }
+
+    fn rate_limited_for(&self, broker_account: &str) {
+        self.limited_accounts
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(broker_account.to_owned());
@@ -164,6 +177,7 @@ impl TestBroker {
         ParsedOperations {
             has_out_of_interval_trade: false,
             report_backed_fills: Default::default(),
+            fill_commission_orders: Default::default(),
             accepted: Vec::new(),
             journal: Vec::new(),
             pending_redemptions: Vec::new(),
@@ -222,6 +236,20 @@ impl BrokerChannel for TestBroker {
             return Err(BrokerError::Refused {
                 broker: self.source.source.inner().to_string(),
                 detail: "invented refusal".to_owned(),
+            });
+        }
+        if self
+            .limited_accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(broker_account)
+        {
+            // What a channel answers when the gateway paused the broker after a
+            // limit: a typed wait, never a half-read range.
+            return Err(BrokerError::Unreachable {
+                broker: self.source.source.inner().to_string(),
+                detail: "invented rate limit".to_owned(),
+                retry_after: Some(Duration::from_secs(600)),
             });
         }
         if self
@@ -799,6 +827,68 @@ async fn one_target_failing_does_not_stop_the_next() {
         "{tick:?}"
     );
     assert_eq!(broker.calls(), 2);
+}
+
+/// A broker limit is reported, not swallowed: the target whose sync the pause
+/// stopped is a `failure` with the channel's own code, the other targets of the
+/// pass still run, and the paused one is not knocked on again in the same slot.
+#[tokio::test]
+async fn a_rate_limited_target_is_reported_as_a_failed_sync_and_the_next_one_still_runs() {
+    let broker = Arc::new(TestBroker::new());
+    let (services, _factory, owner) = instance(date!(2026 - 08 - 26), broker.clone()).await;
+    let limited = account(&services, owner, "Limited").await;
+    let other = account(&services, owner, "Other").await;
+    bind(&services, owner, limited, "tinkoff").await;
+    bind(&services, owner, other, "tinkoff").await;
+    allow(&services, owner, "tinkoff").await;
+    broker.rate_limited_for(&limited.inner().to_string());
+
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(date!(2026 - 08 - 01)));
+
+    let tick = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert_eq!(tick.broker.len(), 2, "both targets are reported: {tick:?}");
+    let refused = tick
+        .broker
+        .iter()
+        .find(|result| result.account == limited)
+        .unwrap_or_else(|| panic!("the limited target has no line: {tick:?}"));
+    assert_eq!(
+        refused.status,
+        BrokerTargetStatus::Failure,
+        "a limit stop is a failed sync, never a silent success: {tick:?}"
+    );
+    assert_eq!(
+        refused.reason_code,
+        Some("source_unavailable"),
+        "the queue names why the sync is incomplete: {tick:?}"
+    );
+    assert_eq!(refused.recorded, 0, "nothing of a stopped sync is recorded");
+    assert_eq!(
+        refused.from,
+        date!(2026 - 08 - 01),
+        "the line names the range it did not cover"
+    );
+    assert_eq!(refused.to, date!(2026 - 08 - 26));
+    let succeeded = tick
+        .broker
+        .iter()
+        .find(|result| result.account == other)
+        .unwrap_or_else(|| panic!("the other target has no line: {tick:?}"));
+    assert_eq!(
+        succeeded.status,
+        BrokerTargetStatus::Success,
+        "one target's limit does not stop the next: {tick:?}"
+    );
+    assert_eq!(tick.failed(), 1, "the pass counts the incomplete sync");
+
+    let same_slot = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
+    assert!(
+        same_slot.is_empty(),
+        "the queue does not knock at a paused broker again in the same slot: {same_slot:?}"
+    );
+    assert_eq!(broker.calls_for(&limited.inner().to_string()), 1);
+    assert_eq!(broker.calls_for(&other.inner().to_string()), 1);
 }
 
 #[tokio::test]

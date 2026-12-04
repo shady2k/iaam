@@ -2795,11 +2795,7 @@ fn series_for(source: &MarketSource) -> SeriesKey {
     match source {
         MarketSource::Moex {
             instrument, board, ..
-        } => SeriesKey {
-            source_id: "moex-iss".to_owned(),
-            dataset: "prices".to_owned(),
-            series_key: format!("{}:{board}", instrument.inner()),
-        },
+        } => crate::scenarios::market_reference::moex_price_series(*instrument, board),
         MarketSource::CbrDaily => SeriesKey {
             source_id: "cbr".to_owned(),
             dataset: "fx".to_owned(),

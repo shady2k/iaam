@@ -687,7 +687,16 @@ struct HarnessSetup {
     broker_gateway: Option<Arc<dyn Outbound>>,
 }
 
-async fn harness_with_everything(mut store: SqliteStore, setup: HarnessSetup) -> Harness {
+async fn harness_with_everything(store: SqliteStore, setup: HarnessSetup) -> Harness {
+    let market_store = SqliteStore::open_in_memory().expect("market store");
+    harness_with_market_store(store, market_store, setup).await
+}
+
+async fn harness_with_market_store(
+    mut store: SqliteStore,
+    market_store: SqliteStore,
+    setup: HarnessSetup,
+) -> Harness {
     let HarnessSetup {
         channel_factory,
         provisioned,
@@ -820,9 +829,7 @@ async fn harness_with_everything(mut store: SqliteStore, setup: HarnessSetup) ->
         channel_factory.unwrap_or_else(|| adapter.clone());
     let rules: Arc<dyn ClassificationRuleStore> = adapter.clone();
     let tokens: Arc<dyn TokenAdmin> = adapter.clone();
-    let market_store = Arc::new(tokio::sync::Mutex::new(
-        SqliteStore::open_in_memory().expect("market store"),
-    ));
+    let market_store = Arc::new(tokio::sync::Mutex::new(market_store));
     let broker_dictionary: Arc<dyn iaam_app::ports::BrokerDictionary> = adapter.clone();
     let services = Arc::new(AppServices {
         store: adapter.clone(),
@@ -36190,6 +36197,180 @@ async fn a_broker_that_refuses_answers_502_naming_the_access() {
     let message = response["message"].as_str().expect("a message");
     assert!(message.contains("check the broker access"), "{message}");
     assert!(!response.to_string().contains(BROKER_TOKEN), "{response}");
+}
+
+struct MoexHistoryFixture(fn(&iaam_http::HttpRequest) -> (u16, Vec<u8>));
+
+#[async_trait::async_trait]
+impl OutboundHttp for MoexHistoryFixture {
+    async fn send(&self, request: iaam_http::HttpRequest) -> Result<OutboundResponse, AppError> {
+        assert!(request.url().contains("/boards/TQBR/securities/SBER.json"));
+        let (status, body) = (self.0)(&request);
+        Ok(OutboundResponse {
+            status,
+            raw_hash: "a".repeat(64),
+            body,
+        })
+    }
+}
+
+async fn moex_price_harness(http: MoexHistoryFixture) -> (tempfile::TempDir, Harness) {
+    let directory = tempfile::tempdir().expect("temporary store directory");
+    let path = directory.path().join("iaam.sqlite");
+    let store = SqliteStore::open(&path).expect("market writer");
+    let market_store = SqliteStore::open_existing(&path).expect("market reader");
+    let harness = harness_with_market_store(
+        store,
+        market_store,
+        HarnessSetup {
+            channel_factory: None,
+            provisioned: true,
+            with_account: false,
+            with_broker_access: false,
+            broker_access_broker: None,
+            rate_limit: GENEROUS_RATE_LIMIT,
+            http: Arc::new(http),
+            broker_gateway: None,
+        },
+    )
+    .await;
+    harness
+        .market_store
+        .lock()
+        .await
+        .upsert_instrument(&InstrumentRecord {
+            id: harness.instrument,
+            kind: Some(InstrumentKind::Share),
+            symbol: "SBER".into(),
+            title: "Sberbank".into(),
+            currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+            lineage: None,
+            metadata: None,
+            blocked_tca_flag: false,
+        })
+        .expect("market instrument");
+    (directory, harness)
+}
+
+async fn post_moex_prices(harness: &Harness, from: &str, to: &str) -> Value {
+    let instrument = harness.instrument.inner();
+    let request = json!({
+        "source": {
+            "source": "moex", "instrument": instrument, "engine": "stock",
+            "market": "shares", "board": "TQBR", "secid": "SBER"
+        },
+        "from": from,
+        "to": to
+    });
+    let (status, sync) = call(
+        &harness.router,
+        post("/v1/market/sync", &harness.owner_token, &request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sync}");
+    sync
+}
+
+async fn get_moex_prices(harness: &Harness, session: i64, from: &str, to: &str) -> Value {
+    let instrument = harness.instrument.inner();
+    let path = format!(
+        "/v1/market/prices?instrument={instrument}&board=TQBR&session={session}&from={from}&to={to}"
+    );
+    let (status, series) = call(&harness.router, get(&path, Some(&harness.owner_token))).await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    series
+}
+
+#[tokio::test]
+async fn synced_moex_prices_are_read_back_for_the_reported_session() {
+    let (_directory, harness) = moex_price_harness(MoexHistoryFixture(|_| {
+        (
+            200,
+            include_bytes!("../../../tests/fixtures/market/moex-iss-history-sber.json").to_vec(),
+        )
+    }))
+    .await;
+    let sync = post_moex_prices(&harness, "2026-08-03", "2026-08-21").await;
+    assert_eq!(sync["status"], "succeeded", "{sync}");
+    assert_eq!(sync["row_count"], 75, "{sync}");
+
+    let series = get_moex_prices(&harness, 3, "2026-08-03", "2026-08-21").await;
+    let rows = series["rows"].as_array().expect("price rows");
+    assert_eq!(rows.len(), 75, "{series}");
+    assert!(
+        rows.iter()
+            .all(|row| row["board"] == "TQBR" && row["session"] == 3)
+    );
+    assert!(rows.iter().any(|row| {
+        row["date"] == "2026-08-03" && row["kind"] == "close" && row["value"] == "281.39"
+    }));
+    assert_eq!(series["complete_through"], "2026-08-21", "{series}");
+}
+
+#[tokio::test]
+async fn synced_moex_coverage_follows_only_the_sessions_with_published_prices() {
+    let (_directory, harness) = moex_price_harness(MoexHistoryFixture(|request| {
+        let url = request.url();
+        let columns = json!(["BOARDID", "TRADEDATE", "CLOSE", "CURRENCYID", "TRADINGSESSION"]);
+        let (columns, data) = if url.contains("till=2026-08-05") {
+            (
+                columns,
+                json!([
+                    ["TQBR", "2026-08-03", 270, "SUR", 1],
+                    ["TQBR", "2026-08-03", 271, "SUR", 3]
+                ]),
+            )
+        } else if url.contains("till=2026-08-06") {
+            (
+                json!(["BOARDID", "TRADEDATE", "CLOSE", "CURRENCYID"]),
+                json!([["TQBR", "2026-08-06", 272, "SUR"]]),
+            )
+        } else if url.contains("till=2026-08-07") {
+            (columns, json!([["TQBR", "2026-08-07", 273, "SUR", 3]]))
+        } else {
+            assert!(url.contains("till=2026-08-08"), "{url}");
+            return (500, Vec::new());
+        };
+        let total = data.as_array().unwrap().len();
+        let page = json!({
+            "history": { "columns": columns, "data": data },
+            "history.cursor": { "columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, total, 100]] }
+        });
+        (200, serde_json::to_vec(&page).unwrap())
+    }))
+    .await;
+
+    let mixed = post_moex_prices(&harness, "2026-08-03", "2026-08-05").await;
+    assert_eq!(mixed["row_count"], 2, "{mixed}");
+    for (session, value) in [(1, "270"), (3, "271")] {
+        let series = get_moex_prices(&harness, session, "2026-08-03", "2026-08-05").await;
+        assert_eq!(series["complete_through"], "2026-08-05", "{series}");
+        assert_eq!(series["rows"].as_array().unwrap().len(), 1, "{series}");
+        assert_eq!(series["rows"][0]["value"], value, "{series}");
+        assert_eq!(series["rows"][0]["session"], session, "{series}");
+    }
+    let unconfirmed = get_moex_prices(&harness, 0, "2026-08-03", "2026-08-05").await;
+    assert_eq!(unconfirmed, json!({ "rows": [], "complete_through": null }));
+
+    let missing = post_moex_prices(&harness, "2026-08-06", "2026-08-06").await;
+    assert_eq!(missing["row_count"], 1, "{missing}");
+    let session_zero = get_moex_prices(&harness, 0, "2026-08-06", "2026-08-06").await;
+    assert_eq!(
+        session_zero["complete_through"], "2026-08-06",
+        "{session_zero}"
+    );
+    assert_eq!(session_zero["rows"][0]["session"], 0, "{session_zero}");
+
+    let regular = post_moex_prices(&harness, "2026-08-07", "2026-08-07").await;
+    assert_eq!(regular["row_count"], 1, "{regular}");
+    let partial = post_moex_prices(&harness, "2026-08-08", "2026-08-08").await;
+    assert_eq!(partial["status"], "partial", "{partial}");
+    assert_eq!(partial["row_count"], 0, "{partial}");
+
+    for (session, boundary) in [(1, "2026-08-05"), (0, "2026-08-06"), (3, "2026-08-07")] {
+        let series = get_moex_prices(&harness, session, "2026-08-04", "2026-08-05").await;
+        assert_eq!(series, json!({ "rows": [], "complete_through": boundary }));
+    }
 }
 
 /// A market source that fails every request with `error`.

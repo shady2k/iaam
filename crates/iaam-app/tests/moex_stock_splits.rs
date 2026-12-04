@@ -745,10 +745,22 @@ async fn omission_does_not_retract_and_a_retry_cannot_resurrect_an_explicit_retr
             .iter()
             .any(|event| event.id == split)
     );
-    assert_eq!(
-        case.position(&case.project(&after_retraction, case.after)),
-        units(2)
+    let projection = case.project(&after_retraction, case.after);
+    assert!(
+        projection
+            .state()
+            .balances()
+            .position(&PositionKey {
+                account: case.account,
+                instrument: case.instrument,
+            })
+            .is_none(),
+        "a confirmed split still happened upstream; a retraction does not prove the old units are current"
     );
+    assert!(projection.state().book().is_unprojected(&LotKey {
+        account: case.account,
+        instrument: case.instrument,
+    }));
 }
 
 #[tokio::test]
@@ -1349,9 +1361,7 @@ async fn rejected_lot_split_stays_partial_until_the_history_is_corrected_and_iss
     };
     // Correct the actual recorded lots, not the marker. The register has to
     // return and the ratio has to be valid for the corrected lot on replay.
-    let mut corrected = case.buy("corrected-single-lot", time!(17:00), 3);
-    corrected.idempotency_key = Some("replace-lot-one-with-three".to_owned());
-    correct_events(
+    let corrections = correct_events(
         &case.services,
         &case.principal,
         true,
@@ -1359,15 +1369,15 @@ async fn rejected_lot_split_stays_partial_until_the_history_is_corrected_and_iss
             CorrectionRequest::Reversal {
                 target: source_event("lot-two"),
             },
-            CorrectionRequest::Replacement {
+            CorrectionRequest::Reversal {
                 target: source_event("lot-one"),
-                operation: Box::new(corrected),
             },
         ],
     )
     .await
     .expect("correct the lot history");
-    case.broker.operations.clear();
+    assert_eq!(corrections.len(), 2);
+    case.broker.operations = vec![case.buy("corrected-single-lot", time!(17:00), 3)];
     case.iss.set_rows(rows);
     let clean = case.sync().await;
     assert_eq!(clean.set_aside, 0, "{:?}", clean.recorded);

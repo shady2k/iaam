@@ -17,12 +17,14 @@ use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
 use iaam_core::event::source_row::{RefusedRow, RowName, SourceRowKey};
 use iaam_core::event::{Confidence, Event, Relation, compare_replay_key};
 use iaam_core::ids::InstrumentId;
-use iaam_core::ids::{AccountId, EventId, OwnerId, PrincipalId};
+use iaam_core::ids::{AccountId, EventId, OwnerId, PrincipalId, SourceId};
 use iaam_core::money::Quantity;
 use iaam_core::projection::balances::{Balances, PositionKey};
 use iaam_core::reconciliation::{Dimension, claim::ControlClaim, evidence::SourceChannel};
 use iaam_http::{HttpRequest, RequestAllowance};
-use iaam_ingest::dedup::{self, DedupDecision, DocumentContext, IdentityScope, KnownRecord};
+use iaam_ingest::dedup::{
+    self, DedupDecision, DocumentContext, IdentityScope, KnownRecord, RecordedFact,
+};
 use iaam_ingest::operation::NormalizationContext;
 use iaam_ingest::{JournalEventEnrichment, Rejection, Verdict, normalize};
 use iaam_market::cbr::key_rate::key_rate_request;
@@ -617,14 +619,29 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         .unwrap_or(to);
     let mut journal_read = SyncJournal::new(tx.load_events_through(owner, journal_bound)?);
     let mut known = known_records(journal_read.through(journal_bound));
-    let operation_ids: BTreeSet<_> = accepted
+    let (mut operation_ids, mut idempotency_keys) = (BTreeSet::new(), BTreeSet::new());
+    let keys = accepted
         .iter()
-        .filter_map(|row| row.source_operation_id.as_deref())
-        .collect();
-    let idempotency_keys: BTreeSet<_> = accepted
-        .iter()
-        .filter_map(|row| row.idempotency_key.as_deref())
-        .collect();
+        .map(|row| {
+            (
+                row.source_operation_id.as_deref(),
+                row.idempotency_key.as_deref(),
+            )
+        })
+        .chain(journal.iter().map(|(_, row)| match row {
+            Ok((row, _)) => (
+                row.source_operation_id.as_deref(),
+                row.idempotency_key.as_deref(),
+            ),
+            Err(row) => (
+                Some(row.source_operation_id.as_str()),
+                Some(row.idempotency_key.as_str()),
+            ),
+        }));
+    for (operation_id, idempotency_key) in keys {
+        operation_ids.extend(operation_id);
+        idempotency_keys.extend(idempotency_key);
+    }
     if !operation_ids.is_empty() || !idempotency_keys.is_empty() {
         let later = tx.load_events_by_broker_keys_after(
             owner,
@@ -827,9 +844,9 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             .as_ref()
             .is_some_and(|key| report_backed_fills.contains(key));
         let (decision, rule) = if from_report {
-            dedup::assess_report_execution(&operation, &context, &known)
+            dedup::assess_report_execution(&operation, &context, &known, Some(&event))
         } else {
-            dedup::assess_operation(&operation, &context, &known)
+            dedup::assess_operation(&operation, &context, &known, Some(&event))
         };
         trace_dedup_decision(
             row_index,
@@ -1201,16 +1218,6 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             broker_api_source: Some(channel.source),
             identity_scope,
         };
-        let key = submitted
-            .source_operation_id
-            .clone()
-            .map(dedup::DedupKey::SourceOperationId)
-            .or_else(|| {
-                submitted
-                    .idempotency_key
-                    .clone()
-                    .map(dedup::DedupKey::IdempotencyKey)
-            });
         let normalized = iaam_ingest::normalize_journal_event(
             &submitted,
             &enrichment,
@@ -1233,23 +1240,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             Ok(normalized) => normalized.event,
             Err(rejection) => {
                 tracing::debug!(phase = "map", row_index, reason = %rejection_sentence(&rejection), "broker journal row rejected");
-                let row = RefusedRow {
-                    key: SourceRowKey {
-                        source: channel.source,
-                        row: submitted
-                            .source_operation_id
-                            .clone()
-                            .map(RowName::Given)
-                            .unwrap_or_else(|| {
-                                fingerprint_of(
-                                    &serde_json::to_value(&submitted).expect("journal serializes"),
-                                )
-                            }),
-                    },
-                    dimensions: [Dimension::Cash, Dimension::Positions]
-                        .into_iter()
-                        .collect(),
-                };
+                let row = refused_journal_row(&submitted, channel.source);
                 refusal_records.push(refusal_record(
                     &refusal_context,
                     &row.key,
@@ -1263,8 +1254,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             }
         };
         event.provenance = event.provenance.with_declared_by(declared_by);
-        let (decision, rule) =
-            dedup::assess_with_rule(key.as_ref(), event.provenance.raw_hash(), &context, &known);
+        let (decision, rule) = dedup::assess_journal_event(&event, &context, &known);
         trace_dedup_decision(
             row_index,
             channel.source,
@@ -1272,60 +1262,28 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             &decision,
             rule,
         );
-        if let DedupDecision::Duplicate { existing, .. } = decision {
-            // The same identity with another content is not a repeat, and this
-            // loop is where the difference is visible: the journal row's own
-            // fingerprint is the one the recorded event carries
-            // (`iaam-ingest::journal_event`), so an unequal pair means the
-            // channel's later reading is a different fact under a used name.
-            let changed = known
-                .iter()
-                .find(|record| record.event == existing)
-                .is_some_and(|record| &record.fingerprint != event.provenance.raw_hash());
-            if changed {
-                let reason = CHANGED_UNDER_RECORDED_IDENTITY;
-                tracing::debug!(
-                    phase = "map",
-                    row_index,
-                    reason = "same_identifier_other_content",
-                    source_operation_id = ?submitted.source_operation_id,
-                    source = %channel.source.inner(),
-                    recorded_event = %existing.inner(),
-                    "broker journal row set aside: its identifier is recorded with other content"
-                );
-                let row = RefusedRow {
-                    key: SourceRowKey {
-                        source: channel.source,
-                        row: submitted
-                            .source_operation_id
-                            .clone()
-                            .map(RowName::Given)
-                            .unwrap_or_else(|| {
-                                fingerprint_of(
-                                    &serde_json::to_value(&submitted).expect("journal serializes"),
-                                )
-                            }),
-                    },
-                    dimensions: [Dimension::Cash, Dimension::Positions]
-                        .into_iter()
-                        .collect(),
-                };
+        match decision {
+            DedupDecision::Duplicate { existing, .. } => {
+                duplicates += 1;
+                recorded.push(Verdict::Duplicate { existing });
+                continue;
+            }
+            DedupDecision::Conflict { .. } => {
+                let row = refused_journal_row(&submitted, channel.source);
                 refusal_records.push(refusal_record(
                     &refusal_context,
                     &row.key,
                     &row.dimensions,
-                    reason.to_owned(),
+                    CHANGED_UNDER_RECORDED_IDENTITY.to_owned(),
                     serde_json::to_string(&submitted).expect("journal serializes"),
                 ));
                 refusals.push(row);
                 recorded.push(Verdict::Quarantined {
-                    reason: reason.to_owned(),
+                    reason: CHANGED_UNDER_RECORDED_IDENTITY.to_owned(),
                 });
                 continue;
             }
-            duplicates += 1;
-            recorded.push(Verdict::Duplicate { existing });
-            continue;
+            DedupDecision::PossibleDuplicate { .. } | DedupDecision::Fresh => {}
         }
         // The rule the accepted rows above already follow, stated here because
         // this loop wrote first and asked afterwards: a journal row that names
@@ -1335,7 +1293,10 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         // fresh identifier for a fact whose channel states none
         // (`iaam-ingest::journal_event`), so nothing would recognise the second
         // copy — and a partial repayment would be counted twice.
-        if key.is_none() && matches!(&decision, DedupDecision::PossibleDuplicate { .. }) {
+        if submitted.source_operation_id.is_none()
+            && submitted.idempotency_key.is_none()
+            && matches!(&decision, DedupDecision::PossibleDuplicate { .. })
+        {
             let reason = "the broker's journal row names no identity of its own and matches a \
                           recorded fact only by content: the channel states no stable order for \
                           identical rows, so the match is a hint and not an identity; settle it \
@@ -1347,17 +1308,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                 source = %channel.source.inner(),
                 "broker journal row set aside as ambiguous"
             );
-            let row = RefusedRow {
-                key: SourceRowKey {
-                    source: channel.source,
-                    row: fingerprint_of(
-                        &serde_json::to_value(&submitted).expect("journal serializes"),
-                    ),
-                },
-                dimensions: [Dimension::Cash, Dimension::Positions]
-                    .into_iter()
-                    .collect(),
-            };
+            let row = refused_journal_row(&submitted, channel.source);
             refusal_records.push(refusal_record(
                 &refusal_context,
                 &row.key,
@@ -1376,6 +1327,23 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             vec![event.clone()],
             identity_scope,
         )?;
+        if matches!(result.first(), Some(Recorded::Duplicate { .. })) {
+            let reason =
+                "storage reserved this row's identity but its content could not be verified";
+            let row = refused_journal_row(&submitted, channel.source);
+            refusal_records.push(refusal_record(
+                &refusal_context,
+                &row.key,
+                &row.dimensions,
+                reason.to_owned(),
+                serde_json::to_string(&submitted).expect("journal serializes"),
+            ));
+            refusals.push(row);
+            recorded.push(Verdict::Quarantined {
+                reason: reason.to_owned(),
+            });
+            continue;
+        }
         journal_read.appended(&event, &result);
         let verdict = verdict_from_recorded(&result, &mut duplicates);
         let verdict = match (decision, event_id_from_verdict(&verdict)) {
@@ -2580,6 +2548,27 @@ fn trace_full_redemption_refusal<'a>(
     );
 }
 
+fn refused_journal_row(
+    submitted: &iaam_ingest::SubmittedJournalEvent,
+    source: SourceId,
+) -> RefusedRow {
+    RefusedRow {
+        key: SourceRowKey {
+            source,
+            row: submitted
+                .source_operation_id
+                .clone()
+                .map(RowName::Given)
+                .unwrap_or_else(|| {
+                    fingerprint_of(&serde_json::to_value(submitted).expect("journal serializes"))
+                }),
+        },
+        dimensions: [Dimension::Cash, Dimension::Positions]
+            .into_iter()
+            .collect(),
+    }
+}
+
 fn known_records(events: &[Event]) -> Vec<KnownRecord> {
     events
         .iter()
@@ -2595,6 +2584,7 @@ fn known_record(event: &Event, event_id: EventId) -> KnownRecord {
         source_operation_id: event.provenance.source_operation_id().map(str::to_owned),
         idempotency_key: event.idempotency_key.clone(),
         fingerprint: event.provenance.raw_hash().clone(),
+        fact: Some(RecordedFact::of(event)),
         document: row.map(|locator| locator.document.clone()),
         sheet: row.and_then(|locator| locator.sheet.clone()),
         row: row.map(|locator| locator.row),

@@ -63,9 +63,10 @@ use iaam_ingest::dedup::IdentityScope;
 
 use crate::ports::{
     AccountDetailView, AccountScopeExclusionView, AccountTransferStatementView, AccountView,
-    AnswerRule, ClassificationRuleView, ContourView, ImportObservationView, ImportPlanReads,
-    ImportQuestionView, ImportSessionState, ImportSessionSummaryView, ImportSessionView,
-    NewImportQuestion, Principal, Recorded, StoreTx, TxResult, UnresolvedAccountView,
+    AnswerRule, ClassificationRuleView, ContourView, HeldImportRow, ImportObservationView,
+    ImportPlanReads, ImportQuestionView, ImportSessionState, ImportSessionSummaryView,
+    ImportSessionView, NewImportQuestion, Principal, Recorded, StoreTx, TxResult,
+    UnresolvedAccountView,
 };
 use crate::scenarios::classification::{ClassifiedAs, classified_as, subject};
 use crate::scenarios::coverage_gap;
@@ -1043,6 +1044,111 @@ pub async fn add_rows(
             Ok(Box::new(held) as TxResult)
         }))
         .await?;
+    intake_outcomes(result)
+}
+
+/// A transport row whose account reference has yet to be resolved.
+pub struct NamedIntake<F> {
+    pub account: String,
+    pub key: Option<String>,
+    pub convert: F,
+}
+
+/// Replay a held row using its original account reference before consulting
+/// the current directory. Any fresh row still resolves against that directory.
+pub async fn add_named_rows<F>(
+    services: &AppServices,
+    principal: &Principal,
+    session: ImportSessionId,
+    rows: Vec<NamedIntake<F>>,
+) -> Result<Vec<HeldRow>, AppError>
+where
+    F: Fn(AccountId) -> Result<Intake, Rejection> + Send + 'static,
+{
+    require_submit(principal)?;
+    let owner = principal.owner;
+    let result = services
+        .store
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            let view = tx
+                .load_import_session(owner, session)?
+                .ok_or_else(|| session_not_open(session))?;
+            if view.state != ImportSessionState::Open && rows.is_empty() {
+                return Err(session_not_open(session));
+            }
+            let mut resolver = None;
+            let mut held_rows = Vec::with_capacity(rows.len());
+            let mut rejected_rows = Vec::new();
+            for (index, row) in rows.into_iter().enumerate() {
+                let existing = match row.key.as_deref() {
+                    Some(key) => tx.find_import_row(owner, session, key)?,
+                    None => None,
+                };
+                // The saved payload already contains the semantic form of the
+                // request. Its account is safe to reuse only for the same
+                // printed reference. A different reference resolves normally
+                // and may still name the same account (for example its UUID).
+                if let Some(existing) = &existing
+                    && let Some(saved) = read_intake_receipt(existing)?
+                    && saved.account() == Some(row.account.as_str())
+                {
+                    let prior = read_intake(existing)?;
+                    if (row.convert)(prior.account()).is_ok_and(|intake| intake == prior) {
+                        held_rows.push(saved.into_answer());
+                        continue;
+                    }
+                    return Err(intake_conflict(existing));
+                }
+                if existing.is_none() && view.state != ImportSessionState::Open {
+                    return Err(session_not_open(session));
+                }
+                if resolver.is_none() {
+                    resolver = Some(resolver_within(tx, owner)?);
+                }
+                let resolver = resolver.as_ref().expect("resolver loaded for fresh rows");
+                let intake = resolver
+                    .directory
+                    .resolve_row(&row.account)
+                    .and_then(row.convert);
+                match (intake, existing) {
+                    (Err(_), Some(existing)) => return Err(intake_conflict(&existing)),
+                    (Err(rejection), None) => rejected_rows.push(HeldRow::Rejected {
+                        row: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                        rejection,
+                    }),
+                    (Ok(intake), existing) => {
+                        if let Some(existing) = existing
+                            && read_intake(&existing)? != intake
+                        {
+                            return Err(intake_conflict(&existing));
+                        }
+                        verify_intake_account(view.account, &intake, index)?;
+                        held_rows.push(held_row_inside(
+                            tx,
+                            owner,
+                            session,
+                            &intake,
+                            resolver,
+                            Some(&row.account),
+                        )?);
+                    }
+                }
+            }
+            held_rows.extend(rejected_rows);
+            Ok(Box::new(held_rows) as TxResult)
+        }))
+        .await?;
+    intake_outcomes(result)
+}
+
+pub(super) fn session_not_open(session: ImportSessionId) -> AppError {
+    AppError::NotFound {
+        what: "an open import session",
+        id: session.inner().to_string(),
+    }
+}
+
+fn intake_outcomes(result: TxResult) -> Result<Vec<HeldRow>, AppError> {
     result
         .downcast::<Vec<HeldRow>>()
         .map(|held| *held)
@@ -1067,7 +1173,7 @@ pub async fn add_rows(
 /// it: the same is true of the journal, which refuses to guess an identity a
 /// source did not state. Such a row is held once per request, and a caller that
 /// repeats a request of them is not recognised as repeating anything.
-fn add_rows_inside(
+pub(super) fn add_rows_inside(
     tx: &mut dyn StoreTx,
     principal: &Principal,
     session: ImportSessionId,
@@ -1079,24 +1185,8 @@ fn add_rows_inside(
     let declared = tx
         .load_import_session(principal.owner, session)?
         .and_then(|view| view.account);
-    if let Some(declared) = declared {
-        for (index, intake) in rows.iter().enumerate() {
-            let named = intake.account();
-            if named != declared {
-                return Err(AppError::Invalid {
-                    field: "operations".to_owned(),
-                    expected: format!(
-                        "rows for account {}, which this session was declared for",
-                        declared.inner()
-                    ),
-                    actual: format!(
-                        "row {} of this batch names account {}",
-                        index + 1,
-                        named.inner()
-                    ),
-                });
-            }
-        }
+    for (index, intake) in rows.iter().enumerate() {
+        verify_intake_account(declared, intake, index)?;
     }
     let resolver = resolver_within(tx, principal.owner)?;
     let mut outcomes: Vec<HeldRow> = Vec::with_capacity(rows.len());
@@ -1107,9 +1197,85 @@ fn add_rows_inside(
             session,
             intake,
             &resolver,
+            None,
         )?);
     }
     Ok(outcomes)
+}
+
+fn verify_intake_account(
+    declared: Option<AccountId>,
+    intake: &Intake,
+    index: usize,
+) -> Result<(), AppError> {
+    let named = intake.account();
+    if let Some(declared) = declared
+        && named != declared
+    {
+        return Err(AppError::Invalid {
+            field: "operations".to_owned(),
+            expected: format!(
+                "rows for account {}, which this session was declared for",
+                declared.inner()
+            ),
+            actual: format!(
+                "row {} of this batch names account {}",
+                index + 1,
+                named.inner()
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum IntakeReceipt {
+    Named { account: String, answer: HeldRow },
+    Legacy(HeldRow),
+}
+
+impl IntakeReceipt {
+    fn account(&self) -> Option<&str> {
+        match self {
+            Self::Named { account, .. } => Some(account),
+            Self::Legacy(_) => None,
+        }
+    }
+
+    fn into_answer(self) -> HeldRow {
+        match self {
+            Self::Named { answer, .. } | Self::Legacy(answer) => answer,
+        }
+    }
+}
+
+fn read_intake(held: &HeldImportRow) -> Result<Intake, AppError> {
+    serde_json::from_str(&held.row.payload).map_err(|error| {
+        AppError::Store(format!(
+            "the intake this session holds for import row {} cannot be read by this build: {error}",
+            held.row.row
+        ))
+    })
+}
+
+fn read_intake_receipt(held: &HeldImportRow) -> Result<Option<IntakeReceipt>, AppError> {
+    held.receipt.as_deref().map(serde_json::from_str).transpose().map_err(|error| {
+        AppError::Store(format!(
+            "the intake answer this session holds for import row {} cannot be read by this build: {error}",
+            held.row.row
+        ))
+    })
+}
+
+fn intake_conflict(held: &HeldImportRow) -> AppError {
+    AppError::Conflict {
+        what: format!(
+            "this session already holds row {} under the key {} with another payload",
+            held.row.row,
+            held.row.row_key.as_deref().unwrap_or_default()
+        ),
+    }
 }
 
 /// Hold one row, and answer with what it earned — the answer the first call
@@ -1125,6 +1291,7 @@ fn held_row_inside(
     session: ImportSessionId,
     intake: &Intake,
     resolver: &Resolver,
+    printed_account: Option<&str>,
 ) -> Result<HeldRow, AppError> {
     let payload = serde_json::to_string(intake).map_err(|error| {
         AppError::Store(format!("import observation could not be written: {error}"))
@@ -1137,40 +1304,13 @@ fn held_row_inside(
         intake.is_concluded(),
         payload.clone(),
     )?;
-    if held.row.payload != payload {
-        // Compared by what the row **means**, not by the bytes it was written
-        // as: `reader` carries `#[serde(default)]`, so a row an earlier build
-        // stored without it and the same row arriving today with `reader: null`
-        // are one request, and reading both back through `Intake` is what makes
-        // that so. Equal bytes skip the read; changed data under the same key
-        // stays a conflict either way.
-        let previous: Intake = serde_json::from_str(&held.row.payload).map_err(|error| {
-            AppError::Store(format!(
-                "the intake this session holds for import row {}, under the key {}, cannot \
-                 be read by this build, so a repeat of it cannot be told from a different \
-                 request: {error}",
-                held.row.row,
-                key.as_deref().unwrap_or_default()
-            ))
-        })?;
-        if previous != *intake {
-            return Err(AppError::Conflict {
-                what: format!(
-                    "this session already holds row {} under the key {} with another payload",
-                    held.row.row,
-                    key.as_deref().unwrap_or_default()
-                ),
-            });
-        }
+    // Interpret previously stored JSON through the same type, including its
+    // defaults. The fast path skips deserialization when the bytes agree.
+    if held.row.payload != payload && read_intake(&held)? != *intake {
+        return Err(intake_conflict(&held));
     }
-    if let Some(receipt) = held.receipt {
-        return serde_json::from_str::<HeldRow>(&receipt).map_err(|error| {
-            AppError::Store(format!(
-                "the intake answer this session holds for import row {} cannot be read by \
-                 this build, so the request is neither repeated nor taken again: {error}",
-                held.row.row
-            ))
-        });
+    if let Some(receipt) = read_intake_receipt(&held)? {
+        return Ok(receipt.into_answer());
     }
     let row = held.row.row;
     let answer = match intake {
@@ -1205,7 +1345,14 @@ fn held_row_inside(
     };
     // Serialised before the write so that an answer this build cannot render is
     // an error and not a held row with no answer, exactly as a commit does.
-    let receipt = serde_json::to_string(&answer).map_err(|error| {
+    let receipt = match printed_account {
+        Some(account) => serde_json::to_string(&IntakeReceipt::Named {
+            account: account.to_owned(),
+            answer: answer.clone(),
+        }),
+        None => serde_json::to_string(&answer),
+    }
+    .map_err(|error| {
         AppError::Store(format!(
             "the intake's answer could not be recorded: {error}"
         ))
@@ -9264,7 +9411,7 @@ where
         .map_err(|error| AppError::Store(format!("{what} could not be written: {error}")))
 }
 
-fn require_submit(principal: &Principal) -> Result<(), AppError> {
+pub(super) fn require_submit(principal: &Principal) -> Result<(), AppError> {
     if principal.scope.may_submit() {
         Ok(())
     } else {

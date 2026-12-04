@@ -68,6 +68,7 @@ fn from_stream(account: AccountId) -> DocumentContext {
 
 fn recorded(operation: &SubmittedOperation, context: &DocumentContext) -> KnownRecord {
     KnownRecord {
+        fact: None,
         event: EventId::new_random(),
         source: context
             .broker_api_source
@@ -908,6 +909,7 @@ fn two_statement_keys_in_one_channel_do_not_read_as_one_row() {
     let second = StatementRowKey::of(source, account, &content, 1);
 
     let known = vec![KnownRecord {
+        fact: None,
         idempotency_key: Some(first.as_str().to_owned()),
         source_operation_id: None,
         ..recorded(&deposit(account, 100_000), &context)
@@ -965,7 +967,7 @@ fn a_changed_amount_under_a_recorded_identifier_is_a_conflict_and_not_a_duplicat
         currency: CurrencyCode::Rub,
     };
 
-    let (decision, rule) = iaam_ingest::dedup::assess_operation(&corrected, &context, &known);
+    let (decision, rule) = iaam_ingest::dedup::assess_operation(&corrected, &context, &known, None);
     assert_eq!(
         decision,
         DedupDecision::Conflict {
@@ -985,7 +987,7 @@ fn a_changed_amount_under_a_recorded_identifier_is_a_conflict_and_not_a_duplicat
 
     // The unchanged repeat is still the recorded fact: the content decides, and
     // an equal content under the same name stays a duplicate.
-    let (same, rule) = iaam_ingest::dedup::assess_operation(&first, &context, &known);
+    let (same, rule) = iaam_ingest::dedup::assess_operation(&first, &context, &known, None);
     assert_eq!(
         same,
         DedupDecision::Duplicate {
@@ -994,4 +996,107 @@ fn a_changed_amount_under_a_recorded_identifier_is_a_conflict_and_not_a_duplicat
         }
     );
     assert_eq!(rule, iaam_ingest::dedup::DedupRule::KeyMatch);
+}
+
+#[test]
+fn a_historical_fingerprint_requires_proof_from_the_recorded_fact() {
+    use iaam_core::event::kind::TaxOrigin;
+    use iaam_core::event::provenance::ParserVersion;
+    use iaam_core::ids::OwnerId;
+    use iaam_core::numeric::decimal::Dec;
+    use iaam_ingest::dedup::{DedupRule, RecordedFact, assess_operation};
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let other = InstrumentId::new_random();
+    let context = from_stream(account);
+    let normalization = NormalizationContext {
+        owner: OwnerId::new_random(),
+        source: context.broker_api_source.unwrap(),
+        parser_version: ParserVersion("invented/1".to_owned()),
+    };
+    let mut operation = deposit(account, 1_300);
+    operation.source_operation_id = Some("historical-key".to_owned());
+    let tax = |instrument| OperationKind::Tax {
+        amount_minor: 1_300,
+        currency: CurrencyCode::Rub,
+        origin: TaxOrigin::WithheldAtSource,
+        instrument,
+    };
+    let buy = |fee_minor| OperationKind::Buy {
+        instrument,
+        custody: None,
+        quantity: Dec::one(),
+        gross_minor: 1_300,
+        fee_minor,
+        basis_fee: None,
+        accrued_interest_minor: None,
+        currency: CurrencyCode::Rub,
+    };
+
+    for (prior, fresh, changes_date, expected) in [
+        (tax(None), tax(None), false, DedupRule::KeyMatchRecordedFact),
+        (
+            tax(None),
+            tax(Some(instrument)),
+            false,
+            DedupRule::KeyMatchRecordedFact,
+        ),
+        (
+            tax(Some(instrument)),
+            tax(Some(other)),
+            false,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            tax(Some(instrument)),
+            tax(None),
+            false,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            tax(None),
+            tax(None),
+            true,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            buy(None),
+            buy(Some(100)),
+            false,
+            DedupRule::SameIdentityChangedContent,
+        ),
+    ] {
+        operation.kind = prior;
+        operation.dates.cash_posted = Some(date!(2026 - 04 - 01));
+        let original = normalize(&operation, &normalization).unwrap().event;
+        let mut known = recorded(&operation, &context);
+        known.fingerprint = hash("a");
+
+        operation.kind = fresh;
+        if changes_date {
+            operation.dates.cash_posted = Some(date!(2026 - 04 - 02));
+        }
+        let event = normalize(&operation, &normalization).unwrap().event;
+        assert_eq!(
+            assess_operation(
+                &operation,
+                &context,
+                std::slice::from_ref(&known),
+                Some(&event)
+            )
+            .1,
+            DedupRule::SameIdentityChangedContent,
+            "a key and an incomparable fingerprint are insufficient without the recorded fact"
+        );
+
+        known.fact = Some(RecordedFact::of(&original));
+        let (decision, rule) = assess_operation(&operation, &context, &[known], Some(&event));
+        assert_eq!(rule, expected, "{operation:?}");
+        assert_eq!(
+            matches!(decision, DedupDecision::Duplicate { .. }),
+            expected == DedupRule::KeyMatchRecordedFact
+        );
+    }
 }

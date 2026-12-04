@@ -36,18 +36,22 @@ use iaam_ingest::profile::{
     CatalogueRejection, Installed, ProfileCatalogue, ReadContext, ReadOutcome,
     UnresolvedAccountName, engine,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::AppServices;
 use crate::error::AppError;
-use crate::ports::{DocumentToKeep, Principal};
-use crate::scenarios::import_session::{AccountDirectory, HeldRow, add_rows};
+use crate::ports::{DocumentToKeep, ImportSessionState, Principal, StoreTx, TxResult};
+use crate::scenarios::documents::hex_hash;
+use crate::scenarios::import_session::{
+    AccountDirectory, HeldRow, add_rows_inside, require_submit, session_not_open,
+};
 
 /// Which profile read a document, and which bytes that profile was.
 ///
 /// The digest travels with the id and the version because a version is a name
 /// for a content: without it "the rows version 3 read" is not a set, and the
 /// facts a buggy profile wrote are not findable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileIdentity {
     pub id: String,
     pub version: u32,
@@ -76,7 +80,7 @@ impl ProfileIdentity {
 /// read (§10.1), which is also why there is no profile key for "the last two
 /// lines are totals" — a totals line is read as a row, fails to be one, and
 /// says so.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DocumentRow {
     /// The engine read it, and the session holds it.
     Held { locator: u64, held: HeldRow },
@@ -94,7 +98,7 @@ impl DocumentRow {
 }
 
 /// What one document became.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocumentImport {
     pub session: ImportSessionId,
     /// The identifier the kept document is on record under.
@@ -163,29 +167,20 @@ pub async fn read_into_session(
     profile: Option<&str>,
     account: Option<AccountId>,
 ) -> Result<DocumentImport, AppError> {
-    let catalogue = catalogue(services);
-    let installed = match profile {
-        None => catalogue.recognise(bytes).map_err(rejected_catalogue)?,
-        Some(id) => {
-            let installed = catalogue.get(id).ok_or_else(|| AppError::Invalid {
-                field: "profile".into(),
-                expected: "a source profile this instance has installed".into(),
-                actual: id.to_owned(),
-            })?;
-            if !engine::recognises(bytes, &installed.profile).is_match() {
-                return Err(AppError::Invalid {
-                    field: "profile".into(),
-                    expected: format!(
-                        "a profile that recognises this document. «{id}» reads a document \
-                         whose header row carries: {}",
-                        installed.profile.recognised_by().join(", ")
-                    ),
-                    actual: format!("«{id}», which does not recognise the document sent"),
-                });
-            }
-            installed
-        }
-    };
+    require_submit(principal)?;
+    let owner = principal.owner;
+    let document_hash = hex_hash(bytes);
+    let installed = select_profile(services, bytes, profile);
+    if let Some(receipt) = services
+        .store
+        .import_document_receipt(owner, session, document_hash.clone())
+        .await?
+    {
+        let identity = installed.ok().map(ProfileIdentity::of);
+        return replay_document(&receipt, identity.as_ref(), account);
+    }
+    let installed = installed?;
+    let profile_identity = ProfileIdentity::of(installed);
 
     // The session is read before the document is kept, and for two reasons.
     // Its declaration stands in for a document that does not print its account,
@@ -217,8 +212,6 @@ pub async fn read_into_session(
     // it: a failed or corrected reading must have something to try again from,
     // and a document stored with no reader named could not say which reading
     // produced the rows beside it.
-    let document_hash =
-        RawHash::parse(&reading.digest).expect("a SHA-256 digest is 64 hexadecimal characters");
     let source = services
         .store
         .keep_document(DocumentToKeep {
@@ -257,48 +250,137 @@ pub async fn read_into_session(
             }
         }
     }
-    let held = add_rows(services, principal, session, &fed).await?;
-
-    let mut rows: Vec<DocumentRow> = locators
-        .into_iter()
-        .zip(held)
-        .map(|(locator, held)| DocumentRow::Held { locator, held })
-        .collect();
-    rows.extend(unreadable);
-    // The document's own order, whatever became of each record. A caller
-    // comparing the response with the file it sent should not have to sort.
-    rows.sort_by_key(DocumentRow::locator);
-
-    // What this reading could not place, kept as an instance fact.
-    //
-    // Written after the rows have been fed, so that a reading which failed to
-    // reach the session leaves no record claiming it happened; and written even
-    // when the list is empty, because an empty list is the statement that this
-    // reading placed every account the document named — which is what clears
-    // what an earlier reading of the same document recorded.
-    //
-    // Nothing is appended to the journal here, and nothing could be: the
-    // records these names came from were refused, so there is no movement to
-    // record and no provenance to hang a name on. Decision 0024 says why the
-    // fact is the instance's and why the queue reads it here rather than
-    // re-reading every kept document.
-    services
+    let principal = principal.clone();
+    let result = services
         .store
-        .record_unresolved_accounts(
-            principal.owner,
-            document_hash,
-            session,
-            reading.unresolved_accounts.clone(),
-        )
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            // A concurrent caller could have finished while this one was reading.
+            if let Some(receipt) = tx.import_document_receipt(owner, session, &document_hash)? {
+                let answer = replay_document(&receipt, Some(&profile_identity), account)?;
+                return Ok(Box::new(answer) as TxResult);
+            }
+            let view = tx
+                .load_import_session(owner, session)?
+                .ok_or_else(|| session_not_open(session))?;
+            // A closed pre-migration session can still replay its individual old
+            // receipts, provided every submitted row can be identified as held.
+            if view.state != ImportSessionState::Open {
+                if fed.is_empty() {
+                    return Err(session_not_open(session));
+                }
+                for row in &fed {
+                    let Some(key) = row.row_key() else {
+                        return Err(session_not_open(session));
+                    };
+                    if !tx
+                        .find_import_row(owner, session, &key)?
+                        .is_some_and(|row| row.receipt.is_some())
+                    {
+                        return Err(session_not_open(session));
+                    }
+                }
+            }
+            let held = add_rows_inside(tx, &principal, session, &fed)?;
+            let mut rows: Vec<DocumentRow> = locators
+                .into_iter()
+                .zip(held)
+                .map(|(locator, held)| DocumentRow::Held { locator, held })
+                .collect();
+            rows.extend(unreadable);
+            rows.sort_by_key(DocumentRow::locator);
+            let saved = DocumentReceipt {
+                account,
+                answer: DocumentImport {
+                    session,
+                    source,
+                    document_hash: reading.digest,
+                    profile: profile_identity,
+                    rows,
+                    unresolved_accounts: reading.unresolved_accounts,
+                },
+            };
+            if view.state == ImportSessionState::Open {
+                let receipt = serde_json::to_string(&saved).map_err(|error| {
+                    AppError::Store(format!(
+                        "document intake answer could not be recorded: {error}"
+                    ))
+                })?;
+                tx.record_import_document_receipt(
+                    owner,
+                    session,
+                    &document_hash,
+                    &receipt,
+                    &saved.answer.unresolved_accounts,
+                )?;
+            }
+            Ok(Box::new(saved.answer) as TxResult)
+        }))
         .await?;
+    result
+        .downcast::<DocumentImport>()
+        .map(|answer| *answer)
+        .map_err(|_| AppError::Store("document intake returned an unexpected result".to_owned()))
+}
 
-    Ok(DocumentImport {
-        session,
-        source,
-        document_hash: reading.digest,
-        profile: ProfileIdentity::of(installed),
-        rows,
-        unresolved_accounts: reading.unresolved_accounts,
+fn select_profile<'a>(
+    services: &'a AppServices,
+    bytes: &[u8],
+    profile: Option<&str>,
+) -> Result<&'a Installed, AppError> {
+    let catalogue = catalogue(services);
+    match profile {
+        None => catalogue.recognise(bytes).map_err(rejected_catalogue),
+        Some(id) => {
+            let installed = catalogue.get(id).ok_or_else(|| AppError::Invalid {
+                field: "profile".into(),
+                expected: "a source profile this instance has installed".into(),
+                actual: id.to_owned(),
+            })?;
+            if !engine::recognises(bytes, &installed.profile).is_match() {
+                return Err(AppError::Invalid {
+                    field: "profile".into(),
+                    expected: format!(
+                        "a profile that recognises this document. «{id}» reads a document \
+                         whose header row carries: {}",
+                        installed.profile.recognised_by().join(", ")
+                    ),
+                    actual: format!("«{id}», which does not recognise the document sent"),
+                });
+            }
+            Ok(installed)
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct DocumentReceipt {
+    account: Option<AccountId>,
+    answer: DocumentImport,
+}
+
+fn replay_document(
+    receipt: &str,
+    profile: Option<&ProfileIdentity>,
+    account: Option<AccountId>,
+) -> Result<DocumentImport, AppError> {
+    let saved: DocumentReceipt = serde_json::from_str(receipt).map_err(|error| {
+        AppError::Store(format!(
+            "document intake answer cannot be read by this build: {error}"
+        ))
+    })?;
+    if profile.is_some_and(|profile| {
+        profile.id == saved.answer.profile.id
+            && profile.version == saved.answer.profile.version
+            && profile.digest == saved.answer.profile.digest
+    }) && account == saved.account
+    {
+        return Ok(saved.answer);
+    }
+    Err(AppError::Conflict {
+        what: format!(
+            "this session already holds an answer for document {} under another profile or account declaration",
+            saved.answer.document_hash
+        ),
     })
 }
 
@@ -333,6 +415,7 @@ pub async fn reread_into_session(
     profile: Option<&str>,
     account: Option<AccountId>,
 ) -> Result<DocumentImport, AppError> {
+    require_submit(principal)?;
     let Some(requested) = RawHash::parse(document_hash) else {
         return Err(AppError::Invalid {
             field: "document".into(),

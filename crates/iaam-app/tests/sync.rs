@@ -9200,3 +9200,234 @@ async fn a_keyless_journal_row_matching_a_recorded_fact_is_set_aside_not_written
         journal.iter().map(|event| &event.kind).collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn a_legacy_tax_with_the_same_cash_and_a_new_instrument_is_a_repeat() {
+    use iaam_core::event::kind::TaxOrigin;
+    use iaam_core::event::provenance::RawHash;
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+    use sha2::{Digest, Sha256};
+
+    let owner = OwnerId::new_random();
+    let account = AccountId(uuid::uuid!("58ae0294-b7fe-4924-81e6-70aa93e082e2"));
+    let instrument = InstrumentId::new_random();
+    let source = SourceId::new_random();
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let services = services_with(to, |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+
+    let mut tax = trade_without_custody(account, instrument);
+    tax.kind = OperationKind::Tax {
+        amount_minor: 1300,
+        currency: CurrencyCode::Rub,
+        origin: TaxOrigin::WithheldAtSource,
+        instrument: None,
+    };
+    tax.dates = OperationDates {
+        cash_posted: Some(date!(2026 - 03 - 20)),
+        ..OperationDates::default()
+    };
+    tax.source_operation_id = Some("TAX-1".to_owned());
+    tax.idempotency_key = None;
+    // Before ef2a797a, an import could record this tax with a fingerprint
+    // taken before Tax had an instrument field at all.
+    let historical = concat!(
+        r#"{"v":1,"account":"58ae0294-b7fe-4924-81e6-70aa93e082e2","#,
+        r#""kind":{"Tax":{"amount_minor":1300,"currency":"Rub","origin":"WithheldAtSource"}},"#,
+        r#""dates":{"trade":null,"settled":null,"cash_posted":"2026-03-20","paid":null}}"#,
+    );
+    assert_eq!(
+        iaam_ingest::dedup::canonical_form(&tax),
+        historical.replace(
+            r#""WithheldAtSource""#,
+            r#""WithheldAtSource","instrument":null"#
+        )
+    );
+    let legacy_digest: String = Sha256::digest(historical.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut event = normalize(
+        &tax,
+        &NormalizationContext {
+            owner,
+            source: SourceId::new_random(),
+            parser_version: ParserVersion(PARSER_VERSION.to_owned()),
+        },
+    )
+    .unwrap()
+    .event;
+    let recorded = event.id;
+    event.provenance = event
+        .provenance
+        .with_raw_hash(RawHash::parse(&legacy_digest).unwrap());
+    append_checked(&services, vec![event], IdentityScope::Account)
+        .await
+        .unwrap();
+
+    let broker = |amount_minor| {
+        let mut tax = tax.clone();
+        tax.kind = OperationKind::Tax {
+            amount_minor,
+            currency: CurrencyCode::Rub,
+            origin: TaxOrigin::WithheldAtSource,
+            instrument: Some(instrument),
+        };
+        let mut channel = api_with_claims(source, tax, vec![cash_opening_claim()]);
+        channel.identity_scope = IdentityScope::Account;
+        channel
+    };
+    for _ in 0..2 {
+        let result = sync_broker(
+            &services,
+            &principal(owner),
+            &broker(1300),
+            account,
+            from,
+            to,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result.recorded.first(), Some(Verdict::Duplicate { existing }) if *existing == recorded)
+        );
+        assert_eq!(result.set_aside, 0, "{result:?}");
+        assert_eq!(result.assertions_withheld, None);
+    }
+    let before = load(&services, owner).await;
+    assert!(
+        before
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ControlAssertion { .. }))
+    );
+    assert!(
+        !before
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. }))
+    );
+    assert!(
+        services
+            .store
+            .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let result = sync_broker(
+        &services,
+        &principal(owner),
+        &broker(1400),
+        account,
+        from,
+        to,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result.recorded.first(), Some(Verdict::Quarantined { reason }) if reason.contains("different content"))
+    );
+    assert_eq!(result.set_aside, 1);
+    let after = load(&services, owner).await;
+    assert!(
+        after
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. }))
+    );
+    let taxes = after
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::Tax { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(taxes.len(), 1);
+    assert!(
+        matches!(taxes[0].kind, EventKind::Tax { amount, instrument: None, .. } if amount.amount().raw() == -1300)
+    );
+    assert_eq!(
+        services
+            .store
+            .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_journal_row_moved_into_the_window_conflicts_with_its_later_recorded_date() {
+    use iaam_core::event::allocation::BasisAllocation;
+    use iaam_core::event::corporate_action::CorporateAction;
+    use iaam_core::money::{Money, PerUnitAmount, Quantity};
+    use iaam_ingest::{JournalFact, SubmittedJournalEvent};
+
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let custody = CustodyId::new_random();
+    let source = SourceId::new_random();
+    let later = date!(2026 - 04 - 01);
+    let services = services_with(later, |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTSHARE");
+    });
+    seed_custody(&services, owner, custody, "Test Custody").await;
+    let broker = |day| {
+        let mut broker = api(account, source, trade_without_custody(account, instrument));
+        let parsed = broker.operations.as_mut().unwrap();
+        parsed.accepted.clear();
+        parsed.journal.push(SubmittedJournalEvent {
+            account,
+            fact: JournalFact::CorporateAction(CorporateAction::PartialRedemption {
+                instrument,
+                custody: Some(custody),
+                quantity: Quantity(Dec::one()),
+                principal_returned_per_unit: PerUnitAmount::new(Dec::one(), CurrencyCode::Rub),
+                compensation: Money::new(PostedMinor::new(1_000), CurrencyCode::Rub),
+                effective_date: day,
+                record_date: None,
+                grounds: None,
+                basis_allocation: BasisAllocation::default(),
+            }),
+            idempotency_key: None,
+            source_operation_id: Some("J-1".to_owned()),
+        });
+        broker
+    };
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let principal = principal(owner);
+    let first = sync_broker(&services, &principal, &broker(later), account, from, later)
+        .await
+        .unwrap();
+    assert!(
+        matches!(first.recorded.first(), Some(Verdict::Provisional { .. })),
+        "{first:?}"
+    );
+    let result = sync_broker(&services, &principal, &broker(to), account, from, to)
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.recorded.first(), Some(Verdict::Quarantined { reason }) if reason.contains("different content")),
+        "{result:?}"
+    );
+    assert_eq!(result.set_aside, 1);
+    let events = load(&services, owner).await;
+    let actions = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::CorporateAction { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].dates.effective_date(), Some(later));
+    assert_eq!(
+        services
+            .store
+            .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

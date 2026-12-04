@@ -37,12 +37,13 @@ fn rewind_later_migrations(conn: &rusqlite::Connection) {
     )
     .expect("remove version-20 broker portfolio snapshots");
     conn.execute_batch(
-        "ALTER TABLE import_observations DROP COLUMN intake_receipt; \
+        "DROP TABLE import_document_receipts; \
+         ALTER TABLE import_observations DROP COLUMN intake_receipt; \
          ALTER TABLE import_questions DROP COLUMN answer_receipt; \
          ALTER TABLE import_sessions DROP COLUMN commit_revision; \
          ALTER TABLE import_sessions DROP COLUMN commit_receipt;",
     )
-    .expect("remove the import receipts of migrations 0022 and 0023");
+    .expect("remove the import receipts of migrations 0022 through 0024");
     conn.execute_batch("DROP TABLE instrument_broker_blocks;")
         .expect("remove version-18 broker handle evidence");
     conn.execute_batch("ALTER TABLE instruments DROP COLUMN blocked_tca_flag;")
@@ -172,6 +173,7 @@ fn an_older_database_gains_the_saved_import_responses() {
     for (from, label) in [
         (19, "the deployment's previous schema"),
         (21, "after PR #28"),
+        (23, "with row receipts already installed"),
     ] {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         for (version, sql) in iaam_store::schema::MIGRATIONS {
@@ -212,6 +214,15 @@ fn an_older_database_gains_the_saved_import_responses() {
             [],
         )
         .unwrap();
+        let document_receipts: u32 = conn
+            .query_row("SELECT COUNT(*) FROM import_document_receipts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            document_receipts, 0,
+            "a prior document has no invented receipt ({label})"
+        );
     }
 }
 

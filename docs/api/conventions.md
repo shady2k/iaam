@@ -1222,6 +1222,7 @@ The import routes recognise a repeat by a natural key rather than by a header:
 | Route | The key | Same request | Different request |
 |---|---|---|---|
 | `POST /v1/import-sessions/{session}/rows` | the row's own key (the source document and row, or the caller's idempotency key) | `200` with the first answer | `409` `already_exists` — the key is held by another payload |
+| `POST /v1/import-sessions/{session}/document` | the session and SHA-256 of the document | `200` with the first answer, including unreadable records | `409` `already_exists` — the document was read under another profile or account declaration |
 | `POST /v1/import-sessions/{session}/questions/{question}/answer` | the session and the question | `200` with the first answer | `409` `already_exists` — «answered by another request» |
 | `POST /v1/import-sessions/{session}/answers` | the session and each question in the batch | `200`, with the first answer in that question's own element | `200` — the whole batch has one status, so a conflict is reported in the element it belongs to, as `already_exists` |
 | `POST /v1/import-sessions/{session}/commit` | the session and the command: the revision the caller stated (`null` for a blind commit) and whether it accepted a control mismatch | `200` with the first answer | falls through to the session's state, which a committed session answers `404` `not_found` for |
@@ -1231,6 +1232,12 @@ earlier build without a field that now carries `#[serde(default)]` is the same
 row as one arriving with that field at its default; changed data under the same
 key is a different row and is refused. Deciding it by bytes would refuse a
 retry for a field the retry never sent.
+
+The first answer to a keyed row or document survives a change to the account
+directory, including reuse of a printed account name. A fresh row resolves
+that reference against the current directory. To read the same document
+again after correcting the directory or selecting another profile, use a
+new session.
 
 **A closed session is not itself a `409`.** A request with no stored answer for
 it — one this build never ran, or a revision that names another reading —

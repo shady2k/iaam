@@ -38,7 +38,8 @@
 
 use std::collections::BTreeMap;
 
-use iaam_core::event::provenance::RawHash;
+use iaam_core::dates::EventDates;
+use iaam_core::event::{Event, kind::EventKind, provenance::RawHash};
 use iaam_core::ids::{AccountId, EventId, SourceId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -251,9 +252,8 @@ pub struct DocumentContext {
 
 /// An already recorded fact against which comparison is made.
 ///
-/// Constructed by the wrapper from the log: everything listed below is stored
-/// in the event's `provenance`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Constructed by the wrapper from the journal.
+#[derive(Debug, Clone, PartialEq)]
 pub struct KnownRecord {
     pub event: EventId,
     /// The source recorded in the event's provenance.
@@ -262,9 +262,53 @@ pub struct KnownRecord {
     pub source_operation_id: Option<String>,
     pub idempotency_key: Option<String>,
     pub fingerprint: RawHash,
+    pub fact: Option<RecordedFact>,
     pub document: Option<RawHash>,
     pub sheet: Option<String>,
     pub row: Option<u64>,
+}
+
+/// Stable journal content for a key whose historical fingerprint differs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedFact {
+    account: AccountId,
+    kind: EventKind,
+    dates: EventDates,
+}
+
+impl RecordedFact {
+    #[must_use]
+    pub fn of(event: &Event) -> Self {
+        Self {
+            account: event.account,
+            kind: event.kind.clone(),
+            dates: event.dates,
+        }
+    }
+
+    fn matches(&self, fresh: &Event) -> bool {
+        if self.account != fresh.account || self.dates != fresh.dates {
+            return false;
+        }
+        if let (
+            EventKind::Tax {
+                amount,
+                origin,
+                instrument: None,
+            },
+            EventKind::Tax {
+                amount: fresh_amount,
+                origin: fresh_origin,
+                instrument: Some(_),
+            },
+        ) = (&self.kind, &fresh.kind)
+        {
+            // Historical taxes could not carry the instrument. A repeat
+            // preserves the recorded tax and its original attribution.
+            return amount == fresh_amount && origin == fresh_origin;
+        }
+        self.kind == fresh.kind
+    }
 }
 
 /// What to do with the row.
@@ -394,6 +438,7 @@ pub fn assess_operation(
     operation: &SubmittedOperation,
     context: &DocumentContext,
     known: &[KnownRecord],
+    fresh: Option<&Event>,
 ) -> (DedupDecision, DedupRule) {
     let content = fingerprint(operation);
     if let Some((key, existing)) = assess_identity(
@@ -402,7 +447,7 @@ pub fn assess_operation(
         context,
         known,
     ) {
-        return same_identity(key, existing, &content, known);
+        return same_identity(key, existing, &content, fresh, known);
     }
     let key = choose_key(operation, context);
     assess_with_rule(key.as_ref(), &content, context, known)
@@ -415,6 +460,7 @@ pub fn assess_report_execution(
     operation: &SubmittedOperation,
     context: &DocumentContext,
     known: &[KnownRecord],
+    fresh: Option<&Event>,
 ) -> (DedupDecision, DedupRule) {
     let content = fingerprint(operation);
     let keys = operation
@@ -435,26 +481,39 @@ pub fn assess_report_execution(
                     || context.broker_api_source == Some(record.source))
         });
         if let Some(record) = existing {
-            return same_identity(key, record.event, &content, known);
+            return same_identity(key, record.event, &content, fresh, known);
         }
     }
     let key = choose_key(operation, context);
     assess_fingerprint(key.as_ref(), &content, context, known)
 }
 
-/// The decision for a row whose stable identity is already recorded.
-///
-/// **The content decides, and it is the only thing that can.** An identifier the
-/// broker states is a name it promised to keep for one fact; the journal holds
-/// that fact's fingerprint beside it, and a row arriving under the name with a
-/// different fingerprint is not the recorded fact (`iaam-mkbfh.9`,
-/// ALX-2713 finding 2). Called only where both fingerprints are the same kind of
-/// value — the canonical form of the operation — which is why
-/// [`assess_with_rule`] does not make this comparison itself.
+/// Assess a normalized journal row without treating a changed fact as a repeat.
+#[must_use]
+pub fn assess_journal_event(
+    fresh: &Event,
+    context: &DocumentContext,
+    known: &[KnownRecord],
+) -> (DedupDecision, DedupRule) {
+    let fingerprint = fresh.provenance.raw_hash();
+    let operation_id = fresh.provenance.source_operation_id();
+    let idempotency_key = fresh.idempotency_key.as_deref();
+    if let Some((key, existing)) = assess_identity(operation_id, idempotency_key, context, known) {
+        return same_identity(key, existing, fingerprint, Some(fresh), known);
+    }
+    let key = operation_id
+        .map(|id| DedupKey::SourceOperationId(id.to_owned()))
+        .or_else(|| idempotency_key.map(|key| DedupKey::IdempotencyKey(key.to_owned())));
+    assess_fingerprint(key.as_ref(), fingerprint, context, known)
+}
+
+/// Compare the content after the stable identity has matched. Older writers
+/// could fingerprint a different representation of the same journal fact.
 fn same_identity(
     key: DedupKey,
     existing: EventId,
     content: &RawHash,
+    fresh: Option<&Event>,
     known: &[KnownRecord],
 ) -> (DedupDecision, DedupRule) {
     match known.iter().find(|record| record.event == existing) {
@@ -462,10 +521,18 @@ fn same_identity(
             DedupDecision::Duplicate { key, existing },
             DedupRule::KeyMatch,
         ),
-        // A record the caller's own reading does not carry cannot be compared,
-        // and an uncomparable match is stated as the weaker of the two facts
-        // rather than the stronger: it names a conflict the caller has to look
-        // at, not a duplicate it may skip.
+        Some(record)
+            if record
+                .fact
+                .as_ref()
+                .zip(fresh)
+                .is_some_and(|(fact, fresh)| fact.matches(fresh)) =>
+        {
+            (
+                DedupDecision::Duplicate { key, existing },
+                DedupRule::KeyMatchRecordedFact,
+            )
+        }
         _ => (
             DedupDecision::Conflict { key, existing },
             DedupRule::SameIdentityChangedContent,
@@ -477,6 +544,7 @@ fn same_identity(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DedupRule {
     KeyMatch,
+    KeyMatchRecordedFact,
     /// The identity matched and the content did not.
     SameIdentityChangedContent,
     DistinctSourceKeysWithinChannel,
@@ -489,6 +557,7 @@ impl DedupRule {
     pub const fn code(self) -> &'static str {
         match self {
             Self::KeyMatch => "key_match",
+            Self::KeyMatchRecordedFact => "key_match_recorded_fact",
             Self::SameIdentityChangedContent => "same_identity_changed_content",
             Self::DistinctSourceKeysWithinChannel => "distinct_source_keys_within_channel",
             Self::FingerprintAcrossSources => "fingerprint_across_sources",

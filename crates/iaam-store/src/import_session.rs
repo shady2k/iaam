@@ -18,6 +18,7 @@
 //! request after a lost response is answered rather than refused (ADR 0042
 //! points 1 and 4).
 
+use iaam_core::event::provenance::RawHash;
 use iaam_core::ids::{
     AccountId, ClassificationRuleId, ImportId, ImportQuestionId, ImportSessionId, OwnerId, SourceId,
 };
@@ -477,6 +478,69 @@ impl SqliteStore {
         }
         require_open(&self.conn, owner, session)?;
         insert_observation(&self.conn, session, row_key, concluded, payload)
+    }
+
+    /// Find a held row before resolving any mutable account reference.
+    pub fn find_import_row(
+        &self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        key: &str,
+    ) -> Result<Option<StoredHeldRow>, StoreError> {
+        require_owner(&self.conn, owner, session)?;
+        observation_by_key(&self.conn, session, key)
+    }
+
+    /// Receipt for an import into this owner's session, open or closed.
+    pub fn import_document_receipt(
+        &self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: &RawHash,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT r.receipt FROM import_document_receipts r
+             JOIN import_sessions s ON s.id = r.session
+             WHERE s.owner = ?1 AND r.session = ?2 AND r.document_hash = ?3",
+                params![
+                    owner.inner().to_string(),
+                    session.inner().to_string(),
+                    document_hash.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Keep the first document answer together with its rows and account findings.
+    pub fn record_import_document_receipt_within(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: &RawHash,
+        receipt: &str,
+        unresolved: &[(String, u32)],
+    ) -> Result<(), StoreError> {
+        self.require_transaction("record_import_document_receipt_within")?;
+        require_open(&self.conn, owner, session)?;
+        check_json(receipt, "document intake answer")?;
+        self.conn.execute(
+            "INSERT INTO import_document_receipts (session, document_hash, receipt)
+             VALUES (?1, ?2, ?3)",
+            params![session.inner().to_string(), document_hash.as_str(), receipt],
+        )?;
+        crate::documents::replace_unresolved_accounts(
+            &self.conn,
+            owner,
+            document_hash,
+            session.inner(),
+            unresolved,
+        )?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::write_completed();
+        Ok(())
     }
 
     /// Keep the answer one intake request gave for one row.

@@ -322,6 +322,30 @@ pub trait StoreTx {
         payload: String,
     ) -> Result<HeldImportRow, AppError>;
 
+    /// Read a held row and its receipt by key, including in a closed session.
+    fn find_import_row(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        key: &str,
+    ) -> Result<Option<HeldImportRow>, AppError>;
+
+    fn import_document_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: &RawHash,
+    ) -> Result<Option<String>, AppError>;
+
+    fn record_import_document_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: &RawHash,
+        receipt: &str,
+        unresolved: &[UnresolvedAccountName],
+    ) -> Result<(), AppError>;
+
     /// Record the question one held row raises, or return the one it already
     /// raised, inside the caller's transaction.
     fn record_import_question(
@@ -1888,6 +1912,14 @@ pub trait Store: Send + Sync {
         owner: OwnerId,
         session: ImportSessionId,
     ) -> Result<Option<ImportSessionView>, AppError>;
+
+    /// The first answer to a document intake, read before parsing account names.
+    async fn import_document_receipt(
+        &self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: RawHash,
+    ) -> Result<Option<String>, AppError>;
 
     /// Everything one session's plan is computed from, as one read.
     ///

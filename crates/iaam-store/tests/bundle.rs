@@ -2122,6 +2122,13 @@ fn evidence_fixture() -> (SqliteStore, OwnerId, BondReferenceData) {
                     1,
                     r#"{"held":{"row":1}}"#,
                 )?;
+                store.record_import_document_receipt_within(
+                    owner,
+                    session.id,
+                    &document_hash,
+                    r#"{"document":"invented","rows":[]}"#,
+                    &[("SOME PRINTED NAME".to_owned(), 3)],
+                )?;
                 store.record_answer_receipt_within(
                     owner,
                     session.id,
@@ -2284,6 +2291,7 @@ fn the_evidence_he_acquired_round_trips_into_a_genuinely_empty_database() {
     assert_eq!(bundle.document_unresolved_accounts.len(), 1);
     assert_eq!(bundle.import_sessions.len(), 1);
     assert_eq!(bundle.import_observations.len(), 1);
+    assert_eq!(bundle.import_document_receipts.len(), 1);
     assert_eq!(bundle.import_questions.len(), 1);
     assert_eq!(bundle.import_control_figures.len(), 1);
     assert_eq!(bundle.source_profile_versions.len(), 1);
@@ -2312,6 +2320,10 @@ fn the_evidence_he_acquired_round_trips_into_a_genuinely_empty_database() {
     );
     assert_eq!(back.import_sessions, bundle.import_sessions);
     assert_eq!(back.import_observations, bundle.import_observations);
+    assert_eq!(
+        back.import_document_receipts,
+        bundle.import_document_receipts
+    );
     assert_eq!(back.import_questions, bundle.import_questions);
     assert_eq!(
         back.import_observations[0].intake_receipt.as_deref(),

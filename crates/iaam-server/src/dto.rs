@@ -950,6 +950,36 @@ impl OperationDto {
     /// the owner's accounts **once** per request and every row of the batch is
     /// resolved against that one reading.
     pub fn to_intake(&self, directory: &AccountDirectory) -> Result<Intake, Rejection> {
+        if matches!(self.kind, OperationKindDto::UnresolvedDirection { .. }) {
+            return self.intake_for_account(directory.resolve_row(&self.account)?);
+        }
+        Ok(Intake::Concluded {
+            operation: Box::new(self.to_domain(directory)?),
+        })
+    }
+
+    /// The natural key can be read before the printed account is resolved.
+    pub fn intake_key(&self) -> Option<String> {
+        match &self.kind {
+            OperationKindDto::UnresolvedDirection {
+                source_document, ..
+            } => self.observation_identity(source_document.clone()).key(),
+            _ => self
+                .idempotency_key
+                .as_ref()
+                .map(|key| format!("idempotency/{key}")),
+        }
+    }
+
+    fn observation_identity(&self, document: Option<String>) -> RowIdentity {
+        RowIdentity {
+            document,
+            row: self.source_operation_id.clone(),
+            idempotency_key: self.idempotency_key.clone(),
+        }
+    }
+
+    pub fn intake_for_account(&self, account: AccountId) -> Result<Intake, Rejection> {
         let OperationKindDto::UnresolvedDirection {
             amount,
             currency,
@@ -960,12 +990,12 @@ impl OperationDto {
         } = &self.kind
         else {
             return Ok(Intake::Concluded {
-                operation: Box::new(self.to_domain(directory)?),
+                operation: Box::new(self.operation_for_account(account, self.kind_to_domain()?)),
             });
         };
         Ok(Intake::Observed {
             row: Box::new(ObservedRow {
-                account: directory.resolve_row(&self.account)?,
+                account,
                 direction: match direction.as_deref() {
                     Some(stated) => ObservedDirection::parse(stated)?,
                     // Absent means the source said nothing, which is
@@ -1005,11 +1035,7 @@ impl OperationDto {
                     paid: self.dates.paid,
                 },
                 source_time: None,
-                identity: RowIdentity {
-                    document: source_document.clone(),
-                    row: self.source_operation_id.clone(),
-                    idempotency_key: self.idempotency_key.clone(),
-                },
+                identity: self.observation_identity(source_document.clone()),
             }),
             // The caller is the reader. This route takes rows as JSON, so
             // nothing in this product read a document to produce them, and the
@@ -1029,8 +1055,12 @@ impl OperationDto {
     /// `422` (§13).
     pub fn to_domain(&self, directory: &AccountDirectory) -> Result<SubmittedOperation, Rejection> {
         let kind = self.kind_to_domain()?;
-        Ok(SubmittedOperation {
-            account: directory.resolve_row(&self.account)?,
+        Ok(self.operation_for_account(directory.resolve_row(&self.account)?, kind))
+    }
+
+    fn operation_for_account(&self, account: AccountId, kind: OperationKind) -> SubmittedOperation {
+        SubmittedOperation {
+            account,
             kind,
             // No broker handle reaches this route: it carries what a document
             // or a caller stated, and `source_position_id` is a broker's own
@@ -1055,7 +1085,7 @@ impl OperationDto {
             // the field exists to carry a counterparty forward from an
             // observation's own resolution, which does not pass through here.
             counterparty: None,
-        })
+        }
     }
 
     fn kind_to_domain(&self) -> Result<OperationKind, Rejection> {

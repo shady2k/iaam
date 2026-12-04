@@ -630,7 +630,7 @@ fn report_admission(
     }
     if preview.accepted.iter().all(|mapped| {
         matches!(
-            dedup::assess_operation(mapped, &context, known).0,
+            dedup::assess_operation(mapped, &context, known, None).0,
             DedupDecision::Duplicate { .. }
         )
     }) {
@@ -4038,6 +4038,7 @@ mod tests {
             account,
             source_operation_id: Some("legacy source key".to_owned()),
             idempotency_key: mapped[0].idempotency_key.clone(),
+            fact: None,
             fingerprint: iaam_ingest::dedup::fingerprint(&mapped[0]),
             document: None,
             sheet: None,

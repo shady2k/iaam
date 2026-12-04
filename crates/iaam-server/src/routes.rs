@@ -38,7 +38,7 @@ use iaam_app::scenarios::classification::{
 };
 use iaam_app::scenarios::correction::{ImportTarget, correct_events};
 use iaam_app::scenarios::documents::{reparse_report, upload_report};
-use iaam_app::scenarios::import_session::{HeldRow, IntakeOutcome, SessionContents, submit_intake};
+use iaam_app::scenarios::import_session::{IntakeOutcome, SessionContents, submit_intake};
 use iaam_app::scenarios::ingest::RowOrigin;
 use iaam_app::scenarios::ingest::{submit_journal_events, submit_operations};
 use iaam_app::scenarios::journal::{
@@ -5375,34 +5375,18 @@ pub async fn add_import_rows(
     ApiJson(request): ApiJson<AddImportRowsRequest>,
 ) -> Result<Json<Vec<ImportRowDto>>, ApiFailure> {
     require(&principal, OperationKey::AddImportRows)?;
-    // An unreadable row does not invalidate the others (§10.1), and it is
-    // reported against its position in the request: it never reached the
-    // session, so it has no position in that.
-    let mut rejected: Vec<ImportRowDto> = Vec::new();
-    let mut accepted: Vec<Intake> = Vec::new();
-    // Read once for the batch, exactly as the conclusive route reads it: the
-    // rows of a session name their account the same way the rows of a direct
-    // submission do.
-    let directory = AccountDirectory::load(&state.services, principal.owner).await?;
-    for (index, operation) in request.operations.iter().enumerate() {
-        match operation.to_intake(&directory) {
-            Ok(intake) => accepted.push(intake),
-            Err(rejection) => rejected.push(ImportRowDto::from_domain(&HeldRow::Rejected {
-                row: u32::try_from(index + 1).unwrap_or(u32::MAX),
-                rejection,
-            })),
-        }
-    }
-    let held = iaam_app::scenarios::import_session::add_rows(
-        &state.services,
-        &principal,
-        ImportSessionId(id),
-        &accepted,
-    )
-    .await?;
-    let mut rows: Vec<ImportRowDto> = held.iter().map(ImportRowDto::from_domain).collect();
-    rows.extend(rejected);
-    Ok(Json(rows))
+    use iaam_app::scenarios::import_session::{NamedIntake, add_named_rows};
+    let rows = request
+        .operations
+        .into_iter()
+        .map(|operation| NamedIntake {
+            account: operation.account.clone(),
+            key: operation.intake_key(),
+            convert: move |account| operation.intake_for_account(account),
+        })
+        .collect();
+    let held = add_named_rows(&state.services, &principal, ImportSessionId(id), rows).await?;
+    Ok(Json(held.iter().map(ImportRowDto::from_domain).collect()))
 }
 
 /// Read an institution's own export into this session, through a source profile.
@@ -5460,7 +5444,8 @@ pub async fn add_import_rows(
     responses(
         (status = 200, description = "The profile that read it and the outcome for each record; nothing was recorded", body = SourceDocumentDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
-        (status = 404, description = "No such open session", body = ApiError),
+        (status = 404, description = "No such open session or kept document", body = ApiError),
+        (status = 409, description = "The session already holds a different request for this document or row key", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError),
         (status = 422, description = "No profile recognises the document, two do, or the named one does not", body = ApiError)

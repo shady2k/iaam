@@ -643,6 +643,14 @@ pub struct ImportObservationSection {
     pub intake_receipt: Option<String>,
 }
 
+/// First answer for a document, including records the session never held.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportDocumentReceiptSection {
+    pub session: uuid::Uuid,
+    pub document_hash: String,
+    pub receipt: String,
+}
+
 /// One row of `import_questions`: one thing the engine could not decide on
 /// its own, and whatever the owner has answered so far.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -963,6 +971,8 @@ pub struct Bundle {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_observations: Vec<ImportObservationSection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_document_receipts: Vec<ImportDocumentReceiptSection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_questions: Vec<ImportQuestionSection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_control_figures: Vec<ImportControlFigureSection>,
@@ -1057,6 +1067,8 @@ struct BundleContent<'a> {
     import_sessions: &'a [ImportSessionSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     import_observations: &'a [ImportObservationSection],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    import_document_receipts: &'a [ImportDocumentReceiptSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     import_questions: &'a [ImportQuestionSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -1170,6 +1182,7 @@ impl Bundle {
             document_unresolved_accounts: &self.document_unresolved_accounts,
             import_sessions: &self.import_sessions,
             import_observations: &self.import_observations,
+            import_document_receipts: &self.import_document_receipts,
             import_questions: &self.import_questions,
             import_control_figures: &self.import_control_figures,
             source_profile_versions: &self.source_profile_versions,
@@ -1400,6 +1413,7 @@ pub const TABLE_DISPOSITIONS: &[(&str, TableDisposition)] = &[
     ("market_source_codes", TableDisposition::Carried),
     ("import_sessions", TableDisposition::Carried),
     ("import_observations", TableDisposition::Carried),
+    ("import_document_receipts", TableDisposition::Carried),
     ("import_questions", TableDisposition::Carried),
     ("import_control_figures", TableDisposition::Carried),
     // The broker sync's reading state, the way import questions are: the
@@ -2279,6 +2293,21 @@ impl SqliteStore {
         }
 
         let mut statement = self.conn.prepare(
+            "SELECT r.session, r.document_hash, r.receipt
+             FROM import_document_receipts r JOIN import_sessions s ON s.id = r.session
+             WHERE s.owner = ?1 ORDER BY r.session, r.document_hash",
+        )?;
+        let mut rows = statement.query([owner.inner().to_string()])?;
+        let mut import_document_receipts = Vec::new();
+        while let Some(row) = rows.next()? {
+            import_document_receipts.push(ImportDocumentReceiptSection {
+                session: parse(&row.get::<_, String>(0)?, "import session")?,
+                document_hash: row.get(1)?,
+                receipt: row.get(2)?,
+            });
+        }
+
+        let mut statement = self.conn.prepare(
             "SELECT q.id, q.session, q.row, q.question, q.alternatives, q.prompt,
                     q.asked_at, q.answered_at, q.answer, q.rule, q.answer_receipt
              FROM import_questions q
@@ -2801,6 +2830,7 @@ impl SqliteStore {
             document_unresolved_accounts,
             import_sessions,
             import_observations,
+            import_document_receipts,
             import_questions,
             import_control_figures,
             source_profile_versions,
@@ -3715,6 +3745,18 @@ impl SqliteStore {
                     observation.answer_rule.map(|id| id.to_string()),
                     observation.answer_rule_version,
                     observation.intake_receipt,
+                ],
+            )?;
+        }
+
+        for saved in &bundle.import_document_receipts {
+            transaction.execute(
+                "INSERT INTO import_document_receipts (session, document_hash, receipt)
+                 VALUES (?1, ?2, ?3) ON CONFLICT (session, document_hash) DO NOTHING",
+                params![
+                    saved.session.to_string(),
+                    saved.document_hash,
+                    saved.receipt
                 ],
             )?;
         }

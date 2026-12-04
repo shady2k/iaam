@@ -498,6 +498,56 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(import_session_error)
     }
 
+    fn find_import_row(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        key: &str,
+    ) -> Result<Option<HeldImportRow>, AppError> {
+        self.store
+            .find_import_row(owner, session, key)
+            .map(|found| {
+                found.map(|held| HeldImportRow {
+                    row: import_observation_view(held.observation),
+                    receipt: held.receipt,
+                })
+            })
+            .map_err(import_session_error)
+    }
+
+    fn import_document_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: &RawHash,
+    ) -> Result<Option<String>, AppError> {
+        self.store
+            .import_document_receipt(owner, session, document_hash)
+            .map_err(import_session_error)
+    }
+
+    fn record_import_document_receipt(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: &RawHash,
+        receipt: &str,
+        unresolved: &[UnresolvedAccountName],
+    ) -> Result<(), AppError> {
+        let names = unresolved
+            .iter()
+            .map(|name| {
+                (
+                    name.printed.clone(),
+                    u32::try_from(name.records).unwrap_or(u32::MAX),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.store
+            .record_import_document_receipt_within(owner, session, document_hash, receipt, &names)
+            .map_err(import_session_error)
+    }
+
     fn record_import_question(
         &mut self,
         owner: OwnerId,
@@ -2024,6 +2074,20 @@ impl Store for SqliteAdapter {
                 .open_import_session(owner, account, source, import)
                 .map(import_session_view)
                 .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn import_document_receipt(
+        &self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        document_hash: RawHash,
+    ) -> Result<Option<String>, AppError> {
+        self.blocking(move |store| {
+            store
+                .import_document_receipt(owner, session, &document_hash)
+                .map_err(import_session_error)
         })
         .await
     }

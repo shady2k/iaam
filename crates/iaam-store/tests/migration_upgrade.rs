@@ -21,6 +21,8 @@ use iaam_store::sync_refusals::{SyncRefusalFilter, SyncRefusalRecord};
 use uuid::Uuid;
 
 fn rewind_tax_and_redemption_columns(conn: &rusqlite::Connection) {
+    conn.execute_batch("ALTER TABLE event_coverage_gap_rows DROP COLUMN split_json;")
+        .expect("remove version-22 split refusal metadata");
     conn.execute_batch(
         "DROP TABLE broker_blocked_arrivals; \
          DROP TABLE broker_portfolio_positions; \

@@ -862,6 +862,132 @@ async fn late_history_keeps_public_reports_usable_with_a_typed_partial_position(
 }
 
 #[tokio::test]
+async fn public_assets_and_returns_value_only_prices_in_the_current_units() {
+    use iaam_core::money::CalcMoney;
+    use iaam_core::returns::{Computed, UncoveredReason};
+    use iaam_core::valuation::PriceQuality;
+
+    let mut case = Case::new(
+        "PLZL",
+        "RU000A0JNAA8",
+        date!(2025 - 03 - 27),
+        serde_json::json!([["2025-03-27", "PLZL", 1, 10]]),
+    );
+    let contour =
+        ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [case.account]);
+    let contour_id = contour.id();
+    case.services
+        .store
+        .insert_contour_version(
+            case.principal.owner,
+            contour,
+            "Invented price history".to_owned(),
+            vec![case.account],
+        )
+        .await
+        .unwrap();
+    case.broker.operations = vec![case.operation(
+        "opening-price-test",
+        case.before,
+        time!(10:00),
+        OperationKind::OpeningPosition {
+            instrument: case.instrument,
+            custody: None,
+            quantity: units(2).0,
+            cost_basis_minor: None,
+            currency: CurrencyCode::Rub,
+            assertions: None,
+        },
+    )];
+    assert_eq!(case.sync().await.set_aside, 0);
+    case.assert_split(&case.events().await, (1, 10), "PLZL", "RU000A0JNAA8");
+
+    let record_price = |id, day, price| {
+        let price = case.operation(
+            id,
+            day,
+            time!(17:00),
+            OperationKind::Valuation {
+                instrument: case.instrument,
+                price: units(price).0,
+                currency: CurrencyCode::Rub,
+                quality: PriceQuality::Executable,
+            },
+        );
+        let normalized = iaam_ingest::normalize(
+            &price,
+            &iaam_ingest::operation::NormalizationContext {
+                owner: case.principal.owner,
+                source: SourceId::new_random(),
+                parser_version: ParserVersion("manual/1".to_owned()),
+            },
+        )
+        .unwrap();
+        case.services
+            .store
+            .append_events(vec![normalized.event], IdentityScope::Account)
+    };
+    let case_ref = &case;
+    let read_reports = move |as_of| async move {
+        let case = case_ref;
+        let assets = asset_snapshot(
+            &case.services,
+            &case.principal,
+            contour_id,
+            None,
+            as_of,
+            &HeldScope::None,
+        )
+        .await
+        .unwrap()
+        .snapshot;
+        let returns = returns(
+            &case.services,
+            &case.principal,
+            &ReturnsQuery {
+                contour: contour_id,
+                contour_version: None,
+                as_of: Some(as_of),
+                report_currency: CurrencyCode::Rub,
+                fx: FxTable::new(FxSource::OwnerSupplied),
+                lot_rule: LotRuleVersion(1),
+                held: HeldScope::None,
+            },
+        )
+        .await
+        .unwrap()
+        .report;
+        (assets, returns)
+    };
+    let total = CalcMoney::new(units(200).0, CurrencyCode::Rub);
+    record_price("old-units", case.before, 100).await.unwrap();
+    let (assets, returns) = read_reports(case.before).await;
+    assert_eq!(assets.positions.holdings[0].quantity, units(2));
+    assert_eq!(assets.positions.totals, [total]);
+    assert_eq!(returns.terminal_value, Computed::Value(total.value()));
+
+    let (assets, returns) = read_reports(case.after).await;
+    assert_eq!(assets.positions.holdings[0].quantity, units(20));
+    assert_eq!(assets.positions.holdings[0].value, None);
+    assert!(assets.positions.totals.is_empty());
+    assert!(matches!(
+        returns.terminal_value,
+        Computed::NotComputable { .. }
+    ));
+    assert_eq!(
+        returns.data_quality.position_coverage.uncovered[0].reason,
+        UncoveredReason::IncompatibleUnits
+    );
+
+    record_price("new-units", case.after, 10).await.unwrap();
+    let (assets, returns) = read_reports(case.after).await;
+    assert_eq!(assets.positions.holdings[0].quantity, units(20));
+    assert_eq!(assets.positions.holdings[0].value, Some(total));
+    assert_eq!(assets.positions.totals, [total]);
+    assert_eq!(returns.terminal_value, Computed::Value(total.value()));
+}
+
+#[tokio::test]
 async fn an_assets_read_never_aggregates_proved_new_units_and_unproved_units() {
     let rows = serde_json::json!([["2025-03-27", "PLZL", 1, 10]]);
     let mut case = Case::new(

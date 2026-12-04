@@ -751,6 +751,168 @@ fn a_split_boundary_refusal_survives_the_same_v8_bundle_as_plain_refused_rows() 
     );
 }
 
+fn legacy_split_conversion(
+    owner: OwnerId,
+    account: AccountId,
+    refs: &BondReferenceData,
+    day: time::Date,
+) -> Event {
+    let quantity = |value| Quantity(Dec::new(rust_decimal::Decimal::from(value)));
+    bond_event(
+        owner,
+        account,
+        2,
+        EventKind::CorporateAction {
+            action: CorporateAction::Conversion {
+                predecessor: refs.instrument,
+                successor: refs.instrument,
+                custody: refs.custody,
+                ratio: quantity(10).0,
+                quantity_in: quantity(2),
+                quantity_out: quantity(20),
+                fractional: FractionalTreatment::NotApplicable,
+                compensation: None,
+                effective_date: day,
+                record_date: None,
+                grounds: None,
+                basis_transfer: BasisTransferRule::CarryOver,
+            },
+        },
+        vec![
+            Leg::security(account, refs.custody, refs.instrument, quantity(-2)),
+            Leg::security(account, refs.custody, refs.instrument, quantity(20)),
+        ],
+    )
+}
+
+#[test]
+fn concurrent_split_and_legacy_conversion_cannot_both_take_effect() {
+    use std::path::PathBuf;
+    use std::sync::mpsc::channel;
+    use std::thread;
+    use std::time::Duration;
+
+    use iaam_core::event::kind::OpeningAssertions;
+    use iaam_store::journal::Appended;
+
+    struct TempDatabase(PathBuf);
+    impl Drop for TempDatabase {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("sqlite-wal"));
+            let _ = std::fs::remove_file(self.0.with_extension("sqlite-shm"));
+        }
+    }
+
+    for split_wins in [true, false] {
+        let (mut source, owner, account, _) = populated();
+        let refs = BondReferenceData::new();
+        refs.register_in(&source, owner);
+        record_split_aliases(&source, refs.instrument);
+        let split = iss_split(
+            owner,
+            account,
+            refs.instrument,
+            SplitRatio::new(1, 10).unwrap(),
+        );
+        let day = split.order.date();
+        let mut conversion = legacy_split_conversion(owner, account, &refs, day);
+        conversion.dates = EventDates::empty();
+        conversion.validate_structure().unwrap();
+        let quantity = Quantity(Dec::new(rust_decimal::Decimal::from(2)));
+        let mut opening = bond_event(
+            owner,
+            account,
+            0,
+            EventKind::OpeningPosition {
+                instrument: refs.instrument,
+                quantity,
+                cost_basis: None,
+                assertions: OpeningAssertions::default(),
+            },
+            vec![Leg::security(
+                account,
+                refs.custody,
+                refs.instrument,
+                quantity,
+            )],
+        );
+        opening.dates = EventDates::empty();
+        opening.order = EffectiveOrder::new(day.previous_day().unwrap(), 0);
+        source
+            .append_event_in_order(&opening, IdentityScope::Account)
+            .unwrap();
+
+        let (winner, loser) = if split_wins {
+            (split, conversion)
+        } else {
+            (conversion, split)
+        };
+        let winner_id = winner.id;
+        let loser_id = loser.id;
+        let path = TempDatabase(std::env::temp_dir().join(format!(
+            "iaam-store-split-concurrent-{}.sqlite",
+            owner.inner()
+        )));
+        let mut first = SqliteStore::open(&path.0).unwrap();
+        first
+            .import_bundle(&source.export_bundle(owner).unwrap())
+            .unwrap();
+        let mut second = SqliteStore::open(&path.0).unwrap();
+        let (start_tx, start_rx) = channel();
+        let (busy_tx, busy_rx) = channel();
+        let (retry_tx, retry_rx) = channel();
+        let grace = Duration::from_secs(5);
+        second
+            .connection_mut()
+            .busy_handler(Some(move |attempt| {
+                // No sleeps: prove SQLite actually saw the competing lock, then
+                // retry only after the first writer has committed.
+                attempt == 0 && busy_tx.send(()).is_ok() && retry_rx.recv_timeout(grace).is_ok()
+            }))
+            .unwrap();
+
+        let competing = thread::spawn(move || {
+            start_rx
+                .recv_timeout(grace)
+                .expect("first writer holds the lock");
+            second.append_event_in_order(&loser, IdentityScope::Account)
+        });
+        let winning_result = first.with_immediate_transaction(
+            |error| error,
+            |tx| {
+                let written = tx.append_event_in_order_within(&winner, IdentityScope::Account)?;
+                start_tx.send(()).unwrap();
+                busy_rx
+                    .recv_timeout(grace)
+                    .expect("second connection hit SQLITE_BUSY");
+                Ok(written)
+            },
+        );
+        retry_tx.send(()).unwrap();
+        assert_eq!(
+            winning_result.unwrap(),
+            Appended::Inserted { id: winner_id }
+        );
+        let refused = competing.join().unwrap();
+        assert!(
+            matches!(refused, Err(StoreError::SplitConflict { .. })),
+            "split_wins={split_wins}: {refused:?}"
+        );
+
+        let journal = first.load_events(owner).unwrap();
+        assert!(!journal.iter().any(|event| event.id == loser_id));
+        let effective = iaam_core::event::correction::resolve(&journal).unwrap();
+        let actions: Vec<_> = effective
+            .iter()
+            .filter_map(|event| {
+                matches!(event.kind, EventKind::CorporateAction { .. }).then_some(event.id)
+            })
+            .collect();
+        assert_eq!(actions, [winner_id]);
+    }
+}
+
 #[test]
 fn split_guard_refuses_remaps_and_overlapping_effects_but_accepts_a_batch_correction() {
     let (mut source, owner, account, _) = populated();
@@ -776,32 +938,7 @@ fn split_guard_refuses_remaps_and_overlapping_effects_but_accepts_a_batch_correc
             Err(StoreError::SplitConflict { .. })
         ));
     }
-    let quantity = |value| Quantity(Dec::new(rust_decimal::Decimal::from(value)));
-    let conversion = bond_event(
-        owner,
-        account,
-        2,
-        EventKind::CorporateAction {
-            action: CorporateAction::Conversion {
-                predecessor: refs.instrument,
-                successor: refs.instrument,
-                custody: refs.custody,
-                ratio: quantity(10).0,
-                quantity_in: quantity(2),
-                quantity_out: quantity(20),
-                fractional: FractionalTreatment::NotApplicable,
-                compensation: None,
-                effective_date: original.order.date(),
-                record_date: None,
-                grounds: None,
-                basis_transfer: BasisTransferRule::CarryOver,
-            },
-        },
-        vec![
-            Leg::security(account, refs.custody, refs.instrument, quantity(-2)),
-            Leg::security(account, refs.custody, refs.instrument, quantity(20)),
-        ],
-    );
+    let conversion = legacy_split_conversion(owner, account, &refs, original.order.date());
     let mut target = SqliteStore::open_in_memory().unwrap();
     target
         .import_bundle(&source.export_bundle(owner).unwrap())

@@ -149,7 +149,11 @@ fn append_in_order(
     conn: &Connection,
     event: &Event,
     identity_scope: IdentityScope,
+    row_index: usize,
 ) -> Result<(Appended, Option<Event>), StoreError> {
+    let span = tracing::info_span!("journal_append", row_index,
+        event_id = %event.id.inner(), account_id = %event.account.inner());
+    let _entered = span.enter();
     if let Some(existing) =
         find_duplicate(conn, event, splits::identity_scope(event, identity_scope))?
     {
@@ -319,8 +323,10 @@ impl SqliteStore {
         if histories.is_empty() {
             return events
                 .iter()
-                .map(|event| {
-                    append_in_order(&self.conn, event, identity_scope).map(|(result, _)| result)
+                .enumerate()
+                .map(|(row_index, event)| {
+                    append_in_order(&self.conn, event, identity_scope, row_index)
+                        .map(|(result, _)| result)
                 })
                 .collect();
         }
@@ -337,8 +343,8 @@ impl SqliteStore {
         let savepoint = self.conn.savepoint()?;
         let mut recorded = Vec::with_capacity(events.len());
         let mut iss_retries = Vec::new();
-        for event in events {
-            let (result, stamped) = append_in_order(&savepoint, event, identity_scope)?;
+        for (row_index, event) in events.iter().enumerate() {
+            let (result, stamped) = append_in_order(&savepoint, event, identity_scope, row_index)?;
             if let Some(history) = histories.get_mut(&event.owner) {
                 if let Appended::Duplicate { existing } = result
                     && splits::is_iss_split(event)

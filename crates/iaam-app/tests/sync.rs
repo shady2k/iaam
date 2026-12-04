@@ -1300,10 +1300,10 @@ async fn a_refused_t_invest_cash_row_gaps_cash_instead_of_positions() {
     .await
     .unwrap_or_else(|error| panic!("sync: {error}"));
 
-    // The set-aside currency row reaches the owner counted, the readable RUB
-    // and security rows import as assertions, and the journal gap names Cash.
+    // The malformed currency row still taints cash only. A receipt does not
+    // turn the readable rows into independent closing assertions.
     assert_eq!(outcome.set_aside, 1, "{:?}", outcome.recorded);
-    assert_eq!(outcome.assertions, 2, "{:?}", outcome.recorded);
+    assert_eq!(outcome.assertions, 0, "{:?}", outcome.recorded);
     let events = load_all(&services, owner).await;
     let gap = events
         .iter()
@@ -1319,18 +1319,25 @@ async fn a_refused_t_invest_cash_row_gaps_cash_instead_of_positions() {
     assert_eq!(gap.0, &dimensions(&[Dimension::Cash]));
     assert_eq!(*gap.1, 1);
 
-    // The readable security row still lets positions reconcile — the refusal
-    // was about cash all along — while the refused cash row withholds the
-    // confirmation the same attempt would otherwise have given Cash.
     let ledger = iaam_core::reconciliation::ReconciliationLedger::build(&events)
         .unwrap_or_else(|error| panic!("ledger: {error}"));
+    for dimension in [Dimension::Positions, Dimension::Cash] {
+        assert_ne!(
+            ledger.status_for(account, date!(2026 - 03 - 15), dimension),
+            iaam_core::reconciliation::DimensionStatus::AcceptedIndependent
+        );
+    }
+    let observation = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+        &services,
+        &principal(owner),
+        account,
+        broker_code().as_str(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        ledger.status_for(account, date!(2026 - 03 - 15), Dimension::Positions),
-        iaam_core::reconciliation::DimensionStatus::AcceptedIndependent,
-    );
-    assert_ne!(
-        ledger.status_for(account, date!(2026 - 03 - 15), Dimension::Cash),
-        iaam_core::reconciliation::DimensionStatus::AcceptedIndependent,
+        observation.comparisons[&instrument].status.code(),
+        "incomparable"
     );
 }
 
@@ -1341,7 +1348,7 @@ async fn a_refused_t_invest_cash_row_gaps_cash_instead_of_positions() {
 /// imports the row settles the question so its reason no longer appears
 /// (iaam-vg8te.1.2).
 #[tokio::test]
-async fn a_refused_row_reaches_the_owner_with_its_reason_and_payload_and_settles_once_imported() {
+async fn a_refused_row_reaches_the_owner_and_an_unproven_read_does_not_settle_it() {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
@@ -1445,9 +1452,8 @@ async fn a_refused_row_reaches_the_owner_with_its_reason_and_payload_and_settles
         action.reason()
     );
 
-    // The second sync reads the same row whole (its quantity now states its
-    // units): no row is set aside, the refusal is settled, and its reason no
-    // longer appears in the report.
+    // The second sync can read the row but cannot verify a current position
+    // cut. It must not settle the outstanding refusal on the strength of receipt.
     let fixed = channel_over_with(
         ScriptedTinvest {
             accounts: r#"{"accounts":[{"id":"solo"}]}"#,
@@ -1498,7 +1504,7 @@ async fn a_refused_row_reaches_the_owner_with_its_reason_and_payload_and_settles
         )
         .await
         .unwrap_or_else(|error| panic!("list refusals after the second sync: {error}"));
-    assert!(still_open.is_empty(), "{still_open:?}");
+    assert_eq!(still_open, open);
 
     let after = iaam_app::scenarios::reconciliation::report(
         &services,
@@ -1512,21 +1518,10 @@ async fn a_refused_row_reaches_the_owner_with_its_reason_and_payload_and_settles
     let action = after
         .actions
         .iter()
-        .find(|action| action.kind() == iaam_app::actions::ActionKind::CoverageGapUnrepaired);
-    // The coverage gap may still stand — it is a statement about the first
-    // attempt — but the settled row must not be asked about again.
-    if let Some(action) = action {
-        assert!(
-            !action.reason().contains(&open[0].reason),
-            "the settled refusal must not be asked again: {}",
-            action.reason()
-        );
-        assert!(
-            !action.reason().contains(&open[0].payload),
-            "the settled refusal must not be asked again: {}",
-            action.reason()
-        );
-    }
+        .find(|action| action.kind() == iaam_app::actions::ActionKind::CoverageGapUnrepaired)
+        .expect("the refusal still needs evidence");
+    assert!(action.reason().contains(&open[0].reason));
+    assert!(action.reason().contains(&open[0].payload));
 }
 
 /// A sync that never re-read the portfolio settles nothing, however wide its
@@ -2922,7 +2917,7 @@ async fn coupon_catalogue_sync(with_isin: bool, finam_first: bool) {
         .expect("stored refusals");
     if with_isin {
         assert_eq!(outcome.set_aside, 0, "{:?}", outcome.recorded);
-        assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+        assert_eq!(outcome.assertions, 0, "{:?}", outcome.recorded);
         assert_eq!(instruments.len(), 1);
         assert_eq!(instruments[0].title, "Invented bond");
         if let Some(finam_instrument) = finam_instrument {
@@ -2938,6 +2933,15 @@ async fn coupon_catalogue_sync(with_isin: bool, finam_first: bool) {
         assert!(events.iter().any(|event| matches!(event.kind,
             EventKind::Income { instrument: Some(id), .. } if id == canonical)));
         assert!(refusals.is_empty(), "{refusals:?}");
+        let observation = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+            &services,
+            &principal(owner),
+            account,
+            broker_code().as_str(),
+        )
+        .await
+        .unwrap();
+        assert!(observation.comparisons[&canonical].observed.is_some());
     } else {
         assert_eq!(outcome.set_aside, 2, "{:?}", outcome.recorded);
         assert_eq!(outcome.assertions, 0, "{:?}", outcome.recorded);
@@ -5660,6 +5664,15 @@ async fn a_same_day_cached_portfolio_is_an_observation_not_a_closing_assertion()
     .await
     .unwrap_or_else(|error| panic!("first same-day sync: {error}"));
     assert_eq!(first_sync.assertions, 0, "{:?}", first_sync.recorded);
+    let original = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+        &first,
+        &principal(owner),
+        account,
+        broker_code().as_str(),
+    )
+    .await
+    .unwrap();
+    assert!(original.observed_at.is_some());
 
     // Day E, half past ten: served from the cache, retaining the original receipt.
     time.set_wall(SystemTime::from(datetime!(2026 - 04 - 05 10:30 UTC)));
@@ -5700,10 +5713,7 @@ async fn a_same_day_cached_portfolio_is_an_observation_not_a_closing_assertion()
     )
     .await
     .unwrap();
-    assert_eq!(
-        stored.observed_at,
-        Some(datetime!(2026 - 04 - 05 10:00 UTC))
-    );
+    assert_eq!(stored.observed_at, original.observed_at);
     assert_eq!(
         stored.comparisons[&instrument].status.code(),
         "incomparable"
@@ -6549,11 +6559,13 @@ async fn blocked_fund_redemption_derives_unknown_cost_arrival_once_at_withdrawal
         .await
         .unwrap();
     let line = &snapshot.report.positions[0];
+    // The ledger's zero is established above; the broker gave no comparable cut.
+    assert_eq!(line.journal_quantity, None);
+    assert_eq!(line.difference, None);
     assert_eq!(
-        line.journal_quantity,
-        Some(iaam_core::money::Quantity::zero())
+        snapshot.comparisons[&instrument].status.code(),
+        "incomparable"
     );
-    assert_eq!(line.difference.unwrap().0.inner().to_string(), "-10");
 }
 
 #[tokio::test]

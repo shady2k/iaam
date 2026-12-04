@@ -477,6 +477,7 @@ pub async fn sync_broker(
         "broker sync phase start"
     );
     let mut mapped = Vec::new();
+    let mut assessments = known.clone();
     let mut accepted = parsed.accepted;
     // Broker pages may arrive newest first. Earlier buys must stand before
     // checking a later outbound transfer against the journal.
@@ -560,7 +561,7 @@ pub async fn sync_broker(
             recorded.push(Verdict::Rejected { rejection });
             continue;
         }
-        let (decision, rule) = dedup::assess_operation(&operation, &context, &known);
+        let (decision, rule) = dedup::assess_operation(&operation, &context, &assessments);
         trace_dedup_decision(
             row_index,
             channel.source,
@@ -572,13 +573,28 @@ pub async fn sync_broker(
             DedupDecision::PossibleDuplicate { of, level } => Some((*of, *level)),
             DedupDecision::Duplicate { .. } | DedupDecision::Fresh => None,
         };
-        if let DedupDecision::Duplicate { existing, .. } = decision {
-            duplicates += 1;
-            recorded.push(Verdict::Duplicate { existing });
-            continue;
+        let duplicate = match decision {
+            DedupDecision::Duplicate { existing, .. } => Some(existing),
+            _ => None,
+        };
+        if duplicate.is_none()
+            && !matches!(
+                event.kind,
+                iaam_core::event::kind::EventKind::SecuritiesTransferOut { .. }
+            )
+        {
+            // Only movements that can still be refused by the quantity guard
+            // must stay out of the provisional dedup view.
+            assessments.push(known_record(&event, event.id));
         }
-
-        mapped.push((row_index, operation, event, possible_duplicate, rule));
+        mapped.push((
+            row_index,
+            operation,
+            event,
+            possible_duplicate,
+            rule,
+            duplicate,
+        ));
     }
 
     let batch = splits::Batch {
@@ -594,7 +610,8 @@ pub async fn sync_broker(
         instruments,
         movements: mapped
             .iter()
-            .map(|(_, _, event, _, _)| event.clone())
+            .filter(|(_, _, _, _, _, duplicate)| duplicate.is_none())
+            .map(|(_, _, event, _, _, _)| event.clone())
             .collect(),
     };
     let tx_result = services
@@ -631,7 +648,12 @@ pub async fn sync_broker(
     for split in batch_result.splits {
         recorded.push(verdict_from_recorded(&[split], &mut duplicates));
     }
-    for (row_index, operation, event, possible_duplicate, rule) in mapped {
+    for (row_index, operation, event, possible_duplicate, rule, duplicate) in mapped {
+        if let Some(existing) = duplicate {
+            duplicates += 1;
+            recorded.push(Verdict::Duplicate { existing });
+            continue;
+        }
         let outcome = batch_result
             .movements
             .remove(&event.id)

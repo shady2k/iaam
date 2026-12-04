@@ -1269,9 +1269,8 @@ async fn health_is_public_and_reports_the_projection_version() {
     let (status, body) = call(&harness.router, get("/v1/health", None)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
-    // Version 9 retains income totals by account, kind and currency.
-    // Earlier snapshots must rebuild rather than omit historical income.
-    assert_eq!(body["projection_version"], 11);
+    // Version 12 replays quantities on the Moscow axis and preserves split units.
+    assert_eq!(body["projection_version"], 12);
 }
 
 #[tokio::test]

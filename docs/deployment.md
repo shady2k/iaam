@@ -267,6 +267,8 @@ open breakers are still lost on restart.
 | `IAAM_RATE_LIMIT` | optional | `120` | `serve` |
 | `IAAM_RATE_WINDOW_SECONDS` | optional | `60` | `serve` |
 | `IAAM_SOURCE_PROFILES` | path to a read-only directory | none | `serve` |
+| `IAAM_MARKET_SYNC_SERIES` | comma-separated series: `cbr_daily`, `cbr_key_rate`, `moex:<engine>:<market>` | none, and the queue is off | `serve` |
+| `IAAM_MARKET_SYNC_AT` | time of day `HH:MM`, Moscow time | `19:05`, a few minutes after the MOEX close | `serve`, and only together with the list above |
 | `RUST_LOG` | optional | `info` | `serve` |
 
 With no `HOME` and no override, a command refuses and names the variables
@@ -418,6 +420,79 @@ by `GET /v1/source-profiles`, with the place in the file and what was wrong. Rea
 that list after changing the directory. A profile that merely failed to load
 looks exactly like one nobody wrote, and the symptom a month later is an export
 answered "no profile recognises this document".
+
+`IAAM_MARKET_SYNC_SERIES` turns on the **daily market queue** inside
+`iaam serve`: quotes, exchange rates and key rates then refresh themselves once
+a day instead of waiting for someone to call `POST /v1/market/sync`. Unset, the
+queue is off and the server reads no journal on its behalf and opens no source;
+an empty value is refused rather than read as off, because a setting that was
+silently ignored looks exactly like one that was never read.
+
+The three series shapes are the whole vocabulary:
+
+- `cbr_daily` — the CBR's daily rate sheet;
+- `cbr_key_rate` — the CBR's key rate;
+- `moex:<engine>:<market>` — MOEX ISS history on one engine and market (for
+example `moex:stock:shares`), for **every instrument the journal shows as held
+today that carries a `moex_secid` alias valid today and a board in its
+catalogue metadata**. An instrument the queue cannot name is skipped and
+logged with its reason — `no_moex_secid_alias`, `ambiguous_moex_secid_alias`
+(two codes are valid today, so the series cannot be told apart),
+`no_board_metadata`, `no_instrument_kind` (without a kind no market can be
+shown to hold the board) and `board_is_not_in_this_market` — no board or code
+is guessed, so the queue follows what the instance actually holds rather than
+what a ticker looks like. A share is asked of `shares` and a bond of `bonds`
+only: the other segment answers a well-formed empty block, which would be
+published as a success with no rows.
+
+A MOEX history read follows the exchange's page cursor: a range is published
+whole, with every page of it, or not at all. The range of a series starts when
+its `moex_secid` alias became valid, not earlier — the code can name another
+security before that date — and reaches back to the instrument's first dated
+fact, including the conversion that brought it into the book.
+
+`cbr_daily` answers one sheet per date, so a range is asked for a sheet at a
+time. A day is covered when the sheet the source answers is dated that day: the
+file names its own date. A date the CBR holds no sheet for is not refused — the
+source answers with the latest sheet it has, as the live file did on 2026-12-03
+for a public holiday and for a Saturday — so an earlier date settles a day only
+after the source has published a later one: the archive then holds every sheet
+up to that later date and will not fill the day in. Until that evidence is in
+hand, a day without a sheet of its own is not covered: the run publishes
+nothing, ends `partial` with `source_sheet_absent`, and the next run asks for
+the day again, so a business day whose sheet is not out yet is never skipped.
+The rows of another date's sheet belong to that date and are not published a
+second time. A `404` says the same as an earlier date — the day has no sheet —
+and is settled by a later sheet in the same way; any other refusal is a gap
+that this run does not claim. A range that ends on a weekend ends at its last
+business day, because a weekend carries no sheet to ask for.
+
+The queue runs its targets one after another, once per Moscow day at
+`IAAM_MARKET_SYNC_AT`, and between runs it reads neither the journal nor the
+catalogue: the day's slot and the day's settled pass are checked first. A
+target that failed is left until the next day, because that day's run covers
+the missed window; a series another process holds under its lease is the one
+case retried the same day, after the lease runs out. The CBR series do not
+depend on the MOEX ones: an instance with no journal yet still fetches the
+daily sheet, and a MOEX derivation that fails costs the MOEX targets alone.
+Each target logs one line with the series, the range, the outcome and a reason
+code; a response body and a secret never appear in it. Shutdown stops the
+queue before it takes the next target, lets the one under way finish, and the
+queue starts only after the listening address is bound, so an instance that
+could not start opens no source and writes nothing.
+
+```console
+$ IAAM_MARKET_SYNC_SERIES=moex:stock:shares,cbr_key_rate \
+  IAAM_MARKET_SYNC_AT=19:05 iaam serve
+… market queue: enabled series="moex:stock:shares,cbr_key_rate" at=19:05:00 offset_hours=3
+… market series synchronised series=moex:stock:shares:TQBR:SBER from=2026-07-27 to=2026-12-03 outcome=succeeded reason=none rows=91
+… market series synchronised series=cbr_daily from=2026-12-03 to=2026-12-03 outcome=partial reason=source_http_status rows=0
+```
+
+To roll back, unset `IAAM_MARKET_SYNC_SERIES` and restart: the queue is off,
+manual `POST /v1/market/sync` calls still work, and the facts already recorded
+stay. The queue adds no route and no permission — an `agent` token never needed
+one for these sources, and `GET /v1/broker-access` stays owner-only.
 
 A local profile whose `id` matches one the image ships does **not** shadow it: it
 is refused, and published as refused, for the same reason.

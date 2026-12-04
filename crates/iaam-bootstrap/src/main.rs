@@ -606,13 +606,52 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     });
     let limiter = Arc::new(RateLimiter::new(config.rate_limit, config.rate_window));
     let state = ServerState::new(services, limiter);
+    // The daily queue: off unless the deployment named series, and the whole
+    // plan is installed before the first pass so a started instance never
+    // runs half of one.
+    if config.market_sync.is_off() {
+        tracing::info!("market queue: off (IAAM_MARKET_SYNC_SERIES names no series)");
+    } else {
+        let schedule = config.market_sync.schedule();
+        tracing::info!(
+            series = %config
+                .market_sync
+                .series()
+                .iter()
+                .map(iaam_app::jobs::MarketSeries::text)
+                .collect::<Vec<_>>()
+                .join(","),
+            at = %schedule.close_time(),
+            offset_hours = schedule.offset().whole_hours(),
+            "market queue: enabled"
+        );
+        state.schedule_market_sync(config.market_sync.clone());
+    }
+    let scheduler = state.market_scheduler.clone();
     let (router, _api) = build(state)?;
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    // The queue starts only once the address is ours: a second instance that
+    // finds the port taken must not reach a source or write a run, because it
+    // has not started at all.
+    let queue = scheduler.clone().spawn();
     tracing::info!(address = %config.listen, "server started");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    let stopping = scheduler.clone();
+    let served = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            // Stop taking new targets as the signal arrives, not after the
+            // in-flight HTTP requests have been answered: during that wait the
+            // queue would otherwise be free to start a new pass.
+            stopping.stop();
+        })
+        .await;
+    // Let a pass already under way finish, rather than tearing a write in half.
+    scheduler.stop();
+    scheduler.wait_idle().await;
+    queue.abort();
+    tracing::info!("market queue: stopped");
+    served?;
     Ok(())
 }
 

@@ -27,6 +27,11 @@ fn snapshot(
         as_of,
         observed_on: Some(date!(2026 - 12 - 03)),
         observed_at_ns,
+        receipt_proven: true,
+        position_effective_at: None,
+        position_window_start: Some(observed_at_ns - 200),
+        position_window_end: Some(observed_at_ns - 100),
+        operation_coverage: true,
         range_from: date!(2026 - 11 - 01),
         range_to: date!(2026 - 12 - 03),
     }
@@ -82,7 +87,7 @@ fn the_answer_round_trips_with_its_positions_and_arrivals() {
         .latest_broker_portfolio_snapshot(owner, account, "tinkoff")
         .expect("read")
         .expect("a snapshot");
-    assert_eq!(stored.snapshot.id, header.id);
+    assert_eq!(stored.snapshot, header);
     assert_eq!(stored.snapshot.as_of, SnapshotAsOf::Current);
     assert_eq!(stored.snapshot.observed_on, Some(date!(2026 - 12 - 03)));
     assert_eq!(stored.positions.len(), 1);

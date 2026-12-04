@@ -533,6 +533,11 @@ fn load_corporate_action(
             allocation_inputs_hash: row.get("allocation_inputs_hash")?,
             allocation_known_as_of: row.get("allocation_known_as_of")?,
             allocation_algorithm: row.get("allocation_algorithm")?,
+            split_before: row.get("split_before")?,
+            split_after: row.get("split_after")?,
+            split_secid: row.get("split_secid")?,
+            split_isin: row.get("split_isin")?,
+            split_reference: row.get("split_reference")?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>()
@@ -1120,8 +1125,9 @@ mod tests {
                 fractional, basis_transfer, effective_date, record_date, grounds,
                 allocation_kind, allocation_gap, allocation_share,
                 allocation_inputs_hash, allocation_known_as_of, allocation_algorithm,
-                posted_principal_minor, posted_principal_currency
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+                posted_principal_minor, posted_principal_currency,
+                split_before, split_after, split_secid, split_isin, split_reference
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
             params![
                 row.event,
                 row.action_kind,
@@ -1148,6 +1154,11 @@ mod tests {
                 row.allocation_algorithm,
                 row.posted_principal_minor,
                 row.posted_principal_currency,
+                row.split_before,
+                row.split_after,
+                row.split_secid,
+                row.split_isin,
+                row.split_reference,
             ],
         )
         .expect("insert corporate action detail");

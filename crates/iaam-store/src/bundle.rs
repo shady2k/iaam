@@ -47,7 +47,11 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::journal::find_duplicate;
+use crate::journal::read::hydrate_one;
+use crate::journal::reads::load_owner_events;
+use crate::journal::splits;
 use crate::journal::write::insert_event_in;
+use crate::reference::load_aliases;
 use crate::{SqliteStore, StoreError};
 
 /// Bundle format version.
@@ -3511,19 +3515,54 @@ impl SqliteStore {
 
         let mut inserted = 0;
         let mut duplicates = 0;
+        let aliases = if bundle.events.iter().any(splits::is_iss_split) {
+            load_aliases(&transaction)?
+        } else {
+            Vec::new()
+        };
+        let alias_index = splits::IssAliases::new(&aliases);
         for event in &bundle.events {
-            if find_duplicate(
+            if let Some(existing) = find_duplicate(
                 &transaction,
                 event,
-                iaam_core::reconciliation::evidence::IdentityScope::Source,
-            )?
-            .is_some()
-            {
+                splits::identity_scope(
+                    event,
+                    iaam_core::reconciliation::evidence::IdentityScope::Source,
+                ),
+            )? {
+                if splits::is_iss_split(event) {
+                    let stored = hydrate_one(&transaction, existing)?.ok_or_else(|| {
+                        StoreError::BundleCorrupted {
+                            detail: format!(
+                                "ISS source row points to missing event {}",
+                                existing.inner()
+                            ),
+                        }
+                    })?;
+                    splits::validate_iss_duplicate(event, &stored)?;
+                    if existing != event.id {
+                        // A correction in this archive may name this exact ID.
+                        // Skipping the event would drop part of the history.
+                        return Err(StoreError::SplitConflict {
+                            detail: format!(
+                                "ISS source row has different IDs {} and {} in archive and journal",
+                                event.id.inner(),
+                                existing.inner()
+                            ),
+                        });
+                    }
+                }
                 duplicates += 1;
                 continue;
             }
+            if splits::is_iss_split(event) {
+                alias_index.validate(event)?;
+            }
             insert_event_in(&transaction, event)?;
             inserted += 1;
+        }
+        if bundle.events.iter().any(splits::may_add_split_effect) {
+            splits::validate_effective_slots(&load_owner_events(&transaction, owner)?)?;
         }
 
         // After the events loop: this projection references `events (id)`.

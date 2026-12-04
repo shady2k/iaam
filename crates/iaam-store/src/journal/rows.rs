@@ -288,6 +288,11 @@ pub(crate) struct CorporateActionRow {
     pub allocation_inputs_hash: Option<String>,
     pub allocation_known_as_of: Option<String>,
     pub allocation_algorithm: Option<i64>,
+    pub split_before: Option<i64>,
+    pub split_after: Option<i64>,
+    pub split_secid: Option<String>,
+    pub split_isin: Option<String>,
+    pub split_reference: Option<String>,
 }
 
 /// `event_offer_exercise`. `OfferExerciseAction`'s three variants share this

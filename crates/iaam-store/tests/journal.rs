@@ -713,7 +713,7 @@ fn the_store_assigns_the_sequence_and_does_not_take_it_from_the_caller() {
 /// none: one event per commit is the partial batch ADR 0042 removed.
 #[test]
 fn an_append_inside_a_transaction_is_refused_outside_one() {
-    let store = SqliteStore::open_in_memory().unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let ctx = Ctx::new();
     insert_account(&store, &ctx);
 

@@ -22,7 +22,9 @@ use iaam_core::event::allocation::{
     AllocationAlgorithmVersion, AllocationEvidence, AllocationGap, AllocationInputsHash,
     BasisAllocation,
 };
-use iaam_core::event::corporate_action::{BasisTransferRule, CorporateAction, FractionalTreatment};
+use iaam_core::event::corporate_action::{
+    BasisTransferRule, CorporateAction, FractionalTreatment, SplitIdentity, SplitRatio,
+};
 use iaam_core::event::kind::{
     BasisCertainty, Certainty, DateCertainty, EventKind, FeeOrigin, IncomeKind, Knowledge,
     OpeningAssertions, TaxOrigin, TradeSide, Tristate,
@@ -491,8 +493,29 @@ fn corporate_action_to_row(
         allocation_inputs_hash: None,
         allocation_known_as_of: None,
         allocation_algorithm: None,
+        split_before: None,
+        split_after: None,
+        split_secid: None,
+        split_isin: None,
+        split_reference: None,
     };
     match action {
+        CorporateAction::Split {
+            instrument,
+            effective_date,
+            ratio,
+            identity,
+        } => Ok(CorporateActionRow {
+            action_kind: "split".to_owned(),
+            instrument: Some(instrument.inner().to_string()),
+            effective_date: date_to_text(*effective_date),
+            split_before: Some(i64::from(ratio.before())),
+            split_after: Some(i64::from(ratio.after())),
+            split_secid: identity.as_ref().map(|identity| identity.secid.clone()),
+            split_isin: identity.as_ref().map(|identity| identity.isin.clone()),
+            split_reference: identity.as_ref().map(|identity| identity.reference.clone()),
+            ..base
+        }),
         CorporateAction::PartialRedemption {
             instrument,
             custody,
@@ -1188,6 +1211,35 @@ fn corporate_action_from_row(
             effective_date,
             record_date,
             grounds: row.grounds,
+        },
+        "split" => CorporateAction::Split {
+            instrument: InstrumentId(parse_uuid(
+                field,
+                &require_str(field, row.instrument.as_deref())?,
+            )?),
+            effective_date,
+            ratio: {
+                let before = u32_from_i64(field, require(field, row.split_before)?)?;
+                let after = u32_from_i64(field, require(field, row.split_after)?)?;
+                SplitRatio::new(before, after).ok_or_else(|| StoreError::InvalidValue {
+                    field,
+                    value: format!("invalid split ratio {before}:{after}"),
+                })?
+            },
+            identity: match (row.split_secid, row.split_isin, row.split_reference) {
+                (None, None, None) => None,
+                (Some(secid), Some(isin), Some(reference)) => Some(SplitIdentity {
+                    secid,
+                    isin,
+                    reference,
+                }),
+                _ => {
+                    return Err(StoreError::InvalidValue {
+                        field,
+                        value: "incomplete split identity".to_owned(),
+                    });
+                }
+            },
         },
         "conversion" => CorporateAction::Conversion {
             predecessor: InstrumentId(parse_uuid(
@@ -2070,7 +2122,7 @@ mod tests {
         BasisAllocation,
     };
     use iaam_core::event::corporate_action::{
-        BasisTransferRule, CorporateAction, FractionalTreatment,
+        BasisTransferRule, CorporateAction, FractionalTreatment, SplitRatio,
     };
     use iaam_core::event::kind::{
         BasisCertainty, Certainty, DateCertainty, EventKind, FeeOrigin, IncomeKind, Knowledge,
@@ -2649,6 +2701,19 @@ mod tests {
             Leg::security(f.account, f.custody, f.instrument, qty("-3")),
         ];
         events.push(posted);
+
+        // A manually recorded split has no ISS identity and no legs.
+        events.push(f.event(
+            EventKind::CorporateAction {
+                action: CorporateAction::Split {
+                    instrument: f.instrument,
+                    effective_date: date!(2026 - 06 - 15),
+                    ratio: SplitRatio::new(1, 10).unwrap(),
+                    identity: None,
+                },
+            },
+            vec![],
+        ));
 
         // --- CorporateAction: Conversion, with and without compensation ------
         let successor = InstrumentId::new_random();

@@ -4,7 +4,10 @@ use iaam_core::category::CategoryMatcher;
 use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
 use iaam_core::custody::CustodyOrigin;
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
-use iaam_core::event::corporate_action::{BasisTransferRule, CorporateAction, FractionalTreatment};
+use iaam_core::event::corporate_action::{
+    BasisTransferRule, CorporateAction, FractionalTreatment, MOEX_ISS_SPLIT_SOURCE, SplitIdentity,
+    SplitRatio,
+};
 use iaam_core::event::kind::{EventKind, IncomeKind};
 use iaam_core::event::leg::Leg;
 use iaam_core::event::offer::{OfferExerciseAction, OfferSubmissionId, OfferWindowId};
@@ -534,6 +537,242 @@ impl BondReferenceData {
             })
             .unwrap();
     }
+}
+
+fn record_split_aliases(store: &SqliteStore, instrument: InstrumentId) {
+    let day = date!(2026 - 06 - 15);
+    for (namespace, value) in [
+        (AliasNamespace::MoexSecid, "TESTEQ"),
+        (AliasNamespace::Isin, "RU000A001234"),
+    ] {
+        store
+            .record_alias(&AliasRecord {
+                namespace,
+                value: value.to_owned(),
+                instrument,
+                interval: AliasInterval {
+                    valid_from: day,
+                    valid_to: day.next_day(),
+                },
+                source: MOEX_ISS_SPLIT_SOURCE,
+            })
+            .unwrap();
+    }
+}
+
+fn iss_split(
+    owner: OwnerId,
+    account: AccountId,
+    instrument: InstrumentId,
+    ratio: SplitRatio,
+) -> Event {
+    let day = date!(2026 - 06 - 15);
+    let identity = SplitIdentity {
+        secid: "TESTEQ".to_owned(),
+        isin: "RU000A001234".to_owned(),
+        reference: SplitIdentity::catalogue_reference("TESTEQ", day),
+    };
+    let provenance = Provenance::new(
+        MOEX_ISS_SPLIT_SOURCE,
+        RawHash::parse(&"9".repeat(64)).unwrap(),
+        ParserVersion("iss-splits/1".into()),
+    )
+    .with_source_operation_id(&identity.row_key(day));
+    let idempotency_key = Some(identity.idempotency_key(account, day));
+    Event {
+        dates: EventDates::empty(),
+        provenance,
+        idempotency_key,
+        ..bond_event(
+            owner,
+            account,
+            1,
+            EventKind::CorporateAction {
+                action: CorporateAction::Split {
+                    instrument,
+                    effective_date: day,
+                    ratio,
+                    identity: Some(identity),
+                },
+            },
+            vec![],
+        )
+    }
+}
+
+#[test]
+fn iss_split_round_trips_for_two_accounts_and_remains_retracted_after_restore() {
+    let (mut source, owner, account, _) = populated();
+    let refs = BondReferenceData::new();
+    refs.register_in(&source, owner);
+    let other_account = AccountId::new_random();
+    source
+        .upsert_account(&AccountRecord {
+            id: other_account,
+            owner,
+            title: "Second account".into(),
+            institution: None,
+        })
+        .unwrap();
+    let ratio = SplitRatio::new(5000, 1).unwrap();
+    let first = iss_split(owner, account, refs.instrument, ratio);
+    let second = iss_split(owner, other_account, refs.instrument, ratio);
+    assert!(matches!(
+        source.append_event_in_order(&first, IdentityScope::Account),
+        Err(StoreError::SplitConflict { .. })
+    ));
+    record_split_aliases(&source, refs.instrument);
+    source
+        .append_event_in_order(&first, IdentityScope::Source)
+        .unwrap();
+    source
+        .append_event_in_order(&second, IdentityScope::Source)
+        .unwrap();
+    let retry = iss_split(owner, account, refs.instrument, ratio);
+    assert_eq!(
+        source
+            .append_event_in_order(&retry, IdentityScope::Source)
+            .unwrap(),
+        iaam_store::journal::Appended::Duplicate { existing: first.id }
+    );
+    let mut reversal = first.clone();
+    reversal.id = EventId::new_random();
+    reversal.relation = Relation::Reversal { target: first.id };
+    reversal.idempotency_key = None;
+    reversal.provenance = deposit(owner, account, 4, 1).provenance;
+    source
+        .append_event_in_order(&reversal, IdentityScope::Source)
+        .unwrap();
+
+    let bundle = source.export_bundle(owner).unwrap();
+    let archive = serde_json::to_string(&bundle).unwrap();
+    let bundle: Bundle = serde_json::from_str(&archive).unwrap();
+    let mut restored = SqliteStore::open_in_memory().unwrap();
+    restored.import_bundle(&bundle).unwrap();
+    assert_eq!(
+        restored.load_events(owner).unwrap(),
+        source.load_events(owner).unwrap()
+    );
+    assert!(matches!(
+        restored.append_event_in_order(&retry, IdentityScope::Source),
+        Err(StoreError::SplitConflict { .. })
+    ));
+    assert_eq!(
+        restored.import_bundle(&bundle).unwrap(),
+        ImportOutcome::Applied {
+            inserted: 0,
+            duplicates: 5
+        }
+    );
+}
+
+#[test]
+fn split_guard_refuses_remaps_and_overlapping_effects_but_accepts_a_batch_correction() {
+    let (mut source, owner, account, _) = populated();
+    let refs = BondReferenceData::new();
+    refs.register_in(&source, owner);
+    let ratio = SplitRatio::new(1, 10).unwrap();
+    let original = iss_split(owner, account, refs.instrument, ratio);
+    record_split_aliases(&source, refs.instrument);
+    source
+        .append_event_in_order(&original, IdentityScope::Account)
+        .unwrap();
+    for changed in [
+        iss_split(owner, account, refs.successor, ratio),
+        iss_split(
+            owner,
+            account,
+            refs.instrument,
+            SplitRatio::new(1, 11).unwrap(),
+        ),
+    ] {
+        assert!(matches!(
+            source.append_event_in_order(&changed, IdentityScope::Account),
+            Err(StoreError::SplitConflict { .. })
+        ));
+    }
+    let quantity = |value| Quantity(Dec::new(rust_decimal::Decimal::from(value)));
+    let conversion = bond_event(
+        owner,
+        account,
+        2,
+        EventKind::CorporateAction {
+            action: CorporateAction::Conversion {
+                predecessor: refs.instrument,
+                successor: refs.instrument,
+                custody: refs.custody,
+                ratio: quantity(10).0,
+                quantity_in: quantity(2),
+                quantity_out: quantity(20),
+                fractional: FractionalTreatment::NotApplicable,
+                compensation: None,
+                effective_date: original.order.date(),
+                record_date: None,
+                grounds: None,
+                basis_transfer: BasisTransferRule::CarryOver,
+            },
+        },
+        vec![
+            Leg::security(account, refs.custody, refs.instrument, quantity(-2)),
+            Leg::security(account, refs.custody, refs.instrument, quantity(20)),
+        ],
+    );
+    let mut target = SqliteStore::open_in_memory().unwrap();
+    target
+        .import_bundle(&source.export_bundle(owner).unwrap())
+        .unwrap();
+    assert!(matches!(
+        source.append_event_in_order(&conversion, IdentityScope::Account),
+        Err(StoreError::SplitConflict { .. })
+    ));
+    assert_eq!(source.load_events(owner).unwrap().len(), 3);
+
+    let mut reversal = deposit(owner, account, 4, 0);
+    reversal.relation = Relation::Reversal {
+        target: original.id,
+    };
+    source
+        .with_immediate_transaction(
+            |error| error,
+            |tx| {
+                tx.load_events_for_append_within(owner)?;
+                tx.append_events_in_order_within(
+                    &[conversion.clone(), reversal],
+                    IdentityScope::Account,
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(source.load_events(owner).unwrap().len(), 5);
+    target
+        .import_bundle(&source.export_bundle(owner).unwrap())
+        .unwrap();
+    assert_eq!(
+        target.load_events(owner).unwrap(),
+        source.load_events(owner).unwrap()
+    );
+
+    // An independent archive has the conversion but not the reversal; the
+    // destination must refuse the merge rather than keep both effects.
+    let mut independent = SqliteStore::open_in_memory().unwrap();
+    let mut bundle = source.export_bundle(owner).unwrap();
+    bundle.events.retain(|event| {
+        !matches!(event.relation, Relation::Reversal { .. }) && event.id != original.id
+    });
+    bundle.checksum = bundle.compute_checksum();
+    independent.import_bundle(&bundle).unwrap();
+    let other_split = iss_split(owner, account, refs.instrument, ratio);
+    assert!(matches!(
+        independent.append_event_in_order(&other_split, IdentityScope::Account),
+        Err(StoreError::SplitConflict { .. })
+    ));
+    let mut standalone = source.export_bundle(owner).unwrap();
+    standalone.events.retain(|event| event.id == original.id);
+    standalone.checksum = standalone.compute_checksum();
+    assert!(matches!(
+        independent.import_bundle(&standalone),
+        Err(StoreError::SplitConflict { .. })
+    ));
 }
 
 /// One event of each new kind. The test must fail when

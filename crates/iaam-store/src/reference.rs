@@ -15,6 +15,47 @@ use time::format_description::well_known::Iso8601;
 
 use crate::{ResolveError, SqliteStore, StoreError, documents::BrokerCode, now};
 
+pub(crate) fn load_aliases(conn: &rusqlite::Connection) -> Result<Vec<AliasRecord>, StoreError> {
+    let mut statement = conn.prepare(
+        "SELECT namespace, value, instrument, valid_from, valid_to, source
+         FROM instrument_aliases ORDER BY namespace, value, valid_from",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    })?;
+    let mut aliases = Vec::new();
+    for row in rows {
+        let (namespace, value, instrument, valid_from, valid_to, source) = row?;
+        let namespace =
+            AliasNamespace::from_code(&namespace).ok_or_else(|| StoreError::NotFound {
+                what: "namespace",
+                id: namespace,
+            })?;
+        let instrument = InstrumentId(parse_uuid(&instrument, "instrument")?);
+        let valid_from = text_to_date(&valid_from)?;
+        let valid_to = valid_to.as_deref().map(text_to_date).transpose()?;
+        let source = SourceId(parse_uuid(&source, "source")?);
+        aliases.push(AliasRecord {
+            namespace,
+            value,
+            instrument,
+            interval: AliasInterval {
+                valid_from,
+                valid_to,
+            },
+            source,
+        });
+    }
+    Ok(aliases)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRecord {
     pub id: AccountId,
@@ -960,6 +1001,9 @@ impl SqliteStore {
                 now(),
             ],
         )?;
+        if let Some(aliases) = &mut *self.append_aliases.borrow_mut() {
+            aliases.push(alias.clone());
+        }
         Ok(())
     }
 
@@ -969,6 +1013,7 @@ impl SqliteStore {
     /// is already closed, while the new one has not yet been created, and concurrent
     /// document resolution would get `Unknown` instead of the instrument.
     pub fn rename_alias(&mut self, rename: &AliasRename) -> Result<(), StoreError> {
+        *self.append_aliases.get_mut() = None;
         let AliasRename {
             namespace,
             from,
@@ -1174,43 +1219,14 @@ impl SqliteStore {
     }
 
     pub fn list_aliases(&self) -> Result<Vec<AliasRecord>, StoreError> {
-        let mut statement = self.conn.prepare(
-            "SELECT namespace, value, instrument, valid_from, valid_to, source
-             FROM instrument_aliases ORDER BY namespace, value, valid_from",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        })?;
-        let mut aliases = Vec::new();
-        for row in rows {
-            let (namespace, value, instrument, valid_from, valid_to, source) = row?;
-            let namespace =
-                AliasNamespace::from_code(&namespace).ok_or_else(|| StoreError::NotFound {
-                    what: "namespace",
-                    id: namespace,
-                })?;
-            let instrument = InstrumentId(parse_uuid(&instrument, "instrument")?);
-            let valid_from = text_to_date(&valid_from)?;
-            let valid_to = valid_to.as_deref().map(text_to_date).transpose()?;
-            let source = SourceId(parse_uuid(&source, "source")?);
-            aliases.push(AliasRecord {
-                namespace,
-                value,
-                instrument,
-                interval: AliasInterval {
-                    valid_from,
-                    valid_to,
-                },
-                source,
-            });
-        }
+        load_aliases(&self.conn)
+    }
+
+    /// Read the sourced catalogue under the same lock as any split append.
+    pub fn list_aliases_for_append_within(&mut self) -> Result<Vec<AliasRecord>, StoreError> {
+        self.require_transaction("list_aliases_for_append_within")?;
+        let aliases = self.list_aliases()?;
+        *self.append_aliases.get_mut() = Some(aliases.clone());
         Ok(aliases)
     }
 

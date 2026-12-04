@@ -17,6 +17,23 @@ use crate::numeric::decimal::Dec;
 pub const MOEX_ISS_SPLIT_SOURCE: SourceId =
     SourceId(uuid::uuid!("90c78a2f-a361-5a38-8f5d-fb630a6627e3"));
 
+/// Official notices joining SECID and ISIN on the effective split day.
+/// A current description or continuous listing cannot prove that join.
+pub const MOEX_SPLIT_NOTICES: &[(&str, Date, &str, &str)] = &[
+    (
+        "PLZL",
+        time::macros::date!(2025 - 03 - 27),
+        "RU000A0JNAA8",
+        "https://www.moex.com/n88888",
+    ),
+    (
+        "T",
+        time::macros::date!(2026 - 04 - 17),
+        "RU000A107UL4",
+        "https://www.moex.com/n99355",
+    ),
+];
+
 /// Dated evidence tying the exchange code to a particular issue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitIdentity {
@@ -26,6 +43,11 @@ pub struct SplitIdentity {
 }
 
 impl SplitIdentity {
+    #[must_use]
+    pub fn catalogue_reference(secid: &str, day: Date) -> String {
+        format!("dated MOEX catalogue alias: {secid} on {day}")
+    }
+
     #[must_use]
     pub fn row_key(&self, day: Date) -> String {
         format!("{}:{day}", self.secid)
@@ -90,7 +112,7 @@ impl SplitRatio {
             denominator /= factor;
             scale += 1;
         }
-        while scale > 0 && coefficient.is_multiple_of(10) {
+        while scale > 0 && coefficient % 10 == 0 {
             coefficient /= 10;
             scale -= 1;
         }

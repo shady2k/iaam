@@ -222,24 +222,18 @@ impl StoreTx for TransactionHandle<'_> {
         events: Vec<Event>,
         identity_scope: IdentityScope,
     ) -> Result<Vec<Recorded>, AppError> {
-        let mut recorded = Vec::with_capacity(events.len());
-        for (row_index, event) in events.iter().enumerate() {
-            let span = tracing::info_span!("journal_append", row_index,
-                event_id = %event.id.inner(), account_id = %event.account.inner());
-            let _entered = span.enter();
-            let outcome = self
-                .store
-                .append_event_in_order_within(event, identity_scope)
-                .map_err(|error| {
-                    tracing::error!(error = %error, "journal append failed");
-                    store_error(error)
-                })?;
-            recorded.push(match outcome {
-                Appended::Inserted { id } => Recorded::Inserted { id },
-                Appended::Duplicate { existing } => Recorded::Duplicate { existing },
-            });
-        }
-        Ok(recorded)
+        self.store
+            .append_events_in_order_within(&events, identity_scope)
+            .map(|outcomes| {
+                outcomes
+                    .into_iter()
+                    .map(|outcome| match outcome {
+                        Appended::Inserted { id } => Recorded::Inserted { id },
+                        Appended::Duplicate { existing } => Recorded::Duplicate { existing },
+                    })
+                    .collect()
+            })
+            .map_err(store_error)
     }
 
     fn load_events_through(
@@ -249,6 +243,65 @@ impl StoreTx for TransactionHandle<'_> {
     ) -> Result<Vec<Event>, AppError> {
         self.store
             .load_events_through(owner, through)
+            .map_err(store_error)
+    }
+
+    fn load_events(&mut self, owner: OwnerId) -> Result<Vec<Event>, AppError> {
+        self.store
+            .load_events_for_append_within(owner)
+            .map_err(store_error)
+    }
+
+    fn list_aliases(&mut self) -> Result<Vec<AliasUpsert>, AppError> {
+        self.store
+            .list_aliases_for_append_within()
+            .map(|aliases| {
+                aliases
+                    .into_iter()
+                    .map(|alias| AliasUpsert {
+                        namespace: alias.namespace,
+                        value: alias.value,
+                        instrument: alias.instrument,
+                        interval: alias.interval,
+                        source: alias.source,
+                    })
+                    .collect()
+            })
+            .map_err(store_error)
+    }
+
+    fn record_alias(&mut self, alias: AliasUpsert) -> Result<(), AppError> {
+        self.store
+            .record_alias(&AliasRecord {
+                namespace: alias.namespace,
+                value: alias.value,
+                instrument: alias.instrument,
+                interval: alias.interval,
+                source: alias.source,
+            })
+            .map_err(store_error)
+    }
+
+    fn broker_account_binding(
+        &mut self,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &BrokerCode,
+    ) -> Result<Option<String>, AppError> {
+        self.store
+            .broker_account_binding(owner, account, broker)
+            .map_err(store_error)
+    }
+
+    fn record_broker_account_binding(
+        &mut self,
+        owner: OwnerId,
+        account: AccountId,
+        broker: &BrokerCode,
+        broker_account: &str,
+    ) -> Result<(), AppError> {
+        self.store
+            .record_broker_account_binding(owner, account, broker, broker_account)
             .map_err(store_error)
     }
 
@@ -496,6 +549,9 @@ fn store_error(error: iaam_store::StoreError) -> AppError {
                 lease_expires_at - time::OffsetDateTime::now_utc(),
             )
             .unwrap_or_default(),
+        },
+        iaam_store::StoreError::SplitConflict { detail } => AppError::Conflict {
+            what: format!("split conflict: {detail}"),
         },
         other => AppError::Store(other.to_string()),
     }

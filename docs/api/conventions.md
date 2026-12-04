@@ -245,7 +245,7 @@ things. Read it as the lookup table for §1.
 | `POST /v1/documents` | `DocumentDto` | object, `rows` | the document hash, source, parser version and period |
 | `POST /v1/import-sessions/{session}/document` | `SourceDocumentDto` | object, `rows` | the document hash, the source it is kept under, which source profile read it, and `unresolved_accounts` — the distinct account names the document asked for and this instance does not hold, each with the number of records it accounts for. None of the first three is a property of a row; the fourth is a fold over every row, and a caller that had to compute it would have to walk the whole list to find out that two hundred refusals are seven accounts |
 | `GET /v1/source-profiles` | `SourceProfileCatalogueDto` | object, `profiles` | `refused` — the files this instance would not read and why, which no installed profile can say; a profile that merely failed to load is otherwise indistinguishable from one nobody wrote |
-| `GET /v1/accounts/{id}/broker-snapshot/{broker}` | `BrokerSnapshotDto` | object, `positions` | `blocked`, `available`, `not_valued` and `observed_at` — the blocked/available split with its own definition on each side, the positions whose value is deliberately withheld with the reason, and the moment the broker's answer was observed. None of those is a property of one position row, and the answer opens no broker channel |
+| `GET /v1/accounts/{id}/broker-snapshot/{broker}` | `BrokerSnapshotDto` | object, `positions` | `blocked`, `available`, `not_valued`, and `comparisons` — broker observations beside the journal only where their units, coverage, and time are comparable. `observed_at`, when present, is gateway receipt, not a broker-effective time. This read opens no broker channel |
 | `GET /v1/accounts/{id}/broker-snapshot/{broker}/blocked` | `BlockedInstrumentDto` | object, `arrivals` | `blocked_stated`, `catalogue_blocked` and `blocking_handles` — the flag from the latest stored broker answer, the catalogue flag and its broker handles. `arrivals` retains outcomes and reason codes across syncs, including `no_paired_withdrawal` for a redemption with no known withdrawal ID |
 | `POST /v1/brokers/{broker}/sync` | `SyncOutcomeDto` | object, `recorded` | the duplicate and assertion counts for the run, and `actions` |
 | `POST /v1/import-sessions/{session}/commit` | `ImportCommitDto` | object, `rows` | the session and the revision the commit was planned from |
@@ -1094,6 +1094,35 @@ and it names `agent` as the scope, because both routes accept an agent token.
 Reading the queue is not the only way to see this. `GET /v1/import-sessions`
 carries `row_count` and `unanswered` on every entry, which is the same question
 answered for every session in one request. Decision 0016 has the argument.
+
+---
+
+### Position observations and stock splits
+
+`GET /v1/accounts/{id}/broker-snapshot/{broker}` keeps the original broker
+positions even when they cannot be reconciled. `observed_at` is the original
+gateway receipt when known; it is omitted if unknown. Only
+`position_effective_at` or `position_window` represents broker-certified time.
+A cache hit supplies no new time evidence. T-Invest `GetPortfolio` currently
+supplies no certified position cut or window, so sync retains the observation
+without recording a closing assertion.
+
+Each entry in `comparisons` names an instrument and gives `matched`,
+`discrepancy`, or `incomparable`. The expected quantity is available only at a
+comparable cut. The observed quantity is absent for a missing broker row, not
+zero. Incomparable entries name the reason, such as missing time proof or
+incomplete operation coverage. A fractional remainder after a split is a
+discrepancy even if the quantities agree. With no comparable cut, `failure`
+and `journal_split_remainder` are journal-only diagnostics through the stored
+sync interval end; they do not assert what the broker held.
+
+Asset snapshots omit unprojected quantities and values and list the affected
+pairs in `positions.split_refusals`. For an instrument with incompatible or
+unproved units across accounts, the account rows remain visible, but the
+instrument is listed in `positions.incomparable_instruments` and does not
+reach the aggregate holdings or value. Returns report unprojected positions
+and missing compatible prices in their coverage. A value missing from either
+report is not zero; a total supported by the remaining positions is partial.
 
 ---
 

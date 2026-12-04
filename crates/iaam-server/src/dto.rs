@@ -2858,6 +2858,7 @@ fn uncovered_reason(value: &iaam_core::returns::UncoveredReason) -> &'static str
         iaam_core::returns::UncoveredReason::TooOld => "too_old",
         iaam_core::returns::UncoveredReason::AmbiguousVenue => "ambiguous_venue",
         iaam_core::returns::UncoveredReason::AmbiguousCandidate => "ambiguous_candidate",
+        iaam_core::returns::UncoveredReason::IncompatibleUnits => "incompatible_units",
         iaam_core::returns::UncoveredReason::NotComputable { reason } => reason.code(),
     }
 }
@@ -4404,6 +4405,10 @@ pub struct CashClassTotalDto {
 pub struct PositionsSideDto {
     /// One entry per instrument held across the scope. Always present.
     pub holdings: Vec<HoldingValueDto>,
+    /// Instruments excluded from the aggregate because account units cannot be compared.
+    pub incomparable_instruments: Vec<Uuid>,
+    /// Position pairs whose quantities could not be reconstructed through a split.
+    pub split_refusals: Vec<UnprojectedPositionDto>,
     /// Accounts in this report's scope with no declared cash class and no
     /// position fact in the journal. This names the securities-capable accounts
     /// whose empty holdings could mean securities were never imported; cash-only
@@ -4571,6 +4576,7 @@ const fn holding_uncovered_reason(reason: CandidateUncoveredReason) -> &'static 
         CandidateUncoveredReason::TooOld => "too_old",
         CandidateUncoveredReason::AmbiguousVenue => "ambiguous_venue",
         CandidateUncoveredReason::AmbiguousCandidate => "ambiguous_candidate",
+        CandidateUncoveredReason::IncompatibleUnits => "incompatible_units",
     }
 }
 
@@ -4642,6 +4648,18 @@ impl AssetSnapshotDto {
                         price: HoldingPriceDto::from_domain(&holding.price),
                         value: holding.value.as_ref().map(CalcMoneyDto::from_domain),
                     })
+                    .collect(),
+                incomparable_instruments: snapshot
+                    .positions
+                    .incomparable_instruments
+                    .iter()
+                    .map(|instrument| instrument.inner())
+                    .collect(),
+                split_refusals: snapshot
+                    .positions
+                    .split_refusals
+                    .iter()
+                    .map(UnprojectedPositionDto::from_domain)
                     .collect(),
                 accounts_without_position_facts: snapshot
                     .positions
@@ -4800,6 +4818,17 @@ pub struct UnprojectedPositionDto {
     /// The other instrument in a conversion that could not be projected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub related_instrument: Option<Uuid>,
+    /// Source of the split or equivalent, for failures at a unit boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Uuid>,
+    /// Effective trading day of the affected unit boundary.
+    #[serde(
+        with = "iso_date::option",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<String>, format = Date)]
+    pub effective_date: Option<Date>,
 }
 
 impl UnprojectedPositionDto {
@@ -4819,6 +4848,11 @@ impl UnprojectedPositionDto {
             requested: quantities.map(|(requested, _)| requested.0.inner().to_string()),
             available: quantities.map(|(_, available)| available.0.inner().to_string()),
             related_instrument,
+            source: failure
+                .reason
+                .split_boundary()
+                .map(|(source, _)| source.inner()),
+            effective_date: failure.reason.split_boundary().map(|(_, day)| day),
         }
     }
 }
@@ -4850,6 +4884,9 @@ pub struct ReturnsReportDto {
     pub contributed: ComputedDto,
     pub withdrawn: ComputedDto,
     pub terminal_value: ComputedDto,
+    /// Subtotal excluding unresolved split-unit positions, never used for IRR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_terminal_value: Option<ComputedDto>,
     #[serde(default)]
     pub unprojected_positions: Vec<UnprojectedPositionDto>,
     /// Recorded income grouped by kind and native currency over the history
@@ -4953,6 +4990,10 @@ impl ReturnsReportDto {
             contributed: ComputedDto::from_dec(&report.contributed),
             withdrawn: ComputedDto::from_dec(&report.withdrawn),
             terminal_value: ComputedDto::from_dec(&report.terminal_value),
+            partial_terminal_value: report
+                .partial_terminal_value
+                .as_ref()
+                .map(ComputedDto::from_dec),
             unprojected_positions: report
                 .unprojected_positions
                 .iter()
@@ -5956,6 +5997,22 @@ pub struct BrokerSnapshotPositionDto {
     pub difference: Option<String>,
 }
 
+/// A comparison on the original certified cut; absent quantities are not zero.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BrokerPositionComparisonDto {
+    pub instrument: Uuid,
+    pub expected: Option<String>,
+    pub observed: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<UnprojectedPositionDto>,
+    /// Journal-only remainder at the sync interval's end, not at an unproven broker cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_split_remainder: Option<String>,
+}
+
 /// One side of the blocked/available split, with its definition.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct BrokerSnapshotSideDto {
@@ -5995,14 +6052,23 @@ pub struct BrokerSnapshotDto {
     /// The answer's own UTC day, when the transport gave one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_on: Option<String>,
-    /// The instant the transport first saw the answer (RFC 3339, UTC).
-    pub observed_at: String,
+    /// Gateway receipt, not the broker-effective position time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    /// A broker-certified position-effective moment, if supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_effective_at: Option<String>,
+    /// The original certified window, if the broker did not supply a cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_window: Option<[String; 2]>,
     /// The interval the sync that stored this answer covered.
     pub range_from: String,
     pub range_to: String,
-    /// The date the journal's quantities beside the broker's were folded at.
-    pub journal_as_of: String,
+    /// The Moscow day of the certified cut or start of the window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_as_of: Option<String>,
     pub positions: Vec<BrokerSnapshotPositionDto>,
+    pub comparisons: Vec<BrokerPositionComparisonDto>,
     pub blocked: BrokerSnapshotSideDto,
     pub available: BrokerSnapshotSideDto,
     /// The broker's blocked lots, summed; absent when no position named one.
@@ -6045,7 +6111,8 @@ pub struct BlockedInstrumentDto {
     pub as_of: PortfolioAsOfDto,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_on: Option<String>,
-    pub observed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
     pub instrument: Uuid,
     /// Whether the instrument was in the last stored answer at all. A flag the
     /// answer never stated and a position it never listed are different
@@ -6125,7 +6192,19 @@ impl BrokerSnapshotDto {
                 day.format(&time::format_description::well_known::Iso8601::DATE)
                     .unwrap_or_default()
             }),
-            observed_at: format_timestamp(Some(outcome.observed_at)).unwrap_or_default(),
+            observed_at: format_timestamp(outcome.observed_at),
+            position_effective_at: match outcome.position_time {
+                Some(iaam_app::ports::PortfolioPositionTime::At(at)) => format_timestamp(Some(at)),
+                _ => None,
+            },
+            position_window: match outcome.position_time {
+                Some(iaam_app::ports::PortfolioPositionTime::Window { start, end }) => {
+                    format_timestamp(Some(start))
+                        .zip(format_timestamp(Some(end)))
+                        .map(|(start, end)| [start, end])
+                }
+                _ => None,
+            },
             range_from: outcome
                 .range_from
                 .format(&time::format_description::well_known::Iso8601::DATE)
@@ -6134,11 +6213,33 @@ impl BrokerSnapshotDto {
                 .range_to
                 .format(&time::format_description::well_known::Iso8601::DATE)
                 .unwrap_or_default(),
-            journal_as_of: outcome
-                .journal_as_of
-                .format(&time::format_description::well_known::Iso8601::DATE)
-                .unwrap_or_default(),
+            journal_as_of: outcome.journal_as_of.and_then(|day| {
+                day.format(&time::format_description::well_known::Iso8601::DATE)
+                    .ok()
+            }),
             positions,
+            comparisons: outcome
+                .comparisons
+                .iter()
+                .map(|(instrument, check)| BrokerPositionComparisonDto {
+                    instrument: instrument.inner(),
+                    expected: check
+                        .expected
+                        .map(|quantity| quantity.0.inner().to_string()),
+                    observed: check
+                        .observed
+                        .map(|quantity| quantity.0.inner().to_string()),
+                    status: check.status.code().to_owned(),
+                    reason: check.status.reason().map(str::to_owned),
+                    failure: check
+                        .failure
+                        .as_ref()
+                        .map(UnprojectedPositionDto::from_domain),
+                    journal_split_remainder: check
+                        .journal_split_remainder
+                        .map(|quantity| quantity.0.inner().to_string()),
+                })
+                .collect(),
             blocked: BrokerSnapshotSideDto {
                 definition: BLOCKED_DEFINITION.to_owned(),
                 positions: outcome.report.blocked.positions,
@@ -6194,7 +6295,7 @@ impl BlockedInstrumentDto {
                 day.format(&time::format_description::well_known::Iso8601::DATE)
                     .unwrap_or_default()
             }),
-            observed_at: format_timestamp(Some(outcome.observed_at)).unwrap_or_default(),
+            observed_at: format_timestamp(outcome.observed_at),
             instrument: outcome.instrument.inner(),
             in_last_snapshot: outcome.in_last_snapshot,
             blocked_stated: outcome.blocked_stated,
@@ -7631,6 +7732,7 @@ mod tests {
                 UncoveredReason::TooOld => "too_old",
                 UncoveredReason::AmbiguousVenue => "ambiguous_venue",
                 UncoveredReason::AmbiguousCandidate => "ambiguous_candidate",
+                UncoveredReason::IncompatibleUnits => "incompatible_units",
                 UncoveredReason::NotComputable { reason } => match reason {
                     NotComputable::PositionNotProjected { .. } => "position_not_projected",
                     NotComputable::MissingPrice { .. } => "missing_price",
@@ -8914,6 +9016,7 @@ pub struct DiscrepancyDto {
 #[serde(rename_all = "snake_case")]
 pub enum DiscrepancyReasonDto {
     OpeningExcludedByDayBoundary,
+    FractionalSplitRemainder,
 }
 
 impl DiscrepancyReasonDto {
@@ -8922,10 +9025,16 @@ impl DiscrepancyReasonDto {
     /// The code half is taken from the domain, so the contract cannot come to
     /// disagree with what the server can actually prove; only the meaning is
     /// written here — the pattern [`BalancePointDto::VOCABULARY`] uses.
-    const VOCABULARY: &'static [(&'static str, &'static str)] = &[(
-        DiscrepancyReason::OpeningExcludedByDayBoundary.code(),
-        "A reconstructed or asserted opening dated the interval's own start date fell inside the interval rather than before it — see `BalancePointDto`'s `opening` entry for the day cut that draws that line — so the opening fold excluded it, and the discrepancy's `delta` is exactly that amount. Named only where `delta` equals the excluded amount exactly: a near miss is a different cause and is left with no `reason` rather than guessed at.",
-    )];
+    const VOCABULARY: &'static [(&'static str, &'static str)] = &[
+        (
+            DiscrepancyReason::OpeningExcludedByDayBoundary.code(),
+            "A reconstructed or asserted opening dated the interval's own start date fell inside the interval rather than before it — see `BalancePointDto`'s `opening` entry for the day cut that draws that line — so the opening fold excluded it, and the discrepancy's `delta` is exactly that amount. Named only where `delta` equals the excluded amount exactly: a near miss is a different cause and is left with no `reason` rather than guessed at.",
+        ),
+        (
+            DiscrepancyReason::FractionalSplitRemainder.code(),
+            "The observed account position is fractional after a split, even though the asserted quantity agrees. The delta here is the exact fractional remainder.",
+        ),
+    ];
 
     /// The code as it appears on the wire.
     #[must_use]
@@ -8937,6 +9046,7 @@ impl DiscrepancyReasonDto {
     pub const fn to_domain(self) -> DiscrepancyReason {
         match self {
             Self::OpeningExcludedByDayBoundary => DiscrepancyReason::OpeningExcludedByDayBoundary,
+            Self::FractionalSplitRemainder => DiscrepancyReason::FractionalSplitRemainder,
         }
     }
 
@@ -8944,6 +9054,7 @@ impl DiscrepancyReasonDto {
     pub const fn from_domain(reason: DiscrepancyReason) -> Self {
         match reason {
             DiscrepancyReason::OpeningExcludedByDayBoundary => Self::OpeningExcludedByDayBoundary,
+            DiscrepancyReason::FractionalSplitRemainder => Self::FractionalSplitRemainder,
         }
     }
 }
@@ -10186,9 +10297,9 @@ pub struct BrokerSyncRequest {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AssertionsWithheldDto {
     pub code: String,
-    #[serde(with = "iso_date")]
-    #[schema(value_type = String, format = Date)]
-    pub as_of: Date,
+    #[serde(with = "iso_date::option", skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = Date)]
+    pub as_of: Option<Date>,
 }
 
 /// Broker channel synchronisation result.
@@ -10240,6 +10351,12 @@ impl SyncOutcomeDto {
             assertions: outcome.assertions,
             assertions_withheld: outcome.assertions_withheld.map(|withheld| match withheld {
                 iaam_app::sync::AssertionsWithheld::PortfolioDescribesAnotherDay { as_of } => {
+                    AssertionsWithheldDto {
+                        code: withheld.code().to_owned(),
+                        as_of: Some(as_of),
+                    }
+                }
+                iaam_app::sync::AssertionsWithheld::PortfolioObservationNotClosing { as_of } => {
                     AssertionsWithheldDto {
                         code: withheld.code().to_owned(),
                         as_of,

@@ -237,7 +237,7 @@ impl IncomeLedger {
             } => (*instrument, *compensation),
             // Replacement exchanges one security for another: there is nothing to confirm with it,
             // and it does not create pairs in the map.
-            CorporateAction::Conversion { .. } => return,
+            CorporateAction::Conversion { .. } | CorporateAction::Split { .. } => return,
         };
         let key = LotKey {
             account: event.account,

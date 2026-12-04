@@ -68,6 +68,7 @@ pub enum DiscrepancyReason {
     /// fell inside the interval rather than before it, so the opening fold
     /// excluded it and the delta is exactly that amount.
     OpeningExcludedByDayBoundary,
+    FractionalSplitRemainder,
 }
 
 impl DiscrepancyReason {
@@ -75,6 +76,7 @@ impl DiscrepancyReason {
     pub const fn code(self) -> &'static str {
         match self {
             Self::OpeningExcludedByDayBoundary => "opening_excluded_by_day_boundary",
+            Self::FractionalSplitRemainder => "fractional_split_remainder",
         }
     }
 }
@@ -124,6 +126,7 @@ pub enum NotComparable {
     /// the balance — the repair is an opening assertion reaching back to the
     /// start of the recorded history, or the import of the history before it.
     OpeningNotAsserted,
+    PositionNotProjected(crate::projection::lots::PositionFailure),
 }
 
 impl NotComparable {
@@ -133,6 +136,7 @@ impl NotComparable {
             Self::NoJournalCoverage => "no_journal_coverage",
             Self::TaxFactsNotRecorded => "tax_facts_not_recorded",
             Self::OpeningNotAsserted => "opening_not_asserted",
+            Self::PositionNotProjected(reason) => reason.code(),
         }
     }
 }
@@ -436,19 +440,42 @@ pub fn check_claim(claim: &ControlClaim, observed: &ObservedTotals) -> ClaimOutc
             instrument,
             quantity,
             at,
-        } => match observed.position_at(at, instrument) {
-            Some(_) if observed.position_anchor(instrument) == Some(OpeningAnchor::Unasserted) => {
-                ClaimOutcome::NotComparable {
-                    reason: NotComparable::OpeningNotAsserted,
-                }
+        } => {
+            if let Some(reason) = observed.position_refusal(at, instrument) {
+                return ClaimOutcome::NotComparable {
+                    reason: NotComparable::PositionNotProjected(reason),
+                };
             }
-            seen => name_position_boundary_reason(
-                compare_quantity(quantity, seen.unwrap_or_else(Quantity::zero)),
-                at,
-                instrument,
-                observed,
-            ),
-        },
+            match observed.position_at(at, instrument) {
+                Some(_)
+                    if observed.position_anchor(instrument) == Some(OpeningAnchor::Unasserted) =>
+                {
+                    ClaimOutcome::NotComparable {
+                        reason: NotComparable::OpeningNotAsserted,
+                    }
+                }
+                Some(seen) if let Some(remainder) = observed.split_remainder(at, instrument) => {
+                    let outcome = compare_quantity(quantity, seen);
+                    if outcome == ClaimOutcome::Matched {
+                        ClaimOutcome::Discrepant(Discrepancy {
+                            field: "fractional_split_remainder",
+                            claimed: ClaimValue::Quantity(quantity),
+                            observed: ClaimValue::Quantity(seen),
+                            delta: ClaimValue::Quantity(remainder),
+                            reason: Some(DiscrepancyReason::FractionalSplitRemainder),
+                        })
+                    } else {
+                        outcome
+                    }
+                }
+                seen => name_position_boundary_reason(
+                    compare_quantity(quantity, seen.unwrap_or_else(Quantity::zero)),
+                    at,
+                    instrument,
+                    observed,
+                ),
+            }
+        }
         ControlClaim::CashTurnover {
             currency,
             debit,

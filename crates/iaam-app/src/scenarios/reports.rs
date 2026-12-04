@@ -7,6 +7,7 @@ use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
 use iaam_core::event::Event;
 use iaam_core::event::correction::resolve;
 use iaam_core::event::kind::EventKind;
+use iaam_core::event::quantity::{self, QuantityCut};
 use iaam_core::ids::{AccountId, CategoryId, ImportSessionId, InstrumentId};
 use iaam_core::instrument::CurrencyRoles;
 use iaam_core::money::{CurrencyCode, PerUnitAmount};
@@ -15,14 +16,14 @@ use iaam_core::numeric::decimal::Dec;
 use iaam_core::perimeter::{
     NegativeCashSpan, PerimeterAssessment, PerimeterPolicy, assess, assess_effective,
 };
-use iaam_core::projection::balances::Balances;
 use iaam_core::projection::lots::LotKey;
 use iaam_core::projection::money_flow::{DateWindow, MoneyFlow};
 use iaam_core::projection::offers::OfferBook;
 use iaam_core::projection::state::LedgerState;
 use iaam_core::projection::stated_securities::StatedSecuritiesLedger;
 use iaam_core::projection::{
-    Projection, ProjectionContext, ProjectionError, advance, project, project_for_returns,
+    Projection, ProjectionContext, ProjectionError, advance, project, project_for_returns_through,
+    project_through,
 };
 use iaam_core::reconciliation::claim::AssertionPeriod;
 use iaam_core::reconciliation::{OpeningAnchors, ReconciliationLedger};
@@ -31,9 +32,7 @@ use iaam_core::returns::{
     KnowledgeCoordinate, ReturnsReport, ReturnsRequest, returns_report_with_bond_inputs,
 };
 use iaam_core::rules::{LotRuleVersion, RuleRegistry};
-use iaam_core::valuation::{
-    FxSource, FxTable, PriceBoard, PriceCandidate, QuotationBasis, Venue as CoreVenue,
-};
+use iaam_core::valuation::{FxSource, FxTable, PriceCandidate, QuotationBasis, Venue as CoreVenue};
 use iaam_market::{Executability, ObservedAt, PriceKind, PriceObservation, TradeDate, Venue};
 use iaam_store::market::{MarketWindow, PriceRow, PriceVenue};
 use rust_decimal::Decimal;
@@ -302,13 +301,15 @@ impl HeldFacts {
 /// report is exactly the surface on which such a disagreement would be
 /// invisible — the figures would simply be wrong, with every verdict positive.
 ///
-/// `through` is the report's own date bound, used only to count what it left
-/// out; the events come back whole.
+/// `through` is the report's date bound, used only to count what it left out.
+/// `quantity_axis` selects reports that also read Moscow quantity effects.
+/// The events come back whole, including correction dependencies.
 async fn held_facts(
     services: &AppServices,
     principal: &Principal,
     scope: &HeldScope,
     through: Date,
+    quantity_axis: bool,
 ) -> Result<HeldFacts, AppError> {
     let named: Vec<ImportSessionId> = match scope {
         HeldScope::None => {
@@ -349,7 +350,8 @@ async fn held_facts(
     let mut sessions = Vec::with_capacity(named.len());
     let mut retained_unrecorded = 0usize;
     for session in named {
-        let (folded, entry) = held_session_facts(services, principal, session, through).await?;
+        let (folded, entry) =
+            held_session_facts(services, principal, session, through, quantity_axis).await?;
         if let HeldContribution::Folded(counts) = &entry.contribution {
             retained_unrecorded += counts.retained_unrecorded;
         }
@@ -383,6 +385,7 @@ async fn held_session_facts(
     principal: &Principal,
     session: ImportSessionId,
     through: Date,
+    quantity_axis: bool,
 ) -> Result<(Vec<Event>, HeldSession), AppError> {
     let view = services
         .store
@@ -408,7 +411,12 @@ async fn held_session_facts(
             let beyond_the_report_date = planned
                 .would_append()
                 .iter()
-                .filter(|event| event.order.date() > through)
+                .filter(|event| {
+                    event.order.date() > through
+                        && !(quantity_axis
+                            && quantity::has_effect(event)
+                            && quantity::includes(event, QuantityCut::Through(through)))
+                })
                 .count();
             let folded = FoldedRows {
                 revision: planned.plan.revision.clone(),
@@ -794,7 +802,7 @@ pub async fn money_flow(
     let categories = load_index(services, principal).await?;
     let categories_exist = categories.has_categories();
     let category_rule_versions = categories.versions().to_vec();
-    let held = held_facts(services, principal, &query.held, query.to).await?;
+    let held = held_facts(services, principal, &query.held, query.to, false).await?;
     let mut events = services
         .store
         .load_events_through(principal.owner, query.to)
@@ -943,7 +951,7 @@ pub async fn asset_snapshot(
     as_of: Date,
     held: &HeldScope,
 ) -> Result<AssetSnapshotOutcome, AppError> {
-    let (report, prices, held_rows) =
+    let (report, state, held_rows) =
         balances_with_prices(services, principal, contour, contour_version, as_of, held).await?;
     // Only the accounts the owner declared a class for appear here. An account
     // missing from the map has said nothing, which is a value the fold groups
@@ -969,12 +977,12 @@ pub async fn asset_snapshot(
         .collect();
     let market_inputs =
         market_price_candidates(services, instruments, as_of, knowledge_as_of).await?;
-    let snapshot = assets::asset_snapshot(
+    let snapshot = assets::asset_snapshot_with_positions(
         as_of,
         &report,
         &classes,
         assets::SnapshotPrices {
-            board: &prices,
+            board: state.prices(),
             market: &market_inputs.candidates,
             schedules: &market_inputs.schedules,
             // The same coordinate the returns report states, so the two answers
@@ -986,6 +994,7 @@ pub async fn asset_snapshot(
                 valuation_policy_version: 1,
             },
         },
+        &state,
     )
     .map_err(AppError::AssetSnapshot)?;
     Ok(AssetSnapshotOutcome {
@@ -994,13 +1003,9 @@ pub async fn asset_snapshot(
     })
 }
 
-/// The balances answer and the journal's price board, from one read of the
-/// journal.
-///
-/// The board is folded beside the balances rather than by a second pass,
-/// because the snapshot's two halves must describe one state of the world: a
-/// price read from a journal loaded a moment later could postdate the cash it
-/// stands beside.
+/// The balances answer and its projection, from one set of facts.
+/// The core takes both quantity and accounting slices from these candidates;
+/// the accounting-only readers below take their own effective prefix.
 async fn balances_with_prices(
     services: &AppServices,
     principal: &Principal,
@@ -1008,43 +1013,30 @@ async fn balances_with_prices(
     contour_version: Option<ContourVersion>,
     as_of: Date,
     held: &HeldScope,
-) -> Result<(BalancesReport, PriceBoard, HeldRows), AppError> {
+) -> Result<(BalancesReport, LedgerState, HeldRows), AppError> {
     let (_version, definition) =
         resolve_contour(services, principal, contour, contour_version).await?;
-    let held = held_facts(services, principal, held, as_of).await?;
+    let held = held_facts(services, principal, held, as_of, true).await?;
     let mut events = services
         .store
-        .load_events_through(principal.owner, as_of)
+        .load_events_through(principal.owner, Date::MAX)
         .await?;
-    // One slice, extended before anything resolves it, so that the balances,
-    // the price board, the perimeter assessment and the reconciliation ledger
-    // below all read the same set of facts. Four folds over three different
-    // populations is precisely the state this feature exists to make
-    // impossible.
-    events.extend(held.through(as_of));
-    // Balances and the reconciliation ledger must read the same journal. The
-    // ledger resolves internally; folding the raw slice into `Balances` beside
-    // it would give one function two answers to what is currently effective,
-    // and a retracted deposit would keep counting in the cash figure while the
-    // status beside it had already stopped confirming it (§4.8).
-    let effective = resolve(&events).map_err(AppError::Correction)?;
-    let mut balances = Balances::new();
-    // The board is filled by `PriceBoard::observe`, the same call the projection
-    // makes: one definition of "this event carries a price", so a report cannot
-    // value a holding from a price the projection would not have recorded.
-    let mut prices = PriceBoard::new();
-    // The same reasoning as `prices`, for the owner's stated securities
-    // values: one definition of "this event carries such a figure", folded
-    // here beside `Balances` and `PriceBoard` rather than through the whole
-    // projection — see `iaam_core::projection::stated_securities` for why
-    // this fact is not wired into `LedgerState`.
+    events.extend(held.through(Date::MAX));
+    let context = ProjectionContext {
+        contour: &definition,
+        rules: &RuleRegistry::with_defaults(),
+        lot_rule: LotRuleVersion(1),
+    };
+    let state =
+        project_for_returns_through(&events, &context, as_of).map_err(AppError::from_projection)?;
+    let balances = state.balances();
+    let effective: Vec<_> = resolve(&events)
+        .map_err(AppError::Correction)?
+        .into_iter()
+        .filter(|event| event.order.date() <= as_of)
+        .collect();
     let mut stated_securities = StatedSecuritiesLedger::new();
     for event in &effective {
-        balances
-            .apply(event)
-            .map_err(ProjectionError::from)
-            .map_err(AppError::from_projection)?;
-        prices.observe(event);
         stated_securities.observe(event);
     }
     // §11 is assessed from the set already in hand rather than from the raw
@@ -1154,7 +1146,7 @@ async fn balances_with_prices(
             negative_cash,
             population,
         },
-        prices,
+        state,
         held.statement,
     ))
 }
@@ -1237,12 +1229,13 @@ pub async fn returns(
     // Resolved once, and both slices below are taken from it. Planning a
     // session twice in one report would give one answer two readings of it,
     // which is the whole of what the single-planner design refuses.
-    let held = held_facts(services, principal, &query.held, as_of).await?;
+    let held = held_facts(services, principal, &query.held, as_of, true).await?;
+    // Both time axes and all correction dependencies must reach the core.
     let mut projection_events = services
         .store
-        .load_events_through(principal.owner, as_of)
+        .load_events_through(principal.owner, Date::MAX)
         .await?;
-    projection_events.extend(held.through(as_of));
+    projection_events.extend(held.through(Date::MAX));
 
     let rules = RuleRegistry::with_defaults();
     let context = ProjectionContext {
@@ -1258,6 +1251,7 @@ pub async fn returns(
         principal.owner,
         &projection_events,
         &context,
+        as_of,
         held.is_empty(),
     )
     .await
@@ -1269,7 +1263,7 @@ pub async fn returns(
         Err(AppError::Projection(ProjectionError::Lot(error)))
             if error.unprojected_position().is_some() =>
         {
-            partial = project_for_returns(&projection_events, &context)
+            partial = project_for_returns_through(&projection_events, &context, as_of)
                 .map_err(AppError::from_projection)?;
             for failure in partial.book().unprojected() {
                 let quantities = failure.reason.quantities();
@@ -1322,14 +1316,8 @@ pub async fn returns(
 
     // Projection is a historical snapshot; reconciliation may use facts
     // received later because they can confirm an earlier period.
-    let mut reconciliation_events = services
-        .store
-        .load_events_through(principal.owner, Date::MAX)
-        .await?;
-    // Every held fact, including one dated after the report: the slice above is
-    // deliberately unbounded, and a held row confirms an earlier period exactly
-    // as a journal row received later does.
-    reconciliation_events.extend(held.through(Date::MAX));
+    // The same candidates include later facts that may confirm this period.
+    let reconciliation_events = &projection_events;
 
     let report = report_from_state(
         state,
@@ -1343,7 +1331,7 @@ pub async fn returns(
         },
         &definition,
         as_of,
-        &reconciliation_events,
+        reconciliation_events,
     )?;
     Ok(ReturnsOutcome {
         report,
@@ -1721,8 +1709,18 @@ async fn build_projection(
     owner: iaam_core::ids::OwnerId,
     events: &[iaam_core::event::Event],
     context: &ProjectionContext<'_>,
+    as_of: Date,
     journal_only: bool,
 ) -> Result<Projection, AppError> {
+    // Moscow quantity effects are not a prefix of accounting order, including
+    // on days without an active split. Only a full time-aware fold is valid.
+    if events.iter().any(|event| {
+        quantity::uses_exchange_clock(event)
+            || iaam_core::projection::is_legacy_split(event)
+            || event.order.date() > as_of
+    }) {
+        return project_through(events, context, as_of).map_err(AppError::from_projection);
+    }
     // The contour and the lot rule are read off the context the fold is given,
     // rather than passed again beside it. They were, and a snapshot keyed on
     // one pair while the fold ran under another is a class of bug the

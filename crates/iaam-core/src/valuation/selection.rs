@@ -20,6 +20,8 @@
 //! use it. Converting is a later step and belongs to the report that wants one
 //! number.
 
+use time::Date;
+
 use crate::rules::valuation::{SourcePriorityVersion, ValuationPolicyV1, ValuationRule};
 use crate::valuation::{
     InstrumentPrice, LegacyValuationOutcome, PriceBoard, PriceCandidate, PriceOrigin, PriceQuality,
@@ -100,6 +102,19 @@ impl PriceDecision {
 /// priority decides, and it is the same object in both reports.
 #[must_use]
 pub fn decide_price(inputs: PriceInputs<'_>, query: &PriceQuery) -> PriceDecision {
+    decide_price_in_units(inputs, query, None)
+}
+
+/// Select only observations in the security units at or after a proved split.
+/// Date-only journal estimates and generic quotes on the boundary itself are
+/// not sufficient. A dated MOEX share-session observation is in that session's
+/// exchange units, including on the effective trading day.
+#[must_use]
+pub fn decide_price_in_units(
+    inputs: PriceInputs<'_>,
+    query: &PriceQuery,
+    boundary: Option<Date>,
+) -> PriceDecision {
     let defaults = ValuationPolicyV1::default();
     let policy = ValuationPolicyV1 {
         carry_forward_limit: defaults.carry_forward_limit,
@@ -110,10 +125,23 @@ pub fn decide_price(inputs: PriceInputs<'_>, query: &PriceQuery) -> PriceDecisio
     let mut candidates = Vec::new();
     let mut legacy_quality = None;
     let mut newest_journal_price = None;
+    let mut incompatible = false;
     for price in inputs
         .board
         .observations_at_or_before(query.instrument, query.as_of)
     {
+        if boundary.is_some_and(|day| {
+            price.as_of <= day
+                || matches!(
+                    price.quality,
+                    PriceQuality::CarriedForward | PriceQuality::Stale
+                )
+                || price.quality == PriceQuality::PreviousClose
+                    && day.next_day() == Some(price.as_of)
+        }) {
+            incompatible = true;
+            continue;
+        }
         if newest_journal_price.is_none() {
             newest_journal_price = Some(*price);
         }
@@ -142,15 +170,29 @@ pub fn decide_price(inputs: PriceInputs<'_>, query: &PriceQuery) -> PriceDecisio
         }
     }
 
-    candidates.extend(
-        inputs
-            .market
-            .iter()
-            .filter(|candidate| {
-                candidate.instrument == query.instrument && candidate.trade_date <= query.as_of
-            })
-            .cloned(),
-    );
+    for candidate in inputs.market.iter().filter(|candidate| {
+        candidate.instrument == query.instrument && candidate.trade_date <= query.as_of
+    }) {
+        if boundary.is_some_and(|day| {
+            candidate.trade_date < day
+                || match &candidate.origin {
+                    PriceOrigin::Market { .. } => {
+                        candidate.basis_evidence != "iss:engines/stock/markets/shares"
+                            || candidate.basis != QuotationBasis::MoneyPerUnit
+                            || candidate.basis_evidence_contradicts
+                    }
+                    PriceOrigin::OwnerAsserted | PriceOrigin::ReportParsed { .. } => {
+                        candidate.trade_date == day
+                            || candidate.executability
+                                == SourceExecutability::IndicativePreviousClose
+                    }
+                }
+        }) {
+            incompatible = true;
+        } else {
+            candidates.push(candidate.clone());
+        }
+    }
 
     if candidates.is_empty() {
         return match legacy_quality {
@@ -158,6 +200,7 @@ pub fn decide_price(inputs: PriceInputs<'_>, query: &PriceQuery) -> PriceDecisio
                 quality,
                 price: newest_journal_price,
             },
+            None if incompatible => PriceDecision::Uncovered(UncoveredReason::IncompatibleUnits),
             None => PriceDecision::Uncovered(UncoveredReason::NoObservation),
         };
     }

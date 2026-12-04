@@ -577,7 +577,7 @@ fn iss_split(
         RawHash::parse(&"9".repeat(64)).unwrap(),
         ParserVersion("iss-splits/1".into()),
     )
-    .with_source_operation_id(&identity.row_key(day));
+    .with_source_operation_id(identity.row_key(day));
     let idempotency_key = Some(identity.idempotency_key(account, day));
     Event {
         dates: EventDates::empty(),

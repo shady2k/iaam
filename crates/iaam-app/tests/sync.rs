@@ -576,6 +576,7 @@ fn api_with_claims(
             observed_on: None,
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         }),
     }
 }
@@ -697,6 +698,7 @@ async fn a_position_with_no_trade_in_the_interval_registers_no_custody() {
             observed_on: None,
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         }),
     };
 
@@ -760,6 +762,7 @@ async fn account_scope_sync_records_same_source_identifier_for_two_accounts() {
             observed_on: None,
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         }),
     };
 
@@ -1040,6 +1043,7 @@ async fn a_refused_position_reaches_the_owner_counted_and_gapped() {
 
         positions: Vec::new(),
         observed_at: None,
+        position_time: None,
     });
 
     let outcome = sync_broker(
@@ -1548,6 +1552,7 @@ async fn a_partial_sync_never_settles_an_existing_refusal() {
 
         positions: Vec::new(),
         observed_at: None,
+        position_time: None,
     });
     let first = sync_broker(
         &services,
@@ -4164,6 +4169,7 @@ fn empty_portfolio() -> PortfolioSnapshot {
         observed_on: None,
         positions: Vec::new(),
         observed_at: None,
+        position_time: None,
     }
 }
 
@@ -7651,12 +7657,12 @@ fn observed_portfolio(instrument: InstrumentId, observed_at: SystemTime) -> Port
         }],
         observed_on: Some(date!(2026 - 03 - 31)),
         observed_at: Some(observed_at),
+        position_time: None,
     }
 }
 
-/// A sync keeps the portfolio answer beside the journal, and the read that
-/// follows finds it with the journal's quantity and the difference, without a
-/// second broker call (`iaam-xzz5.8`).
+/// A sync retains the observation without claiming that receipt was the
+/// broker-effective cut or the day's closing balance.
 #[tokio::test]
 async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal() {
     let owner = OwnerId::new_random();
@@ -7669,7 +7675,9 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
     });
     let observed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_787_000_000);
     let mut broker = api(account, source, trade_without_custody(account, instrument));
-    broker.portfolio = Ok(observed_portfolio(instrument, observed_at));
+    let mut observation = observed_portfolio(instrument, observed_at);
+    observation.as_of = PortfolioAsOf::Observation;
+    broker.portfolio = Ok(observation);
     let outcome = sync_broker(
         &services,
         &principal(owner),
@@ -7680,7 +7688,11 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
     )
     .await
     .unwrap_or_else(|error| panic!("sync: {error}"));
-    assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+    assert_eq!(outcome.assertions, 0, "{:?}", outcome.recorded);
+    assert_eq!(
+        outcome.assertions_withheld.map(AssertionsWithheld::code),
+        Some("portfolio_observation_not_closing")
+    );
 
     // The read opens no channel: `broker` is a double this call never sees,
     // and the workspace's own channel factory is unconfigured here.
@@ -7698,17 +7710,12 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
         line.quantity,
         iaam_core::money::Quantity(Dec::new(rust_decimal::Decimal::from(10)))
     );
+    assert_eq!(line.journal_quantity, None);
+    assert_eq!(line.difference, None);
+    assert_eq!(read.comparisons[&instrument].status.code(), "incomparable");
     assert_eq!(
-        line.journal_quantity,
-        Some(iaam_core::money::Quantity(Dec::new(
-            rust_decimal::Decimal::from(1)
-        )))
-    );
-    assert_eq!(
-        line.difference,
-        Some(iaam_core::money::Quantity(Dec::new(
-            rust_decimal::Decimal::from(-9)
-        )))
+        read.comparisons[&instrument].status.reason(),
+        Some("missing_broker_time_proof")
     );
     assert_eq!(line.blocked, Some(true));
     // The broker's price is published, and the value is withheld with its
@@ -7740,7 +7747,10 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
         )))
     );
     // The moment travels with the answer, so its age is readable.
-    assert_eq!(read.observed_at.unix_timestamp(), 1_787_000_000);
+    assert_eq!(
+        read.observed_at.map(|at| at.unix_timestamp()),
+        Some(1_787_000_000)
+    );
     assert_eq!(read.observed_on, Some(date!(2026 - 03 - 31)));
 
     // A second read sees the same answer: nothing was written by reading.

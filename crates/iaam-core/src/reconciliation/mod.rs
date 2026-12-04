@@ -11,6 +11,7 @@ pub mod check;
 pub mod claim;
 pub mod evidence;
 pub mod observed;
+pub mod position_observation;
 
 use std::collections::{BTreeMap, BTreeSet};
 

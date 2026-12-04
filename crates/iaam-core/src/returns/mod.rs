@@ -50,7 +50,7 @@ use crate::rules::{
 use crate::valuation::{
     FxSource, FxTable, PriceCandidate, PriceDecision, PriceInputs, PriceQuality, PriceQuery,
     QuotationBasis, SelectedPrice, SourceExecutability, UncoveredReason as PolicyUncoveredReason,
-    ValuationError, Venue, decide_price,
+    ValuationError, Venue, decide_price_in_units,
 };
 
 /// A value the system may refuse to compute.
@@ -498,6 +498,8 @@ pub enum UncoveredReason {
     AmbiguousVenue,
     /// Several candidates remain after filtering.
     AmbiguousCandidate,
+    /// No valuation is comparable to the journal position units.
+    IncompatibleUnits,
     /// The selected observation cannot be converted to cash.
     NotComputable { reason: NotComputable },
 }
@@ -715,6 +717,8 @@ pub struct ReturnsReport {
     pub withdrawn: Computed<Dec>,
     /// Portfolio value as of the report date: cash plus positions valued at their prices.
     pub terminal_value: Computed<Dec>,
+    /// Subtotal excluding only unresolved split units; never used for IRR.
+    pub partial_terminal_value: Option<Computed<Dec>>,
     /// Positions whose lots could not be reconstructed from the journal.
     pub unprojected_positions: Vec<UnprojectedPosition>,
     /// Received income grouped by economic kind and native currency over the
@@ -883,6 +887,7 @@ fn uncovered_reason_code(reason: &UncoveredReason) -> &'static str {
         UncoveredReason::TooOld => "too_old",
         UncoveredReason::AmbiguousVenue => "ambiguous_venue",
         UncoveredReason::AmbiguousCandidate => "ambiguous_candidate",
+        UncoveredReason::IncompatibleUnits => "incompatible_units",
         UncoveredReason::NotComputable { reason } => reason.code(),
     }
 }
@@ -893,6 +898,7 @@ fn policy_uncovered_reason(reason: PolicyUncoveredReason) -> UncoveredReason {
         PolicyUncoveredReason::TooOld => UncoveredReason::TooOld,
         PolicyUncoveredReason::AmbiguousVenue => UncoveredReason::AmbiguousVenue,
         PolicyUncoveredReason::AmbiguousCandidate => UncoveredReason::AmbiguousCandidate,
+        PolicyUncoveredReason::IncompatibleUnits => UncoveredReason::IncompatibleUnits,
     }
 }
 
@@ -1410,6 +1416,21 @@ pub fn returns_report_with_bond_inputs(
             reason: reason.clone(),
         },
     };
+    let partial_terminal_value = (unprojected_positions
+        .iter()
+        .any(|failure| failure.reason.split_boundary().is_some())
+        || positions.iter().any(|position| {
+            matches!(
+                position.assessment.kind,
+                PositionAssessmentKind::Uncovered(UncoveredReason::IncompatibleUnits)
+            )
+        }))
+    .then(
+        || match xirr::partial_terminal_value(state, request, &positions) {
+            Ok(value) => Computed::Value(value),
+            Err(reason) => Computed::NotComputable { reason },
+        },
+    );
     let rate = xirr::rate(&series, &terminal, request);
     let bond_attributes = bond_position_attributes(&positions, request, &accrued_interest_rule);
     let mut data_quality = data_quality(state, request, &positions);
@@ -1454,6 +1475,7 @@ pub fn returns_report_with_bond_inputs(
         contributed,
         withdrawn,
         terminal_value,
+        partial_terminal_value,
         unprojected_positions,
         income_by_kind: match state.income().income_by_kind(request.contour) {
             Ok(rows) => Computed::Value(rows),
@@ -1545,7 +1567,9 @@ fn bond_c0(
         | PositionAssessmentKind::Uncovered(UncoveredReason::NoObservation)
         | PositionAssessmentKind::Uncovered(UncoveredReason::TooOld)
         | PositionAssessmentKind::Uncovered(UncoveredReason::AmbiguousVenue)
-        | PositionAssessmentKind::Uncovered(UncoveredReason::AmbiguousCandidate) => {
+        | PositionAssessmentKind::Uncovered(
+            UncoveredReason::AmbiguousCandidate | UncoveredReason::IncompatibleUnits,
+        ) => {
             return Computed::NotComputable {
                 reason: NotComputable::MissingPrice {
                     instrument: assessment.instrument,
@@ -1992,10 +2016,22 @@ fn position_assessments(
         market: request.market_prices,
         source_priority: SourcePriorityVersion(request.coordinate.source_priority_version),
     };
-    state
-        .balances()
-        .iter_positions()
-        .filter(|(key, quantity)| request.contour.contains(key.account) && !quantity.0.is_zero())
+    let balances = state.balances();
+    let open = || {
+        balances.iter_positions().filter(|(key, quantity)| {
+            request.contour.contains(key.account) && !quantity.0.is_zero()
+        })
+    };
+    let incomparable: std::collections::BTreeSet<_> = open()
+        .filter(|(key, _)| !balances.position_has_current_units(key))
+        .map(|(key, _)| key.instrument)
+        .chain(
+            unprojected_in_contour(state, request.contour)
+                .filter(|failure| failure.reason.split_boundary().is_some())
+                .map(|failure| failure.key.instrument),
+        )
+        .collect();
+    open()
         .map(|(key, quantity)| {
             let lot_key = LotKey {
                 account: key.account,
@@ -2018,17 +2054,24 @@ fn position_assessments(
             // candidates here again would give the two reports two answers to
             // «what price values this instrument», and nothing would say which
             // of them the owner should believe.
-            let decision = decide_price(
-                inputs,
-                &PriceQuery {
-                    instrument: key.instrument,
-                    as_of: request.as_of,
-                    knowledge_as_of: request.coordinate.knowledge_as_of,
-                },
-            );
+            let boundary = balances.split_boundary(key);
+            let decision = if incomparable.contains(&key.instrument) {
+                PriceDecision::Uncovered(PolicyUncoveredReason::IncompatibleUnits)
+            } else {
+                decide_price_in_units(
+                    inputs,
+                    &PriceQuery {
+                        instrument: key.instrument,
+                        as_of: request.as_of,
+                        knowledge_as_of: request.coordinate.knowledge_as_of,
+                    },
+                    boundary,
+                )
+            };
             let raw_price = state
                 .prices()
-                .price_at_or_before(key.instrument, request.as_of)
+                .observations_at_or_before(key.instrument, request.as_of)
+                .find(|price| boundary.is_none_or(|day| price.as_of > day))
                 .copied();
             let kind = match decision {
                 PriceDecision::Selected(selected) => PositionAssessmentKind::Selected(selected),
@@ -2111,7 +2154,8 @@ fn position_values_from_assessments(
                     UncoveredReason::NoObservation
                     | UncoveredReason::TooOld
                     | UncoveredReason::AmbiguousVenue
-                    | UncoveredReason::AmbiguousCandidate => NotComputable::MissingPrice {
+                    | UncoveredReason::AmbiguousCandidate
+                    | UncoveredReason::IncompatibleUnits => NotComputable::MissingPrice {
                         instrument: assessment.instrument,
                     },
                 }),
@@ -2475,6 +2519,128 @@ mod tests {
     static EMPTY_BOND_SCHEDULES: BTreeMap<InstrumentId, BondSchedule> = BTreeMap::new();
     static EMPTY_ACCRUED_OBSERVATIONS: BTreeMap<(InstrumentId, Venue, Date), PerUnitAmount> =
         BTreeMap::new();
+
+    #[test]
+    fn returns_does_not_revalue_split_units_using_old_prices() {
+        use crate::event::corporate_action::{CorporateAction, SplitRatio};
+        use crate::event::kind::OpeningAssertions;
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let before = date!(2025 - 03 - 26);
+        let boundary = date!(2025 - 03 - 27);
+        let units = Quantity(dec("2"));
+        let events = [
+            event_with(
+                account,
+                before,
+                1,
+                EventKind::OpeningPosition {
+                    instrument,
+                    quantity: units,
+                    cost_basis: None,
+                    assertions: OpeningAssertions::default(),
+                },
+                vec![Leg::security_without_custody(account, instrument, units)],
+            ),
+            event_with(
+                account,
+                before,
+                2,
+                EventKind::Valuation {
+                    instrument,
+                    price: dec("100"),
+                    currency: CurrencyCode::Rub,
+                    quality: PriceQuality::Executable,
+                },
+                vec![],
+            ),
+            event_with(
+                account,
+                boundary,
+                3,
+                EventKind::CorporateAction {
+                    action: CorporateAction::Split {
+                        instrument,
+                        effective_date: boundary,
+                        ratio: SplitRatio::new(1, 10).unwrap(),
+                        identity: None,
+                    },
+                },
+                vec![],
+            ),
+        ];
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let request = ReturnsRequest {
+            contour: &contour,
+            as_of: before,
+            report_currency: CurrencyCode::Rub,
+            fx: &fx,
+            solver_policy: SolverPolicy::returns_default(),
+            coordinate: KnowledgeCoordinate::default(),
+            ledger: &ledger,
+            perimeter: &perimeter,
+            market_prices: &[],
+            bond_schedules: &EMPTY_BOND_SCHEDULES,
+            accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+        };
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let state = crate::projection::project_through(&events, &ctx, before).unwrap();
+        assert_eq!(
+            returns_report(state.state(), &request).terminal_value,
+            Computed::Value(dec("200"))
+        );
+        let state = project(&events, &ctx).unwrap();
+        let request = ReturnsRequest {
+            as_of: boundary,
+            ..request
+        };
+        let incomplete = returns_report(state.state(), &request);
+        assert!(matches!(
+            incomplete.terminal_value,
+            Computed::NotComputable { .. }
+        ));
+        assert_eq!(
+            incomplete.partial_terminal_value,
+            Some(Computed::Value(Dec::zero()))
+        );
+        assert_eq!(
+            incomplete.data_quality.position_coverage.uncovered[0].reason,
+            UncoveredReason::IncompatibleUnits
+        );
+        let market = [PriceCandidate {
+            instrument,
+            price: dec("10"),
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::MoneyPerUnit,
+            basis_evidence: "iss:engines/stock/markets/shares".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: boundary,
+            observed_at: None,
+            origin: PriceOrigin::Market {
+                venue: Venue {
+                    board: "TQBR".to_owned(),
+                    session: 1,
+                },
+                kind: CorePriceKind::Close,
+            },
+            executability: SourceExecutability::IndicativePreviousClose,
+        }];
+        let request = ReturnsRequest {
+            market_prices: &market,
+            ..request
+        };
+        let complete = returns_report(state.state(), &request);
+        assert_eq!(complete.terminal_value, Computed::Value(dec("200")));
+        assert_eq!(complete.partial_terminal_value, None);
+    }
 
     fn report_for(state: &LedgerState, coordinate: KnowledgeCoordinate) -> ReturnsReport {
         let contour = ContourDefinition::new(
@@ -2922,7 +3088,8 @@ mod tests {
                 UncoveredReason::NoObservation
                 | UncoveredReason::TooOld
                 | UncoveredReason::AmbiguousVenue
-                | UncoveredReason::AmbiguousCandidate => NotComputable::MissingPrice {
+                | UncoveredReason::AmbiguousCandidate
+                | UncoveredReason::IncompatibleUnits => NotComputable::MissingPrice {
                     instrument: *instrument,
                 },
             };

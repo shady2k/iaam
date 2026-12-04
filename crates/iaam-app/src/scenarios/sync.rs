@@ -3,6 +3,9 @@
 //! The scenario does not calculate balances: it accepts operations and control
 //! assertions, while reconciliation remains a pure `iaam-core` function.
 
+#[path = "sync_splits.rs"]
+mod splits;
+
 use crate::AppServices;
 use crate::actions::row_name_text;
 use crate::error::AppError;
@@ -40,7 +43,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use time::Date;
 use time::OffsetDateTime;
-use tracing::Instrument;
 use uuid::Uuid;
 
 /// Why no control assertion was recorded, when none was.
@@ -48,6 +50,8 @@ use uuid::Uuid;
 pub enum AssertionsWithheld {
     /// The current portfolio does not describe any day in the requested interval.
     PortfolioDescribesAnotherDay { as_of: Date },
+    /// A live portfolio observation is not a daily closing assertion.
+    PortfolioObservationNotClosing { as_of: Option<Date> },
 }
 
 impl AssertionsWithheld {
@@ -55,6 +59,7 @@ impl AssertionsWithheld {
     pub const fn code(self) -> &'static str {
         match self {
             Self::PortfolioDescribesAnotherDay { .. } => "portfolio_describes_another_day",
+            Self::PortfolioObservationNotClosing { .. } => "portfolio_observation_not_closing",
         }
     }
 }
@@ -250,20 +255,13 @@ pub async fn sync_broker(
     // when the runtime clock is paused independently of real setup time.
     let deadline = Some(tokio::time::Instant::now().into_std() + SYNC_DEADLINE);
     let allowance = RequestAllowance::new(BROKER_SYNC_REQUEST_CEILING);
-    // Position checks and recording remain bounded to the requested interval.
-    let bounded_events = services
+    // Corrections and historical eligibility can refer to facts on both date axes.
+    let history = services
         .store
-        .load_events_through(principal.owner, to)
+        .load_events_through(principal.owner, Date::MAX)
         .await?;
-    let mut known = known_records(&bounded_events);
-    // A broker may return an operation outside its requested interval. Its exact
-    // recorded identity still avoids redundant enrichment, wherever it was dated.
-    let initial_known = known_records(
-        &services
-            .store
-            .load_events_through(principal.owner, Date::MAX)
-            .await?,
-    );
+    let initial_known = known_records(&history);
+    let mut known = initial_known.clone();
     let broker_context = BrokerRequestContext {
         deadline,
         allowance: &allowance,
@@ -326,14 +324,22 @@ pub async fn sync_broker(
         "broker sync phase complete"
     );
     let channel = broker.channel();
-    // A gateway may filter by order date while the fact uses its trade date.
-    // Keep the fact, but do not assert completeness for an interval it falls outside.
+    let split_aware = broker.uses_moex_splits();
+    // A movement in either requested axis is intentionally in the response.
+    // A movement outside both is retained, but bars confirmation.
     let has_out_of_interval_trade = parsed.has_out_of_interval_trade
         || parsed.accepted.iter().any(|operation| {
-            operation
-                .dates
-                .trade
-                .is_some_and(|trade| trade < from || trade > to)
+            operation.dates.trade.is_some_and(|trade| {
+                let in_accounting = (from..=to).contains(&trade);
+                let in_quantity = split_aware
+                    && operation.source_time.is_some_and(|time| {
+                        let day = iaam_core::event::quantity::moscow_day(
+                            trade.with_time(time).assume_utc(),
+                        );
+                        (from..=to).contains(&day)
+                    });
+                !in_accounting && !in_quantity
+            })
         });
     // Both answers are fetched before the first write: a portfolio that fails
     // after the operations were recorded would leave a journal the refusal
@@ -344,7 +350,7 @@ pub async fn sync_broker(
         status = "start",
         "broker sync phase"
     );
-    let snapshot = if has_out_of_interval_trade {
+    let snapshot = if has_out_of_interval_trade && !split_aware {
         tracing::info!(
             phase = "fetch_portfolio",
             status = "skipped",
@@ -368,31 +374,37 @@ pub async fn sync_broker(
         );
         Some(snapshot)
     };
-    // The sync's fetches have succeeded — both answers, wherever the
-    // portfolio is asked for at all: an out-of-interval trade withholds
-    // every assertion, so its portfolio is never requested. Only now does
-    // the discovery made above stand. A sync that fails before this point
-    // — a fetch refused, unreadable, or past its deadline — leaves no
-    // binding, so a retry asks the access what it sees again instead of
-    // trusting a number nothing confirmed. This is the sync's first write.
-    let binding_recorded = match pending_binding {
-        Some(number) => {
-            services
-                .store
-                .record_broker_account_binding(principal.owner, account, &broker_code, number)
-                .await?;
-            true
-        }
-        None => false,
+    let split_register = if split_aware {
+        Some(splits::read_register(services, broker_context).await)
+    } else {
+        None
     };
+    let instruments = if split_register.as_ref().is_some_and(Result::is_ok) {
+        services.directory.list_instruments().await?
+    } else {
+        Vec::new()
+    };
+    // A non-MOEX channel retains its existing binding behaviour. MOEX
+    // adopts its discovery only with the split and movement batch.
+    let mut binding_recorded = false;
+    if !split_aware && let Some(number) = pending_binding.as_ref() {
+        services
+            .store
+            .record_broker_account_binding(principal.owner, account, &broker_code, number.clone())
+            .await?;
+        binding_recorded = true;
+    }
     tracing::info!(
         phase = "map",
         status = "start",
         accepted = parsed.accepted.len() + parsed.journal.len() + parsed.pending_redemptions.len(),
         "broker sync phase start"
     );
-    let mut diagnostic_instruments =
-        audit_outbound_transfers(&bounded_events, account, broker_context.deadline)?;
+    let mut diagnostic_instruments = if split_aware {
+        BTreeSet::new()
+    } else {
+        audit_outbound_transfers(&history, account, broker_context.deadline)?
+    };
     let mut missing_fund_units = std::collections::BTreeSet::new();
     let mut recorded: Vec<_> = parsed
         .duplicates
@@ -457,13 +469,14 @@ pub async fn sync_broker(
         ));
     }
 
-    // Mapping and appending share the loop so deduplication sees prior writes.
+    // Normalise first. The transaction then admits movements in quantity order.
     tracing::info!(
         phase = "write",
         status = "start",
         rows = parsed.accepted.len() + parsed.journal.len() + parsed.pending_redemptions.len(),
         "broker sync phase start"
     );
+    let mut mapped = Vec::new();
     let mut accepted = parsed.accepted;
     // Broker pages may arrive newest first. Earlier buys must stand before
     // checking a later outbound transfer against the journal.
@@ -565,24 +578,73 @@ pub async fn sync_broker(
             continue;
         }
 
-        if let iaam_core::event::kind::EventKind::SecuritiesTransferOut {
-            instrument,
-            quantity,
-        } = event.kind
-        {
-            let held = held_quantity_before_transfer(services, principal.owner, &event).await?;
-            if held.0 < quantity.0 {
-                let reason = "outbound securities transfer would take position below zero";
-                tracing::debug!(
-                    phase = "map",
-                    source_operation_id = ?operation.source_operation_id,
-                    instrument = %instrument.inner(),
-                    held_quantity = %held.0.inner(),
-                    requested_quantity = %quantity.0.inner(),
-                    reason,
-                    "broker outbound transfer set aside"
-                );
-                diagnostic_instruments.insert(instrument);
+        mapped.push((row_index, operation, event, possible_duplicate, rule));
+    }
+
+    let batch = splits::Batch {
+        owner: principal.owner,
+        account,
+        declared_by: PrincipalId(principal.token_id),
+        broker: broker_code.clone(),
+        number: broker_account.clone(),
+        discovered: pending_binding.is_some(),
+        scope: broker.identity_scope(),
+        through: to,
+        register: split_register,
+        instruments,
+        movements: mapped
+            .iter()
+            .map(|(_, _, event, _, _)| event.clone())
+            .collect(),
+    };
+    let tx_result = services
+        .store
+        .transact(Box::new(move |tx| {
+            Ok(Box::new(splits::plan_and_write(tx, batch)?) as TxResult)
+        }))
+        .await?;
+    let mut batch_result = *tx_result
+        .downcast::<splits::BatchResult>()
+        .map_err(|_| AppError::Store("split batch returned an unexpected result".to_owned()))?;
+    binding_recorded |= batch_result.binding_recorded;
+    let position_confirmation_blocked =
+        has_out_of_interval_trade || !batch_result.refusals.is_empty();
+    for refusal in batch_result.refusals {
+        let key = SourceRowKey {
+            source: iaam_core::event::corporate_action::MOEX_ISS_SPLIT_SOURCE,
+            row: RowName::Given(refusal.row),
+        };
+        let dimensions = [Dimension::Positions, Dimension::TaxBasis]
+            .into_iter()
+            .collect();
+        let reason = format!("MOEX ISS split on {}: {}", refusal.date, refusal.reason);
+        refusal_records.push(refusal_record(
+            &refusal_context,
+            &key,
+            &dimensions,
+            reason.clone(),
+            refusal.raw,
+        ));
+        refusals.push(RefusedRow { key, dimensions });
+        recorded.push(Verdict::Quarantined { reason });
+    }
+    for split in batch_result.splits {
+        recorded.push(verdict_from_recorded(&[split], &mut duplicates));
+    }
+    for (row_index, operation, event, possible_duplicate, rule) in mapped {
+        let outcome = batch_result
+            .movements
+            .remove(&event.id)
+            .ok_or_else(|| AppError::Store("missing movement outcome in split batch".to_owned()))?;
+        let verdict = match outcome {
+            Ok(outcome) => verdict_from_recorded(&[outcome], &mut duplicates),
+            Err(reason) => {
+                if let iaam_core::event::kind::EventKind::SecuritiesTransferOut {
+                    instrument, ..
+                } = event.kind
+                {
+                    diagnostic_instruments.insert(instrument);
+                }
                 let mut row = refused_row(&operation, channel.source);
                 row.dimensions = [Dimension::Positions, Dimension::TaxBasis]
                     .into_iter()
@@ -591,29 +653,17 @@ pub async fn sync_broker(
                     &refusal_context,
                     &row.key,
                     &row.dimensions,
-                    reason.to_owned(),
+                    reason.clone(),
                     serde_json::to_string(&operation).expect("operation serializes"),
                 ));
                 refusals.push(row);
-                recorded.push(Verdict::Quarantined {
-                    reason: reason.to_owned(),
-                });
+                recorded.push(Verdict::Quarantined { reason });
                 continue;
             }
+        };
+        if let Some(event_id) = event_id_from_verdict(&verdict) {
+            known.push(known_record(&event, event_id));
         }
-
-        let result = crate::scenarios::ingest::append_checked(
-            services,
-            vec![event.clone()],
-            broker.identity_scope(),
-        )
-        .instrument(tracing::info_span!(
-            "broker_sync_row",
-            row_index,
-            operation_type = operation_kind_name(&operation.kind)
-        ))
-        .await?;
-        let verdict = verdict_from_recorded(&result, &mut duplicates);
         let verdict = match (possible_duplicate, event_id_from_verdict(&verdict)) {
             (Some((of, level)), Some(event)) => {
                 possible_duplicates += 1;
@@ -636,9 +686,6 @@ pub async fn sync_broker(
             }
             _ => verdict,
         };
-        if let Some(event_id) = event_id_from_verdict(&verdict) {
-            known.push(known_record(&event, event_id));
-        }
         recorded.push(verdict);
     }
 
@@ -1005,6 +1052,9 @@ pub async fn sync_broker(
     // `None` where the refusals taint nothing — an attempt that refused only
     // valuations withheld no confirmation from anybody — and the whole block is
     // then skipped, because a gap that taints nothing is not a fact.
+    let position_coverage_complete = !refusals
+        .iter()
+        .any(|row| row.dimensions.contains(&Dimension::Positions));
     if let Some(mut gap) = coverage_gap_event(
         AssertionTarget {
             owner: principal.owner,
@@ -1074,6 +1124,7 @@ pub async fn sync_broker(
             fetched,
             &channel,
             &blocked_arrivals,
+            position_coverage_complete && !position_confirmation_blocked,
         )
         .await?;
     }
@@ -1109,6 +1160,13 @@ pub async fn sync_broker(
     };
     let assertions_withheld = match snapshot.as_of {
         PortfolioAsOf::Requested => None,
+        PortfolioAsOf::Observation => {
+            // A broker-certified intraday cut (if provided) can drive the
+            // observation report, but is not an assertion of day's close.
+            Some(AssertionsWithheld::PortfolioObservationNotClosing {
+                as_of: snapshot.observed_on,
+            })
+        }
         PortfolioAsOf::Current => {
             // The portfolio is dated by the day its own answer was observed
             // — a snapshot fetched yesterday and served from the cache
@@ -1132,7 +1190,7 @@ pub async fn sync_broker(
         tracing::info!(
             phase = "assertions",
             status = "skipped",
-            reason = "portfolio_describes_another_day",
+            reason = assertions_withheld.map(AssertionsWithheld::code),
             assertions = 0,
             "broker sync phase complete"
         );
@@ -1152,6 +1210,9 @@ pub async fn sync_broker(
     let assertion_duplicates_before = duplicates;
     let mut assertions = 0;
     for (index, claim) in snapshot.claims.into_iter().enumerate() {
+        if position_confirmation_blocked && claim.dimension() == Dimension::Positions {
+            continue;
+        }
         let mut event = assertion_event(
             AssertionTarget {
                 owner: principal.owner,
@@ -1195,7 +1256,13 @@ pub async fn sync_broker(
     // portfolio was fetched and the assertions were not withheld, so a row
     // absent from this sync's refusal list was re-read whole and is no
     // longer refused.
-    keep_refusal_questions(services, &refusal_context, &refusal_records, true).await?;
+    keep_refusal_questions(
+        services,
+        &refusal_context,
+        &refusal_records,
+        !position_confirmation_blocked,
+    )
+    .await?;
     tracing::info!(
         phase = "assertions",
         status = "complete",
@@ -1404,7 +1471,7 @@ fn refusal_record(
         id: Uuid::new_v4(),
         owner: context.owner,
         account: context.account,
-        source: context.channel.source.inner().to_string(),
+        source: key.source.inner().to_string(),
         row_key: row_name_text(&key.row),
         // ISO dates, inclusive ends: the same interval the gap event names,
         // so the report's read (same source, overlapping interval) finds it.
@@ -1591,45 +1658,6 @@ fn audit_outbound_transfers(
             .map_err(AppError::from_projection)?;
     }
     Ok(affected)
-}
-
-async fn held_quantity_before_transfer(
-    services: &AppServices,
-    owner: OwnerId,
-    transfer: &Event,
-) -> Result<iaam_core::money::Quantity, AppError> {
-    use iaam_core::money::Quantity;
-    use iaam_core::projection::balances::{Balances, PositionKey};
-
-    let events = services
-        .store
-        .load_events_through(owner, transfer.order.date())
-        .await?;
-    let effective = iaam_core::event::correction::resolve(&events).map_err(AppError::Correction)?;
-    let mut balances = Balances::new();
-    for event in effective {
-        if event.order.date() == transfer.order.date()
-            && let (Some(existing), Some(current)) =
-                (event.order.source_time(), transfer.order.source_time())
-            && existing > current
-        {
-            continue;
-        }
-        balances
-            .apply(event)
-            .map_err(iaam_core::projection::ProjectionError::from)
-            .map_err(AppError::from_projection)?;
-    }
-    let iaam_core::event::kind::EventKind::SecuritiesTransferOut { instrument, .. } = transfer.kind
-    else {
-        unreachable!("only outbound transfers need a position check")
-    };
-    Ok(balances
-        .position(&PositionKey {
-            account: transfer.account,
-            instrument,
-        })
-        .unwrap_or_else(Quantity::zero))
 }
 
 struct FullRedemptionRefusal {

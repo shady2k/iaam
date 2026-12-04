@@ -15,14 +15,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use time::Date;
 
 use crate::dates::TradeDate;
 use crate::event::Event;
 use crate::event::allocation::BasisAllocation;
-use crate::event::corporate_action::{BasisTransferRule, CorporateAction};
+use crate::event::corporate_action::{BasisTransferRule, CorporateAction, SplitRatio};
 use crate::event::kind::{DateCertainty, EventKind, IncomeKind, TradeSide};
 use crate::event::offer::OfferExerciseAction;
-use crate::ids::{AccountId, EventId, InstrumentId};
+use crate::ids::{AccountId, EventId, InstrumentId, SourceId};
 use crate::money::{Money, MoneyError, Quantity};
 use crate::numeric::NumericError;
 use crate::numeric::decimal::Dec;
@@ -72,6 +73,8 @@ pub enum LotError {
         held: Quantity,
         declared: Quantity,
     },
+    #[error("position {0:?} cannot be projected through a security unit boundary")]
+    Split(UnprojectedPosition),
     #[error(transparent)]
     Amortisation(#[from] AmortisationError),
     #[error(transparent)]
@@ -106,6 +109,22 @@ pub enum PositionFailure {
     ConversionDependsOnUnprojectedPosition {
         instrument: InstrumentId,
     },
+    SplitQuantityNotRepresentable {
+        source: SourceId,
+        effective_date: Date,
+    },
+    SplitLotNotRepresentable {
+        source: SourceId,
+        effective_date: Date,
+    },
+    SplitUnitsUnknown {
+        source: SourceId,
+        effective_date: Date,
+    },
+    SplitEquivalentInvalidated {
+        source: SourceId,
+        effective_date: Date,
+    },
 }
 
 /// The codes and meanings shared by the projection and the HTTP contract.
@@ -121,6 +140,14 @@ macro_rules! position_failure_vocabulary {
                 "The event must apply to the entire position. The requested quantity differs from the full quantity held before the event.",
             ConversionDependsOnUnprojectedPosition => "conversion_depends_on_unprojected_position" :
                 "A gap in the history of related_instrument prevents reconstruction of this position through the conversion.",
+            SplitQuantityNotRepresentable => "split_quantity_not_representable" :
+                "This split cannot produce an exactly representable position quantity.",
+            SplitLotNotRepresentable => "split_lot_not_representable" :
+                "This split cannot produce exactly representable quantities for each open lot.",
+            SplitUnitsUnknown => "split_units_unknown" :
+                "The journal does not establish the units of a movement near the split boundary.",
+            SplitEquivalentInvalidated => "split_equivalent_invalidated" :
+                "A same-security conversion no longer explains the complete position or cannot preserve its lots.",
         }
     };
 }
@@ -153,7 +180,37 @@ impl PositionFailure {
                 available,
             } => Some((requested, available)),
             Self::MissingPosition { requested } => Some((requested, Quantity::zero())),
-            Self::ConversionDependsOnUnprojectedPosition { .. } => None,
+            Self::ConversionDependsOnUnprojectedPosition { .. }
+            | Self::SplitQuantityNotRepresentable { .. }
+            | Self::SplitLotNotRepresentable { .. }
+            | Self::SplitUnitsUnknown { .. }
+            | Self::SplitEquivalentInvalidated { .. } => None,
+        }
+    }
+}
+
+impl PositionFailure {
+    /// Source and date for refusals tied to a security unit boundary.
+    #[must_use]
+    pub const fn split_boundary(self) -> Option<(SourceId, Date)> {
+        match self {
+            Self::SplitQuantityNotRepresentable {
+                source,
+                effective_date,
+            }
+            | Self::SplitLotNotRepresentable {
+                source,
+                effective_date,
+            }
+            | Self::SplitUnitsUnknown {
+                source,
+                effective_date,
+            }
+            | Self::SplitEquivalentInvalidated {
+                source,
+                effective_date,
+            } => Some((source, effective_date)),
+            _ => None,
         }
     }
 }
@@ -193,6 +250,7 @@ impl LotError {
                     available: held,
                 },
             ),
+            Self::Split(failure) => return Some(failure),
             _ => return None,
         };
         Some(UnprojectedPosition { key, event, reason })
@@ -791,6 +849,11 @@ impl LotBook {
     }
 
     #[must_use]
+    pub fn unprojected_position(&self, key: &LotKey) -> Option<&UnprojectedPosition> {
+        self.unprojected.get(key)
+    }
+
+    #[must_use]
     pub fn is_unprojected(&self, key: &LotKey) -> bool {
         self.unprojected.contains_key(key)
     }
@@ -837,7 +900,7 @@ impl LotBook {
         Ok(())
     }
 
-    fn exclude(&mut self, failure: UnprojectedPosition) {
+    pub(super) fn exclude(&mut self, failure: UnprojectedPosition) {
         self.entries.remove(&failure.key);
         self.unprojected.entry(failure.key).or_insert(failure);
     }
@@ -1086,6 +1149,20 @@ impl LotBook {
         rules: &RuleRegistry,
     ) -> Result<(), LotError> {
         match action {
+            CorporateAction::Split {
+                instrument,
+                effective_date,
+                ratio,
+                ..
+            } => self.apply_split(
+                event,
+                LotKey {
+                    account: event.account,
+                    instrument: *instrument,
+                },
+                *effective_date,
+                *ratio,
+            ),
             CorporateAction::PartialRedemption {
                 instrument,
                 quantity,
@@ -1152,6 +1229,56 @@ impl LotBook {
                 settlement,
             ),
         }
+    }
+
+    pub(super) fn split_lots_are_exact(&self, key: &LotKey, ratio: SplitRatio) -> bool {
+        self.entry(key).is_none_or(|entry| {
+            ratio.apply(entry.unpriced).is_some()
+                && entry
+                    .lots
+                    .iter()
+                    .all(|lot| ratio.apply(lot.quantity).is_some())
+        })
+    }
+
+    fn apply_split(
+        &mut self,
+        event: &Event,
+        key: LotKey,
+        effective_date: Date,
+        ratio: SplitRatio,
+    ) -> Result<(), LotError> {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Ok(());
+        };
+        let failure = || {
+            LotError::Split(UnprojectedPosition {
+                key,
+                event: event.id,
+                reason: PositionFailure::SplitLotNotRepresentable {
+                    source: event.provenance.source(),
+                    effective_date,
+                },
+            })
+        };
+        // Prepare every lot and the ownership delta before mutating the book.
+        let previous = entry.quantity()?;
+        let next = ratio.apply(previous).ok_or_else(failure)?;
+        let delta = Quantity(next.0.checked_sub(previous.0)?);
+        let unpriced = ratio.apply(entry.unpriced).ok_or_else(failure)?;
+        let quantities = entry
+            .lots
+            .iter()
+            .map(|lot| ratio.apply(lot.quantity).ok_or_else(failure))
+            .collect::<Result<Vec<_>, _>>()?;
+        entry.unpriced = unpriced;
+        for (lot, quantity) in entry.lots.iter_mut().zip(quantities) {
+            lot.quantity = quantity;
+        }
+        entry
+            .ownership
+            .observe(delta, SettlementKnowledge::Exact(effective_date));
+        Ok(())
     }
 
     /// Offer execution (§3.5).

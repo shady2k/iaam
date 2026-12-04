@@ -13,7 +13,9 @@ use crate::event::corporate_action::CorporateAction;
 use crate::event::correction::{CorrectionError, resolve};
 use crate::event::kind::{EventKind, TradeSide};
 use crate::event::offer::OfferExerciseAction;
+use crate::event::quantity;
 use crate::ids::InstrumentId;
+use crate::money::Quantity;
 use crate::numeric::NumericError;
 use crate::numeric::decimal::Dec;
 
@@ -40,8 +42,17 @@ fn negated(quantity: Dec) -> Result<Dec, NumericError> {
 pub fn active_instruments(
     events: &[Event],
 ) -> Result<BTreeSet<InstrumentId>, ActiveInstrumentsError> {
-    let effective = resolve(events)?;
-    let mut quantities = BTreeMap::<InstrumentId, Dec>::new();
+    let mut effective = resolve(events)?;
+    quantity::sort(&mut effective);
+    let scoped = effective.iter().any(|event| {
+        matches!(
+            event.kind,
+            EventKind::CorporateAction {
+                action: CorporateAction::Split { .. }
+            }
+        )
+    });
+    let mut quantities = BTreeMap::<_, Option<Dec>>::new();
     for event in effective {
         // A list of pairs, not a single pair: replacement moves the quantity across
         // two securities at once, and reducing it to one would leave the
@@ -73,6 +84,17 @@ pub fn active_instruments(
                 // of securities (§6.5): a zero delta, not an omission.
                 CorporateAction::PartialRedemption { instrument, .. } => {
                     vec![(*instrument, Dec::zero())]
+                }
+                CorporateAction::Split {
+                    instrument, ratio, ..
+                } => {
+                    let position = quantities
+                        .entry((Some(event.account), *instrument))
+                        .or_insert(Some(Dec::zero()));
+                    *position = position.and_then(|quantity| {
+                        ratio.apply(Quantity(quantity)).map(|scaled| scaled.0)
+                    });
+                    Vec::new()
                 }
                 CorporateAction::Redemption {
                     instrument,
@@ -118,13 +140,21 @@ pub fn active_instruments(
             | EventKind::ImportCoverageGap { .. } => Vec::new(),
         };
         for (instrument, delta) in deltas {
-            let current = quantities.entry(instrument).or_insert_with(Dec::zero);
-            *current = (*current).checked_add(delta)?;
+            let current = quantities
+                .entry((scoped.then_some(event.account), instrument))
+                .or_insert(Some(Dec::zero()));
+            if let Some(amount) = current {
+                *amount = amount.checked_add(delta)?;
+            }
         }
     }
     Ok(quantities
         .into_iter()
-        .filter_map(|(instrument, quantity)| (!quantity.is_zero()).then_some(instrument))
+        .filter_map(|((_, instrument), quantity)| {
+            quantity
+                .is_none_or(|quantity| !quantity.is_zero())
+                .then_some(instrument)
+        })
         .collect())
 }
 

@@ -6,8 +6,8 @@
 //!
 //! - [`broker_portfolio_snapshot`] returns the broker's latest answer for one
 //!   account — each position's quantity, the broker's own price and accrued
-//!   coupon with their currency, the blocked flag, the answer's moment — beside
-//!   the quantity the journal reconstructs, with the difference stated.
+//!   coupon with their currency, the blocked flag, and the gateway receipt —
+//!   beside the journal at a broker-certified cut, when comparable.
 //! - [`blocked_instrument`] answers, for one instrument, whether the blocked
 //!   flag was seen in the last sync, what the instrument catalogue holds, and
 //!   what became of each derived arrival with its code.
@@ -26,8 +26,10 @@ use iaam_core::ids::{AccountId, InstrumentId, OwnerId};
 use iaam_core::instrument::InstrumentKind;
 use iaam_core::money::{CurrencyCode, PerUnitAmount, Quantity};
 use iaam_core::numeric::decimal::Dec;
-use iaam_core::projection::balances::Balances;
 use iaam_core::reconciliation::evidence::SourceChannel;
+use iaam_core::reconciliation::position_observation::{
+    ObservationCut, PositionObservationCheck, compare_positions,
+};
 use iaam_core::report::broker_snapshot::{
     BrokerPositionInput, BrokerSnapshotReport, broker_snapshot, decimal_from_text,
 };
@@ -38,7 +40,7 @@ use iaam_store::broker_snapshot::{
 
 use crate::AppServices;
 use crate::error::AppError;
-use crate::ports::{PortfolioSnapshot, Principal};
+use crate::ports::{PortfolioPositionTime, PortfolioSnapshot, Principal};
 
 /// Whose answer is being kept, for which account and broker, and the interval
 /// the sync read.
@@ -56,22 +58,27 @@ pub struct SnapshotTarget<'a> {
 
 /// What a sync stores beside its journal writes.
 ///
-/// The moment the transport gave, or the moment of writing when it gave none:
-/// a snapshot shown without its time is exactly what the acceptance criteria
-/// refuse. The positions are the channel's own observations, never its
-/// claims — see [`crate::ports::PortfolioPositionObservation`].
+/// Store observations separately from assertions. A local fallback timestamp
+/// orders storage only and must not become evidence of broker time.
 pub async fn keep_broker_snapshot(
     services: &AppServices,
     target: SnapshotTarget<'_>,
     snapshot: &PortfolioSnapshot,
     channel: &SourceChannel,
     arrivals: &[BrokerBlockedArrivalRecord],
+    operation_coverage: bool,
 ) -> Result<(), AppError> {
-    let observed_at = snapshot.observed_at.unwrap_or_else(SystemTime::now);
-    let observed_at_ns = observed_at
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
+    let receipt = snapshot.observed_at.and_then(receipt_nanoseconds);
+    let observed_at_ns =
+        receipt.unwrap_or_else(|| receipt_nanoseconds(SystemTime::now()).unwrap_or(0));
+    let (position_effective_at, position_window_start, position_window_end) =
+        match snapshot.position_time {
+            Some(PortfolioPositionTime::At(at)) => (nanoseconds(at), None, None),
+            Some(PortfolioPositionTime::Window { start, end }) => {
+                (None, nanoseconds(start), nanoseconds(end))
+            }
+            None => (None, None, None),
+        };
     let header = BrokerPortfolioSnapshotRecord {
         id: uuid::Uuid::new_v4(),
         owner: target.owner,
@@ -80,10 +87,17 @@ pub async fn keep_broker_snapshot(
         source: channel.source.inner().to_string(),
         as_of: match snapshot.as_of {
             crate::ports::PortfolioAsOf::Requested => SnapshotAsOf::Requested,
-            crate::ports::PortfolioAsOf::Current => SnapshotAsOf::Current,
+            crate::ports::PortfolioAsOf::Current | crate::ports::PortfolioAsOf::Observation => {
+                SnapshotAsOf::Current
+            }
         },
         observed_on: snapshot.observed_on,
         observed_at_ns,
+        receipt_proven: receipt.is_some(),
+        position_effective_at,
+        position_window_start,
+        position_window_end,
+        operation_coverage,
         range_from: target.from,
         range_to: target.to,
     };
@@ -126,14 +140,15 @@ pub struct BrokerSnapshotOutcome {
     pub as_of: SnapshotAsOf,
     /// The answer's own UTC day, when the transport gave one.
     pub observed_on: Option<Date>,
-    /// The instant the transport first saw the answer.
-    pub observed_at: OffsetDateTime,
+    /// Gateway receipt, distinct from the broker position-effective time.
+    pub observed_at: Option<OffsetDateTime>,
+    pub position_time: Option<PortfolioPositionTime>,
     /// The interval the sync that stored it covered.
     pub range_from: Date,
     pub range_to: Date,
-    /// The journal's fold as of this date: what the quantities beside the
-    /// broker's were taken from.
-    pub journal_as_of: Date,
+    /// Moscow day of the certified cut (or start of a certified window).
+    pub journal_as_of: Option<Date>,
+    pub comparisons: BTreeMap<InstrumentId, PositionObservationCheck>,
     pub report: BrokerSnapshotReport,
 }
 
@@ -142,7 +157,7 @@ pub struct BrokerSnapshotOutcome {
 ///
 /// Four reads in all, none of them the broker's: the stored header, its
 /// positions, the instrument catalogue for the kinds that decide whether a
-/// price may be multiplied, and one fold of the journal through today.
+/// price may be multiplied, and a correction-complete journal read.
 pub async fn broker_portfolio_snapshot(
     services: &AppServices,
     principal: &Principal,
@@ -159,8 +174,51 @@ pub async fn broker_portfolio_snapshot(
             id: format!("{}/{broker}", account.inner()),
         });
     };
-    let journal_as_of = services.clock.today();
-    let journal = journal_quantities(services, principal.owner, account, journal_as_of).await?;
+    let header = &stored.snapshot;
+    let position_time = match (
+        header.position_effective_at,
+        header.position_window_start,
+        header.position_window_end,
+    ) {
+        (Some(at), None, None) => Some(PortfolioPositionTime::At(moment(at))),
+        (None, Some(start), Some(end)) => Some(PortfolioPositionTime::Window {
+            start: moment(start),
+            end: moment(end),
+        }),
+        _ => None,
+    };
+    let events = services
+        .store
+        .load_events_through(principal.owner, Date::MAX)
+        .await?;
+    let observed = stored
+        .positions
+        .iter()
+        .map(|row| {
+            decimal_from_text(&row.quantity)
+                .map(|quantity| (row.instrument, Quantity(quantity)))
+                .ok_or_else(|| {
+                    AppError::Store(format!(
+                        "invalid stored broker quantity for {}",
+                        row.instrument.inner()
+                    ))
+                })
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let comparisons = compare_positions(
+        &events,
+        account,
+        &observed,
+        ObservationCut {
+            at: position_time,
+            covered_from: header.range_from,
+            covered_through: header.range_to,
+            complete: header.operation_coverage,
+        },
+    )
+    .map_err(AppError::from_projection)?;
+    let journal_as_of =
+        position_time.map(|time| iaam_core::event::quantity::moscow_day(time.bounds().0));
     let kinds: BTreeMap<InstrumentId, Option<InstrumentKind>> = services
         .directory
         .list_instruments()
@@ -178,18 +236,12 @@ pub async fn broker_portfolio_snapshot(
         .collect();
     let mut inputs = Vec::with_capacity(stored.positions.len());
     for position in &stored.positions {
-        let Some(quantity) = decimal_from_text(&position.quantity) else {
-            return Err(AppError::Store(format!(
-                "stored broker quantity {:?} of instrument {} is not a decimal",
-                position.quantity,
-                position.instrument.inner()
-            )));
-        };
+        let quantity = observed[&position.instrument];
         inputs.push(BrokerPositionInput {
             instrument: position.instrument,
             instrument_type: position.instrument_type.clone(),
             instrument_kind: kinds.get(&position.instrument).copied().flatten(),
-            quantity: Quantity(quantity),
+            quantity,
             quantity_lots: decimal(position.quantity_lots.as_deref()).map(Quantity),
             blocked: position.blocked,
             blocked_lots: decimal(position.blocked_lots.as_deref()).map(Quantity),
@@ -201,7 +253,9 @@ pub async fn broker_portfolio_snapshot(
                 position.accrued_coupon.as_deref(),
                 position.accrued_coupon_currency,
             ),
-            journal_quantity: journal.get(&position.instrument).copied(),
+            journal_quantity: comparisons
+                .get(&position.instrument)
+                .and_then(|comparison| comparison.expected),
         });
     }
     let report = broker_snapshot(&inputs).map_err(AppError::BrokerSnapshot)?;
@@ -211,10 +265,15 @@ pub async fn broker_portfolio_snapshot(
         source: stored.snapshot.source,
         as_of: stored.snapshot.as_of,
         observed_on: stored.snapshot.observed_on,
-        observed_at: moment(stored.snapshot.observed_at_ns),
+        observed_at: stored
+            .snapshot
+            .receipt_proven
+            .then(|| moment(stored.snapshot.observed_at_ns)),
+        position_time,
         range_from: stored.snapshot.range_from,
         range_to: stored.snapshot.range_to,
         journal_as_of,
+        comparisons,
         report,
     })
 }
@@ -227,7 +286,7 @@ pub struct BlockedInstrumentOutcome {
     pub source: String,
     pub as_of: SnapshotAsOf,
     pub observed_on: Option<Date>,
-    pub observed_at: OffsetDateTime,
+    pub observed_at: Option<OffsetDateTime>,
     pub instrument: InstrumentId,
     /// Whether the instrument was in the last stored answer at all. A flag
     /// absent from the answer and a position absent from it are different
@@ -289,7 +348,10 @@ pub async fn blocked_instrument(
         source: stored.snapshot.source,
         as_of: stored.snapshot.as_of,
         observed_on: stored.snapshot.observed_on,
-        observed_at: moment(stored.snapshot.observed_at_ns),
+        observed_at: stored
+            .snapshot
+            .receipt_proven
+            .then(|| moment(stored.snapshot.observed_at_ns)),
         instrument,
         in_last_snapshot: position.is_some(),
         blocked_stated: position.and_then(|position| position.blocked),
@@ -304,34 +366,6 @@ pub async fn blocked_instrument(
     })
 }
 
-/// The journal's quantity per instrument for one account, folded from the
-/// effective chronology through `as_of`.
-///
-/// This is the journal's own statement, not a broker figure: the fold is the
-/// same one every position report makes, and the broker's answer beside it is
-/// never folded into the journal.
-async fn journal_quantities(
-    services: &AppServices,
-    owner: OwnerId,
-    account: AccountId,
-    as_of: Date,
-) -> Result<BTreeMap<InstrumentId, Quantity>, AppError> {
-    let events = services.store.load_events_through(owner, as_of).await?;
-    let effective = iaam_core::event::correction::resolve(&events).map_err(AppError::Correction)?;
-    let mut balances = Balances::new();
-    for event in effective {
-        balances
-            .apply(event)
-            .map_err(iaam_core::projection::ProjectionError::from)
-            .map_err(AppError::from_projection)?;
-    }
-    Ok(balances
-        .iter_positions()
-        .filter(|(key, _)| key.account == account)
-        .map(|(key, quantity)| (key.instrument, quantity))
-        .collect())
-}
-
 fn decimal(text: Option<&str>) -> Option<Dec> {
     text.and_then(decimal_from_text)
 }
@@ -343,4 +377,12 @@ fn money(amount: Option<&str>, currency: Option<CurrencyCode>) -> Option<PerUnit
 fn moment(nanoseconds: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanoseconds))
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+fn nanoseconds(at: OffsetDateTime) -> Option<i64> {
+    i64::try_from(at.unix_timestamp_nanos()).ok()
+}
+
+fn receipt_nanoseconds(at: SystemTime) -> Option<i64> {
+    i64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
 }

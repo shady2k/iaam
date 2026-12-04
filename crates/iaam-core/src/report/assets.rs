@@ -45,7 +45,9 @@ use crate::ids::{AccountId, InstrumentId};
 use crate::money::{CalcMoney, CurrencyCode, Money, MoneyError, PerUnitAmount, Quantity};
 use crate::numeric::NumericError;
 use crate::numeric::decimal::Dec;
-use crate::projection::balances::PositionKey;
+use crate::projection::balances::{Balances, PositionKey};
+use crate::projection::lots::UnprojectedPosition;
+use crate::projection::state::LedgerState;
 use crate::projection::stated_securities::StatedSecuritiesValue;
 use crate::reconciliation::OpeningIncorporation;
 use crate::returns::KnowledgeCoordinate;
@@ -53,7 +55,7 @@ use crate::rules::quotation::{QuotationRule, QuotationV1};
 use crate::rules::valuation::SourcePriorityVersion;
 use crate::valuation::{
     PriceBoard, PriceCandidate, PriceDecision, PriceInputs, PriceQuery, QuotationBasis,
-    decide_price,
+    decide_price_in_units,
 };
 
 use super::balances::{AccountBalanceRow, AccountCash, BalancesReport, CashFigure};
@@ -188,6 +190,10 @@ pub struct StatedSecurities {
 pub struct PositionsSide {
     /// One entry per instrument held, ascending by instrument.
     pub holdings: Vec<HoldingValue>,
+    /// Instruments whose account rows are in mixed or unproved units.
+    pub incomparable_instruments: Vec<InstrumentId>,
+    /// The account/instrument pairs excluded after an unsupported split effect.
+    pub split_refusals: Vec<UnprojectedPosition>,
     /// Accounts with no declared cash class and no position fact in the
     /// journal. Such an account may be a securities account whose holdings
     /// were never imported; cash-only classes are not candidates.
@@ -327,6 +333,24 @@ impl AssetSnapshot {
                 ));
             }
         }
+        for instrument in self
+            .positions
+            .incomparable_instruments
+            .iter()
+            .copied()
+            .chain(
+                self.positions
+                    .split_refusals
+                    .iter()
+                    .map(|refusal| refusal.key.instrument),
+            )
+            .collect::<BTreeSet<_>>()
+        {
+            caveats.push(Caveat::new(
+                CaveatKind::HoldingNotValued,
+                CaveatSubject::Instrument(instrument),
+            ));
+        }
         ReportConfidence::new(ReportGoal::AssetSnapshot, caveats)
     }
 }
@@ -373,6 +397,39 @@ pub fn asset_snapshot(
     classes: &BTreeMap<AccountId, String>,
     prices: SnapshotPrices<'_>,
 ) -> Result<AssetSnapshot, AssetSnapshotError> {
+    snapshot(as_of, report, classes, prices, None)
+}
+
+/// The same snapshot with quantity-unit evidence from the dual-axis replay.
+pub fn asset_snapshot_with_positions(
+    as_of: Date,
+    report: &BalancesReport,
+    classes: &BTreeMap<AccountId, String>,
+    prices: SnapshotPrices<'_>,
+    projected: &LedgerState,
+) -> Result<AssetSnapshot, AssetSnapshotError> {
+    snapshot(as_of, report, classes, prices, Some(projected))
+}
+
+fn snapshot(
+    as_of: Date,
+    report: &BalancesReport,
+    classes: &BTreeMap<AccountId, String>,
+    prices: SnapshotPrices<'_>,
+    projected: Option<&LedgerState>,
+) -> Result<AssetSnapshot, AssetSnapshotError> {
+    let split_refusals: Vec<_> = projected
+        .into_iter()
+        .flat_map(|state| state.book().unprojected())
+        .filter(|failure| {
+            failure.reason.split_boundary().is_some()
+                && report
+                    .accounts
+                    .iter()
+                    .any(|row| row.account == failure.key.account)
+        })
+        .copied()
+        .collect();
     // One pass over the report's own rows produces the rows this answer
     // publishes; every total below is folded from that same vector, so no
     // figure here can disagree with a figure beside it.
@@ -385,12 +442,22 @@ pub fn asset_snapshot(
             cash_class: classes.get(&row.account).cloned(),
             cash: row.cash.clone(),
             positions: row.positions.clone(),
-            stated_securities: row.stated_securities,
+            stated_securities: row.stated_securities.filter(|_| {
+                !split_refusals
+                    .iter()
+                    .any(|failure| failure.key.account == row.account)
+            }),
         })
         .collect();
 
     let cash = fold_cash(&accounts)?;
-    let positions = fold_positions(&accounts, &prices, as_of)?;
+    let positions = fold_positions(
+        &accounts,
+        &prices,
+        as_of,
+        projected.map(LedgerState::balances),
+        split_refusals,
+    )?;
     let total = fold_total(&cash, &positions)?;
 
     Ok(AssetSnapshot {
@@ -623,10 +690,26 @@ fn fold_positions(
     accounts: &[AssetAccount],
     prices: &SnapshotPrices<'_>,
     as_of: Date,
+    balances: Option<&Balances>,
+    split_refusals: Vec<UnprojectedPosition>,
 ) -> Result<PositionsSide, AssetSnapshotError> {
+    let mut incomparable: BTreeSet<_> = split_refusals
+        .iter()
+        .map(|failure| failure.key.instrument)
+        .collect();
+    if let Some(balances) = balances {
+        for (key, quantity) in accounts.iter().flat_map(|row| &row.positions) {
+            if !quantity.0.is_zero() && !balances.position_has_current_units(key) {
+                incomparable.insert(key.instrument);
+            }
+        }
+    }
     let mut quantities: BTreeMap<InstrumentId, Quantity> = BTreeMap::new();
     for row in accounts {
         for (key, quantity) in &row.positions {
+            if incomparable.contains(&key.instrument) {
+                continue;
+            }
             let slot = quantities
                 .entry(key.instrument)
                 .or_insert_with(Quantity::zero);
@@ -643,13 +726,14 @@ fn fold_positions(
     let mut totals: BTreeMap<CurrencyCode, CalcMoney> = BTreeMap::new();
     let mut oldest_price_date: Option<Date> = None;
     for (instrument, quantity) in quantities {
-        let price = decide_price(
+        let price = decide_price_in_units(
             inputs,
             &PriceQuery {
                 instrument,
                 as_of,
                 knowledge_as_of: prices.coordinate.knowledge_as_of,
             },
+            balances.and_then(|balances| balances.latest_split_boundary(instrument)),
         );
         let quote = quoted(&price);
         let value = match quote
@@ -711,6 +795,8 @@ fn fold_positions(
 
     Ok(PositionsSide {
         holdings,
+        incomparable_instruments: incomparable.into_iter().collect(),
+        split_refusals,
         accounts_without_position_facts: accounts
             .iter()
             .filter(|row| row.cash_class.is_none() && row.positions.is_empty())
@@ -824,6 +910,136 @@ mod tests {
 
     fn instrument(index: u128) -> InstrumentId {
         InstrumentId(Uuid::from_u128(index + 500))
+    }
+
+    #[test]
+    fn asset_totals_require_common_units_and_a_comparable_quote() {
+        use crate::event::{
+            Event,
+            corporate_action::{CorporateAction, SplitRatio},
+            kind::EventKind,
+            test_support::event_with,
+        };
+        use crate::projection::{ProjectionContext, project_through};
+        use crate::rules::{LotRuleVersion, RuleRegistry};
+        let a = account(1);
+        let b = account(2);
+        let held = instrument(1);
+        let before = AS_OF.previous_day().unwrap();
+        let split = |account, after| {
+            event_with(
+                account,
+                AS_OF,
+                3,
+                EventKind::CorporateAction {
+                    action: CorporateAction::Split {
+                        instrument: held,
+                        effective_date: AS_OF,
+                        ratio: SplitRatio::new(1, after).unwrap(),
+                        identity: None,
+                    },
+                },
+                vec![],
+            )
+        };
+        let contour = crate::contour::ContourDefinition::new(
+            ContourId(Uuid::from_u128(1)),
+            ContourVersion(1),
+            [a, b],
+        );
+        let rules = RuleRegistry::with_defaults();
+        let context = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let mut board = PriceBoard::new();
+        board.record(InstrumentPrice {
+            instrument: held,
+            price: Dec::one(),
+            currency: CurrencyCode::Rub,
+            quality: PriceQuality::Executable,
+            as_of: before,
+        });
+        let key_a = PositionKey {
+            account: a,
+            instrument: held,
+        };
+        let key_b = PositionKey {
+            account: b,
+            instrument: held,
+        };
+        let snapshot = |day, events: &[Event], units_a, units_b, prices| {
+            let state = project_through(events, &context, day).unwrap();
+            let mut first = row(a, vec![]);
+            first.positions = vec![(key_a, quantity(units_a))];
+            let mut second = row(b, vec![]);
+            second.positions = vec![(key_b, quantity(units_b))];
+            asset_snapshot_with_positions(
+                day,
+                &report(vec![first, second]),
+                &BTreeMap::new(),
+                prices,
+                state.state(),
+            )
+            .unwrap()
+        };
+        let pre = snapshot(before, &[split(a, 10)], 2, 3, journal_only(&board));
+        assert!(pre.positions.holdings[0].value.is_some());
+        let mixed = snapshot(AS_OF, &[split(a, 10)], 20, 3, journal_only(&board));
+        assert!(mixed.positions.holdings.is_empty());
+        assert_eq!(mixed.positions.incomparable_instruments, [held]);
+        assert_eq!(mixed.accounts[1].positions[0].1, quantity(3));
+        let conflicting = snapshot(
+            AS_OF,
+            &[split(a, 10), split(b, 11)],
+            20,
+            33,
+            journal_only(&board),
+        );
+        assert!(conflicting.positions.holdings.is_empty());
+        assert_eq!(conflicting.positions.incomparable_instruments, [held]);
+        let matched = snapshot(
+            AS_OF,
+            &[split(a, 10), split(b, 10)],
+            20,
+            30,
+            journal_only(&board),
+        );
+        assert_eq!(matched.positions.holdings[0].quantity, quantity(50));
+        assert_eq!(
+            matched.positions.holdings[0].price,
+            PriceDecision::Uncovered(UncoveredReason::IncompatibleUnits)
+        );
+        let quote = PriceCandidate {
+            instrument: held,
+            price: Dec::one(),
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::MoneyPerUnit,
+            basis_evidence: "iss:engines/stock/markets/shares".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: AS_OF,
+            observed_at: None,
+            origin: PriceOrigin::Market {
+                venue: Venue {
+                    board: "TQBR".to_owned(),
+                    session: 1,
+                },
+                kind: PriceKind::Close,
+            },
+            executability: SourceExecutability::Executable,
+        };
+        let current = snapshot(
+            AS_OF,
+            &[split(a, 10), split(b, 10)],
+            20,
+            30,
+            SnapshotPrices {
+                market: &[quote],
+                ..journal_only(&board)
+            },
+        );
+        assert!(current.positions.holdings[0].value.is_some());
     }
 
     fn rub(minor: i64) -> Money {

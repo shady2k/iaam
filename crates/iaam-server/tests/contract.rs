@@ -130,6 +130,7 @@ impl BrokerChannel for EmptyChannel {
 
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         })
     }
 
@@ -211,6 +212,7 @@ impl BrokerChannel for PopulatedChannel {
 
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         })
     }
 
@@ -3078,6 +3080,10 @@ async fn the_openapi_document_enumerates_and_explains_position_failures() {
             "missing_position",
             "quantity_mismatch",
             "conversion_depends_on_unprojected_position",
+            "split_quantity_not_representable",
+            "split_lot_not_representable",
+            "split_units_unknown",
+            "split_equivalent_invalidated",
         ]
     );
     assert!(published_meaning(&spec, vocabulary, "quantity_mismatch").contains("entire position"));
@@ -12965,6 +12971,7 @@ impl BrokerChannel for TwinRowsChannel {
 
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         })
     }
 
@@ -36942,6 +36949,7 @@ impl BrokerChannel for RecordingChannel {
 
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         })
     }
 
@@ -37467,6 +37475,11 @@ fn seed_broker_snapshot(
                 observed_at_ns: 1_787_000_000_000_000_000,
                 range_from: date!(2026 - 11 - 01),
                 range_to: date!(2026 - 12 - 03),
+                receipt_proven: true,
+                position_effective_at: None,
+                position_window_start: None,
+                position_window_end: None,
+                operation_coverage: false,
             },
             &[BrokerPortfolioPositionRecord {
                 instrument,

@@ -22,10 +22,14 @@ use crate::event::Event;
 use crate::event::correction::CorrectionError;
 use crate::event::kind::EventKind;
 use crate::event::leg::LegKind;
+use crate::event::quantity::{self, QuantityCut};
 use crate::ids::{AccountId, EventId, InstrumentId};
 use crate::money::{CurrencyCode, PostedMinor, Quantity};
 use crate::numeric::NumericError;
 use crate::projection::balances::{BalanceError, Balances, PositionKey};
+use crate::projection::lots::PositionFailure;
+use crate::projection::{ProjectionError, QuantityFold};
+use crate::rules::{LotRuleVersion, RuleRegistry};
 
 /// Account turnover over an interval.
 ///
@@ -209,6 +213,8 @@ pub enum ObserveError {
     #[error(transparent)]
     Correction(#[from] CorrectionError),
     #[error(transparent)]
+    Projection(Box<ProjectionError>),
+    #[error(transparent)]
     Numeric(#[from] NumericError),
 }
 
@@ -219,6 +225,8 @@ pub struct ObservedTotals {
     cash_closing: BTreeMap<CurrencyCode, PostedMinor>,
     positions_opening: BTreeMap<InstrumentId, Quantity>,
     positions_closing: BTreeMap<InstrumentId, Quantity>,
+    position_refusals: BTreeMap<(BalancePoint, InstrumentId), PositionFailure>,
+    split_remainders: BTreeMap<(BalancePoint, InstrumentId), Quantity>,
     turnover: BTreeMap<CurrencyCode, Turnover>,
     fees: BTreeMap<CurrencyCode, PostedMinor>,
     income: BTreeMap<CurrencyCode, PostedMinor>,
@@ -266,6 +274,20 @@ impl ObservedTotals {
             BalancePoint::Opening => self.positions_opening.get(&instrument).copied(),
             BalancePoint::Closing => self.positions_closing.get(&instrument).copied(),
         }
+    }
+
+    #[must_use]
+    pub fn position_refusal(
+        &self,
+        at: BalancePoint,
+        instrument: InstrumentId,
+    ) -> Option<PositionFailure> {
+        self.position_refusals.get(&(at, instrument)).copied()
+    }
+
+    #[must_use]
+    pub fn split_remainder(&self, at: BalancePoint, instrument: InstrumentId) -> Option<Quantity> {
+        self.split_remainders.get(&(at, instrument)).copied()
     }
 
     #[must_use]
@@ -378,6 +400,10 @@ pub fn observe(
     account: AccountId,
     period: AssertionPeriod,
 ) -> Result<ObservedTotals, ObserveError> {
+    let exchange = events.iter().any(|event| {
+        event.account == account
+            && (quantity::uses_exchange_clock(event) || crate::projection::is_legacy_split(event))
+    });
     let mut opening = Balances::new();
     let mut closing = Balances::new();
     // A fresh fold that sees only events dated exactly `period.from`: its
@@ -402,21 +428,28 @@ pub fn observe(
 
         for (moment, fold) in &mut baseline_folds {
             if moment.covers(date) {
-                fold.apply(event)?;
+                fold.apply_cash(event)?;
             }
         }
 
+        let apply = |fold: &mut Balances| {
+            if exchange || event.account != account {
+                fold.apply_cash(event)
+            } else {
+                fold.apply(event)
+            }
+        };
         let touches_us = event.legs.iter().any(|leg| leg.account == account);
         if date < period.from {
-            opening.apply(event)?;
-            closing.apply(event)?;
+            apply(&mut opening)?;
+            apply(&mut closing)?;
             if touches_us {
                 totals.before.include(date);
             }
         } else if period.contains(date) {
-            closing.apply(event)?;
+            apply(&mut closing)?;
             if date == period.from {
-                boundary.apply(event)?;
+                apply(&mut boundary)?;
             }
             if touches_us {
                 totals.within.include(date);
@@ -429,14 +462,18 @@ pub fn observe(
 
     snapshot_cash(&opening, account, &mut totals.cash_opening);
     snapshot_cash(&closing, account, &mut totals.cash_closing);
-    snapshot_positions(&opening, account, &mut totals.positions_opening);
-    snapshot_positions(&closing, account, &mut totals.positions_closing);
     snapshot_cash(&boundary, account, &mut totals.cash_excluded_from_opening);
-    snapshot_positions(
-        &boundary,
-        account,
-        &mut totals.position_excluded_from_opening,
-    );
+    if exchange {
+        observe_exchange_positions(events, account, period, &mut totals)?;
+    } else {
+        snapshot_positions(&opening, account, &mut totals.positions_opening);
+        snapshot_positions(&closing, account, &mut totals.positions_closing);
+        snapshot_positions(
+            &boundary,
+            account,
+            &mut totals.position_excluded_from_opening,
+        );
+    }
     // The anchor is asked of the whole journal, not of the interval: what
     // asserts the state before an account's first movement is a fact about the
     // account, and asking it per interval would make a March figure anchored
@@ -444,6 +481,59 @@ pub fn observe(
     record_anchors(&OpeningAnchors::of(events), account, &mut totals);
     record_baselines(&chosen, &baseline_folds, account, &mut totals);
     Ok(totals)
+}
+
+fn observe_exchange_positions(
+    events: &[&Event],
+    account: AccountId,
+    period: AssertionPeriod,
+    totals: &mut ObservedTotals,
+) -> Result<(), ObserveError> {
+    let selected = quantity::select_effective(events, QuantityCut::Through(period.to));
+    let mut effects = selected
+        .into_iter()
+        .filter(|event| event.account == account)
+        .peekable();
+    let rules = RuleRegistry::with_defaults();
+    let mut fold = QuantityFold::with_rule(LotRuleVersion(1));
+    for at in [BalancePoint::Opening, BalancePoint::Closing] {
+        while let Some(event) = effects
+            .next_if(|event| at == BalancePoint::Closing || quantity::day(event) < period.from)
+        {
+            fold.apply_with_rules(event, &rules)
+                .map_err(|error| ObserveError::Projection(Box::new(error)))?;
+        }
+        let positions = match at {
+            BalancePoint::Opening => &mut totals.positions_opening,
+            BalancePoint::Closing => &mut totals.positions_closing,
+        };
+        snapshot_positions(fold.balances(), account, positions);
+        for failure in fold.book().unprojected() {
+            positions.remove(&failure.key.instrument);
+            totals
+                .position_refusals
+                .insert((at, failure.key.instrument), failure.reason);
+        }
+        for (&instrument, &quantity) in positions.iter() {
+            if fold
+                .balances()
+                .split_boundary(&PositionKey {
+                    account,
+                    instrument,
+                })
+                .is_some()
+            {
+                let remainder = quantity.0.inner().fract();
+                if !remainder.is_zero() {
+                    totals.split_remainders.insert(
+                        (at, instrument),
+                        Quantity(crate::numeric::decimal::Dec::new(remainder)),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every cash balance any source stated about this account, anywhere in the

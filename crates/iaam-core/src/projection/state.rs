@@ -183,6 +183,11 @@ impl LedgerState {
         &self.coverage
     }
 
+    pub(super) fn set_quantity(&mut self, balances: Balances, book: LotBook) {
+        self.balances = balances;
+        self.book = book;
+    }
+
     pub(super) const fn parts_mut(&mut self) -> (&mut Balances, &mut LotBook, &mut FlowLog) {
         (&mut self.balances, &mut self.book, &mut self.flows)
     }

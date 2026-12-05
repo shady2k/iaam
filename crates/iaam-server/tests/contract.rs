@@ -36460,6 +36460,69 @@ async fn a_market_sync_through_the_route_records_the_quote_it_fetched() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Counts source calls and never answers with anything useful: a test that
+/// expects no outbound request must fail if one happens.
+struct CountingMarketSource {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl OutboundHttp for CountingMarketSource {
+    async fn send(&self, request: iaam_http::HttpRequest) -> Result<OutboundResponse, AppError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("the source was called for a request refused before it: {request:?}");
+    }
+}
+
+/// A bond whose catalogue identity the store does not hold is refused by name
+/// before the source is called and before a run is written.
+///
+/// The complaint this pins down was a 500 `store_unavailable` wrapping a
+/// foreign-key failure: the cause lived in the store and the caller learned
+/// nothing. The refusal is the catalogue's answer, and it is cheap: no lease,
+/// no outbound request, no run row to explain later.
+#[tokio::test]
+async fn a_market_sync_for_an_unknown_instrument_answers_not_found_before_the_source() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (harness, path) = harness_on_disk_with_http(Arc::new(CountingMarketSource {
+        calls: calls.clone(),
+    }))
+    .await;
+    let body = json!({
+        "source": {
+            "source": "moex",
+            "instrument": Uuid::new_v4(),
+            "engine": "stock",
+            "market": "bonds",
+            "board": "TQOB",
+            "secid": "SU26212RMFS9"
+        },
+        "from": "2026-08-20",
+        "to": "2026-08-26"
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/market/sync", &harness.owner_token, &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    assert_eq!(response["code"], "not_found", "{response}");
+    let message = response["message"].as_str().unwrap_or_default();
+    assert!(message.contains("instrument"), "{message}");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the source is not called for an identity the catalogue refuses"
+    );
+    let runs: i64 = SqliteStore::open(&path)
+        .expect("second connection")
+        .connection()
+        .query_row("SELECT COUNT(*) FROM sync_runs", [], |row| row.get(0))
+        .expect("run rows");
+    assert_eq!(runs, 0, "a refused request writes no run");
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Sync the CBR key rate through a market source that fails with `error`.
 async fn market_sync_through_failing_source(error: AppError) -> (StatusCode, HeaderMap, Value) {
     let harness = harness_with_http(Arc::new(FailingMarket { error })).await;

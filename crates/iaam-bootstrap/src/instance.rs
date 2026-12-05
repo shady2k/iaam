@@ -53,6 +53,7 @@ pub enum InstanceError {
 pub fn open_database(place: &Place) -> Result<SqliteStore, InstanceError> {
     let opened = SqliteStore::open_existing(&place.path).and_then(|mut store| {
         iaam_app::adapters::sqlite::refresh_broker_operation_dictionaries(&mut store)?;
+        iaam_app::adapters::sqlite::refresh_market_source_codes(&mut store)?;
         Ok(store)
     });
     opened.map_err(|source| match source {

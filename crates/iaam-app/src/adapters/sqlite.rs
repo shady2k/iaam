@@ -26,7 +26,9 @@ use crate::ports::{
     TxResult, UnresolvedAccountSourceView, UnresolvedAccountView,
 };
 use crate::ports::{
-    AccruedInterestRow, Coverage, FxRow, KeyRateRow, PriceRow, RunHandle, RunOutcome, SeriesKey,
+    AccruedInterestRow, CouponPeriodRow, Coverage, FxRow, IssueTermsRow, KeyRateRow,
+    OfferWindowRow, PriceRow, PrincipalRepaymentRow, RunHandle, RunOutcome, ScheduleSnapshotRow,
+    SeriesKey, SnapshotOutcome,
 };
 use crate::tokens::{hash_token, secret_hex};
 use async_trait::async_trait;
@@ -94,6 +96,37 @@ pub fn refresh_broker_operation_dictionaries(
             })?;
         refresh_broker_operation_dictionary(store, &code)?;
     }
+    Ok(())
+}
+
+/// Seed the exchange's code dictionary from this build's knowledge.
+///
+/// The schedule is translated through these codes: `SUR` and `RUB` are one
+/// rouble, `maturity` returns principal, and an unknown wording is refused by
+/// name. Without the seed a fresh instance has no rouble in the dictionary and
+/// every bond schedule is refused, so no bond is ever valued.
+///
+/// `INSERT OR IGNORE`: the table is written once and then edited in the
+/// database, and seeding never overwrites the owner's decision.
+pub fn refresh_market_source_codes(store: &mut SqliteStore) -> Result<(), iaam_store::StoreError> {
+    use iaam_market::moex::dictionary_seed::MOEX_SOURCE_CODES;
+    use iaam_store::market_source_codes::SourceCodeEntry;
+    let entries: Vec<_> = MOEX_SOURCE_CODES
+        .iter()
+        .map(|(domain, source_code, meaning)| SourceCodeEntry {
+            domain: (*domain).to_owned(),
+            source_code: (*source_code).to_owned(),
+            meaning: (*meaning).to_owned(),
+        })
+        .collect();
+    let outcome =
+        store.extend_market_source_codes("moex-iss", "embedded MOEX ISS dictionary", &entries)?;
+    tracing::info!(
+        phase = "refresh_market_dictionary",
+        added = outcome.added,
+        already_known = outcome.already_known,
+        "MOEX ISS code dictionary refreshed"
+    );
     Ok(())
 }
 
@@ -675,6 +708,58 @@ impl StoreTx for TransactionHandle<'_> {
         self.store
             .record_answer_receipt_within(owner, session, question, receipt)
             .map_err(import_session_error)
+    }
+
+    fn market_source_codes(
+        &mut self,
+        source_id: &str,
+        domain: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, AppError> {
+        self.store
+            .market_source_codes(source_id, domain)
+            .map_err(store_error)
+    }
+
+    fn record_schedule_snapshot(
+        &mut self,
+        header: &ScheduleSnapshotRow,
+        coupon_periods: &[CouponPeriodRow],
+        principal_repayments: &[PrincipalRepaymentRow],
+        offer_windows: &[OfferWindowRow],
+    ) -> Result<SnapshotOutcome, AppError> {
+        self.store
+            .record_schedule_snapshot_within(
+                header,
+                coupon_periods,
+                principal_repayments,
+                offer_windows,
+            )
+            .map_err(store_error)
+    }
+
+    fn record_schedule_completeness(
+        &mut self,
+        snapshot_id: &str,
+        fetch_exhausted: bool,
+        structurally_validated: bool,
+        incomplete_reason: Option<&str>,
+        pages_seen: &[u32],
+    ) -> Result<(), AppError> {
+        self.store
+            .record_schedule_completeness_within(
+                snapshot_id,
+                fetch_exhausted,
+                structurally_validated,
+                incomplete_reason,
+                pages_seen,
+            )
+            .map_err(store_error)
+    }
+
+    fn record_issue_terms(&mut self, row: &IssueTermsRow) -> Result<(), AppError> {
+        self.store
+            .record_issue_terms_within(row)
+            .map_err(store_error)
     }
 
     fn record_prices(

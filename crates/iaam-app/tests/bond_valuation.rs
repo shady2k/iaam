@@ -1,0 +1,552 @@
+//! A bond's market sync reads the evidence its price is quoted against.
+//!
+//! The price of a bond is a percentage of a principal that only the payment
+//! schedule and the issue terms name, and its money value includes the coupon
+//! accrued by the report date. This test runs the штатный market sync against
+//! a fully synthetic issue and reads both reports back: the assets snapshot
+//! carries the money value, and the returns report values the same holding on
+//! its remaining face without counting the accrued coupon twice.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use iaam_app::AppServices;
+use iaam_app::adapters::sqlite::SqliteAdapter;
+use iaam_app::error::AppError;
+use iaam_app::ports::{
+    AccountView, Clock, CustodyUpsert, InstrumentUpsert, OutboundHttp, OutboundResponse, Principal,
+    Scope,
+};
+use iaam_app::scenarios::reports::{HeldScope, ReturnsQuery, asset_snapshot, returns};
+use iaam_app::sync::{MarketSource, MarketSyncRequest, sync_market};
+use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
+use iaam_core::custody::CustodyOrigin;
+use iaam_core::event::provenance::ParserVersion;
+use iaam_core::ids::{AccountId, CustodyId, InstrumentId, OwnerId, SourceId};
+use iaam_core::instrument::{CurrencyRoles, InstrumentKind};
+use iaam_core::money::CurrencyCode;
+use iaam_core::numeric::decimal::Dec;
+use iaam_core::valuation::{FxSource, FxTable};
+use iaam_http::HttpRequest;
+use iaam_ingest::dedup::IdentityScope;
+use iaam_ingest::operation::{OperationDates, OperationKind, PARSER_VERSION};
+use iaam_ingest::{SubmittedOperation, normalize};
+use iaam_store::SqliteStore;
+use iaam_store::reference::InstrumentRecord;
+use rust_decimal::Decimal;
+use time::Date;
+use time::macros::date;
+use uuid::Uuid;
+
+/// The issue these fixtures describe. Fictional from end to end: no owner's
+/// data and no real security.
+const SECID: &str = "SU0000TEST01";
+
+/// One trading day, quoted as a percentage of the remaining face value.
+///
+/// `ACCINT` is what the exchange stated; the assets snapshot computes the
+/// accrued coupon from the schedule instead, and the two are deliberately not
+/// assumed equal.
+const HISTORY: &str = r#"{
+  "history": {
+    "columns": ["BOARDID", "TRADEDATE", "CLOSE", "CURRENCYID", "TRADINGSESSION",
+                "ACCINT", "FACEUNIT"],
+    "data": [["TQOB", "2026-08-26", 53.199, "SUR", 3, 2.09, "SUR"]]
+  }
+}"#;
+
+/// Two coupon periods and two principal returns.
+///
+/// The closed chain, the tail meeting the last return, and shares summing to
+/// 100% are the three structural invariants of the MOEX profile: the schedule
+/// validates, so the issue may be valued. The first return falls before the
+/// report date, so the remaining face is 500 rather than 1000.
+const BONDIZATION: &str = r#"{
+  "amortizations": {
+    "columns": ["isin", "amortdate", "facevalue", "initialfacevalue", "faceunit",
+                "valueprc", "value", "data_source", "secid", "primary_boardid"],
+    "data": [
+      ["RU000TEST0001", "2026-08-15", 1000, 1000, "RUB", 50, 500, "amortization",
+       "SU0000TEST01", "TQOB"],
+      ["RU000TEST0001", "2027-02-15", 1000, 1000, "RUB", 50, 500, "amortization",
+       "SU0000TEST01", "TQOB"]
+    ]
+  },
+  "coupons": {
+    "columns": ["isin", "coupondate", "recorddate", "startdate", "value",
+                "valueprc", "faceunit", "secid", "primary_boardid"],
+    "data": [
+      ["RU000TEST0001", "2026-08-15", "2026-08-13", "2026-02-15", 35, 7, "RUB",
+       "SU0000TEST01", "TQOB"],
+      ["RU000TEST0001", "2027-02-15", "2027-02-13", "2026-08-15", 35, 7, "RUB",
+       "SU0000TEST01", "TQOB"]
+    ]
+  },
+  "offers": {
+    "columns": ["offerdate", "offertype"],
+    "data": []
+  }
+}"#;
+
+/// The issue terms: the initial face value and the source's own currency code.
+///
+/// `SUR` is the exchange's code for the rouble; only the seeded dictionary
+/// turns it into money.
+const DESCRIPTION: &str = r#"{
+  "description": {
+    "columns": ["name", "value", "type"],
+    "data": [
+      ["SECID", "SU0000TEST01", "string"],
+      ["ISIN", "RU000TEST0001", "string"],
+      ["MATDATE", "2027-02-15", "date"],
+      ["INITIALFACEVALUE", "1000", "number"],
+      ["FACEUNIT", "SUR", "string"],
+      ["HASDEFAULT", "0", "boolean"],
+      ["HASTECHNICALDEFAULT", "0", "boolean"]
+    ]
+  }
+}"#;
+
+/// What the exchange answers beyond the result set: every block empty, which
+/// is the only way the shared offset says the schedule ended.
+const EMPTY_BONDIZATION: &str = r#"{
+  "amortizations": {
+    "columns": ["amortdate", "valueprc", "data_source"],
+    "data": []
+  },
+  "coupons": {
+    "columns": ["coupondate", "startdate", "value", "valueprc", "faceunit"],
+    "data": []
+  },
+  "offers": {
+    "columns": ["offerdate", "offertype"],
+    "data": []
+  }
+}"#;
+
+struct BondSource;
+
+#[async_trait]
+impl OutboundHttp for BondSource {
+    async fn send(&self, request: HttpRequest) -> Result<OutboundResponse, AppError> {
+        let url = request.url();
+        let body = if url.contains("/bondization.json") {
+            if url.contains("start=0") {
+                BONDIZATION
+            } else {
+                EMPTY_BONDIZATION
+            }
+        } else if url.contains("iss.only=description") {
+            DESCRIPTION
+        } else if url.contains("/history/engines/stock/markets/bonds/boards/TQOB/securities/") {
+            HISTORY
+        } else {
+            panic!("unexpected request: {url}");
+        };
+        Ok(OutboundResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            raw_hash: format!("{:064x}", body.len()),
+        })
+    }
+}
+
+struct FixedClock(Date);
+
+impl Clock for FixedClock {
+    fn today(&self) -> Date {
+        self.0
+    }
+}
+
+fn dec(text: &str) -> Dec {
+    Dec::new(Decimal::from_str_exact(text).expect("decimal literal"))
+}
+
+fn principal(owner: OwnerId) -> Principal {
+    Principal {
+        token_id: Uuid::new_v4(),
+        owner,
+        scope: Scope::Owner,
+    }
+}
+
+/// Everything one run needs: a file-backed store (report reads use a second
+/// connection), one bond position, and the fixtures as the only source.
+async fn services(path: &std::path::Path) -> AppServices {
+    let mut store = SqliteStore::open(path).expect("market writer");
+    // The same seed the instance applies when it opens a database: without it
+    // no source code is a rouble, and no schedule is accepted.
+    iaam_app::adapters::sqlite::refresh_market_source_codes(&mut store).expect("dictionary seeded");
+    let market_store = SqliteStore::open_existing(path).expect("market reader");
+    let adapter = Arc::new(SqliteAdapter::new(store));
+    let mut services = AppServices::new(
+        adapter.clone(),
+        adapter.clone(),
+        adapter.clone(),
+        adapter,
+        Arc::new(FixedClock(date!(2026 - 08 - 26))),
+    );
+    services.http = Arc::new(BondSource);
+    services.market_store = Arc::new(tokio::sync::Mutex::new(market_store));
+    services
+}
+
+async fn seed_position(
+    services: &AppServices,
+    owner: OwnerId,
+    account: AccountId,
+    custody: CustodyId,
+    instrument: InstrumentId,
+) {
+    let operation = SubmittedOperation {
+        account,
+        kind: OperationKind::OpeningPosition {
+            instrument,
+            custody: Some(custody),
+            quantity: dec("10"),
+            cost_basis_minor: None,
+            currency: CurrencyCode::Rub,
+            assertions: None,
+        },
+        dates: OperationDates {
+            trade: Some(date!(2026 - 08 - 01)),
+            settled: Some(date!(2026 - 08 - 01)),
+            cash_posted: Some(date!(2026 - 08 - 01)),
+            paid: None,
+        },
+        source_time: None,
+        idempotency_key: None,
+        source_operation_id: None,
+        source_position_id: None,
+        source_category: None,
+        owner_category: None,
+        source_code: None,
+        source_kind: None,
+        description: None,
+        counterparty: None,
+    };
+    let event = normalize(
+        &operation,
+        &iaam_ingest::operation::NormalizationContext {
+            owner,
+            source: SourceId::new_random(),
+            parser_version: ParserVersion(PARSER_VERSION.to_owned()),
+        },
+    )
+    .unwrap_or_else(|error| panic!("normalize position: {error:?}"))
+    .event;
+    services
+        .store
+        .append_events(vec![event], IdentityScope::Source)
+        .await
+        .expect("position appended");
+}
+
+struct Fixture {
+    owner: OwnerId,
+    instrument: InstrumentId,
+    contour: ContourDefinition,
+    services: AppServices,
+    _directory: std::path::PathBuf,
+}
+
+async fn fixture() -> Fixture {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let custody = CustodyId::new_random();
+    let path = std::env::temp_dir().join(format!("iaam-bond-valuation-{}.db", Uuid::new_v4()));
+    let services = services(&path).await;
+    services
+        .directory
+        .record_custody_place(
+            owner,
+            CustodyUpsert {
+                id: custody,
+                title: "Main Custody".to_owned(),
+                institution: None,
+                origin: CustodyOrigin::Declared,
+            },
+        )
+        .await
+        .expect("custody place");
+    services
+        .store
+        .upsert_account(
+            owner,
+            AccountView {
+                id: account,
+                title: "broker".to_owned(),
+                institution: None,
+            },
+        )
+        .await
+        .expect("account");
+    let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+    services
+        .store
+        .insert_contour_version(owner, contour.clone(), "bond".to_owned(), vec![account])
+        .await
+        .expect("contour");
+    services
+        .directory
+        .record_instrument(InstrumentUpsert {
+            id: instrument,
+            kind: Some(InstrumentKind::Bond),
+            symbol: SECID.to_owned(),
+            title: "Test bond".to_owned(),
+            currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+            lineage: None,
+            metadata: None,
+        })
+        .await
+        .expect("instrument");
+    seed_position(&services, owner, account, custody, instrument).await;
+    // The market store keeps its own catalogue row: the price row's foreign
+    // key names it, exactly as a catalogue registered by a broker sync would.
+    services
+        .market_store
+        .lock()
+        .await
+        .upsert_instrument(&InstrumentRecord {
+            id: instrument,
+            kind: Some(InstrumentKind::Bond),
+            symbol: SECID.to_owned(),
+            title: "Test bond".to_owned(),
+            currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+            lineage: None,
+            metadata: None,
+            blocked_tca_flag: false,
+        })
+        .expect("market instrument");
+    Fixture {
+        owner,
+        instrument,
+        contour,
+        services,
+        _directory: path,
+    }
+}
+
+fn sync_request(instrument: InstrumentId) -> MarketSyncRequest {
+    MarketSyncRequest {
+        source: MarketSource::Moex {
+            engine: "stock".to_owned(),
+            market: "bonds".to_owned(),
+            board: "TQOB".to_owned(),
+            secid: SECID.to_owned(),
+            instrument,
+        },
+        from: date!(2026 - 08 - 26),
+        to: date!(2026 - 08 - 26),
+    }
+}
+
+fn returns_query(contour: &ContourDefinition) -> ReturnsQuery {
+    ReturnsQuery {
+        contour: contour.id(),
+        contour_version: Some(contour.version()),
+        as_of: Some(date!(2026 - 08 - 26)),
+        report_currency: CurrencyCode::Rub,
+        fx: FxTable::new(FxSource::OwnerSupplied),
+        lot_rule: iaam_core::rules::LotRuleVersion(1),
+        held: HeldScope::None,
+    }
+}
+
+#[tokio::test]
+async fn one_market_sync_makes_a_bond_worth_money_in_assets_and_returns() {
+    let fixture = fixture().await;
+    let result = sync_market(
+        fixture.services.store.as_ref(),
+        fixture.services.http.as_ref(),
+        sync_request(fixture.instrument),
+    )
+    .await
+    .expect("market sync");
+    assert!(result.published(), "{result:?}");
+
+    let assets = asset_snapshot(
+        &fixture.services,
+        &principal(fixture.owner),
+        fixture.contour.id(),
+        Some(fixture.contour.version()),
+        date!(2026 - 08 - 26),
+        &HeldScope::None,
+    )
+    .await
+    .expect("assets")
+    .snapshot;
+    let holding = assets
+        .positions
+        .holdings
+        .iter()
+        .find(|holding| holding.instrument == fixture.instrument)
+        .expect("the bond is in the snapshot");
+    // 53.199% of the remaining 500 = 265.995, plus the coupon accrued over
+    // 11 of the period's 184 days (35 × 11/184 = 2.09), for 10 bonds.
+    assert_eq!(
+        holding.value,
+        Some(iaam_core::money::CalcMoney::new(
+            dec("2680.85"),
+            CurrencyCode::Rub
+        )),
+        "the bond is worth money, principal plus accrued coupon: {holding:?}"
+    );
+
+    let report = returns(
+        &fixture.services,
+        &principal(fixture.owner),
+        &returns_query(&fixture.contour),
+    )
+    .await
+    .expect("returns")
+    .report;
+    assert_eq!(
+        report.data_quality.position_coverage.evaluated_positions, 1,
+        "the bond is valued: {:?}",
+        report.data_quality.position_coverage
+    );
+    // The returns contract keeps `terminal_value` on the clean price: the
+    // accrued coupon is a separate, realizable-only field, never added here.
+    assert_eq!(
+        report.terminal_value.value(),
+        Some(&dec("2659.95")),
+        "terminal value is the clean price on the remaining face: {:?}",
+        report.terminal_value
+    );
+    // The accrued coupon lives in its own field and is never folded into the
+    // terminal value. A closing price is indicative, not an exit price, so the
+    // field states why it is not realizable instead of naming a figure a sale
+    // could not produce — and the terminal value above stays clean.
+    assert!(
+        matches!(
+            report
+                .liquidation_value_before_exit_costs_and_tax
+                .accrued_interest_payable_on_termination,
+            iaam_core::returns::Computed::NotComputable {
+                reason: iaam_core::returns::NotComputable::ExitNotExecutable
+            }
+        ),
+        "the separate accrued-interest field survives with its own reason: {:?}",
+        report.liquidation_value_before_exit_costs_and_tax
+    );
+}
+
+/// The same issue, but the source's last page lost its final coupon. The
+/// period chain closes early and no longer meets the last principal return —
+/// exactly the truncation the structural profile exists to catch.
+const TRUNCATED_BONDIZATION: &str = r#"{
+  "amortizations": {
+    "columns": ["isin", "amortdate", "facevalue", "initialfacevalue", "faceunit",
+                "valueprc", "value", "data_source", "secid", "primary_boardid"],
+    "data": [
+      ["RU000TEST0001", "2026-08-15", 1000, 1000, "RUB", 50, 500, "amortization",
+       "SU0000TEST01", "TQOB"],
+      ["RU000TEST0001", "2027-02-15", 1000, 1000, "RUB", 50, 500, "amortization",
+       "SU0000TEST01", "TQOB"]
+    ]
+  },
+  "coupons": {
+    "columns": ["isin", "coupondate", "recorddate", "startdate", "value",
+                "valueprc", "faceunit", "secid", "primary_boardid"],
+    "data": [
+      ["RU000TEST0001", "2026-08-15", "2026-08-13", "2026-02-15", 35, 7, "RUB",
+       "SU0000TEST01", "TQOB"]
+    ]
+  },
+  "offers": {
+    "columns": ["offerdate", "offertype"],
+    "data": []
+  }
+}"#;
+
+struct TruncatedSource;
+
+#[async_trait]
+impl OutboundHttp for TruncatedSource {
+    async fn send(&self, request: HttpRequest) -> Result<OutboundResponse, AppError> {
+        let url = request.url();
+        let body = if url.contains("/bondization.json") {
+            if url.contains("start=0") {
+                TRUNCATED_BONDIZATION
+            } else {
+                EMPTY_BONDIZATION
+            }
+        } else if url.contains("iss.only=description") {
+            DESCRIPTION
+        } else {
+            HISTORY
+        };
+        Ok(OutboundResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            raw_hash: format!("{:064x}", body.len()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_incomplete_schedule_is_evidence_and_does_not_withhold_the_prices() {
+    let fixture = fixture().await;
+    let result = sync_market(
+        fixture.services.store.as_ref(),
+        &TruncatedSource,
+        sync_request(fixture.instrument),
+    )
+    .await
+    .expect("market sync");
+    assert!(
+        result.published(),
+        "a truncated schedule does not block valid prices: {result:?}"
+    );
+
+    let store = fixture.services.market_store.lock().await;
+    let prices: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM price_observations", [], |row| {
+            row.get(0)
+        })
+        .expect("price count");
+    assert!(prices > 0, "the price the source answered for is published");
+    let snapshots: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM schedule_snapshots", [], |row| {
+            row.get(0)
+        })
+        .expect("snapshot count");
+    assert_eq!(snapshots, 1, "the truncated schedule is kept as evidence");
+    let validated: i64 = store
+        .connection()
+        .query_row(
+            "SELECT structurally_validated FROM schedule_completeness LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("completeness verdict");
+    assert_eq!(validated, 0, "and is not usable for calculation");
+    drop(store);
+
+    let assets = asset_snapshot(
+        &fixture.services,
+        &principal(fixture.owner),
+        fixture.contour.id(),
+        Some(fixture.contour.version()),
+        date!(2026 - 08 - 26),
+        &HeldScope::None,
+    )
+    .await
+    .expect("assets")
+    .snapshot;
+    let holding = assets
+        .positions
+        .holdings
+        .iter()
+        .find(|holding| holding.instrument == fixture.instrument)
+        .expect("the bond is in the snapshot");
+    assert_eq!(
+        holding.value, None,
+        "no principal is invented for a schedule that does not prove one: {holding:?}"
+    );
+}

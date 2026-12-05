@@ -248,10 +248,15 @@ pub fn schedule_from_store(
     let terms = store
         .issue_terms_at_or_before(&instrument_id, MOEX_ISS_SOURCE_ID, knowledge_as_of)
         .map_err(|error| AppError::Store(error.to_string()))?;
+    // The source states the face currency in its own codes (`SUR` for the
+    // rouble), and the dictionary is where those codes become money.
+    let currencies = store
+        .market_source_codes(MOEX_ISS_SOURCE_ID, "currency")
+        .map_err(|error| AppError::Store(error.to_string()))?;
     let schedule = iaam_core::bond::BondSchedule {
         periods: accrual_periods_from_snapshot(&snapshot)?,
         principal_returns: principal_returns_from_snapshot(&snapshot)?,
-        initial_principal: initial_principal_from_terms(terms.as_ref()),
+        initial_principal: initial_principal_from_terms(terms.as_ref(), &currencies),
         offer_windows: offer_windows_from_snapshot(&snapshot, instrument, offer_kinds)?,
         completeness: schedule_completeness_from_row(completeness_row.as_ref()),
         default_flags: default_flags_from_terms(terms.as_ref()),
@@ -273,11 +278,24 @@ pub fn default_flags_from_terms(row: Option<&IssueTermsRow>) -> Option<DefaultFl
 /// Currency is mandatory: a face value without a currency is not a number but a guess.
 /// An unparsed value yields `None`, because «face value is unknown»
 /// and «face value is zero» require different actions from the owner (§4.9).
+///
+/// The row keeps the source's own code, so a code the core does not know as a
+/// currency is translated through the source dictionary first: `SUR` and `RUB`
+/// are one rouble there, and reading only the core's codes would leave every
+/// OFZ without a principal.
 #[must_use]
-pub fn initial_principal_from_terms(terms: Option<&IssueTermsRow>) -> Option<PerUnitAmount> {
+pub fn initial_principal_from_terms(
+    terms: Option<&IssueTermsRow>,
+    currencies: &BTreeMap<String, String>,
+) -> Option<PerUnitAmount> {
     let terms = terms?;
     let value = terms.initial_face_value.as_ref()?.parse::<Decimal>().ok()?;
-    let currency = CurrencyCode::from_code(terms.face_currency_code.as_ref()?)?;
+    let code = terms.face_currency_code.as_ref()?;
+    let currency = CurrencyCode::from_code(code).or_else(|| {
+        currencies
+            .get(code)
+            .and_then(|meaning| CurrencyCode::from_code(meaning))
+    })?;
     Some(PerUnitAmount::new(Dec::new(value), currency))
 }
 
@@ -613,11 +631,15 @@ mod tests {
         }
     }
 
+    fn no_currencies() -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
     #[test]
     fn the_initial_face_value_travels_from_the_terms_row() {
         let terms = terms_row(Some("1000"), Some("RUB"));
         assert_eq!(
-            initial_principal_from_terms(Some(&terms)),
+            initial_principal_from_terms(Some(&terms), &no_currencies()),
             Some(PerUnitAmount::new(
                 Dec::new("1000".parse().expect("face value")),
                 CurrencyCode::Rub
@@ -626,26 +648,56 @@ mod tests {
     }
 
     #[test]
+    fn the_sources_own_currency_code_is_translated_through_the_dictionary() {
+        // The terms keep `SUR`; the schedule keeps `RUB`. Without the
+        // dictionary the initial principal of every OFZ would be unknown and
+        // no bond would be valued at all.
+        let terms = terms_row(Some("1000"), Some("SUR"));
+        let currencies = BTreeMap::from([("SUR".to_owned(), "RUB".to_owned())]);
+        assert_eq!(
+            initial_principal_from_terms(Some(&terms), &currencies),
+            Some(PerUnitAmount::new(
+                Dec::new("1000".parse().expect("face value")),
+                CurrencyCode::Rub
+            ))
+        );
+        assert_eq!(
+            initial_principal_from_terms(Some(&terms), &no_currencies()),
+            None,
+            "an untranslated source code is not a currency"
+        );
+    }
+
+    #[test]
     fn a_face_value_without_a_currency_is_unknown_and_never_zero() {
         let terms = terms_row(Some("1000"), None);
-        assert_eq!(initial_principal_from_terms(Some(&terms)), None);
+        assert_eq!(
+            initial_principal_from_terms(Some(&terms), &no_currencies()),
+            None
+        );
     }
 
     #[test]
     fn a_missing_face_value_is_unknown_and_never_zero() {
         let terms = terms_row(None, Some("RUB"));
-        assert_eq!(initial_principal_from_terms(Some(&terms)), None);
+        assert_eq!(
+            initial_principal_from_terms(Some(&terms), &no_currencies()),
+            None
+        );
     }
 
     #[test]
     fn a_malformed_face_value_is_unknown_and_does_not_panic() {
         let terms = terms_row(Some("not a number"), Some("RUB"));
-        assert_eq!(initial_principal_from_terms(Some(&terms)), None);
+        assert_eq!(
+            initial_principal_from_terms(Some(&terms), &no_currencies()),
+            None
+        );
     }
 
     #[test]
     fn missing_terms_make_the_initial_principal_unknown() {
-        assert_eq!(initial_principal_from_terms(None), None);
+        assert_eq!(initial_principal_from_terms(None, &no_currencies()), None);
     }
 
     const FIXTURE: &str = include_str!("../../../tests/fixtures/market/moex-iss-history-sber.json");

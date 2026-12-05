@@ -67,6 +67,11 @@ pub struct ChannelOperation {
     pub change_original: Option<ChannelMoney>,
     pub price: Option<Dec>,
     pub accrued_interest: Option<Dec>,
+    /// The currency a trade states for its price and quantity. A transaction
+    /// row carries its money whole and leaves this absent; a `/trades` row
+    /// states no money at all, so the currency is what the adapter needs to
+    /// turn its price into one.
+    pub currency: Option<CurrencyCode>,
     /// The transaction's own grouping, verbatim, when the wire printed one.
     ///
     /// Deliberately NOT defaulted to `category`: the category is the
@@ -373,6 +378,7 @@ fn parse_operation(item: RawTransaction, raw: Value) -> ChannelOperation {
         change_original,
         price,
         accrued_interest,
+        currency: None,
         transaction_category: nonempty(item.transaction_category),
         transaction_name: nonempty(item.transaction_name),
         deduplication_key: operation_id.clone(),
@@ -393,6 +399,7 @@ fn rejected_operation(raw: Value, reason: ParseError) -> ChannelOperation {
         change_original: None,
         price: None,
         accrued_interest: None,
+        currency: None,
         transaction_category: None,
         transaction_name: None,
         deduplication_key: String::new(),
@@ -525,6 +532,137 @@ fn nonempty(value: Option<String>) -> Option<String> {
 
 fn parse_json<T: DeserializeOwned>(body: &str) -> Result<T, ParseError> {
     serde_json::from_str(body).map_err(|error| ParseError::Json(error.to_string()))
+}
+
+/// Parse a trades answer (`GET /v1/accounts/{id}/trades`).
+///
+/// A trade is not a transaction: it carries no category, no money change and
+/// no commission, only `trade_id`, a side, a symbol, a size, a price, the
+/// currency and the accrued interest. Every row becomes a [`ChannelOperation`]
+/// with the side normalized to the channel's `BUY`/`SELL` words, so one row
+/// of this endpoint and one row of a trade-carrying transaction page read the
+/// same way. A row that cannot be read is refused with its reason and its
+/// original JSON, exactly as a transaction row is.
+pub fn parse_trades(body: &str) -> Result<Vec<ChannelOperation>, ParseError> {
+    let response: RawTradesResponse = parse_json(body)?;
+    let trades = response
+        .trades
+        .ok_or(ParseError::MissingField { field: "trades" })?;
+    Ok(trades
+        .into_iter()
+        .map(
+            |raw| match serde_json::from_value::<RawAccountTrade>(raw.clone()) {
+                Ok(item) => parse_account_trade(item, raw),
+                Err(error) => rejected_operation(raw, ParseError::Json(error.to_string())),
+            },
+        )
+        .collect())
+}
+
+fn parse_account_trade(item: RawAccountTrade, raw: Value) -> ChannelOperation {
+    let mut rejection = None;
+    let operation_id = required_or_reject(item.trade_id, "trade_id", &mut rejection);
+    let timestamp = date_or_reject(item.timestamp, "timestamp", &mut rejection);
+    let source_kind = side_or_reject(item.side, &mut rejection);
+    let quantity = keep_or_reject(
+        item.size
+            .as_ref()
+            .map(|value| parse_quantity(value, "size"))
+            .transpose(),
+        &mut rejection,
+    );
+    let price = keep_or_reject(
+        item.price
+            .as_ref()
+            .map(|value| parse_decimal(value, "price"))
+            .transpose(),
+        &mut rejection,
+    );
+    let accrued_interest = keep_or_reject(
+        item.accrued_interest
+            .as_ref()
+            .map(|value| parse_decimal(value, "accrued_interest"))
+            .transpose(),
+        &mut rejection,
+    );
+    let currency = keep_or_reject(
+        item.currency.as_deref().map(parse_currency).transpose(),
+        &mut rejection,
+    );
+    ChannelOperation {
+        date: timestamp,
+        operation_id: operation_id.clone(),
+        source_kind: source_kind.unwrap_or_default(),
+        symbol: nonempty(item.symbol),
+        quantity,
+        payment: None,
+        change_original: None,
+        price,
+        accrued_interest,
+        currency,
+        transaction_category: None,
+        transaction_name: None,
+        deduplication_key: operation_id,
+        parser_version: ParserVersion(FINAM_PARSER_VERSION.to_owned()),
+        raw,
+        rejection,
+    }
+}
+
+/// Finam publishes the side as an enum name and some clients as its number
+/// (`SIDE_BUY = 1`, `SIDE_SELL = 2`). A value neither spelling names is a
+/// refusal, never a guessed direction.
+fn side_or_reject(value: Option<Value>, rejection: &mut Option<ParseError>) -> Option<String> {
+    let bare = value.clone().unwrap_or(Value::Null);
+    let side = match &bare {
+        Value::String(text) => match text.trim().to_ascii_uppercase().as_str() {
+            "SIDE_BUY" | "BUY" => Some("BUY"),
+            "SIDE_SELL" | "SELL" => Some("SELL"),
+            _ => None,
+        },
+        Value::Number(number) => match number.as_i64() {
+            Some(1) => Some("BUY"),
+            Some(2) => Some("SELL"),
+            _ => None,
+        },
+        _ => None,
+    };
+    let side = side.map(str::to_owned);
+    if side.is_none() && rejection.is_none() {
+        *rejection = Some(match &bare {
+            Value::Null => ParseError::MissingField { field: "side" },
+            other => ParseError::InvalidField {
+                field: "side",
+                value: other.to_string(),
+            },
+        });
+    }
+    side
+}
+
+/// The published response is a bare repeated list: the request carries a
+/// limit, and no continuation field exists to read.
+#[derive(Debug, Deserialize)]
+struct RawTradesResponse {
+    trades: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAccountTrade {
+    #[serde(rename = "tradeId", alias = "trade_id")]
+    trade_id: Option<String>,
+    #[serde(rename = "orderId", alias = "order_id")]
+    #[allow(dead_code)]
+    order_id: Option<String>,
+    #[serde(alias = "date")]
+    timestamp: Option<String>,
+    symbol: Option<String>,
+    side: Option<Value>,
+    size: Option<RawQuotation>,
+    price: Option<RawQuotation>,
+    #[serde(rename = "accruedInterest", alias = "accrued_interest")]
+    accrued_interest: Option<RawQuotation>,
+    currency: Option<String>,
 }
 
 /// The published response is a bare repeated list: the request carries a

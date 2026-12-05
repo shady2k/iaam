@@ -5,7 +5,7 @@
 //! division as the T-Invest channel (`adapters/tinkoff.rs`), which is this
 //! module's model.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use iaam_broker::finam::{
     ChannelMoney, ChannelOperation, ChannelOperationKind, FINAM_PARSER_VERSION, FinamClient,
     FinamError, ParseError, parse_asset_description, parse_operations, parse_portfolio,
+    parse_trades,
 };
 use iaam_broker::operation_kind::OperationKindDictionary;
 use iaam_core::event::kind::{FeeOrigin, IncomeKind, TaxOrigin};
@@ -23,7 +24,7 @@ use iaam_core::event::provenance::ParserVersion;
 use iaam_core::ids::{AccountId, InstrumentId, SourceId};
 #[cfg(test)]
 use iaam_core::instrument::AliasNamespace;
-use iaam_core::money::CurrencyCode;
+use iaam_core::money::{CalcMoney, CurrencyCode, Quantity, gross_for_fill, sum_quantities};
 use iaam_core::numeric::decimal::Dec;
 use iaam_core::reconciliation::Dimension;
 use iaam_core::reconciliation::claim::{BalancePoint, ControlClaim};
@@ -157,12 +158,28 @@ impl BrokerChannel for FinamChannel {
         )
         .await?;
         let operations = parse_operations(&body).map_err(parse_error)?;
+        // Finam's transactions carry no trade: the published category enum has
+        // no trade kind, and the live capture over two windows named only
+        // COMMISSION, DEPOSIT and INCOME. Executions live on their own
+        // endpoint, so both are read and both become facts (iaam-8bgnx).
+        let trades_body = bounded(
+            deadline,
+            "the Finam trades request",
+            self.client
+                .get_trades_interval(broker_account, from, to, allowance),
+        )
+        .await?;
+        let trades = parse_trades(&trades_body).map_err(parse_error)?;
         let symbols = Symbols {
             channel: self,
             context,
             broker_account,
         };
-        adapt_operations(account, operations, &self.dictionary, &symbols).await
+        let mut parsed = adapt_operations(account, operations, &self.dictionary, &symbols).await?;
+        let (accepted, quarantined) = adapt_trades(account, trades, &symbols).await?;
+        parsed.accepted.extend(accepted);
+        parsed.quarantined.extend(quarantined);
+        Ok(parsed)
     }
 
     async fn fetch_portfolio(
@@ -657,8 +674,6 @@ async fn adapt_portfolio(
         })
         .collect();
     let mut resolved = Vec::new();
-    let mut seen = HashSet::new();
-    let mut duplicated = HashSet::new();
     for row in parsed.unresolved {
         // A row whose symbol cannot become an instrument is one position's
         // problem, not the whole holdings': what cannot be read is that
@@ -669,12 +684,7 @@ async fn adapt_portfolio(
         // cannot be asked — stop the sync, and each keeps its own
         // classification.
         match symbols.instrument(&row.symbol, at).await {
-            Ok(Resolution::Resolved(instrument)) => {
-                if !seen.insert(instrument) {
-                    duplicated.insert(instrument);
-                }
-                resolved.push((instrument, row));
-            }
+            Ok(Resolution::Resolved(instrument)) => resolved.push((instrument, row)),
             Ok(Resolution::Unresolved(reason)) => refused.push(Quarantined {
                 raw: row.raw,
                 reason,
@@ -710,27 +720,66 @@ async fn adapt_portfolio(
             ) => return Err(error),
         }
     }
+    // One instrument can arrive as several rows: Finam splits one holding
+    // between venues and prints the same paper as `SYMBOL@MISX` and
+    // `SYMBOL@RUSX` (iaam-v46qs.1). Those rows are one position, so their
+    // quantities are summed and the position no longer disappears from the
+    // snapshot. Two rows on the same venue are not a split but a duplicate
+    // the channel cannot resolve, and stay refused as before.
+    let mut grouped = std::collections::BTreeMap::<InstrumentId, Vec<_>>::new();
     for (instrument, row) in resolved {
-        if duplicated.contains(&instrument) {
-            refused.push(Quarantined {
-                raw: row.raw,
-                reason: format!(
-                    "multiple Finam portfolio rows resolve to instrument {}",
-                    instrument.inner()
-                ),
-                dimensions: [Dimension::Positions].into_iter().collect(),
-            });
+        grouped.entry(instrument).or_default().push(row);
+    }
+    for (instrument, rows) in grouped {
+        let venues = rows
+            .iter()
+            .map(|row| venue_of(&row.symbol))
+            .collect::<Option<BTreeSet<_>>>();
+        let split_across_venues = matches!(&venues, Some(venues) if venues.len() == rows.len());
+        // Equal quantities are what two renderings of one holding would carry,
+        // so they point at a duplicate rather than a split and are not summed.
+        let equal_quantities = rows
+            .windows(2)
+            .all(|pair| pair[0].quantity == pair[1].quantity);
+        if rows.len() > 1 && !(split_across_venues && !equal_quantities) {
+            for row in rows {
+                refused.push(Quarantined {
+                    raw: row.raw,
+                    reason: format!(
+                        "multiple Finam portfolio rows resolve to instrument {} on one venue",
+                        instrument.inner()
+                    ),
+                    dimensions: [Dimension::Positions].into_iter().collect(),
+                });
+            }
             continue;
         }
+        let quantities = rows.iter().map(|row| row.quantity).collect::<Vec<_>>();
+        let quantity = match sum_quantities(&quantities) {
+            Ok(quantity) => quantity,
+            Err(_) => {
+                for row in rows {
+                    refused.push(Quarantined {
+                        raw: row.raw,
+                        reason: format!(
+                            "Finam portfolio rows for instrument {} overflow when summed",
+                            instrument.inner()
+                        ),
+                        dimensions: [Dimension::Positions].into_iter().collect(),
+                    });
+                }
+                continue;
+            }
+        };
         claims.push(ControlClaim::PositionQuantity {
             instrument,
-            quantity: row.quantity,
+            quantity,
             at: BalancePoint::Closing,
         });
         observations.push(crate::ports::PortfolioPositionObservation {
             instrument,
             instrument_type: None,
-            quantity: row.quantity,
+            quantity,
             quantity_lots: None,
             blocked: None,
             blocked_lots: None,
@@ -747,6 +796,14 @@ async fn adapt_portfolio(
         observed_at,
         position_time: None,
     })
+}
+
+/// The venue suffix a portfolio symbol carries (`SYMBOL@MISX`), when it
+/// names one. A symbol without a suffix names no venue and cannot prove that
+/// two rows are different parts of one holding rather than a duplicate.
+fn venue_of(symbol: &str) -> Option<&str> {
+    let (instrument, venue) = symbol.rsplit_once('@')?;
+    (!instrument.is_empty() && !venue.trim().is_empty()).then_some(venue)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -896,6 +953,146 @@ fn row_unparsable(detail: impl Into<String>) -> RowRefusal {
         reason: detail.into(),
         dimensions: BTreeSet::new(),
     }
+}
+
+/// Turns the executions read from `GET /v1/accounts/{id}/trades` into facts.
+///
+/// A trade row states a side, a symbol, a size, a price and the currency, and
+/// no money at all. The live contract settles two questions the row itself
+/// cannot answer (ALX-2965, 2026-12-06): a bond's `price` is money per unit —
+/// not a percentage of face, which is how the portfolio quotes the same bond —
+/// and `accrued_interest` is the whole trade's interest, not an amount per
+/// unit. So the gross is `price × size` in the stated currency, and the
+/// accrued interest is added once, exactly as the row printed it.
+async fn adapt_trades(
+    account: AccountId,
+    trades: Vec<ChannelOperation>,
+    symbols: &Symbols<'_>,
+) -> Result<(Vec<SubmittedOperation>, Vec<Quarantined>), BrokerError> {
+    let mut accepted = Vec::new();
+    let mut quarantined = Vec::new();
+    for mut trade in trades {
+        let raw = std::mem::take(&mut trade.raw);
+        let dimensions = cash_positions();
+        if let Some(rejection) = trade.rejection.as_ref() {
+            quarantined.push(Quarantined {
+                raw,
+                reason: format!("{rejection:?}: {rejection}"),
+                dimensions,
+            });
+            continue;
+        }
+        match execution_to_submitted(account, trade, symbols).await {
+            Ok(operation) => accepted.push(operation),
+            Err(RowRefusal::Row { reason, dimensions }) => {
+                quarantined.push(Quarantined {
+                    raw,
+                    reason,
+                    dimensions,
+                });
+            }
+            Err(error) => {
+                return Err(error
+                    .into_original()
+                    .expect("a refused row is set aside by the arm above, never a stop"));
+            }
+        }
+    }
+    Ok((accepted, quarantined))
+}
+
+async fn execution_to_submitted(
+    account: AccountId,
+    trade: ChannelOperation,
+    symbols: &Symbols<'_>,
+) -> Result<SubmittedOperation, RowRefusal> {
+    let quantity = required_quantity(&trade)?;
+    let price = trade
+        .price
+        .filter(|price| price.is_positive())
+        .ok_or_else(|| row_unparsable("trade does not contain a positive price"))?;
+    let currency = trade
+        .currency
+        .ok_or_else(|| row_unparsable("trade does not contain currency"))?;
+    let product = gross_for_fill(CalcMoney::new(price, currency), Quantity(quantity))
+        .map_err(|_| row_unparsable("trade price and quantity overflow"))?;
+    let gross = CalcMoney::new(product.value(), currency)
+        .rounded_minor()
+        .map_err(|_| row_unparsable("trade gross cannot be posted in minor units"))?;
+    if gross.raw() <= 0 {
+        return Err(row_unparsable("trade gross is not positive"));
+    }
+    // ALX-2965: the published `accrued_interest` is the trade's whole interest.
+    // It is posted as one amount, never multiplied by the size.
+    let accrued_interest_minor = match trade.accrued_interest.filter(|accrued| !accrued.is_zero()) {
+        Some(accrued) if accrued.is_positive() => Some(
+            CalcMoney::new(accrued, currency)
+                .rounded_minor()
+                .map_err(|_| {
+                    row_unparsable("trade accrued interest cannot be posted in minor units")
+                })?
+                .raw(),
+        ),
+        Some(_) => {
+            return Err(row_unparsable(
+                "trade accrued interest is negative for a direction the side already names",
+            ));
+        }
+        None => None,
+    };
+    let instrument = symbols.required(&trade).await?;
+    let buy = match trade.source_kind.as_str() {
+        "BUY" => true,
+        "SELL" => false,
+        other => {
+            return Err(RowRefusal::Adapter(format!(
+                "execution side {other} is neither BUY nor SELL"
+            )));
+        }
+    };
+    // The commission arrives as its own COMMISSION row and is never copied
+    // into the trade: doing so would charge the account twice.
+    let operation_kind = if buy {
+        OperationKind::Buy {
+            instrument,
+            custody: None,
+            quantity,
+            gross_minor: gross.raw(),
+            fee_minor: None,
+            basis_fee: None,
+            accrued_interest_minor,
+            currency,
+        }
+    } else {
+        OperationKind::Sell {
+            instrument,
+            custody: None,
+            quantity,
+            gross_minor: gross.raw(),
+            fee_minor: None,
+            basis_fee: None,
+            accrued_interest_minor,
+            currency,
+        }
+    };
+    Ok(SubmittedOperation {
+        account,
+        kind: operation_kind,
+        dates: OperationDates {
+            trade: trade.date,
+            ..OperationDates::default()
+        },
+        source_time: None,
+        idempotency_key: Some(trade.deduplication_key),
+        source_operation_id: Some(trade.operation_id),
+        source_position_id: None,
+        owner_category: None,
+        source_code: None,
+        source_kind: Some(trade.source_kind),
+        source_category: None,
+        description: None,
+        counterparty: None,
+    })
 }
 
 /// One Finam trade row is one execution: quantity, price and the money
@@ -1331,6 +1528,12 @@ mod tests {
         Answer::status(200, body)
     }
 
+    /// The trades endpoint's answer. The operations path reads it beside the
+    /// transactions page, so every scripted operations sync carries one.
+    fn trades_answer() -> Answer {
+        Answer::status(200, r#"{"trades":[]}"#)
+    }
+
     /// The session exchange's answer: Finam trades the access's secret for
     /// a session token (`POST /v1/sessions`, `{"token": "..."}`), which the
     /// first data call then carries as its bearer. The invented token never
@@ -1436,7 +1639,12 @@ mod tests {
         let (instruments, expected) = directory(&[ISIN]).await;
         let channel = channel(
             fake::gateway(
-                vec![session_answer(), page(&transactions_page()), asset_answer()],
+                vec![
+                    session_answer(),
+                    page(&transactions_page()),
+                    trades_answer(),
+                    asset_answer(),
+                ],
                 None,
             )
             .0,
@@ -1544,7 +1752,16 @@ mod tests {
         .to_string();
         let (instruments, expected) = directory(&[ISIN]).await;
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&body),
+                    trades_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
             instruments,
         );
         let parsed = channel
@@ -1588,7 +1805,16 @@ mod tests {
         .to_string();
         let (instruments, expected) = directory(&[ISIN]).await;
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&body),
+                    trades_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
             instruments,
         );
         let parsed = channel
@@ -1648,7 +1874,12 @@ mod tests {
         // invented description cannot establish the instrument's identity.
         let channel = channel(
             fake::gateway(
-                vec![session_answer(), page(&body), asset_with_isin("")],
+                vec![
+                    session_answer(),
+                    page(&body),
+                    trades_answer(),
+                    asset_with_isin(""),
+                ],
                 None,
             )
             .0,
@@ -1694,7 +1925,7 @@ mod tests {
         });
         let body = json!({"transactions": [row]}).to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body)], None).0,
+            fake::gateway(vec![session_answer(), page(&body), trades_answer()], None).0,
             directory(&[]).await.0,
         );
         let parsed = channel
@@ -1745,7 +1976,7 @@ mod tests {
         let body = json!({"transactions": rows}).to_string();
         // No asset answer: refused names and absent symbols need no catalogue read.
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body)], None).0,
+            fake::gateway(vec![session_answer(), page(&body), trades_answer()], None).0,
             directory(&[]).await.0,
         );
         let parsed = channel
@@ -1797,7 +2028,16 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&body),
+                    trades_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
             directory(&[ISIN]).await.0,
         );
 
@@ -1837,7 +2077,16 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&body),
+                    trades_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
             directory(&[ISIN]).await.0,
         );
 
@@ -1901,7 +2150,16 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&body),
+                    trades_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
             directory(&[ISIN]).await.0,
         );
 
@@ -1964,7 +2222,16 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&body),
+                    trades_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
             directory(&[ISIN]).await.0,
         );
 
@@ -2033,7 +2300,16 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&body),
+                    trades_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
             directory(&[ISIN]).await.0,
         );
 
@@ -2122,7 +2398,16 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&body),
+                    trades_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
             directory(&[ISIN]).await.0,
         );
 
@@ -2173,7 +2458,16 @@ mod tests {
         })
         .to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body), asset_answer()], None).0,
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&body),
+                    trades_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
             directory(&[ISIN]).await.0,
         );
 
@@ -2211,6 +2505,106 @@ mod tests {
         assert_eq!(parsed.accepted[0].source_category, None);
     }
 
+    /// The live contract settles the bond questions (ALX-2965, 2026-12-06):
+    /// `/trades.price` is money per unit — not a percentage of face, which is
+    /// how the portfolio quotes the same paper — and `accrued_interest` is the
+    /// whole trade's interest, not an amount per unit. The facts must carry
+    /// both readings, and a sale reads the same way.
+    #[tokio::test]
+    async fn executions_from_the_trades_endpoint_carry_the_bond_basis() {
+        const SELL_ID: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+        let trades = json!({
+            "trades": [
+                {
+                    "tradeId": BUY_ID,
+                    "orderId": "invented-order",
+                    "timestamp": "2025-06-12T10:00:00Z",
+                    "symbol": SYMBOL,
+                    "side": "SIDE_BUY",
+                    "size": { "value": "10" },
+                    "price": { "value": "100.50" },
+                    "accruedInterest": { "value": "12.34" },
+                    "currency": "rub",
+                },
+                {
+                    "trade_id": SELL_ID,
+                    "timestamp": "2025-06-13T10:00:00Z",
+                    "symbol": SYMBOL,
+                    "side": 2,
+                    "size": { "value": "2" },
+                    "price": { "value": "101" },
+                    "currency": "RUB",
+                },
+            ],
+        })
+        .to_string();
+        let channel = channel(
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(r#"{"transactions":[]}"#),
+                    page(&trades),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
+            directory(&[ISIN]).await.0,
+        );
+
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                account().inner().to_string().as_str(),
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("the trades are parsed");
+
+        assert!(parsed.quarantined.is_empty(), "{:?}", parsed.quarantined);
+        assert_eq!(parsed.accepted.len(), 2, "{:?}", parsed.accepted);
+        let OperationKind::Buy {
+            quantity,
+            gross_minor,
+            fee_minor,
+            accrued_interest_minor,
+            currency,
+            ..
+        } = &parsed.accepted[0].kind
+        else {
+            panic!("the buy is a buy: {:?}", parsed.accepted[0].kind);
+        };
+        assert_eq!(quantity.inner().to_string(), "10");
+        // Money per unit: 10 x 100.50 RUB, never scaled by a nominal.
+        assert_eq!(*gross_minor, 100_500);
+        // The whole trade's interest, posted once and never multiplied by
+        // the size: 12.34 RUB, not 123.40.
+        assert_eq!(*accrued_interest_minor, Some(1_234));
+        assert_eq!(*fee_minor, None, "the commission is its own COMMISSION row");
+        assert_eq!(*currency, CurrencyCode::Rub);
+        assert_eq!(parsed.accepted[0].source_kind.as_deref(), Some("BUY"));
+        assert_eq!(
+            parsed.accepted[0].source_operation_id.as_deref(),
+            Some(BUY_ID)
+        );
+
+        let OperationKind::Sell {
+            quantity,
+            gross_minor,
+            accrued_interest_minor,
+            ..
+        } = &parsed.accepted[1].kind
+        else {
+            panic!("the sale is a sale: {:?}", parsed.accepted[1].kind);
+        };
+        assert_eq!(quantity.inner().to_string(), "2");
+        assert_eq!(*gross_minor, 20_200);
+        assert_eq!(*accrued_interest_minor, None);
+        assert_eq!(parsed.accepted[1].source_kind.as_deref(), Some("SELL"));
+    }
+
     /// An empty page is an empty answer, not a misconfiguration: the
     /// empty-dictionary refusal names rows it cannot read, and there are
     /// none.
@@ -2218,7 +2612,7 @@ mod tests {
     async fn an_empty_page_over_an_empty_dictionary_is_an_empty_sync() {
         let body = json!({ "transactions": [] }).to_string();
         let channel = channel(
-            fake::gateway(vec![session_answer(), page(&body)], None).0,
+            fake::gateway(vec![session_answer(), page(&body), trades_answer()], None).0,
             directory(&[ISIN]).await.0,
         );
 
@@ -2272,7 +2666,7 @@ mod tests {
         let channel = FinamChannel::new(
             FinamClient::new(
                 token(),
-                fake::gateway(vec![session_answer(), page(&body)], None).0,
+                fake::gateway(vec![session_answer(), page(&body), trades_answer()], None).0,
             ),
             SourceId::new_random(),
             dictionary,
@@ -2500,6 +2894,54 @@ mod tests {
         ));
     }
 
+    /// Finam splits one holding between venues and prints the same paper as
+    /// `SYMBOL@MISX` and `SYMBOL@RUSX`. Those rows are one position — their
+    /// quantities sum — and the position no longer disappears from the
+    /// snapshot as it did when any pair was refused (iaam-v46qs.1).
+    #[tokio::test]
+    async fn venue_rows_of_one_instrument_become_one_summed_position() {
+        let portfolio = json!({
+            "cash": [{ "units": "100", "nanos": 0, "currencyCode": "rub" }],
+            "positions": [
+                { "symbol": "FIXT@MISX", "quantity": { "value": "7" } },
+                { "symbol": "FIXT@RUSX", "quantity": { "value": "3" } },
+            ],
+        });
+        let (instruments, expected) = directory(&[ISIN]).await;
+        let channel = channel(
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&portfolio.to_string()),
+                    asset_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
+            instruments,
+        );
+        let snapshot = channel
+            .fetch_portfolio(
+                account(),
+                account().inner().to_string().as_str(),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("the split holding is usable");
+
+        assert!(snapshot.refused.is_empty(), "{:?}", snapshot.refused);
+        assert_eq!(snapshot.positions.len(), 1, "{:?}", snapshot.positions);
+        assert_eq!(snapshot.positions[0].instrument, expected[0]);
+        assert_eq!(snapshot.positions[0].quantity.0.inner().to_string(), "10");
+        assert!(snapshot.claims.iter().any(|claim| matches!(
+            claim,
+            ControlClaim::PositionQuantity { instrument, quantity, .. }
+                if *instrument == expected[0] && quantity.0.inner().to_string() == "10"
+        )));
+    }
+
     /// A symbol the asset description does not name an ISIN for stays set
     /// aside beside the claims: the reason names what is missing, what the
     /// asset read was, and who supplies the instrument (iaam-vg8te.1.2).
@@ -2647,6 +3089,7 @@ mod tests {
                 vec![
                     session_answer(),
                     page(&operations),
+                    trades_answer(),
                     asset_with_isin(FIXT_ISIN),
                     asset_with_isin(OTHR_ISIN),
                     page(&portfolio),
@@ -2767,6 +3210,7 @@ mod tests {
                 vec![
                     session_answer(),
                     page(&operations),
+                    trades_answer(),
                     asset_with_isin(GOOD_ISIN),
                     page(&portfolio),
                 ],
@@ -2862,6 +3306,7 @@ mod tests {
                 vec![
                     session_answer(),
                     page(&operations),
+                    trades_answer(),
                     asset_with_isin(GOOD_ISIN),
                 ],
                 None,
@@ -3080,6 +3525,7 @@ mod tests {
                 vec![
                     session_answer(),
                     page(&operations),
+                    trades_answer(),
                     Answer::status(403, "forbidden"),
                 ],
                 None,

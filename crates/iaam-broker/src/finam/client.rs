@@ -238,6 +238,78 @@ impl FinamClient {
         Ok(body)
     }
 
+    /// The trades of one date interval, whole, as one JSON body with the
+    /// endpoint's own `trades` list. The endpoint publishes the same limit
+    /// and no continuation as the transactions endpoint, so the interval
+    /// splits in halves exactly as [`Self::transactions_interval`] does and
+    /// only a single day that still reaches the limit is refused.
+    pub async fn get_trades_interval(
+        &self,
+        account_id: &str,
+        from: Date,
+        to: Date,
+        allowance: &RequestAllowance,
+    ) -> Result<String, FinamError> {
+        validate_account_id(account_id)?;
+        let trades = self
+            .trades_interval(account_id, from, to, allowance)
+            .await?;
+        Ok(serde_json::json!({ "trades": trades }).to_string())
+    }
+
+    fn trades_interval<'a>(
+        &'a self,
+        account_id: &'a str,
+        from: Date,
+        to: Date,
+        allowance: &'a RequestAllowance,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, FinamError>> + Send + 'a>> {
+        Box::pin(async move {
+            if from > to {
+                return Ok(Vec::new());
+            }
+            let trades = self.trades_page(account_id, from, to, allowance).await?;
+            let limit = usize::try_from(self.transactions_limit).unwrap_or(usize::MAX);
+            if trades.len() < limit {
+                return Ok(trades);
+            }
+            let whole_days = (to - from).whole_days();
+            if whole_days == 0 {
+                return Err(FinamError::PartialTradesResponse);
+            }
+            let middle = from + time::Duration::days(whole_days / 2);
+            let mut merged = self
+                .trades_interval(account_id, from, middle, allowance)
+                .await?;
+            let after_middle = middle.next_day().ok_or(FinamError::PartialTradesResponse)?;
+            let rest = self
+                .trades_interval(account_id, after_middle, to, allowance)
+                .await?;
+            merged.extend(rest);
+            Ok(merged)
+        })
+    }
+
+    async fn trades_page(
+        &self,
+        account_id: &str,
+        from: Date,
+        to: Date,
+        allowance: &RequestAllowance,
+    ) -> Result<Vec<Value>, FinamError> {
+        let query = self.history_query(from, to)?;
+        let (body, _) = self
+            .get_account(account_id, "/trades", &query, allowance)
+            .await?;
+        let value: Value =
+            serde_json::from_str(&body).map_err(|_| FinamError::MalformedResponse)?;
+        let trades = value
+            .get("trades")
+            .and_then(Value::as_array)
+            .ok_or(FinamError::MalformedResponse)?;
+        Ok(trades.clone())
+    }
+
     /// Return the raw body of the asset's description (`GET
     /// /v1/assets/{symbol}`): the instrument as Finam itself names it, the
     /// ISIN among the fields. The symbol is sent exactly one path segment,

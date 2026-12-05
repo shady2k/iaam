@@ -829,6 +829,25 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Whether a weekend date is covered by a revised daily run containing the
+    /// actual pair's preceding rate. Legacy daily runs are never evidence here.
+    pub fn cbr_verified_weekend(
+        &self,
+        pair: (&str, &str),
+        rate_date: Date,
+        day: Date,
+        knowledge: &str,
+    ) -> Result<bool, StoreError> {
+        let found: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_runs r JOIN fx_observations f ON f.sync_run_id = r.id
+             WHERE r.source_id = 'cbr' AND r.dataset = 'fx' AND r.series_key = 'daily-verified-v2'
+               AND r.status = 'succeeded' AND r.covered_from <= ?3 AND r.covered_to >= ?4
+               AND f.from_code = ?1 AND f.to_code = ?2 AND f.trade_date = ?3
+               AND rtrim(f.observed_at, 'Z') <= rtrim(?5, 'Z') AND rtrim(r.finished_at, 'Z') <= rtrim(?5, 'Z'))",
+            params![pair.0, pair.1, format_date(rate_date), format_date(day), knowledge], |row| row.get(0))?;
+        Ok(found != 0)
+    }
+
     /// Return the contiguous FX coverage starting at the requested date, as of the time of
     /// knowledge. Each successful run must have published the pair itself.
     /// A CBR daily observation proves its own date, even if the run recorded a wider request.
@@ -843,9 +862,9 @@ impl SqliteStore {
         let (from_code, to_code) = pair;
         let mut statement = self.conn.prepare(
             "SELECT DISTINCT
-                 CASE WHEN r.source_id = 'cbr' AND r.series_key = 'daily'
+                 CASE WHEN r.source_id = 'cbr' AND r.series_key IN ('daily', 'daily-verified-v2')
                       THEN f.trade_date ELSE r.covered_from END AS first_day,
-                 CASE WHEN r.source_id = 'cbr' AND r.series_key = 'daily'
+                 CASE WHEN r.source_id = 'cbr' AND r.series_key IN ('daily', 'daily-verified-v2')
                       THEN f.trade_date ELSE r.covered_to END AS last_day
              FROM fx_observations AS f
              JOIN sync_runs AS r ON r.id = f.sync_run_id

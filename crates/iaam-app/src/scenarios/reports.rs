@@ -1220,12 +1220,6 @@ pub async fn returns(
     let today = services.clock.today();
     let as_of = query.as_of.unwrap_or(today);
     let knowledge_as_of = OffsetDateTime::now_utc();
-    let fx = match query.fx.source() {
-        FxSource::CbrOfficial => {
-            official_fx_table(services, query.report_currency, as_of, knowledge_as_of).await?
-        }
-        FxSource::OwnerSupplied => query.fx.clone(),
-    };
     // Resolved once, and both slices below are taken from it. Planning a
     // session twice in one report would give one answer two readings of it,
     // which is the whole of what the single-planner design refuses.
@@ -1281,6 +1275,27 @@ pub async fn returns(
             (&partial, None)
         }
         Err(error) => return Err(error),
+    };
+    let dates: BTreeSet<Date> = state
+        .flows()
+        .external()
+        .iter()
+        .map(|flow| flow.date)
+        .filter(|date| *date <= as_of)
+        .chain(std::iter::once(as_of))
+        .collect();
+    let fx = match query.fx.source() {
+        FxSource::CbrOfficial => {
+            official_fx_table(
+                services,
+                query.report_currency,
+                &dates,
+                as_of,
+                knowledge_as_of,
+            )
+            .await?
+        }
+        FxSource::OwnerSupplied => query.fx.clone(),
     };
     let instruments: BTreeSet<InstrumentId> = state
         .balances()
@@ -1556,6 +1571,7 @@ fn market_candidate_from_row(row: PriceRow) -> Result<PriceCandidate, AppError> 
 async fn official_fx_table(
     services: &AppServices,
     report_currency: CurrencyCode,
+    dates: &BTreeSet<Date>,
     as_of: Date,
     knowledge_as_of: OffsetDateTime,
 ) -> Result<FxTable, AppError> {
@@ -1593,6 +1609,7 @@ async fn official_fx_table(
                 },
             )
             .map_err(|error| AppError::Store(error.to_string()))?;
+        let mut rates = BTreeMap::new();
         for row in rows {
             let date = Date::parse(
                 &row.trade_date,
@@ -1603,12 +1620,47 @@ async fn official_fx_table(
                 .unit_rate
                 .parse::<Decimal>()
                 .map_err(|error| AppError::Store(error.to_string()))?;
-            table = table.with_rate(
-                from,
-                report_currency,
-                date,
-                iaam_core::numeric::decimal::Dec::new(rate),
-            );
+            rates.insert(date, rate);
+        }
+        for &date in dates {
+            let selected = if let Some(rate) = rates.get(&date) {
+                Some(*rate)
+            } else if from != CurrencyCode::Xau {
+                if let Some((&previous, &rate)) = rates.range(..date).next_back() {
+                    let eligible = matches!(
+                        date.weekday(),
+                        time::Weekday::Saturday | time::Weekday::Sunday
+                    ) || (date.weekday() == time::Weekday::Monday
+                        && previous.weekday() == time::Weekday::Saturday
+                        && date - previous == time::Duration::days(2));
+                    if eligible
+                        && store
+                            .cbr_verified_weekend(
+                                (from_code, to_code),
+                                previous,
+                                date,
+                                &knowledge_as_of,
+                            )
+                            .map_err(|error| AppError::Store(error.to_string()))?
+                    {
+                        Some(rate)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(rate) = selected {
+                table = table.with_rate(
+                    from,
+                    report_currency,
+                    date,
+                    iaam_core::numeric::decimal::Dec::new(rate),
+                );
+            }
         }
     }
     Ok(table)

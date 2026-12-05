@@ -87,6 +87,9 @@ pub enum FinamError {
         "Finam transactions answer for a single day reached the request limit; the interval cannot be proven complete"
     )]
     PartialResponse,
+    /// The requested trade window reached the page limit.
+    #[error("Finam trade history reached the request limit; narrow the diagnostic date range")]
+    PartialTradesResponse,
     #[error("successful response does not match the JSON schema")]
     MalformedResponse,
 }
@@ -201,6 +204,30 @@ impl FinamClient {
         Ok(serde_json::json!({ "transactions": transactions }).to_string())
     }
 
+    /// Read one short, inclusive UTC date range of trade history for contract inspection.
+    /// A full page cannot establish coverage, so the caller must narrow the range.
+    pub async fn get_trades(
+        &self,
+        account_id: &str,
+        from: Date,
+        to: Date,
+        allowance: &RequestAllowance,
+    ) -> Result<String, FinamError> {
+        validate_account_id(account_id)?;
+        if from > to {
+            return Ok(serde_json::json!({ "trades": [] }).to_string());
+        }
+        let query = self.history_query(from, to)?;
+        let (body, _) = self.get_account(account_id, "/trades", &query, allowance).await?;
+        let value: Value = serde_json::from_str(&body).map_err(|_| FinamError::MalformedResponse)?;
+        let trades = value.get("trades").and_then(Value::as_array)
+            .ok_or(FinamError::MalformedResponse)?;
+        if trades.len() >= usize::try_from(self.transactions_limit).unwrap_or(usize::MAX) {
+            return Err(FinamError::PartialTradesResponse);
+        }
+        Ok(body)
+    }
+
     /// Return the raw body of the asset's description (`GET
     /// /v1/assets/{symbol}`): the instrument as Finam itself names it, the
     /// ISIN among the fields. The symbol is sent exactly one path segment,
@@ -295,14 +322,7 @@ impl FinamClient {
         to: Date,
         allowance: &RequestAllowance,
     ) -> Result<Vec<Value>, FinamError> {
-        // An unrepresentable day after `to` has no whole instant range to
-        // name; the interval cannot be proven complete, and is refused.
-        let end = to.next_day().ok_or(FinamError::PartialResponse)?;
-        let query = [
-            ("interval.start_time", rfc3339_midnight(from)),
-            ("interval.end_time", rfc3339_midnight(end)),
-            ("limit", self.transactions_limit.to_string()),
-        ];
+        let query = self.history_query(from, to)?;
         let (body, _) = self
             .get_account(account_id, "/transactions", &query, allowance)
             .await?;
@@ -313,6 +333,15 @@ impl FinamClient {
             .and_then(Value::as_array)
             .ok_or(FinamError::MalformedResponse)?;
         Ok(transactions.clone())
+    }
+
+    fn history_query(&self, from: Date, to: Date) -> Result<[(&'static str, String); 3], FinamError> {
+        let end = to.next_day().ok_or(FinamError::PartialResponse)?;
+        Ok([
+            ("interval.start_time", rfc3339_midnight(from)),
+            ("interval.end_time", rfc3339_midnight(end)),
+            ("limit", self.transactions_limit.to_string()),
+        ])
     }
 
     /// The account ids the access sees, from `POST /v1/sessions/details`.
@@ -1087,6 +1116,26 @@ mod tests {
             transactions.path(),
             "/v1/accounts/invented-account/transactions",
             "the policy check still sees the real path"
+        );
+    }
+
+    #[tokio::test]
+    async fn trade_history_refuses_a_full_page_instead_of_claiming_coverage() {
+        let page = serde_json::json!({"trades": vec![serde_json::json!({}); 1_000]}).to_string();
+        let endpoint = Arc::new(
+            Scripted::answering(200)
+                .then(200, &session_answer(JWT_ONE))
+                .then(200, &page),
+        );
+        let (client, _time) = client_over(BUDGETS, &endpoint);
+        assert_eq!(
+            client.get_trades(
+                "invented-account",
+                date!(2026 - 03 - 01),
+                date!(2026 - 03 - 01),
+                &RequestAllowance::new(10),
+            ).await,
+            Err(FinamError::PartialTradesResponse)
         );
     }
 

@@ -6,6 +6,7 @@
 mod bundle;
 mod config;
 mod connect;
+mod finam_diagnostic;
 mod instance;
 mod provision;
 mod token;
@@ -99,6 +100,8 @@ enum BundleCommand {
 
 #[derive(Debug, Subcommand)]
 enum BrokerCommand {
+    /// Summarize Finam portfolio and trade contracts from a read-only database copy.
+    DiagnoseFinam(finam_diagnostic::Args),
     /// Connect a broker with one command: key, hidden token, one checking
     /// call, stored credential, and the instance's broker requests on.
     Connect {
@@ -265,6 +268,13 @@ where
     F: Fn(&str) -> Option<std::ffi::OsString>,
 {
     match command {
+        Command::Broker {
+            command: BrokerCommand::DiagnoseFinam(args),
+        } => {
+            let report = finam_diagnostic::run(args, &get).await?;
+            println!("{report}");
+            Ok(())
+        }
         Command::Serve => serve(Config::from_lookup(&get)?).await,
         Command::Status => {
             let places = Places::from_lookup(&get)?;

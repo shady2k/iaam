@@ -1267,6 +1267,37 @@ database holds. Deleting or emptying that pair after the first enabling
 spends the day (§2.1); the command then refuses with the ceiling it finds,
 and nothing restores the allowance.
 
+#### Inspect the Finam portfolio and history contracts
+
+Use `iaam broker diagnose-finam --database-copy <backup> --from <YYYY-MM-DD>
+--to <YYYY-MM-DD>` on the instance host. Leave `IAAM_DATABASE` pointing at
+the configured instance so the command shares its existing outbound quota
+tally. Use the instance's existing `IAAM_BROKER_KEY_FILE`. Make a consistent
+private snapshot with SQLite's `.backup`, then put the backup in
+`journal_mode=DELETE` before running the command. The command opens only
+the separate backup for SQL and uses it to read the stored credential and
+egress switch. It respects `IAAM_BROKER_EGRESS`.
+
+Choose up to 14 inclusive UTC dates with known activity in stocks and
+bonds. The session exchange and session details use Finam's auth endpoints.
+The portfolio, transactions and trades use GET. The command spends the
+instance's normal request allowance and updates only the gateway's quota
+tally. It does not read or write the broker response cache.
+
+Each anonymous account summary shows the observed allowlisted JSON field
+names (first the present fields, then the non-null fields), venue-pair
+comparisons, and overlaps by ID, timestamp or UTC day. An empty overlap with
+missing keys means that the sample did not supply the evidence. An overlap
+by UTC day alone can point to daily aggregation and does not prove a fee
+match. The optional equity check compares available cash plus
+quantity × quoted price for a single unambiguous venue pair in a RUB sample.
+Exact matches are evidence about that arithmetic hypothesis only. Price
+basis, accrual, rounding and other portfolio rules can make it inconclusive.
+Use a narrower sample if the command refuses a history request at its limit.
+
+See [Finam's API contract](https://github.com/FinamWeb/finam-trade-api/blob/main/proto/grpc/tradeapi/v1/accounts/accounts_service.proto)
+for the authenticated read endpoints and field definitions.
+
 #### List the accounts a connected access sees
 
 `GET /v1/brokers/{broker}/accounts` returns `broker` and `accounts`, including

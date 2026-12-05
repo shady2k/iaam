@@ -863,6 +863,7 @@ fn finam_error(error: FinamError) -> BrokerError {
         FinamError::InvalidAccountId
         | FinamError::InvalidSymbol
         | FinamError::PartialResponse
+        | FinamError::PartialTradesResponse
         | FinamError::MalformedResponse => unparsable(detail),
         // A method key without a budget, or a transport this build could not
         // set up, is this build's fault, not Finam's: retrying later meets

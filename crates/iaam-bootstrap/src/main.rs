@@ -246,6 +246,14 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     reject_legacy_environment()?;
     let cli = Cli::parse();
+    if matches!(
+        &cli.command,
+        Command::Broker {
+            command: BrokerCommand::DiagnoseFinam(_)
+        }
+    ) {
+        finam_diagnostic::quiet_process()?;
+    }
     execute(cli.command, |name| std::env::var_os(name)).await
 }
 

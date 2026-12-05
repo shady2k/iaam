@@ -317,6 +317,10 @@ fn failure_from_finam(error: iaam_broker::finam::FinamError) -> CheckFailure {
         )),
         Error::EgressRefused { reason, .. } => CheckFailure::Ceiling(reason),
         Error::Gateway { reason } => CheckFailure::Other(reason),
+        Error::EndpointOwned { endpoint } => failure_from_gateway(&GatewayError::BrokerEndpointOwned {
+            destination: iaam_http::Destination::FinamApi,
+            endpoint,
+        }),
         Error::UnexpectedStatus { status, .. } => unexpected_status(status),
         Error::MalformedResponse => CheckFailure::Other(
             "the session answer was not the shape a connection check reads; \

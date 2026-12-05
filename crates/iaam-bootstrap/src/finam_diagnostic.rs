@@ -51,6 +51,12 @@ pub(super) enum DiagnosticError {
     Egress,
     #[error("could not open the instance's outbound gateway")]
     Gateway,
+    #[error(
+        "the Finam endpoint is locked; stop iaam serve or the process holding finam.owner before retrying the diagnostic"
+    )]
+    EndpointOwned,
+    #[error("could not disable process logging for the Finam diagnostic")]
+    Logging,
     #[error("could not read Finam {0}")]
     Read(&'static str),
     #[error("Finam returned no accounts for the credential")]
@@ -59,6 +65,13 @@ pub(super) enum DiagnosticError {
     PartialHistory,
     #[error("Finam {0} response has an unsupported shape")]
     Shape(&'static str),
+}
+
+/// Set the CLI's process-wide default before any broker work, including
+/// tasks spawned by the gateway. Refuse if logging was already installed.
+pub(super) fn quiet_process() -> Result<(), DiagnosticError> {
+    tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default())
+        .map_err(|_| DiagnosticError::Logging)
 }
 
 pub(super) async fn run(
@@ -115,8 +128,8 @@ fn credentials(
 }
 
 async fn collect(client: &FinamClient, from: Date, to: Date) -> Result<Value, DiagnosticError> {
-    // The ordinary gateway can trace broker-controlled metadata, such as
-    // response headers. This inspection keeps all of that inside the process.
+    // Mute tracing in this future even when called under a scoped subscriber.
+    // Gateway tasks spawned by Tokio use the CLI's quiet process default.
     collect_with_gateway(client, from, to)
         .with_subscriber(tracing::subscriber::NoSubscriber::default())
         .await
@@ -131,7 +144,7 @@ async fn collect_with_gateway(
     let mut accounts = client
         .get_account_ids(&allowance)
         .await
-        .map_err(|_| DiagnosticError::Read("account list"))?;
+        .map_err(|error| request_error("account list", error))?;
     accounts.sort_unstable();
     accounts.dedup();
     if accounts.is_empty() {
@@ -142,15 +155,15 @@ async fn collect_with_gateway(
         let (portfolio, _) = client
             .get_portfolio(&account, &allowance)
             .await
-            .map_err(|_| DiagnosticError::Read("portfolio"))?;
+            .map_err(|error| request_error("portfolio", error))?;
         let transactions = client
             .get_transactions(&account, from, to, &allowance)
             .await
-            .map_err(|error| history_error("transactions", error))?;
+            .map_err(|error| request_error("transactions", error))?;
         let trades = client
             .get_trades(&account, from, to, &allowance)
             .await
-            .map_err(|error| history_error("trades", error))?;
+            .map_err(|error| request_error("trades", error))?;
         let portfolio = decode(&portfolio, "portfolio")?;
         let transactions = decode(&transactions, "transactions")?;
         let trades = decode(&trades, "trades")?;
@@ -164,8 +177,9 @@ async fn collect_with_gateway(
     Ok(json!({ "accounts": reports }))
 }
 
-fn history_error(endpoint: &'static str, error: FinamError) -> DiagnosticError {
+fn request_error(endpoint: &'static str, error: FinamError) -> DiagnosticError {
     match error {
+        FinamError::EndpointOwned { .. } => DiagnosticError::EndpointOwned,
         FinamError::PartialResponse
         | FinamError::PartialTradesResponse
         | FinamError::RequestCeiling { .. } => DiagnosticError::PartialHistory,
@@ -224,8 +238,10 @@ mod tests {
     const SYMBOL: &str = "PRIVATE-INSTRUMENT";
     const UNKNOWN: &str = "private-unknown-field-or-name";
 
-    struct Broker {
-        reject: bool,
+    enum Broker {
+        Sample,
+        Malformed,
+        EndpointOwned,
     }
 
     impl Outbound for Broker {
@@ -235,6 +251,13 @@ mod tests {
             _deadline: Option<Instant>,
         ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, GatewayError>> + Send + 'a>> {
             Box::pin(async move {
+                if matches!(self, Self::EndpointOwned) {
+                    assert_eq!(request.path(), "/v1/sessions");
+                    return Err(GatewayError::BrokerEndpointOwned {
+                        destination: iaam_http::Destination::FinamApi,
+                        endpoint: UNKNOWN,
+                    });
+                }
                 let (status, body) = match request.path() {
                     "/v1/sessions" => {
                         assert_eq!(request.method(), HttpMethod::Post);
@@ -266,13 +289,13 @@ mod tests {
                             200,
                             json!({"transactions": [
                                 {"category":"BUY","transactionCategory":"BUY","transactionName":"Покупка","change":{"units":"10941"},"timestamp":"2026-01-04T14:05:37Z","trade":{"trade_id":"private-trade-id"}},
-                                {"category":"COMMISSION","transactionCategory":"COMMISSION","transactionName":UNKNOWN,"orderId":"private-order-id","timestamp":"2026-01-04T17:05:37+03:00","change":{"units":"9305"}},
+                            {"transactionCategory":7,"transactionName":UNKNOWN,"orderId":"private-order-id","timestamp":"2026-01-04T17:05:37+03:00","change":{"units":"9305"}},
                             ]}),
                         )
                     }
                     "/v1/accounts/private-account/trades" => {
                         check_history_request(request);
-                        if self.reject {
+                        if matches!(self, Self::Malformed) {
                             tracing::warn!(
                                 account = ACCOUNT,
                                 broker_text = UNKNOWN,
@@ -312,15 +335,15 @@ mod tests {
         assert!(url.contains("limit=1000"));
     }
 
-    fn client(reject: bool) -> FinamClient {
+    fn client(broker: Broker) -> FinamClient {
         let key = Key::from_bytes([7; 32]);
         let token = open(&key, &seal(&key, TOKEN)).unwrap();
-        FinamClient::new(token, Arc::new(Broker { reject }))
+        FinamClient::new(token, Arc::new(broker))
     }
 
     #[tokio::test]
     async fn invented_contract_produces_comparisons_without_any_private_values() {
-        let report = collect(&client(false), date!(2026 - 01 - 04), date!(2026 - 01 - 05))
+        let report = collect(&client(Broker::Sample), date!(2026 - 01 - 04), date!(2026 - 01 - 05))
             .await
             .unwrap();
         let account = &report["accounts"][0];
@@ -345,6 +368,7 @@ mod tests {
             })
         );
         let history = &account["history"];
+        assert_eq!(history["transaction_categories"], json!(["BUY", "COMMISSION"]));
         assert_eq!(history["transaction_names"], json!(["unknown", "Покупка"]));
         assert_eq!(
             history["commission_linkage"]["order_id"]["multiplicity"],
@@ -391,11 +415,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_broker_error_drops_the_entire_body_and_error_chain() {
+    async fn broker_errors_drop_source_data_and_collection_mutes_scoped_tracing() {
         let reject_logs = tracing_subscriber::fmt()
             .with_writer(|| -> std::io::Sink { panic!("the diagnostic emitted a log") })
             .finish();
-        let error = collect(&client(true), date!(2026 - 01 - 04), date!(2026 - 01 - 05))
+        let error = collect(&client(Broker::Malformed), date!(2026 - 01 - 04), date!(2026 - 01 - 05))
             .with_subscriber(reject_logs)
             .await
             .unwrap_err();
@@ -404,7 +428,7 @@ mod tests {
             "Finam trades response has an unsupported shape"
         );
 
-        let error = history_error(
+        let error = request_error(
             "trades",
             FinamError::UnexpectedStatus {
                 status: 422,
@@ -416,6 +440,22 @@ mod tests {
             "could not read Finam trades"
         );
         assert_eq!(format!("{error:?}"), "Read(\"trades\")");
+    }
+
+    #[tokio::test]
+    async fn an_owned_endpoint_names_the_lock_without_gateway_details() {
+        let error = collect(
+            &client(Broker::EndpointOwned),
+            date!(2026 - 01 - 04),
+            date!(2026 - 01 - 05),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            crate::format_error_chain(&error),
+            "the Finam endpoint is locked; stop iaam serve or the process holding finam.owner before retrying the diagnostic"
+        );
+        assert_eq!(format!("{error:?}"), "EndpointOwned");
     }
 
     #[tokio::test]

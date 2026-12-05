@@ -868,7 +868,9 @@ fn finam_error(error: FinamError) -> BrokerError {
         // A method key without a budget, or a transport this build could not
         // set up, is this build's fault, not Finam's: retrying later meets
         // the same fault.
-        FinamError::Gateway { .. } | FinamError::TransportNotBuilt { .. } => BrokerError::Adapter {
+        FinamError::Gateway { .. }
+        | FinamError::EndpointOwned { .. }
+        | FinamError::TransportNotBuilt { .. } => BrokerError::Adapter {
             broker: BROKER.to_owned(),
             detail,
         },

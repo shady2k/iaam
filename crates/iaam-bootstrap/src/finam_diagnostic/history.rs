@@ -51,19 +51,21 @@ const MONEY_FIELDS: &[&str] = &[
     "currency_code",
     "currency",
 ];
-const CATEGORIES: &[&str] = &[
-    "OTHERS",
-    "WITHDRAW",
-    "INCOME",
-    "TAX",
-    "INHERITANCE",
-    "TRANSFER",
-    "CONTRACT_TERMINATION",
-    "OUTCOMES",
-    "FINE",
-    "LOAN",
-    "TRADE",
-    "REPO",
+// Transaction.TransactionCategory in Finam's accounts_service.proto.
+// The legacy 'category' field is a string and has no published numeric enum.
+const TRANSACTION_CATEGORIES: &[(i64, &str)] = &[
+    (0, "OTHERS"),
+    (1, "DEPOSIT"),
+    (2, "WITHDRAW"),
+    (5, "INCOME"),
+    (7, "COMMISSION"),
+    (8, "TAX"),
+    (9, "INHERITANCE"),
+    (11, "TRANSFER"),
+    (12, "CONTRACT_TERMINATION"),
+    (13, "OUTCOMES"),
+    (15, "FINE"),
+    (19, "LOAN"),
 ];
 const NAMES: &[&str] = &[
     "Купонный доход",
@@ -87,8 +89,13 @@ pub(super) fn summarize(transactions: &Value, trades: &Value) -> Result<Value, D
     let categories = FINAM_OPERATION_KINDS
         .iter()
         .map(|(code, _)| *code)
-        .chain(CATEGORIES.iter().copied())
+        .chain(TRANSACTION_CATEGORIES.iter().map(|&(_, name)| name))
+        .chain(["TRADE", "REPO"])
         .collect::<Vec<_>>();
+    let transaction_categories = transactions
+        .iter()
+        .map(|row| allowed_label(transaction_category(row), &categories))
+        .collect::<BTreeSet<_>>();
     let commissions = transactions
         .iter()
         .copied()
@@ -108,7 +115,7 @@ pub(super) fn summarize(transactions: &Value, trades: &Value) -> Result<Value, D
         })
         .collect::<Vec<_>>();
     Ok(json!({
-        "transaction_categories": labels("transaction_category", &categories),
+        "transaction_categories": transaction_categories,
         "transaction_names": labels("transaction_name", NAMES),
         "legacy_categories": labels("category", &categories),
         "transaction_shapes": shapes(&transactions, HISTORY_FIELDS),
@@ -122,20 +129,45 @@ pub(super) fn summarize(transactions: &Value, trades: &Value) -> Result<Value, D
 }
 
 fn raw_categories(row: &Row) -> impl Iterator<Item = &str> {
-    ["transaction_category", "category"]
-        .into_iter()
-        .filter_map(move |key| field(row, key).and_then(Value::as_str))
+    [
+        transaction_category(row),
+        field(row, "category").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn transaction_category(row: &Row) -> Option<&str> {
+    let value = field(row, "transaction_category").filter(|value| !value.is_null())?;
+    Some(
+        value
+            .as_str()
+            .or_else(|| {
+                let code = value.as_i64()?;
+                TRANSACTION_CATEGORIES
+                    .iter()
+                    .find_map(|&(number, name)| (number == code).then_some(name))
+            })
+            .unwrap_or("unknown"),
+    )
 }
 
 fn label(value: Option<&Value>, allowed: &[&'static str]) -> &'static str {
-    let Some(value) = value.filter(|value| !value.is_null()) else {
-        return "missing";
-    };
-    allowed
-        .iter()
-        .copied()
-        .find(|label| value.as_str() == Some(*label))
-        .unwrap_or("unknown")
+    let value = value
+        .filter(|value| !value.is_null())
+        .map(|value| value.as_str().unwrap_or("unknown"));
+    allowed_label(value, allowed)
+}
+
+fn allowed_label(value: Option<&str>, allowed: &[&'static str]) -> &'static str {
+    match value {
+        Some(value) => allowed
+            .iter()
+            .copied()
+            .find(|label| *label == value)
+            .unwrap_or("unknown"),
+        None => "missing",
+    }
 }
 
 fn shapes(rows: &[&Row], allowed: &[&str]) -> BTreeSet<(Vec<String>, Vec<String>)> {
@@ -171,6 +203,10 @@ fn nested_shapes(
 fn linkage(trades: &[&Row], transactions: &[&Row]) -> Value {
     json!({
         "trade_id": overlap(trades, transactions, |row| id(row, "trade_id")),
+        "trade_id_vs_transaction_id": compare_key_counts(
+            multiplicity(trades, &|row| text_id(row, "trade_id")),
+            multiplicity(transactions, &|row| text_id(row, "id")),
+        ),
         "order_id": overlap(trades, transactions, |row| id(row, "order_id")),
         "timestamp": overlap(trades, transactions, timestamp),
         "symbol_and_timestamp": overlap(trades, transactions, |row| {
@@ -178,6 +214,13 @@ fn linkage(trades: &[&Row], transactions: &[&Row]) -> Value {
         }),
         "utc_day": overlap(trades, transactions, |row| timestamp(row).map(|time| time.date())),
     })
+}
+
+fn text_id(row: &Row, key: &str) -> Option<String> {
+    field(row, key)?
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
 }
 
 fn id(row: &Row, key: &str) -> Option<String> {
@@ -226,8 +269,13 @@ fn overlap<Key: Ord>(
     transactions: &[&Row],
     key: impl Fn(&Row) -> Option<Key>,
 ) -> Value {
-    let (trades, missing_trade_keys) = multiplicity(trades, &key);
-    let (transactions, missing_transaction_keys) = multiplicity(transactions, &key);
+    compare_key_counts(multiplicity(trades, &key), multiplicity(transactions, &key))
+}
+
+fn compare_key_counts<Key: Ord>(
+    (trades, missing_trade_keys): (BTreeMap<Key, usize>, bool),
+    (transactions, missing_transaction_keys): (BTreeMap<Key, usize>, bool),
+) -> Value {
     let patterns = trades
         .iter()
         .filter_map(|(key, left)| {
@@ -246,4 +294,41 @@ fn overlap<Key: Ord>(
         "unmatched_trade_keys": trades.keys().any(|key| !transactions.contains_key(key)),
         "unmatched_transaction_keys": transactions.keys().any(|key| !trades.contains_key(key)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_transaction_id_comparison_is_separate_from_trade_id_linkage() {
+        let transactions = json!({ "transactions": [
+            {"transactionCategory":"BUY", "id":"invented-id"},
+            {"transactionCategory":"BUY", "id":100},
+            {"transaction_category":51337, "id":"invented-unknown"},
+            {"category":7, "id":"invented-legacy"}
+        ] });
+        let trades = json!({ "trades": [{"trade_id":"invented-id"}, {"trade_id":"100"}] });
+        let report = summarize(&transactions, &trades).unwrap();
+        let links = &report["trade_linkage"];
+        assert_eq!(links["trade_id"]["transaction_keys_missing"], true);
+        assert_eq!(links["trade_id"]["multiplicity"], json!([]));
+        assert_eq!(
+            links["trade_id_vs_transaction_id"],
+            json!({
+                "multiplicity": ["one_to_one"],
+                "trade_keys_missing": false,
+                "transaction_keys_missing": true,
+                "unmatched_trade_keys": true,
+                "unmatched_transaction_keys": false
+            })
+        );
+        assert_eq!(report["transaction_categories"], json!(["BUY", "missing", "unknown"]));
+        assert_eq!(report["legacy_categories"], json!(["missing", "unknown"]));
+        assert_eq!(report["commission_transaction_shapes"], json!([]));
+        let exported = report.to_string();
+        for value in ["invented-id", "invented-unknown", "invented-legacy", "51337", "\"100\""] {
+            assert!(!exported.contains(value));
+        }
+    }
 }

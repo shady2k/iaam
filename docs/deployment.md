@@ -1278,6 +1278,11 @@ private snapshot with SQLite's `.backup`, then put the backup in
 the separate backup for SQL and uses it to read the stored credential and
 egress switch. It respects `IAAM_BROKER_EGRESS`.
 
+For the duration of the capture, stop `iaam serve` or any other process
+holding the instance's `finam.owner` endpoint lock. Use the same instance
+configuration and quota tally for the capture, and restart the stopped
+process when the command exits.
+
 Choose up to 14 inclusive UTC dates with known activity in stocks and
 bonds. The session exchange and session details use Finam's auth endpoints.
 The portfolio, transactions and trades use GET. The command spends the
@@ -1286,14 +1291,20 @@ tally. It does not read or write the broker response cache.
 
 Each anonymous account summary shows the observed allowlisted JSON field
 names (first the present fields, then the non-null fields), venue-pair
-comparisons, and overlaps by ID, timestamp or UTC day. An empty overlap with
-missing keys means that the sample did not supply the evidence. An overlap
-by UTC day alone can point to daily aggregation and does not prove a fee
-match. The optional equity check compares available cash plus
+comparisons, and overlaps by ID, timestamp or UTC day. The
+`trade_id_vs_transaction_id` result reports exact string overlap in the
+sample. Finam documents these as distinct fields and gives no rule that
+equates them, so even a one-to-one overlap is only an observation.
+An empty overlap with missing keys means the sample lacked the evidence.
+Published numeric `transaction_category` codes are decoded, including
+`COMMISSION = 7`. Unknown categories can leave commission evidence
+incomplete. An overlap by UTC day alone can point to daily aggregation and
+does not prove a fee match. The optional equity check compares available cash plus
 quantity × quoted price for a single unambiguous venue pair in a RUB sample.
 Exact matches are evidence about that arithmetic hypothesis only. Price
 basis, accrual, rounding and other portfolio rules can make it inconclusive.
 Use a narrower sample if the command refuses a history request at its limit.
+An undocumented lower server-side page cap could still truncate a sample.
 
 See [Finam's API contract](https://github.com/FinamWeb/finam-trade-api/blob/main/proto/grpc/tradeapi/v1/accounts/accounts_service.proto)
 for the authenticated read endpoints and field definitions.

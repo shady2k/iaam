@@ -57,6 +57,11 @@ pub enum FinamError {
     /// no row for Finam, which is a fault of this build, not of the request.
     #[error("the outbound gateway refused the Finam call: {reason}")]
     Gateway { reason: String },
+    /// Another iaam process holds the endpoint's lifetime lock.
+    #[error(
+        "the outbound gateway refused the Finam call: broker endpoint {endpoint} is owned by another iaam process; use that process or stop it before retrying"
+    )]
+    EndpointOwned { endpoint: &'static str },
     /// The process-level egress switch or the instance's tally refused before
     /// the transport. This is operational configuration, not an adapter bug.
     #[error("the Finam request cannot leave this machine: {reason}")]
@@ -700,6 +705,7 @@ fn classify_refusal(error: GatewayError, secret: &str, token: Option<&str>) -> F
         };
     }
     match error {
+        GatewayError::BrokerEndpointOwned { endpoint, .. } => FinamError::EndpointOwned { endpoint },
         GatewayError::Rejected { status, body, .. } => {
             classify_rejection(status, body.as_bytes(), secret, token)
         }

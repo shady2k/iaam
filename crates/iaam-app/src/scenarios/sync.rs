@@ -4370,6 +4370,109 @@ mod market_tests {
         );
     }
 
+    /// The shape of the evidence the weekend carry rests on: a run asked for
+    /// Thursday through Monday answers a sheet of its own for the working days
+    /// and the latest sheet for the weekend, and its coverage names the whole
+    /// span it settled.
+    #[tokio::test]
+    async fn a_thursday_to_monday_run_covers_the_weekend_from_the_friday_sheet() {
+        let disk = Disk::new();
+        let transport = ScriptedTransport::new(|request: &HttpRequest| {
+            let day = requested_day(&request.url());
+            // Saturday and Sunday have no sheet of their own: the source answers
+            // the one it holds last, Friday's.
+            let sheet = if day == date!(2026 - 08 - 22) || day == date!(2026 - 08 - 23) {
+                date!(2026 - 08 - 21)
+            } else {
+                day
+            };
+            (200, daily_sheet_for(sheet))
+        });
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDaily,
+                from: date!(2026 - 08 - 20),
+                to: date!(2026 - 08 - 24),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "succeeded", "{result:?}");
+        assert_eq!(
+            result.covered,
+            Some(Coverage {
+                from: date!(2026 - 08 - 20),
+                to: date!(2026 - 08 - 24),
+            }),
+            "the coverage names every day the run settled"
+        );
+        assert_eq!(
+            transport.asked().len(),
+            5,
+            "one request per calendar day of the range"
+        );
+        let reader = disk.reader();
+        let knowledge = "9999-12-31T23:59:59Z";
+        for weekend in [date!(2026 - 08 - 22), date!(2026 - 08 - 23)] {
+            assert!(
+                reader
+                    .cbr_verified_weekend(("USD", "RUB"), date!(2026 - 08 - 21), weekend, knowledge)
+                    .expect("weekend evidence"),
+                "Friday's rate is carried over {weekend}, evidenced by the run's coverage"
+            );
+            assert!(
+                !reader
+                    .cbr_verified_weekend(("XAU", "RUB"), date!(2026 - 08 - 21), weekend, knowledge)
+                    .expect("gold evidence"),
+                "a currency's weekend evidence says nothing about gold"
+            );
+        }
+    }
+
+    /// A range of weekend days alone cannot settle: the source answers the
+    /// sheet it holds last, which is dated before the range, and no later sheet
+    /// exists to prove those days had none. The run says so instead of
+    /// publishing the earlier sheet under the weekend's dates.
+    #[tokio::test]
+    async fn a_weekend_only_range_is_refused_without_a_sheet_of_its_own() {
+        let disk = Disk::new();
+        let transport =
+            ScriptedTransport::new(|_: &HttpRequest| (200, daily_sheet_for(date!(2026 - 08 - 21))));
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDaily,
+                from: date!(2026 - 08 - 22),
+                to: date!(2026 - 08 - 23),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "partial", "{result:?}");
+        assert_eq!(
+            result.reason_code,
+            Some("source_sheet_absent"),
+            "{result:?}"
+        );
+        assert_eq!(result.rows, 0);
+        assert_eq!(result.covered, None, "no day of the range was settled");
+        assert!(
+            !disk
+                .reader()
+                .cbr_verified_weekend(
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 21),
+                    date!(2026 - 08 - 22),
+                    "9999-12-31T23:59:59Z"
+                )
+                .expect("weekend evidence"),
+            "a refused run is not evidence of anything"
+        );
+    }
+
     #[tokio::test]
     async fn gold_sync_publishes_per_gram_and_refuses_ambiguous_quotes() {
         let disk = Disk::new();

@@ -829,8 +829,16 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
-    /// Whether a weekend date is covered by a revised daily run containing the
-    /// actual pair's preceding rate. Legacy daily runs are never evidence here.
+    /// Whether `day` may borrow the rate of `rate_date`: the source itself
+    /// published nothing between them.
+    ///
+    /// The evidence is a successful revised daily run whose coverage spans
+    /// `rate_date..day` and whose rows contain the pair on `rate_date`. The
+    /// weekday plays no part: a Saturday is not a licence to carry a rate and a
+    /// Monday is not one either (ALX-2970). Runs published before the revised
+    /// daily series existed (`daily`) are never evidence here, because that
+    /// parser dropped weekend effective dates and so cannot say what the source
+    /// published on them.
     pub fn cbr_verified_weekend(
         &self,
         pair: (&str, &str),

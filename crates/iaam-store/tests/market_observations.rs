@@ -1703,3 +1703,84 @@ fn key_rates_are_returned_only_through_trade_and_knowledge_boundaries() {
 
     assert_eq!(found, rows[..2].to_vec());
 }
+
+/// A carried rate is only as good as the series that published it.
+///
+/// The revised daily series keeps the weekend effective dates the source
+/// printed, so a successful run of it whose coverage spans Friday..Monday is
+/// evidence that the source published nothing between them. The series that
+/// came before it dropped those dates, so a run of it says nothing about the
+/// days it discarded — and is not evidence, however complete its coverage
+/// looks.
+#[test]
+fn only_the_revised_daily_series_evidences_a_carried_rate() {
+    let (mut store, _) = store_with_instrument();
+    let knowledge = "9999-12-31T23:59:59Z";
+
+    let publish_friday = |store: &mut SqliteStore, series_key: &str, observed_at: &str| {
+        let run = store
+            .begin_run(
+                SeriesKey {
+                    source_id: "cbr".to_owned(),
+                    dataset: "fx".to_owned(),
+                    series_key: series_key.to_owned(),
+                },
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 24),
+                lease(),
+            )
+            .expect("daily run started");
+        let mut friday = fx(observed_at, "80.5");
+        friday.trade_date = "2026-08-21".to_owned();
+        store
+            .record_fx(&run, "raw-daily", &[friday])
+            .expect("friday rate recorded");
+        store
+            .finish_run(
+                &run,
+                RunOutcome::Succeeded,
+                Some(Coverage {
+                    from: date!(2026 - 08 - 21),
+                    to: date!(2026 - 08 - 24),
+                }),
+            )
+            .expect("daily run published");
+    };
+
+    publish_friday(&mut store, "daily", "2026-08-21T12:00:00Z");
+    assert!(
+        !store
+            .cbr_verified_weekend(
+                ("USD", "RUB"),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 22),
+                knowledge,
+            )
+            .expect("legacy evidence read"),
+        "the series that dropped weekend dates cannot speak for Saturday"
+    );
+
+    publish_friday(&mut store, "daily-verified-v2", "2026-08-24T12:00:00Z");
+    assert!(
+        store
+            .cbr_verified_weekend(
+                ("USD", "RUB"),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 22),
+                knowledge,
+            )
+            .expect("verified evidence read"),
+        "the revised run's coverage carries Friday's rate over Saturday"
+    );
+    assert!(
+        !store
+            .cbr_verified_weekend(
+                ("USD", "RUB"),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 25),
+                knowledge,
+            )
+            .expect("out-of-coverage read"),
+        "a day after the run's coverage has no evidence behind it"
+    );
+}

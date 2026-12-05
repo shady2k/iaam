@@ -1623,35 +1623,35 @@ async fn official_fx_table(
             rates.insert(date, rate);
         }
         for &date in dates {
-            let selected = if let Some(rate) = rates.get(&date) {
-                Some(*rate)
-            } else if from != CurrencyCode::Xau {
-                if let Some((&previous, &rate)) = rates.range(..date).next_back() {
-                    let eligible = matches!(
-                        date.weekday(),
-                        time::Weekday::Saturday | time::Weekday::Sunday
-                    ) || (date.weekday() == time::Weekday::Monday
-                        && previous.weekday() == time::Weekday::Saturday
-                        && date - previous == time::Duration::days(2));
-                    if eligible
-                        && store
+            // An exact rate is always the answer, and a rate dated after the
+            // day is never one: the search below stops at the day itself.
+            // A day without a rate of its own borrows the last earlier one
+            // only when the store holds the source's evidence that nothing
+            // was published in between — the coverage of a successful
+            // revised daily run over `rate_date..date` that carries a row on
+            // `rate_date`. The weekday is not evidence (ALX-2970): Saturday
+            // is not a licence to carry, and Monday is not one either.
+            let selected = match rates.get(&date) {
+                Some(rate) => Some(*rate),
+                // Gold's accounting price is published for the days the source
+                // publishes it, and a currency's carry rule says nothing about
+                // it: a weekend without its own gold price stays uncovered.
+                None if from == CurrencyCode::Xau => None,
+                None => match rates.range(..date).next_back() {
+                    Some((&previous, &rate))
+                        if store
                             .cbr_verified_weekend(
                                 (from_code, to_code),
                                 previous,
                                 date,
                                 &knowledge_as_of,
                             )
-                            .map_err(|error| AppError::Store(error.to_string()))?
+                            .map_err(|error| AppError::Store(error.to_string()))? =>
                     {
                         Some(rate)
-                    } else {
-                        None
                     }
-                } else {
-                    None
-                }
-            } else {
-                None
+                    _ => None,
+                },
             };
             if let Some(rate) = selected {
                 table = table.with_rate(

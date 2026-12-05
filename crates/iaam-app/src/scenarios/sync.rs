@@ -3374,6 +3374,10 @@ pub async fn sync_market(
         fetched.raw_hash,
         fetched.publication,
         fetched.coverage,
+        match &request.source {
+            MarketSource::Moex { instrument, .. } => Some(*instrument),
+            _ => None,
+        },
     )
     .await
     {
@@ -3748,9 +3752,18 @@ async fn publish(
     raw_hash: String,
     publication: Publication,
     coverage: Coverage,
+    instrument: Option<InstrumentId>,
 ) -> Result<usize, AppError> {
     let run = handle.clone();
     let work = move |tx: &mut dyn StoreTx| -> Result<TxResult, AppError> {
+        if let Some(id) = instrument
+            && tx.instrument(id)?.is_none()
+        {
+            return Err(AppError::NotFound {
+                what: "instrument",
+                id: id.inner().to_string(),
+            });
+        }
         let written = match publication {
             Publication::Prices { prices, accrued } => {
                 tx.record_prices(&run, &raw_hash, &prices)?
@@ -3777,10 +3790,18 @@ pub async fn sync_market_with_services(
     services: &AppServices,
     request: MarketSyncRequest,
 ) -> Result<MarketSyncResult, AppError> {
+    // Reject an unknown catalogue identity before acquiring a lease or calling
+    // the source. Broker snapshots do not themselves register instruments.
+    if let MarketSource::Moex { instrument, .. } = &request.source
+        && services.directory.instrument(*instrument).await?.is_none()
+    {
+        return Err(AppError::NotFound {
+            what: "instrument",
+            id: instrument.inner().to_string(),
+        });
+    }
     // The main connection, not the market one: publication is one transaction
-    // with everything else a request writes (ADR 0042 point 1). The market
-    // handle keeps the reads that consult the series, which this scenario does
-    // not perform.
+    // with everything else a request writes (ADR 0042 point 1).
     sync_market(services.store.as_ref(), services.http.as_ref(), request).await
 }
 
@@ -5257,8 +5278,8 @@ mod market_tests {
     #[tokio::test]
     async fn a_refused_publication_closes_the_run_and_the_lease_is_free_again() {
         let disk = Disk::new();
-        // The request names an instrument the store does not know, so the
-        // price row fails its foreign key inside the publication transaction.
+        // The low-level entry point rechecks the catalogue in the publication
+        // transaction, even if the identity disappeared during the read.
         let instrument = InstrumentId::new_random();
         let transport = FixtureTransport {
             body: include_bytes!("../../../../tests/fixtures/market/moex-iss-history-sber.json")
@@ -5280,14 +5301,20 @@ mod market_tests {
             .await
             .expect_err("the store refuses a price naming an unknown instrument");
         assert!(
-            matches!(&error, AppError::Store(reason) if reason.contains("FOREIGN KEY")),
-            "the failure is the store's own: {error:?}"
+            matches!(
+                &error,
+                AppError::NotFound {
+                    what: "instrument",
+                    ..
+                }
+            ),
+            "the missing instrument is identified: {error:?}"
         );
 
         let (status, errors) = latest_run(&disk);
         assert_eq!(status, "failed", "the run is closed as failed");
         assert!(
-            errors.contains("FOREIGN KEY"),
+            errors.contains("not found: instrument"),
             "the run records why it failed: {errors}"
         );
         let prices: i64 = disk

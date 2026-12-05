@@ -207,21 +207,55 @@ fn rows<'a>(body: &'a Value, key: &'static str) -> Result<Vec<&'a Row>, Diagnost
 }
 
 /// A decimal in whichever published wrapper it arrives: a bare string, a
-/// number, or a protobuf `Decimal` object with `value` or `units`.
+/// number, a protobuf `Decimal` object with `value`, or a protobuf `Money`
+/// object with `units` and `nanos`. Both parts of the money are read: a
+/// commission below one unit of its currency lives entirely in `nanos`, and
+/// dropping it would make the commission reading wrong rather than absent.
 fn decimal(value: &Value) -> Option<iaam_core::numeric::decimal::Dec> {
     let text = match value {
         Value::String(text) => text.clone(),
         Value::Number(number) => number.to_string(),
-        Value::Object(_) => {
-            let inner = value.get("value").or_else(|| value.get("units"))?;
-            match inner {
-                Value::String(text) => text.clone(),
-                Value::Number(number) => number.to_string(),
-                _ => return None,
+        Value::Object(object) => {
+            if let Some(inner) = object.get("value") {
+                match inner {
+                    Value::String(text) => text.clone(),
+                    Value::Number(number) => number.to_string(),
+                    _ => return None,
+                }
+            } else {
+                return money_units_and_nanos(object);
             }
         }
         _ => return None,
     };
+    serde_json::from_value(Value::String(text)).ok()
+}
+
+/// A `Money` object as one decimal: `units` in whole currency units and
+/// `nanos` as billionths of one. The multiplication stays in integer space so
+/// no rounding creeps in before the sign is known.
+fn money_units_and_nanos(
+    object: &serde_json::Map<String, Value>,
+) -> Option<iaam_core::numeric::decimal::Dec> {
+    let units = match object.get("units")? {
+        Value::String(text) => text.parse::<i128>().ok()?,
+        Value::Number(number) => i128::from(number.as_i64()?),
+        _ => return None,
+    };
+    let nanos = match object.get("nanos") {
+        Some(value) => value.as_i64()?,
+        None => 0,
+    };
+    let scaled = units
+        .checked_mul(1_000_000_000)?
+        .checked_add(i128::from(nanos))?;
+    let sign = if scaled < 0 { "-" } else { "" };
+    let magnitude = scaled.unsigned_abs();
+    let text = format!(
+        "{sign}{}.{:09}",
+        magnitude / 1_000_000_000,
+        magnitude % 1_000_000_000
+    );
     serde_json::from_value(Value::String(text)).ok()
 }
 
@@ -360,6 +394,24 @@ mod tests {
         let key = Key::from_bytes([7; 32]);
         let token = open(&key, &seal(&key, TOKEN)).unwrap();
         FinamClient::new(token, Arc::new(broker))
+    }
+
+    /// A commission below one currency unit lives entirely in `nanos`, and the
+    /// basis reading would be wrong, not merely absent, if it were dropped.
+    #[test]
+    fn a_money_object_reads_both_its_parts() {
+        let parse = |text: &str| -> iaam_core::numeric::decimal::Dec {
+            serde_json::from_value(Value::String(text.to_owned())).expect("decimal")
+        };
+        assert_eq!(
+            decimal(&json!({"units": "0", "nanos": -50_000_000})),
+            Some(parse("-0.05"))
+        );
+        assert_eq!(
+            decimal(&json!({"units": "3", "nanos": 500_000_000})),
+            Some(parse("3.5"))
+        );
+        assert_eq!(decimal(&json!({"value": "12.34"})), Some(parse("12.34")));
     }
 
     #[tokio::test]

@@ -1230,6 +1230,110 @@ mod tests {
         );
     }
 
+    /// A trades endpoint whose multi-day answers fill the page and whose
+    /// single-day answers do not: the interval must split down to days and
+    /// merge every day exactly once.
+    struct SplitTrades;
+
+    impl Transport for SplitTrades {
+        async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            if request.url() == "https://api.finam.ru/v1/sessions" {
+                return Ok(response(200, &session_answer(JWT_ONE)));
+            }
+            let (start, end) = asked_interval(&request.url());
+            let trades = if (end - start).whole_days() == 1 {
+                serde_json::json!({
+                    "trades": [{ "trade_id": format!("day-{}", start.date()) }]
+                })
+            } else {
+                serde_json::json!({
+                    "trades": [
+                        { "trade_id": "page-left" },
+                        { "trade_id": "page-right" },
+                    ]
+                })
+            };
+            Ok(response(200, &trades.to_string()))
+        }
+    }
+
+    /// A trades answer that always fills the page, whatever the interval.
+    struct FullTrades;
+
+    impl Transport for FullTrades {
+        async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            if request.url() == "https://api.finam.ru/v1/sessions" {
+                return Ok(response(200, &session_answer(JWT_ONE)));
+            }
+            let trades = serde_json::json!({
+                "trades": [
+                    { "trade_id": "page-left" },
+                    { "trade_id": "page-right" },
+                ]
+            });
+            Ok(response(200, &trades.to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn trade_history_splits_a_full_page_and_keeps_every_day_once() {
+        let time = FakeTime::new();
+        let client = client_with_transport(BUDGETS, SplitTrades, &time, 2);
+        let body = client
+            .get_trades_interval(
+                "Main",
+                date!(2024 - 01 - 01),
+                date!(2024 - 01 - 03),
+                &iaam_http::RequestAllowance::new(20),
+            )
+            .await
+            .expect("the interval splits down to days");
+
+        let merged: serde_json::Value = serde_json::from_str(&body).expect("merged body");
+        let ids: Vec<&str> = merged["trades"]
+            .as_array()
+            .expect("merged trades")
+            .iter()
+            .map(|trade| trade["trade_id"].as_str().expect("trade id"))
+            .collect();
+        assert_eq!(
+            ids,
+            ["day-2024-01-01", "day-2024-01-02", "day-2024-01-03"],
+            "each day appears once, in order, and none is lost"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_single_day_trades_page_is_refused_instead_of_truncated() {
+        let time = FakeTime::new();
+        let client = client_with_transport(BUDGETS, FullTrades, &time, 2);
+        let allowance = iaam_http::RequestAllowance::new(20);
+
+        assert_eq!(
+            client
+                .get_trades_interval(
+                    "Main",
+                    date!(2024 - 01 - 01),
+                    date!(2024 - 01 - 01),
+                    &allowance,
+                )
+                .await,
+            Err(FinamError::PartialTradesResponse)
+        );
+        assert_eq!(
+            client
+                .get_trades_interval(
+                    "Main",
+                    date!(2024 - 01 - 05),
+                    date!(2024 - 01 - 01),
+                    &allowance,
+                )
+                .await
+                .expect("an empty range asks nothing"),
+            r#"{"trades":[]}"#
+        );
+    }
+
     /// No refusal names a secret: neither the owner's, nor a session token.
     fn assert_no_secret(error: &FinamError) {
         for hidden in [SECRET, JWT_ONE, JWT_TWO] {

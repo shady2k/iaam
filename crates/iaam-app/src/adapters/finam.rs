@@ -742,11 +742,18 @@ async fn adapt_portfolio(
             .windows(2)
             .all(|pair| pair[0].quantity == pair[1].quantity);
         if rows.len() > 1 && !(split_across_venues && !equal_quantities) {
+            let why = if equal_quantities {
+                "carry equal quantities, which is a duplicate rather than a venue split"
+            } else if split_across_venues {
+                "are not a venue split"
+            } else {
+                "do not name distinct venues"
+            };
             for row in rows {
                 refused.push(Quarantined {
                     raw: row.raw,
                     reason: format!(
-                        "multiple Finam portfolio rows resolve to instrument {} on one venue",
+                        "multiple Finam portfolio rows resolve to instrument {} and {why}",
                         instrument.inner()
                     ),
                     dimensions: [Dimension::Positions].into_iter().collect(),
@@ -801,9 +808,10 @@ async fn adapt_portfolio(
 /// The venue suffix a portfolio symbol carries (`SYMBOL@MISX`), when it
 /// names one. A symbol without a suffix names no venue and cannot prove that
 /// two rows are different parts of one holding rather than a duplicate.
-fn venue_of(symbol: &str) -> Option<&str> {
+fn venue_of(symbol: &str) -> Option<String> {
     let (instrument, venue) = symbol.rsplit_once('@')?;
-    (!instrument.is_empty() && !venue.trim().is_empty()).then_some(venue)
+    let venue = venue.trim().to_ascii_uppercase();
+    (!instrument.is_empty() && !venue.is_empty()).then_some(venue)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -982,7 +990,10 @@ async fn adapt_trades(
             });
             continue;
         }
-        match execution_to_submitted(account, trade, symbols).await {
+        match execution_to_submitted(account, trade, symbols)
+            .await
+            .map_err(|error| error.with_dimensions(dimensions))
+        {
             Ok(operation) => accepted.push(operation),
             Err(RowRefusal::Row { reason, dimensions }) => {
                 quarantined.push(Quarantined {
@@ -1006,6 +1017,17 @@ async fn execution_to_submitted(
     trade: ChannelOperation,
     symbols: &Symbols<'_>,
 ) -> Result<SubmittedOperation, RowRefusal> {
+    // A negative size would be read as direction by `required_quantity`'s
+    // magnitude. The contract names the direction on the side, so a negative
+    // size is a row this adapter cannot read, never an implicit sell.
+    if trade
+        .quantity
+        .is_some_and(|quantity| quantity.0.is_negative())
+    {
+        return Err(row_unparsable(
+            "trade size is negative for a direction the side already names",
+        ));
+    }
     let quantity = required_quantity(&trade)?;
     let price = trade
         .price
@@ -1083,8 +1105,12 @@ async fn execution_to_submitted(
             ..OperationDates::default()
         },
         source_time: None,
-        idempotency_key: Some(trade.deduplication_key),
-        source_operation_id: Some(trade.operation_id),
+        // The trade endpoint and the transactions endpoint publish separate
+        // identifier spaces (docs/deployment.md), and both are recorded under
+        // one SourceId: the prefix keeps a trade id from folding into a
+        // transaction id that happens to spell the same string.
+        idempotency_key: Some(format!("trade:{}", trade.deduplication_key)),
+        source_operation_id: Some(format!("trade:{}", trade.operation_id)),
         source_position_id: None,
         owner_category: None,
         source_code: None,
@@ -2587,7 +2613,8 @@ mod tests {
         assert_eq!(parsed.accepted[0].source_kind.as_deref(), Some("BUY"));
         assert_eq!(
             parsed.accepted[0].source_operation_id.as_deref(),
-            Some(BUY_ID)
+            Some(format!("trade:{BUY_ID}").as_str()),
+            "the trade id carries a namespace of its own"
         );
 
         let OperationKind::Sell {
@@ -2603,6 +2630,80 @@ mod tests {
         assert_eq!(*gross_minor, 20_200);
         assert_eq!(*accrued_interest_minor, None);
         assert_eq!(parsed.accepted[1].source_kind.as_deref(), Some("SELL"));
+    }
+
+    /// A refusal raised after the row was read is still a coverage gap of the
+    /// trade dimensions: the fact would have moved both cash and the position,
+    /// so the gap must name both, exactly as the transactions path does
+    /// (iaam-8bgnx review).
+    #[tokio::test]
+    async fn a_refused_trade_keeps_the_cash_and_position_dimensions() {
+        let trades = json!({
+            "trades": [
+                {
+                    "tradeId": "aaaaaaaa-0000-0000-0000-000000000001",
+                    "timestamp": "2025-06-12T10:00:00Z",
+                    "symbol": SYMBOL,
+                    "side": "SIDE_BUY",
+                    "size": { "value": "-10" },
+                    "price": { "value": "100.50" },
+                    "currency": "rub",
+                },
+                {
+                    "tradeId": "aaaaaaaa-0000-0000-0000-000000000002",
+                    "timestamp": "2025-06-13T10:00:00Z",
+                    "symbol": SYMBOL,
+                    "side": "SIDE_SELL",
+                    "size": { "value": "2" },
+                    "price": { "value": "101" },
+                },
+            ],
+        })
+        .to_string();
+        let channel = channel(
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(r#"{"transactions":[]}"#),
+                    page(&trades),
+                ],
+                None,
+            )
+            .0,
+            directory(&[ISIN]).await.0,
+        );
+
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                account().inner().to_string().as_str(),
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("the refused rows are set aside, not fatal");
+
+        assert!(parsed.accepted.is_empty(), "{:?}", parsed.accepted);
+        assert_eq!(parsed.quarantined.len(), 2, "{:?}", parsed.quarantined);
+        for quarantined in &parsed.quarantined {
+            assert_eq!(
+                quarantined.dimensions,
+                cash_positions(),
+                "{}",
+                quarantined.reason
+            );
+        }
+        assert!(
+            parsed.quarantined[0].reason.contains("negative"),
+            "{}",
+            parsed.quarantined[0].reason
+        );
+        assert!(
+            parsed.quarantined[1].reason.contains("currency"),
+            "{}",
+            parsed.quarantined[1].reason
+        );
     }
 
     /// An empty page is an empty answer, not a misconfiguration: the
@@ -2940,6 +3041,61 @@ mod tests {
             ControlClaim::PositionQuantity { instrument, quantity, .. }
                 if *instrument == expected[0] && quantity.0.inner().to_string() == "10"
         )));
+    }
+
+    /// Two venues with equal quantities are what two renderings of one holding
+    /// carry: the pair is a duplicate, not a split, and summing it would
+    /// double the position. The refusal names the reason the rows were not
+    /// summed.
+    #[tokio::test]
+    async fn venue_rows_with_equal_quantities_stay_refused() {
+        let portfolio = json!({
+            "cash": [{ "units": "100", "nanos": 0, "currencyCode": "rub" }],
+            "positions": [
+                { "symbol": "FIXT@MISX", "quantity": { "value": "5" } },
+                { "symbol": "FIXT@RUSX", "quantity": { "value": "5" } },
+            ],
+        });
+        let (instruments, _expected) = directory(&[ISIN]).await;
+        let channel = channel(
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(&portfolio.to_string()),
+                    asset_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
+            instruments,
+        );
+        let snapshot = channel
+            .fetch_portfolio(
+                account(),
+                account().inner().to_string().as_str(),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("the duplicate rows are set aside");
+
+        assert_eq!(snapshot.refused.len(), 2, "{:?}", snapshot.refused);
+        for refused in &snapshot.refused {
+            assert!(
+                refused.reason.contains("multiple Finam portfolio rows")
+                    && refused.reason.contains("equal quantities"),
+                "{}",
+                refused.reason
+            );
+        }
+        assert!(snapshot.positions.is_empty(), "{:?}", snapshot.positions);
+        assert!(
+            !snapshot
+                .claims
+                .iter()
+                .any(|claim| matches!(claim, ControlClaim::PositionQuantity { .. }))
+        );
     }
 
     /// A symbol the asset description does not name an ISIN for stays set

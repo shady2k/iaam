@@ -852,6 +852,11 @@ fn finam_error(error: FinamError) -> BrokerError {
             detail,
             retry_after,
         },
+        FinamError::EndpointOwned { .. } => BrokerError::Unreachable {
+            broker: BROKER.to_owned(),
+            detail,
+            retry_after: None,
+        },
         FinamError::RequestCeiling { ceiling } => BrokerError::RequestCeiling {
             broker: BROKER.to_owned(),
             ceiling,
@@ -868,9 +873,7 @@ fn finam_error(error: FinamError) -> BrokerError {
         // A method key without a budget, or a transport this build could not
         // set up, is this build's fault, not Finam's: retrying later meets
         // the same fault.
-        FinamError::Gateway { .. }
-        | FinamError::EndpointOwned { .. }
-        | FinamError::TransportNotBuilt { .. } => BrokerError::Adapter {
+        FinamError::Gateway { .. } | FinamError::TransportNotBuilt { .. } => BrokerError::Adapter {
             broker: BROKER.to_owned(),
             detail,
         },

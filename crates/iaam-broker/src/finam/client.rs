@@ -59,7 +59,7 @@ pub enum FinamError {
     Gateway { reason: String },
     /// Another iaam process holds the endpoint's lifetime lock.
     #[error(
-        "the outbound gateway refused the Finam call: broker endpoint {endpoint} is owned by another iaam process; use that process or stop it before retrying"
+        "broker endpoint {endpoint} is owned by another iaam process; use that process or stop it before retrying"
     )]
     EndpointOwned { endpoint: &'static str },
     /// The process-level egress switch or the instance's tally refused before
@@ -688,6 +688,9 @@ fn lifetime_of(value: &Value) -> Option<Duration> {
 /// usually cut it already), then the owner's secret, which no layer before
 /// this one knows to look for.
 fn classify_refusal(error: GatewayError, secret: &str, token: Option<&str>) -> FinamError {
+    if let GatewayError::BrokerEndpointOwned { endpoint, .. } = error {
+        return FinamError::EndpointOwned { endpoint };
+    }
     if error.is_broker_egress_refusal() {
         return FinamError::EgressRefused {
             reason: error.to_string(),
@@ -705,7 +708,6 @@ fn classify_refusal(error: GatewayError, secret: &str, token: Option<&str>) -> F
         };
     }
     match error {
-        GatewayError::BrokerEndpointOwned { endpoint, .. } => FinamError::EndpointOwned { endpoint },
         GatewayError::Rejected { status, body, .. } => {
             classify_rejection(status, body.as_bytes(), secret, token)
         }

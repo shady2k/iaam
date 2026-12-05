@@ -651,9 +651,6 @@ struct RawTradesResponse {
 struct RawAccountTrade {
     #[serde(rename = "tradeId", alias = "trade_id")]
     trade_id: Option<String>,
-    #[serde(rename = "orderId", alias = "order_id")]
-    #[allow(dead_code)]
-    order_id: Option<String>,
     #[serde(alias = "date")]
     timestamp: Option<String>,
     symbol: Option<String>,

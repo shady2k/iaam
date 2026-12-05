@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use iaam_core::numeric::decimal::Dec;
 use serde_json::{Value, json};
 
-use super::{DiagnosticError, Row, field, rows};
+use super::{DiagnosticError, Row, decimal, field, rows};
 
 const POSITION_FIELDS: &[&str] = &[
     "symbol",
@@ -112,11 +112,6 @@ fn numeric_equal(key: &str, left: &Value, right: &Value) -> bool {
     ) && decimal(left)
         .zip(decimal(right))
         .is_some_and(|(left, right)| left == right)
-}
-
-fn decimal(value: &Value) -> Option<Dec> {
-    let text = value.as_str().or_else(|| value.get("value")?.as_str())?;
-    serde_json::from_value(Value::String(text.to_owned())).ok()
 }
 
 /// Test three hypotheses against the published equity and available cash for

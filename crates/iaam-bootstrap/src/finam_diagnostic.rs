@@ -1,6 +1,7 @@
 //! One-off contract inspection. The only data leaving this module is a
 //! report built from fixed labels or a diagnostic error without a source chain.
 
+mod basis;
 mod history;
 mod portfolio;
 
@@ -170,6 +171,7 @@ async fn collect_with_gateway(
         reports.push(json!({
             "portfolio": portfolio::summarize(&portfolio)?,
             "history": history::summarize(&transactions, &trades)?,
+            "basis": basis::summarize(&portfolio, &transactions, &trades)?,
         }));
     }
     // The order depends only on the summaries, never on account identifiers.
@@ -202,6 +204,25 @@ fn rows<'a>(body: &'a Value, key: &'static str) -> Result<Vec<&'a Row>, Diagnost
     list.iter()
         .map(|item| item.as_object().ok_or(DiagnosticError::Shape(key)))
         .collect()
+}
+
+/// A decimal in whichever published wrapper it arrives: a bare string, a
+/// number, or a protobuf `Decimal` object with `value` or `units`.
+fn decimal(value: &Value) -> Option<iaam_core::numeric::decimal::Dec> {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Object(_) => {
+            let inner = value.get("value").or_else(|| value.get("units"))?;
+            match inner {
+                Value::String(text) => text.clone(),
+                Value::Number(number) => number.to_string(),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    serde_json::from_value(Value::String(text)).ok()
 }
 
 /// Read either protobuf JSON spelling from one fixed field name.
@@ -400,6 +421,13 @@ mod tests {
         );
         assert!(history["trade_shapes"].to_string().contains("amount"));
         assert!(history["trade_shapes"].to_string().contains("commission"));
+        let basis = &account["basis"];
+        assert_eq!(
+            basis["trade_vs_portfolio_magnitude"],
+            "current_price_absent"
+        );
+        assert_eq!(basis["price_basis"], "ambiguous");
+        assert_eq!(basis["accrued_interest_basis"], "ambiguous");
         let exported = report.to_string();
         for secret in [
             ACCOUNT,

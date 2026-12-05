@@ -1291,8 +1291,29 @@ tally. It does not read or write the broker response cache.
 
 Each anonymous account summary shows the observed allowlisted JSON field
 names (first the present fields, then the non-null fields), venue-pair
-comparisons, and overlaps by ID, timestamp or UTC day. The
-`trade_id_vs_transaction_id` result reports exact string overlap in the
+comparisons, overlaps by ID, timestamp or UTC day, and a `basis` block with
+three fixed labels. `trade_vs_portfolio_magnitude` is `same_magnitude` when a
+trade price and the portfolio price of the same instrument agree within half
+an order of magnitude, `differs_by_100x` when the ratio is within half an
+order of magnitude of 100 either way, and `current_price_absent` when no
+trade matched a published portfolio price. `price_basis` is `percent_of_par`,
+`money_per_unit` or `ambiguous`: the portfolio denominator is read from
+published equity against available cash plus quantity × quoted price (a
+percent price understates the position by the nominal factor), and the trade
+denominator from the commission transactions that name the traded instrument
+against `price × size` — a commission below two percent of the product makes
+the product the money turnover, one at or above five percent means the
+product is the nominal-factor shortfall. Both readings must agree, and the
+trade price must be comparable with the portfolio price; otherwise the label
+stays `ambiguous` rather than guessing, and the command reads no nominal and
+no instrument catalogue. `accrued_interest_basis` is `absent`, `per_unit`,
+`per_trade` or `ambiguous`: an accrual above a unit's price is a trade total,
+and where the sample carries different sizes for one instrument, a stable
+accrual-to-price ratio naming one unit over a moving product (or the reverse)
+is the reading. A single size leaves `ambiguous`. The block carries no price,
+quantity, commission or identifier — only those labels.
+
+The `trade_id_vs_transaction_id` result reports exact string overlap in the
 sample. Finam documents these as distinct fields and gives no rule that
 equates them, so even a one-to-one overlap is only an observation.
 An empty overlap with missing keys means the sample lacked the evidence.

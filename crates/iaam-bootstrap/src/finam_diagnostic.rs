@@ -279,7 +279,7 @@ mod tests {
                                 "broker refusal"
                             );
                             (
-                                422,
+                                200,
                                 json!({"error": format!("{TOKEN} {JWT} {ACCOUNT} {SYMBOL} {UNKNOWN}")}),
                             )
                         } else {
@@ -399,6 +399,18 @@ mod tests {
             .with_subscriber(reject_logs)
             .await
             .unwrap_err();
+        assert_eq!(
+            crate::format_error_chain(&error),
+            "Finam trades response has an unsupported shape"
+        );
+
+        let error = history_error(
+            "trades",
+            FinamError::UnexpectedStatus {
+                status: 422,
+                body: format!("{ACCOUNT} {SYMBOL} {UNKNOWN}"),
+            },
+        );
         assert_eq!(
             crate::format_error_chain(&error),
             "could not read Finam trades"

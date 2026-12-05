@@ -41,7 +41,7 @@ use iaam_store::market::{
 };
 use iaam_store::sync_refusals::SyncRefusalRecord;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use time::Date;
@@ -50,12 +50,16 @@ use uuid::Uuid;
 
 #[path = "sync/fee_rounding.rs"]
 mod fee_rounding;
+#[path = "sync_splits.rs"]
+mod splits;
 
 /// Why no control assertion was recorded, when none was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssertionsWithheld {
     /// The current portfolio does not describe any day in the requested interval.
     PortfolioDescribesAnotherDay { as_of: Date },
+    /// A live portfolio observation is not a daily closing assertion.
+    PortfolioObservationNotClosing { as_of: Option<Date> },
 }
 
 impl AssertionsWithheld {
@@ -63,6 +67,7 @@ impl AssertionsWithheld {
     pub const fn code(self) -> &'static str {
         match self {
             Self::PortfolioDescribesAnotherDay { .. } => "portfolio_describes_another_day",
+            Self::PortfolioObservationNotClosing { .. } => "portfolio_observation_not_closing",
         }
     }
 }
@@ -446,15 +451,25 @@ async fn sync_broker_as(
         "broker sync phase complete"
     );
     let channel = broker.channel();
+    let split_aware = broker.uses_moex_splits();
     let mut accepted = parsed.accepted;
     // A gateway may filter by order date while the fact uses its trade date.
-    // Keep the fact, but do not assert completeness for an interval it falls outside.
+    // Keep the fact, but do not assert completeness for an interval it falls
+    // outside. A movement in either requested axis is intentionally in the
+    // response; one outside both is retained, but bars confirmation.
     let has_out_of_interval_trade = parsed.has_out_of_interval_trade
         || accepted.iter().any(|operation| {
-            operation
-                .dates
-                .trade
-                .is_some_and(|trade| trade < from || trade > to)
+            operation.dates.trade.is_some_and(|trade| {
+                let in_accounting = (from..=to).contains(&trade);
+                let in_quantity = split_aware
+                    && operation.source_time.is_some_and(|time| {
+                        let day = iaam_core::event::quantity::moscow_day(
+                            trade.with_time(time).assume_utc(),
+                        );
+                        (from..=to).contains(&day)
+                    });
+                !in_accounting && !in_quantity
+            })
         });
     // A row that names no identity of its own is given the one its channel's
     // statement order implies, and only when the channel states that order
@@ -475,13 +490,14 @@ async fn sync_broker_as(
     // Both answers are fetched before the first write: a portfolio that fails
     // after the operations were recorded would leave a journal the refusal
     // claims is unchanged. An out-of-interval trade withholds every
-    // assertion, so its portfolio is not asked for at all.
+    // assertion, so its portfolio is not asked for at all. A split-aware
+    // channel still reads it: its cash and non-position claims stand.
     tracing::info!(
         phase = "fetch_portfolio",
         status = "start",
         "broker sync phase"
     );
-    let snapshot = if has_out_of_interval_trade {
+    let snapshot = if has_out_of_interval_trade && !split_aware {
         tracing::info!(
             phase = "fetch_portfolio",
             status = "skipped",
@@ -522,6 +538,22 @@ async fn sync_broker_as(
     // on the market connection — so it is taken before the transaction opens.
     let enrichments =
         journal_enrichments(services, &parsed.journal, OffsetDateTime::now_utc()).await?;
+    // MOEX's public register is a network read, so it is taken before the
+    // transaction opens; what it means for the journal is decided inside it.
+    let split = if split_aware {
+        let register = splits::read_register(services, broker_context).await;
+        let instruments = if register.is_ok() {
+            services.directory.list_instruments().await?
+        } else {
+            Vec::new()
+        };
+        Some(SplitWrite {
+            register,
+            instruments,
+        })
+    } else {
+        None
+    };
     let write = SyncWrite {
         owner,
         origin,
@@ -542,6 +574,7 @@ async fn sync_broker_as(
         broker_account: broker_account.clone(),
         deadline: broker_context.deadline,
         out_of_interval_trade: has_out_of_interval_trade,
+        split,
     };
     let work = move |tx: &mut dyn StoreTx| -> Result<TxResult, AppError> {
         let written = write_sync(tx, write)?;
@@ -619,6 +652,16 @@ struct SyncWrite {
     /// Whether the channel reported a trade whose settlement evidence falls
     /// outside the requested interval.
     out_of_interval_trade: bool,
+    /// What a channel that processes MOEX stock splits needs besides its
+    /// operations; `None` for every other channel.
+    split: Option<SplitWrite>,
+}
+
+/// The network reads the split planner needs, taken before the transaction.
+struct SplitWrite {
+    /// MOEX ISS's register, or why it could not be read whole.
+    register: Result<Vec<iaam_market::moex::StockSplit>, String>,
+    instruments: Vec<crate::ports::InstrumentView>,
 }
 
 /// One journal row in the write's order: a fact with the schedule enrichment
@@ -708,7 +751,9 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         broker_account,
         deadline,
         out_of_interval_trade,
+        split,
     } = write;
+    let split_aware = split.is_some();
 
     // The journal the write is decided against is read **here**, inside the
     // transaction. It sees every fact another request recorded while this
@@ -833,8 +878,11 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             ),
         });
     }
-    let binding_recorded = match pending_binding {
-        Some(number) => {
+    // A split-aware channel adopts its discovery with the movement batch below,
+    // which rechecks the binding itself.
+    let discovered = pending_binding.is_some();
+    let mut binding_recorded = match pending_binding {
+        Some(number) if !split_aware => {
             // A binding that appeared in the meantime is not written twice: the
             // insert is the same fact, and the number was checked to be this
             // sync's above.
@@ -846,7 +894,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             }
             true
         }
-        None => false,
+        _ => false,
     };
     let normalization = NormalizationContext {
         owner,
@@ -867,8 +915,11 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         accepted = accepted.len() + journal.len(),
         "broker sync phase start"
     );
-    let mut diagnostic_instruments =
-        audit_outbound_transfers(journal_read.through(to), account, deadline)?;
+    let mut diagnostic_instruments = if split_aware {
+        BTreeSet::new()
+    } else {
+        audit_outbound_transfers(journal_read.through(to), account, deadline)?
+    };
     let mut missing_fund_units = std::collections::BTreeSet::new();
     let mut recorded = Vec::new();
     let mut duplicates = 0;
@@ -914,6 +965,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         };
         let dimensions = row.dimensions.clone();
         refusals.push(RefusedRow {
+            split: None,
             key: key.clone(),
             dimensions: dimensions.clone(),
         });
@@ -942,6 +994,15 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             operation.source_time,
         )
     });
+    // A split-aware channel's movements are admitted by the batch planner below,
+    // in quantity order, so within this loop only a provisional view stands
+    // for the rows already seen.
+    let mut assessments = if split_aware {
+        known.clone()
+    } else {
+        Vec::new()
+    };
+    let mut deferred = Vec::new();
     for (row_index, operation) in accepted.into_iter().enumerate() {
         let context = DocumentContext {
             account: operation.account,
@@ -1005,10 +1066,11 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             .idempotency_key
             .as_ref()
             .is_some_and(|key| report_backed_fills.contains(key));
+        let seen: &[KnownRecord] = if split_aware { &assessments } else { &known };
         let (decision, rule) = if from_report {
-            dedup::assess_report_execution(&operation, &context, &known, Some(&event))
+            dedup::assess_report_execution(&operation, &context, seen, Some(&event))
         } else {
-            dedup::assess_operation(&operation, &context, &known, Some(&event))
+            dedup::assess_operation(&operation, &context, seen, Some(&event))
         };
         let (decision, rule) = match decision {
             DedupDecision::Conflict { key, existing }
@@ -1120,6 +1182,19 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             continue;
         }
 
+        if split_aware {
+            // Only movements that can still be refused by the quantity guard
+            // must stay out of the provisional dedup view.
+            if !matches!(
+                event.kind,
+                iaam_core::event::kind::EventKind::SecuritiesTransferOut { .. }
+            ) {
+                assessments.push(known_record(&event, event.id));
+            }
+            deferred.push((row_index, operation, event, possible_duplicate, rule));
+            continue;
+        }
+
         if let iaam_core::event::kind::EventKind::SecuritiesTransferOut {
             instrument,
             quantity,
@@ -1187,32 +1262,195 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         }
         journal_read.appended(&event, &result);
         let verdict = verdict_from_recorded(&result, &mut duplicates);
-        let verdict = match (possible_duplicate, event_id_from_verdict(&verdict)) {
-            (Some((of, level)), Some(event)) => {
-                possible_duplicates += 1;
-                tracing::debug!(
-                    phase = "map",
-                    row_index,
-                    operation_type = operation_kind_name(&operation.kind),
-                    verdict = "possible_duplicate",
-                    source_operation_id = ?operation.source_operation_id,
-                    dedup_level = level.number(),
-                    rule = rule.code(),
-                    source = %channel.source.inner(),
-                    match_basis = "canonical_fingerprint",
-                    matched_fields = ?dedup::fingerprint_fields(&operation),
-                    event = %event.inner(),
-                    existing_event = %of.inner(),
-                    "broker sync possible duplicate (present fields covered by equal fingerprints)"
-                );
-                Verdict::PossibleDuplicate { event, of, level }
-            }
-            _ => verdict,
-        };
+        let verdict = possible_duplicate_verdict(
+            PossibleDuplicateOf {
+                row_index,
+                operation: &operation,
+                source: channel.source,
+                possible: possible_duplicate,
+                rule,
+            },
+            verdict,
+            &mut possible_duplicates,
+        );
         if let Some(event_id) = event_id_from_verdict(&verdict) {
             known.push(known_record(&event, event_id));
         }
         recorded.push(verdict);
+    }
+
+    // A split-aware channel's movements, the splits they cross and the gaps a
+    // refused split leaves are admitted together, in quantity order.
+    let mut position_confirmation_blocked = split_aware && out_of_interval_trade;
+    if let Some(split) = split {
+        // A position row this attempt refused leaves the quantity before any
+        // split in this window unproven: the planner's fold cannot see a
+        // movement the sync dropped, so it must not scale a balance on it.
+        let position_gap_from = refusals
+            .iter()
+            .any(|row| row.dimensions.contains(&Dimension::Positions))
+            .then_some(from);
+        let batch = splits::Batch {
+            owner,
+            account,
+            origin,
+            broker: broker_code.clone(),
+            number: broker_account.clone(),
+            discovered,
+            scope: identity_scope,
+            from,
+            through: to,
+            position_gap_from,
+            register: Some(split.register),
+            instruments: split.instruments,
+            movements: deferred
+                .iter()
+                .map(|(_, _, event, _, _)| event.clone())
+                .collect(),
+        };
+        let mut batch_result = splits::plan_and_write(tx, batch)?;
+        binding_recorded |= batch_result.binding_recorded;
+        position_confirmation_blocked |=
+            batch_result.position_confirmation_blocked || !batch_result.refusals.is_empty();
+        let mut inserted = HashMap::new();
+        for (event, appended) in &batch_result.appended {
+            journal_read.appended(event, std::slice::from_ref(appended));
+            if let Recorded::Inserted { id } = appended {
+                inserted.insert(*id, event);
+            }
+        }
+        for refusal in batch_result.refusals {
+            let key = SourceRowKey {
+                source: iaam_core::event::corporate_action::MOEX_ISS_SPLIT_SOURCE,
+                row: RowName::Given(refusal.row),
+            };
+            let dimensions: BTreeSet<Dimension> = [Dimension::Positions, Dimension::TaxBasis]
+                .into_iter()
+                .collect();
+            let reason = format!("MOEX ISS split on {}: {}", refusal.date, refusal.reason);
+            let mut record = refusal_record(
+                &refusal_context,
+                &key,
+                &dimensions,
+                reason.clone(),
+                refusal.raw,
+            );
+            if let Some(position) = refusal.position {
+                // The typed gap was written with the movement batch and uses
+                // its historical boundary, not the requested operation start.
+                record.range_from = position.effective_date.to_string();
+            } else {
+                refusals.push(RefusedRow {
+                    key,
+                    dimensions,
+                    split: None,
+                });
+            }
+            refusal_records.push(record);
+            recorded.push(Verdict::Quarantined { reason });
+        }
+        for split in batch_result.splits {
+            recorded.push(verdict_from_recorded(&[split], &mut duplicates));
+        }
+        for (row_index, operation, event, possible_duplicate, rule) in deferred {
+            let outcome = batch_result.movements.remove(&event.id).ok_or_else(|| {
+                AppError::Store("missing movement outcome in split batch".to_owned())
+            })?;
+            let result = match outcome {
+                Ok(outcome) => vec![outcome],
+                Err(reason) => {
+                    if let iaam_core::event::kind::EventKind::SecuritiesTransferOut {
+                        instrument,
+                        ..
+                    } = event.kind
+                    {
+                        diagnostic_instruments.insert(instrument);
+                    }
+                    let mut row = refused_row(&operation, channel.source);
+                    row.dimensions = [Dimension::Positions, Dimension::TaxBasis]
+                        .into_iter()
+                        .collect();
+                    refusal_records.push(refusal_record(
+                        &refusal_context,
+                        &row.key,
+                        &row.dimensions,
+                        reason.clone(),
+                        serde_json::to_string(&operation).expect("operation serializes"),
+                    ));
+                    refusals.push(row);
+                    recorded.push(Verdict::Quarantined { reason });
+                    continue;
+                }
+            };
+            if let Some(Recorded::Duplicate { existing }) = result.first() {
+                // Outbound transfers enter the dedup view only once the
+                // quantity guard has admitted them. A repeat in this batch
+                // can therefore match a transfer the earlier pass never saw.
+                let reason = if let Some(prior) = inserted.get(existing) {
+                    let context = DocumentContext {
+                        account: operation.account,
+                        document: None,
+                        sheet: None,
+                        row: None,
+                        broker_api_source: Some(channel.source),
+                        identity_scope,
+                    };
+                    let (decision, rule) = dedup::assess_operation(
+                        &operation,
+                        &context,
+                        &[known_record(prior, *existing)],
+                        Some(&event),
+                    );
+                    trace_dedup_decision(
+                        row_index,
+                        channel.source,
+                        operation.source_operation_id.as_deref().unwrap_or(""),
+                        &decision,
+                        rule,
+                    );
+                    if matches!(decision, DedupDecision::Duplicate { .. }) {
+                        duplicates += 1;
+                        recorded.push(Verdict::Duplicate {
+                            existing: *existing,
+                        });
+                        continue;
+                    }
+                    CHANGED_UNDER_RECORDED_IDENTITY
+                } else {
+                    "storage reserved this row's identity but its content could not be verified"
+                };
+                let row = refused_row(&operation, channel.source);
+                refusal_records.push(refusal_record(
+                    &refusal_context,
+                    &row.key,
+                    &row.dimensions,
+                    reason.to_owned(),
+                    serde_json::to_string(&operation)
+                        .unwrap_or_else(|_| format!("{:?}", operation.dates)),
+                ));
+                refusals.push(row);
+                recorded.push(Verdict::Quarantined {
+                    reason: reason.to_owned(),
+                });
+                continue;
+            }
+            let verdict = verdict_from_recorded(&result, &mut duplicates);
+            let verdict = possible_duplicate_verdict(
+                PossibleDuplicateOf {
+                    row_index,
+                    operation: &operation,
+                    source: channel.source,
+                    possible: possible_duplicate,
+                    rule,
+                },
+                verdict,
+                &mut possible_duplicates,
+            );
+            if let Some(event_id) = event_id_from_verdict(&verdict) {
+                known.push(known_record(&event, event_id));
+            }
+            recorded.push(verdict);
+        }
     }
 
     // What became of each blocked asset's derived arrival, carried to the
@@ -1379,7 +1617,11 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                             reason.clone(),
                             pending.raw,
                         ));
-                        refusals.push(RefusedRow { key, dimensions });
+                        refusals.push(RefusedRow {
+                            key,
+                            dimensions,
+                            split: None,
+                        });
                         recorded.push(Verdict::Quarantined { reason });
                         continue;
                     }
@@ -1584,16 +1826,35 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
     // `None` where the refusals taint nothing — an attempt that refused only
     // valuations withheld no confirmation from anybody — and the whole block is
     // then skipped, because a gap that taints nothing is not a fact.
-    if let Some(mut gap) = coverage_gap_event(
-        AssertionTarget {
-            owner,
-            account,
-            from,
-            to,
-        },
-        refusals,
-        &channel,
-    ) {
+    //
+    // A refusal belongs to the source that refused it: MOEX's split rows are
+    // their own channel, so their gap is not folded into the broker's.
+    let position_coverage_complete = !refusals
+        .iter()
+        .any(|row| row.dimensions.contains(&Dimension::Positions));
+    let iss_channel = splits::source_channel();
+    let mut by_source = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for row in refusals {
+        by_source.entry(row.key.source).or_default().push(row);
+    }
+    for (source, rows) in by_source {
+        let source_channel = if source == iss_channel.source {
+            &iss_channel
+        } else {
+            &channel
+        };
+        let Some(mut gap) = coverage_gap_event(
+            AssertionTarget {
+                owner,
+                account,
+                from,
+                to,
+            },
+            rows,
+            source_channel,
+        ) else {
+            continue;
+        };
         let key = gap.idempotency_key.clone();
         if let Some(existing) = known.iter().find_map(|record| {
             (record.idempotency_key.as_deref() == key.as_deref()).then_some(record.event)
@@ -1643,6 +1904,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             fetched,
             &channel,
             &blocked_arrivals,
+            position_coverage_complete && !position_confirmation_blocked,
         )?;
     }
     tracing::info!(
@@ -1688,19 +1950,26 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             missing_fund_units,
         });
     };
+    // A cached answer still describes the day it was observed. Only a
+    // transport that supplied no date falls back to the sync clock.
+    let observed_on = snapshot.observed_on.unwrap_or(today);
+    let describes_another_day = snapshot.as_of != PortfolioAsOf::Requested && observed_on != to;
     let assertions_withheld = match snapshot.as_of {
-        PortfolioAsOf::Requested => None,
-        PortfolioAsOf::Current => {
-            // The portfolio is dated by the day its own answer was observed
-            // — a snapshot fetched yesterday and served from the cache
-            // today is still dated yesterday — and only when the transport
-            // gave no moment does the sync's own clock stand in
-            // (`iaam-vg8te.1.1`).
-            let as_of = snapshot.observed_on.unwrap_or(today);
-            (as_of != to).then_some(AssertionsWithheld::PortfolioDescribesAnotherDay { as_of })
+        PortfolioAsOf::Observation => {
+            // A broker-certified intraday cut (if provided) can drive the
+            // observation report, but is not an assertion of day's close.
+            Some(AssertionsWithheld::PortfolioObservationNotClosing {
+                as_of: snapshot.observed_on,
+            })
         }
+        PortfolioAsOf::Current if describes_another_day => {
+            Some(AssertionsWithheld::PortfolioDescribesAnotherDay { as_of: observed_on })
+        }
+        PortfolioAsOf::Requested | PortfolioAsOf::Current => None,
     };
-    if assertions_withheld.is_some() {
+    // Same-day cash figures are part of the observations this sync did make.
+    // A portfolio read on a different day has no claims for this interval.
+    if describes_another_day {
         // As above: the operations and the gap were written, so the refused
         // rows are questions the owner can act on; only the assertions were
         // withheld. The withholding is exactly why nothing settles: the
@@ -1711,7 +1980,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         tracing::info!(
             phase = "assertions",
             status = "skipped",
-            reason = "portfolio_describes_another_day",
+            reason = assertions_withheld.map(AssertionsWithheld::code),
             assertions = 0,
             "broker sync phase complete"
         );
@@ -1736,6 +2005,11 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
     let assertion_duplicates_before = duplicates;
     let mut assertions = 0;
     for (index, claim) in snapshot.claims.into_iter().enumerate() {
+        if claim.dimension() == Dimension::Positions
+            && (position_confirmation_blocked || assertions_withheld.is_some())
+        {
+            continue;
+        }
         let mut event = assertion_event(
             AssertionTarget {
                 owner,
@@ -1776,7 +2050,16 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
     // portfolio was fetched and the assertions were not withheld, so a row
     // absent from this sync's refusal list was re-read whole and is no
     // longer refused.
-    keep_refusal_questions(tx, &refusal_context, &refusal_records, true)?;
+    //
+    // A read that could only observe settles nothing, however many claims it
+    // wrote, for the reason the withheld-case branch gives: the rows absent
+    // from this refusal list were not demonstrably re-read whole.
+    keep_refusal_questions(
+        tx,
+        &refusal_context,
+        &refusal_records,
+        !position_confirmation_blocked && assertions_withheld.is_none(),
+    )?;
     tracing::info!(
         phase = "assertions",
         status = "complete",
@@ -1793,13 +2076,60 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             possible_duplicates,
             set_aside,
             assertions,
-            assertions_withheld: None,
+            assertions_withheld,
             binding_recorded,
             out_of_interval_trade,
         },
         diagnostic_instruments,
         missing_fund_units,
     })
+}
+
+/// What a recorded operation matched when it was only a possible duplicate.
+struct PossibleDuplicateOf<'a> {
+    row_index: usize,
+    operation: &'a iaam_ingest::operation::SubmittedOperation,
+    source: SourceId,
+    possible: Option<(EventId, dedup::DedupLevel)>,
+    rule: dedup::DedupRule,
+}
+
+/// The verdict of a recorded operation, naming the fact it may repeat when the
+/// dedup assessment found one.
+fn possible_duplicate_verdict(
+    matched: PossibleDuplicateOf<'_>,
+    verdict: Verdict,
+    possible_duplicates: &mut usize,
+) -> Verdict {
+    let PossibleDuplicateOf {
+        row_index,
+        operation,
+        source,
+        possible,
+        rule,
+    } = matched;
+    match (possible, event_id_from_verdict(&verdict)) {
+        (Some((of, level)), Some(event)) => {
+            *possible_duplicates += 1;
+            tracing::debug!(
+                phase = "map",
+                row_index,
+                operation_type = operation_kind_name(&operation.kind),
+                verdict = "possible_duplicate",
+                source_operation_id = ?operation.source_operation_id,
+                dedup_level = level.number(),
+                rule = rule.code(),
+                source = %source.inner(),
+                match_basis = "canonical_fingerprint",
+                matched_fields = ?dedup::fingerprint_fields(operation),
+                event = %event.inner(),
+                existing_event = %of.inner(),
+                "broker sync possible duplicate (present fields covered by equal fingerprints)"
+            );
+            Verdict::PossibleDuplicate { event, of, level }
+        }
+        _ => verdict,
+    }
 }
 
 fn trace_dedup_decision(
@@ -1951,6 +2281,7 @@ fn refused_row(
         }
     };
     RefusedRow {
+        split: None,
         key: SourceRowKey { source, row },
         dimensions: coverage_gap::operation_dimensions(&operation.kind),
     }
@@ -1991,7 +2322,7 @@ fn refusal_record(
         id: Uuid::new_v4(),
         owner: context.owner,
         account: context.account,
-        source: context.channel.source.inner().to_string(),
+        source: key.source.inner().to_string(),
         row_key: row_name_text(&key.row),
         // ISO dates, inclusive ends: the same interval the gap event names,
         // so the report's read (same source, overlapping interval) finds it.
@@ -2087,6 +2418,14 @@ fn coverage_gap_event(
         channel.parser_version,
         rows.len()
     );
+    let identity = if channel.source == splits::source_channel().source {
+        // Two refusals of different ISS rows can share the same count and
+        // interval. An unchanged retry is the same gap, not a changed row.
+        let keys: BTreeSet<_> = rows.iter().map(|row| &row.key).collect();
+        format!("{identity}/{keys:?}")
+    } else {
+        identity
+    };
     let digest = Sha256::digest(identity.as_bytes());
     let hex = digest
         .iter()
@@ -2733,6 +3072,7 @@ fn refused_journal_row(
     source: SourceId,
 ) -> RefusedRow {
     RefusedRow {
+        split: None,
         key: SourceRowKey {
             source,
             row: submitted

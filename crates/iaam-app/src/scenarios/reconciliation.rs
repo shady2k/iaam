@@ -4,12 +4,13 @@
 //! its statuses, assertion outcomes, and grounds for escalation are returned.
 
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
+use iaam_core::event::correction::resolve;
 use iaam_core::event::kind::EventKind;
 use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
 use iaam_core::event::{Confidence, Event, Relation};
 use iaam_core::ids::{AccountId, EventId, InstrumentId, PrincipalId, SourceId};
 use iaam_core::money::{CurrencyCode, PostedMinor, Quantity};
-use iaam_core::perimeter::{PerimeterPolicy, assess};
+use iaam_core::perimeter::{PerimeterPolicy, assess_effective};
 use iaam_core::reconciliation::claim::{AssertionPeriod, BalancePoint, ControlClaim};
 use iaam_core::reconciliation::{ReconciliationLedger, ReconciliationStatus};
 use iaam_ingest::dedup::IdentityScope;
@@ -61,17 +62,26 @@ pub async fn report(
             actual: format!("{from}..{to}"),
         });
     };
+    // A bounded accounting-date read can omit Moscow quantity effects and
+    // correction dependencies. Resolve the full candidates before either cut.
     let events = services
         .store
-        .load_events_through(principal.owner, period.to)
+        .load_events_through(principal.owner, Date::MAX)
         .await?;
-    // `build_with`, as the balances and returns paths do it. Plain `build` here
+    let effective = resolve(&events).map_err(AppError::Correction)?;
+    let accounting: Vec<_> = effective
+        .iter()
+        .copied()
+        .filter(|event| event.order.date() <= period.to)
+        .collect();
+    // Apply perimeter exceptions, as the balances and returns paths do. Plain `build` here
     // told the owner to reconcile financing the system deliberately does not
     // reconstruct, and — since the balances answer moved to the excepted ledger —
     // would have made two routes render one account's cash dimension differently,
     // one `discrepant` and one `excepted`, from the same journal.
-    let perimeter = assess(&events, PerimeterPolicy::default())?;
-    let ledger = ReconciliationLedger::build_with(&events, &perimeter.exceptions())?;
+    let perimeter = assess_effective(&accounting, PerimeterPolicy::default())?;
+    let ledger =
+        ReconciliationLedger::build_effective(&effective, period.to, &perimeter.exceptions())?;
     // The account itself, not only its identifier: every item this range emits
     // says what the owner calls the account it is about, and the name is his
     // and lives on the account.

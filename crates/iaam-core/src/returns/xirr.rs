@@ -117,8 +117,19 @@ pub(super) fn account_values_from_position_values(
     request: &ReturnsRequest,
     positions: &[super::PositionValue],
 ) -> Result<BTreeMap<AccountId, AccountValue>, NotComputable> {
+    position_account_values(state, request, positions, false)
+}
+
+fn position_account_values(
+    state: &LedgerState,
+    request: &ReturnsRequest,
+    positions: &[super::PositionValue],
+    omit_incompatible_units: bool,
+) -> Result<BTreeMap<AccountId, AccountValue>, NotComputable> {
     guard_state_not_newer(state, request.as_of)?;
-    if let Some(failure) = super::unprojected_in_contour(state, request.contour).next() {
+    if let Some(failure) = super::unprojected_in_contour(state, request.contour)
+        .find(|failure| !omit_incompatible_units || failure.reason.split_boundary().is_none())
+    {
         return Err(super::position_not_projected(failure.key));
     }
     let mut values: BTreeMap<AccountId, AccountValue> = BTreeMap::new();
@@ -135,6 +146,17 @@ pub(super) fn account_values_from_position_values(
     for position in positions {
         let value = match &position.value {
             Ok(value) => *value,
+            Err(_)
+                if omit_incompatible_units
+                    && matches!(
+                        position.assessment.kind,
+                        super::PositionAssessmentKind::Uncovered(
+                            super::UncoveredReason::IncompatibleUnits
+                        )
+                    ) =>
+            {
+                continue;
+            }
             Err(reason) => return Err(reason.clone()),
         };
         let slot = values.entry(position.assessment.account).or_default();
@@ -148,11 +170,24 @@ pub(super) fn terminal_value_from_position_values(
     request: &ReturnsRequest,
     positions: &[super::PositionValue],
 ) -> Result<Dec, NotComputable> {
-    let mut total = Dec::zero();
-    for value in account_values_from_position_values(state, request, positions)?.values() {
-        total = add(total, value.total()?)?;
-    }
-    Ok(total)
+    sum_values(account_values_from_position_values(
+        state, request, positions,
+    )?)
+}
+
+/// A subtotal with unit-related gaps explicitly omitted. Never used for IRR.
+pub(super) fn partial_terminal_value(
+    state: &LedgerState,
+    request: &ReturnsRequest,
+    positions: &[super::PositionValue],
+) -> Result<Dec, NotComputable> {
+    sum_values(position_account_values(state, request, positions, true)?)
+}
+
+fn sum_values(values: BTreeMap<AccountId, AccountValue>) -> Result<Dec, NotComputable> {
+    values
+        .values()
+        .try_fold(Dec::zero(), |total, value| add(total, value.total()?))
 }
 
 /// Contour value on the report date—the sum by account.

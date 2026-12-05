@@ -223,13 +223,35 @@ fn services_with(today: Date, setup: impl FnOnce(&SqliteStore)) -> AppServices {
         SqliteStore::open_in_memory().unwrap_or_else(|error| panic!("memory store: {error}"));
     setup(&store);
     let adapter = Arc::new(SqliteAdapter::new(store));
-    AppServices::new(
+    let mut services = AppServices::new(
         adapter.clone(),
         adapter.clone(),
         adapter.clone(),
         adapter,
         Arc::new(FixedClock(today)),
-    )
+    );
+    services.http = Arc::new(EmptySplitRegister);
+    services
+}
+
+// These broker fixtures do not carry split cases. Each real T-Invest sync
+// still fetches the public input through the split transport port.
+struct EmptySplitRegister;
+
+#[async_trait]
+impl iaam_app::ports::OutboundHttp for EmptySplitRegister {
+    async fn send(
+        &self,
+        request: HttpRequest,
+    ) -> Result<iaam_app::ports::OutboundResponse, AppError> {
+        assert_eq!(request.destination(), iaam_http::Destination::MoexIss);
+        Ok(iaam_app::ports::OutboundResponse {
+            status: 200,
+            body: br#"{"splits":{"columns":["tradedate","secid","before","after"],"data":[]}}"#
+                .to_vec(),
+            raw_hash: String::new(),
+        })
+    }
 }
 
 fn seed_account(store: &SqliteStore, owner: OwnerId, account: AccountId, title: &str) {
@@ -590,6 +612,7 @@ fn api_with_claims(
             observed_on: None,
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         }),
     }
 }
@@ -713,6 +736,7 @@ async fn a_position_with_no_trade_in_the_interval_registers_no_custody() {
             observed_on: None,
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         }),
     };
 
@@ -778,6 +802,7 @@ async fn account_scope_sync_records_same_source_identifier_for_two_accounts() {
             observed_on: None,
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         }),
     };
 
@@ -1060,6 +1085,7 @@ async fn a_refused_position_reaches_the_owner_counted_and_gapped() {
 
         positions: Vec::new(),
         observed_at: None,
+        position_time: None,
     });
 
     let outcome = sync_broker(
@@ -1340,6 +1366,7 @@ async fn an_assertion_only_sync_does_not_move_the_coverage_dates() {
         positions: Vec::new(),
         observed_at: None,
         observed_on: None,
+        position_time: None,
     });
 
     let outcome = sync_broker(
@@ -1534,10 +1561,18 @@ async fn a_refused_t_invest_cash_row_gaps_cash_instead_of_positions() {
     .await
     .unwrap_or_else(|error| panic!("sync: {error}"));
 
-    // The set-aside currency row reaches the owner counted, the readable RUB
-    // and security rows import as assertions, and the journal gap names Cash.
+    // The malformed currency row still taints cash only. A receipt does not
+    // turn the readable rows into independent closing assertions, so the
+    // security row is withheld; the readable currency row is still a cash
+    // observation this sync made, and it is recorded rather than dropped with
+    // the position claims. Nothing about the day's close is affirmed, and the
+    // refused row stays an open question.
     assert_eq!(outcome.set_aside, 1, "{:?}", outcome.recorded);
-    assert_eq!(outcome.assertions, 2, "{:?}", outcome.recorded);
+    assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+    assert_eq!(
+        outcome.assertions_withheld.map(AssertionsWithheld::code),
+        Some("portfolio_observation_not_closing")
+    );
     let events = load_all(&services, owner).await;
     let gap = events
         .iter()
@@ -1553,18 +1588,25 @@ async fn a_refused_t_invest_cash_row_gaps_cash_instead_of_positions() {
     assert_eq!(gap.0, &dimensions(&[Dimension::Cash]));
     assert_eq!(*gap.1, 1);
 
-    // The readable security row still lets positions reconcile — the refusal
-    // was about cash all along — while the refused cash row withholds the
-    // confirmation the same attempt would otherwise have given Cash.
     let ledger = iaam_core::reconciliation::ReconciliationLedger::build(&events)
         .unwrap_or_else(|error| panic!("ledger: {error}"));
+    for dimension in [Dimension::Positions, Dimension::Cash] {
+        assert_ne!(
+            ledger.status_for(account, date!(2026 - 03 - 15), dimension),
+            iaam_core::reconciliation::DimensionStatus::AcceptedIndependent
+        );
+    }
+    let observation = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+        &services,
+        &principal(owner),
+        account,
+        broker_code().as_str(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        ledger.status_for(account, date!(2026 - 03 - 15), Dimension::Positions),
-        iaam_core::reconciliation::DimensionStatus::AcceptedIndependent,
-    );
-    assert_ne!(
-        ledger.status_for(account, date!(2026 - 03 - 15), Dimension::Cash),
-        iaam_core::reconciliation::DimensionStatus::AcceptedIndependent,
+        observation.comparisons[&instrument].status.code(),
+        "incomparable"
     );
 }
 
@@ -1575,7 +1617,7 @@ async fn a_refused_t_invest_cash_row_gaps_cash_instead_of_positions() {
 /// imports the row settles the question so its reason no longer appears
 /// (iaam-vg8te.1.2).
 #[tokio::test]
-async fn a_refused_row_reaches_the_owner_with_its_reason_and_payload_and_settles_once_imported() {
+async fn a_refused_row_reaches_the_owner_and_an_unproven_read_does_not_settle_it() {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
@@ -1679,9 +1721,8 @@ async fn a_refused_row_reaches_the_owner_with_its_reason_and_payload_and_settles
         action.reason()
     );
 
-    // The second sync reads the same row whole (its quantity now states its
-    // units): no row is set aside, the refusal is settled, and its reason no
-    // longer appears in the report.
+    // The second sync can read the row but cannot verify a current position
+    // cut. It must not settle the outstanding refusal on the strength of receipt.
     let fixed = channel_over_with(
         ScriptedTinvest {
             accounts: r#"{"accounts":[{"id":"solo"}]}"#,
@@ -1732,7 +1773,7 @@ async fn a_refused_row_reaches_the_owner_with_its_reason_and_payload_and_settles
         )
         .await
         .unwrap_or_else(|error| panic!("list refusals after the second sync: {error}"));
-    assert!(still_open.is_empty(), "{still_open:?}");
+    assert_eq!(still_open, open);
 
     let after = iaam_app::scenarios::reconciliation::report(
         &services,
@@ -1746,21 +1787,10 @@ async fn a_refused_row_reaches_the_owner_with_its_reason_and_payload_and_settles
     let action = after
         .actions
         .iter()
-        .find(|action| action.kind() == iaam_app::actions::ActionKind::CoverageGapUnrepaired);
-    // The coverage gap may still stand — it is a statement about the first
-    // attempt — but the settled row must not be asked about again.
-    if let Some(action) = action {
-        assert!(
-            !action.reason().contains(&open[0].reason),
-            "the settled refusal must not be asked again: {}",
-            action.reason()
-        );
-        assert!(
-            !action.reason().contains(&open[0].payload),
-            "the settled refusal must not be asked again: {}",
-            action.reason()
-        );
-    }
+        .find(|action| action.kind() == iaam_app::actions::ActionKind::CoverageGapUnrepaired)
+        .expect("the refusal still needs evidence");
+    assert!(action.reason().contains(&open[0].reason));
+    assert!(action.reason().contains(&open[0].payload));
 }
 
 /// A sync that never re-read the portfolio settles nothing, however wide its
@@ -1809,6 +1839,7 @@ async fn a_partial_sync_never_settles_an_existing_refusal() {
 
         positions: Vec::new(),
         observed_at: None,
+        position_time: None,
     });
     let first = sync_broker(
         &services,
@@ -3568,7 +3599,7 @@ async fn coupon_catalogue_sync(with_isin: bool, finam_first: bool) {
         .expect("stored refusals");
     if with_isin {
         assert_eq!(outcome.set_aside, 0, "{:?}", outcome.recorded);
-        assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+        assert_eq!(outcome.assertions, 0, "{:?}", outcome.recorded);
         assert_eq!(instruments.len(), 1);
         assert_eq!(instruments[0].title, "Invented bond");
         if let Some(finam_instrument) = finam_instrument {
@@ -3584,6 +3615,15 @@ async fn coupon_catalogue_sync(with_isin: bool, finam_first: bool) {
         assert!(events.iter().any(|event| matches!(event.kind,
             EventKind::Income { instrument: Some(id), .. } if id == canonical)));
         assert!(refusals.is_empty(), "{refusals:?}");
+        let observation = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+            &services,
+            &principal(owner),
+            account,
+            broker_code().as_str(),
+        )
+        .await
+        .unwrap();
+        assert!(observation.comparisons[&canonical].observed.is_some());
     } else {
         assert_eq!(outcome.set_aside, 2, "{:?}", outcome.recorded);
         assert_eq!(outcome.assertions, 0, "{:?}", outcome.recorded);
@@ -4840,6 +4880,7 @@ fn empty_portfolio() -> PortfolioSnapshot {
         observed_on: None,
         positions: Vec::new(),
         observed_at: None,
+        position_time: None,
     }
 }
 
@@ -6290,9 +6331,8 @@ fn tinkoff_channel_with_time<T: Transport + 'static>(
 /// A portfolio fetched on day D and served from the response cache on day
 /// D+1 — within the hour, so the cache serves it — is dated by its own
 /// observation moment, not by the sync's clock: the sync asked day D+1, the
-/// answer describes day D, and the assertions are withheld as describing
-/// another day. No claim of day D+1 is recorded, and the day-D portfolio
-/// was never asked for again (`iaam-vg8te.1.1`).
+/// receipt still dates to day D, but is not proof of either day's closing
+/// position. The cached answer is retained and never requested twice.
 #[tokio::test]
 async fn a_cached_portfolio_keeps_the_day_it_was_answered_and_withholds_on_the_next_day() {
     let owner = OwnerId::new_random();
@@ -6320,8 +6360,7 @@ async fn a_cached_portfolio_keeps_the_day_it_was_answered_and_withholds_on_the_n
         tinkoff_channel_with_time(transport, SourceId::new_random(), Arc::clone(&time), &day_d);
 
     // Day D, half past eleven at night: the live read is dated 23:20 UTC
-    // and stored in the cache. The sync asked [D, D], and the answer
-    // describes D, so its claim is recorded for day D.
+    // and stored in the cache. Receipt does not prove day D's closing position.
     let first = sync_broker(
         &day_d,
         &principal(owner),
@@ -6332,13 +6371,11 @@ async fn a_cached_portfolio_keeps_the_day_it_was_answered_and_withholds_on_the_n
     )
     .await
     .unwrap_or_else(|error| panic!("day D sync: {error}"));
-    assert_eq!(first.assertions, 1, "{:?}", first.recorded);
+    assert_eq!(first.assertions, 0, "{:?}", first.recorded);
 
     // Day D+1, five minutes past midnight: within the hour, so the same
     // read is served by the cache, still dated by the moment it was first
-    // fetched. The sync now asks [D+1, D+1], and the served answer still
-    // describes D: its assertions are withheld, naming the answer's own
-    // day, and no claim of day D+1 is recorded.
+    // fetched. The next sync keeps the original receipt and withholds Closing.
     time.set_wall(SystemTime::from(datetime!(2026 - 04 - 02 00:05 UTC)));
     let second = sync_broker(
         &day_d_plus_one,
@@ -6354,8 +6391,8 @@ async fn a_cached_portfolio_keeps_the_day_it_was_answered_and_withholds_on_the_n
     assert_eq!(second.assertions, 0, "{:?}", second.recorded);
     assert_eq!(
         second.assertions_withheld,
-        Some(AssertionsWithheld::PortfolioDescribesAnotherDay {
-            as_of: date!(2026 - 04 - 01)
+        Some(AssertionsWithheld::PortfolioObservationNotClosing {
+            as_of: Some(date!(2026 - 04 - 01)),
         }),
         "the withheld portfolio is dated by the answer's own day, not the sync's clock"
     );
@@ -6374,11 +6411,9 @@ async fn a_cached_portfolio_keeps_the_day_it_was_answered_and_withholds_on_the_n
 }
 
 /// A portfolio fetched and served from the cache on one day — the serve
-/// still inside the hour — is dated by its own observation day, which IS
-/// the requested `to`: the same-day serve keeps recording the claims,
-/// exactly as before (`iaam-vg8te.1.1`).
+/// still inside the hour — retains its receipt but still cannot prove a close.
 #[tokio::test]
-async fn a_same_day_served_cached_portfolio_still_records_its_claims() {
+async fn a_same_day_cached_portfolio_is_an_observation_not_a_closing_assertion() {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
@@ -6414,10 +6449,18 @@ async fn a_same_day_served_cached_portfolio_still_records_its_claims() {
     )
     .await
     .unwrap_or_else(|error| panic!("first same-day sync: {error}"));
-    assert_eq!(first_sync.assertions, 1, "{:?}", first_sync.recorded);
+    assert_eq!(first_sync.assertions, 0, "{:?}", first_sync.recorded);
+    let original = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+        &first,
+        &principal(owner),
+        account,
+        broker_code().as_str(),
+    )
+    .await
+    .unwrap();
+    assert!(original.observed_at.is_some());
 
-    // Day E, half past ten: served from the cache, still dated day E — the
-    // requested `to` — and the claim is recorded as before.
+    // Day E, half past ten: served from the cache, retaining the original receipt.
     time.set_wall(SystemTime::from(datetime!(2026 - 04 - 05 10:30 UTC)));
     let second_sync = sync_broker(
         &second,
@@ -6430,8 +6473,13 @@ async fn a_same_day_served_cached_portfolio_still_records_its_claims() {
     .await
     .unwrap_or_else(|error| panic!("second same-day sync: {error}"));
 
-    assert_eq!(second_sync.assertions, 1, "{:?}", second_sync.recorded);
-    assert_eq!(second_sync.assertions_withheld, None);
+    assert_eq!(second_sync.assertions, 0, "{:?}", second_sync.recorded);
+    assert_eq!(
+        second_sync.assertions_withheld,
+        Some(AssertionsWithheld::PortfolioObservationNotClosing {
+            as_of: Some(date!(2026 - 04 - 05)),
+        })
+    );
     assert_eq!(
         portfolio_asked.load(Ordering::SeqCst),
         1,
@@ -6439,10 +6487,22 @@ async fn a_same_day_served_cached_portfolio_still_records_its_claims() {
     );
     let events = load_all(&second, owner).await;
     assert!(
-        events
+        !events
             .iter()
-            .any(|event| matches!(event.kind, EventKind::ControlAssertion { .. })),
-        "a same-day portfolio is still recorded as a claim"
+            .any(|event| matches!(event.kind, EventKind::ControlAssertion { .. }))
+    );
+    let stored = iaam_app::scenarios::broker_snapshot::broker_portfolio_snapshot(
+        &second,
+        &principal(owner),
+        account,
+        broker_code().as_str(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored.observed_at, original.observed_at);
+    assert_eq!(
+        stored.comparisons[&instrument].status.code(),
+        "incomparable"
     );
 }
 
@@ -7445,11 +7505,13 @@ async fn blocked_fund_redemption_derives_unknown_cost_arrival_once_at_withdrawal
         .await
         .unwrap();
     let line = &snapshot.report.positions[0];
+    // The ledger's zero is established above; the broker gave no comparable cut.
+    assert_eq!(line.journal_quantity, None);
+    assert_eq!(line.difference, None);
     assert_eq!(
-        line.journal_quantity,
-        Some(iaam_core::money::Quantity::zero())
+        snapshot.comparisons[&instrument].status.code(),
+        "incomparable"
     );
-    assert_eq!(line.difference.unwrap().0.inner().to_string(), "-10");
 }
 
 #[tokio::test]
@@ -9950,12 +10012,12 @@ fn observed_portfolio(instrument: InstrumentId, observed_at: SystemTime) -> Port
         }],
         observed_on: Some(date!(2026 - 03 - 31)),
         observed_at: Some(observed_at),
+        position_time: None,
     }
 }
 
-/// A sync keeps the portfolio answer beside the journal, and the read that
-/// follows finds it with the journal's quantity and the difference, without a
-/// second broker call (`iaam-xzz5.8`).
+/// A sync retains the observation without claiming that receipt was the
+/// broker-effective cut or the day's closing balance.
 #[tokio::test]
 async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal() {
     let owner = OwnerId::new_random();
@@ -9968,7 +10030,31 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
     });
     let observed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_787_000_000);
     let mut broker = api(account, source, trade_without_custody(account, instrument));
-    broker.portfolio = Ok(observed_portfolio(instrument, observed_at));
+    let mut observation = observed_portfolio(instrument, observed_at);
+    observation.as_of = PortfolioAsOf::Observation;
+    observation.claims.push(ControlClaim::CashBalance {
+        currency: CurrencyCode::Rub,
+        amount: PostedMinor::new(1_000),
+        at: BalancePoint::Closing,
+    });
+    broker.portfolio = Ok(observation);
+    let historical = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 30),
+    )
+    .await
+    .expect("historical sync");
+    assert_eq!(historical.assertions, 0, "{:?}", historical.recorded);
+    assert_eq!(
+        historical.assertions_withheld,
+        Some(AssertionsWithheld::PortfolioObservationNotClosing {
+            as_of: Some(date!(2026 - 03 - 31)),
+        })
+    );
     let outcome = sync_broker(
         &services,
         &principal(owner),
@@ -9980,6 +10066,10 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
     .await
     .unwrap_or_else(|error| panic!("sync: {error}"));
     assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+    assert_eq!(
+        outcome.assertions_withheld.map(AssertionsWithheld::code),
+        Some("portfolio_observation_not_closing")
+    );
 
     // The read opens no channel: `broker` is a double this call never sees,
     // and the workspace's own channel factory is unconfigured here.
@@ -9997,17 +10087,12 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
         line.quantity,
         iaam_core::money::Quantity(Dec::new(rust_decimal::Decimal::from(10)))
     );
+    assert_eq!(line.journal_quantity, None);
+    assert_eq!(line.difference, None);
+    assert_eq!(read.comparisons[&instrument].status.code(), "incomparable");
     assert_eq!(
-        line.journal_quantity,
-        Some(iaam_core::money::Quantity(Dec::new(
-            rust_decimal::Decimal::from(1)
-        )))
-    );
-    assert_eq!(
-        line.difference,
-        Some(iaam_core::money::Quantity(Dec::new(
-            rust_decimal::Decimal::from(-9)
-        )))
+        read.comparisons[&instrument].status.reason(),
+        Some("missing_broker_time_proof")
     );
     assert_eq!(line.blocked, Some(true));
     // The broker's price is published, and the value is withheld with its
@@ -10039,7 +10124,10 @@ async fn a_sync_keeps_the_broker_answer_and_a_reader_finds_it_beside_the_journal
         )))
     );
     // The moment travels with the answer, so its age is readable.
-    assert_eq!(read.observed_at.unix_timestamp(), 1_787_000_000);
+    assert_eq!(
+        read.observed_at.map(|at| at.unix_timestamp()),
+        Some(1_787_000_000)
+    );
     assert_eq!(read.observed_on, Some(date!(2026 - 03 - 31)));
 
     // A second read sees the same answer: nothing was written by reading.
@@ -10296,6 +10384,7 @@ async fn a_keyless_journal_row_matching_a_recorded_fact_is_set_aside_not_written
             observed_on: None,
             positions: Vec::new(),
             observed_at: None,
+            position_time: None,
         }),
     };
 
@@ -10647,11 +10736,18 @@ async fn a_tinvest_portfolio_at_half_past_midnight_keeps_the_utc_day() {
     .await
     .expect("the scheduled sync answers");
 
+    // GetPortfolio attests no position-effective time, so its answer is an
+    // observation and never a daily close (iaam-1rr51.3). What this test
+    // protects stays: the answer is dated by the channel's own UTC day, not by
+    // the instance clock that is already the 4th in Moscow.
     assert_eq!(
-        outcome.assertions_withheld, None,
-        "a fresh snapshot of the channel's own day is the requested day"
+        outcome.assertions_withheld,
+        Some(AssertionsWithheld::PortfolioObservationNotClosing {
+            as_of: Some(date!(2026 - 12 - 03)),
+        }),
+        "the observation is dated by the channel's own day"
     );
-    assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+    assert_eq!(outcome.assertions, 0, "{:?}", outcome.recorded);
 }
 
 struct MidnightFinam;

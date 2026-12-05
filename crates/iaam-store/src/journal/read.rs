@@ -470,6 +470,7 @@ fn load_coverage_gap_sources(
             source: row.get("source")?,
             row_name_kind: row.get("row_name_kind")?,
             row_name_value: row.get("row_name_value")?,
+            split_json: row.get("split_json")?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>()
@@ -533,6 +534,11 @@ fn load_corporate_action(
             allocation_inputs_hash: row.get("allocation_inputs_hash")?,
             allocation_known_as_of: row.get("allocation_known_as_of")?,
             allocation_algorithm: row.get("allocation_algorithm")?,
+            split_before: row.get("split_before")?,
+            split_after: row.get("split_after")?,
+            split_secid: row.get("split_secid")?,
+            split_isin: row.get("split_isin")?,
+            split_reference: row.get("split_reference")?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>()
@@ -1089,14 +1095,15 @@ mod tests {
     fn insert_coverage_gap_source(conn: &rusqlite::Connection, row: &CoverageGapSourceRow) {
         conn.execute(
             "INSERT INTO event_coverage_gap_rows
-                 (event, ordinal, source, row_name_kind, row_name_value)
-             VALUES (?1,?2,?3,?4,?5)",
+                 (event, ordinal, source, row_name_kind, row_name_value, split_json)
+             VALUES (?1,?2,?3,?4,?5,?6)",
             params![
                 row.event,
                 row.ordinal,
                 row.source,
                 row.row_name_kind,
                 row.row_name_value,
+                row.split_json,
             ],
         )
         .expect("insert coverage gap source row");
@@ -1120,8 +1127,9 @@ mod tests {
                 fractional, basis_transfer, effective_date, record_date, grounds,
                 allocation_kind, allocation_gap, allocation_share,
                 allocation_inputs_hash, allocation_known_as_of, allocation_algorithm,
-                posted_principal_minor, posted_principal_currency
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+                posted_principal_minor, posted_principal_currency,
+                split_before, split_after, split_secid, split_isin, split_reference
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
             params![
                 row.event,
                 row.action_kind,
@@ -1148,6 +1156,11 @@ mod tests {
                 row.allocation_algorithm,
                 row.posted_principal_minor,
                 row.posted_principal_currency,
+                row.split_before,
+                row.split_after,
+                row.split_secid,
+                row.split_isin,
+                row.split_reference,
             ],
         )
         .expect("insert corporate action detail");
@@ -1247,6 +1260,7 @@ mod tests {
                                 row: RowName::Given(format!("OP-{i}")),
                             },
                             dimensions: BTreeSet::from([Dimension::Cash]),
+                            split: None,
                         }],
                     },
                     vec![],

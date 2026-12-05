@@ -4,11 +4,17 @@ use iaam_core::category::CategoryMatcher;
 use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
 use iaam_core::custody::CustodyOrigin;
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
-use iaam_core::event::corporate_action::{BasisTransferRule, CorporateAction, FractionalTreatment};
+use iaam_core::event::corporate_action::{
+    BasisTransferRule, CorporateAction, FractionalTreatment, MOEX_ISS_SPLIT_SOURCE, SplitIdentity,
+    SplitRatio,
+};
 use iaam_core::event::kind::{EventKind, IncomeKind};
 use iaam_core::event::leg::Leg;
 use iaam_core::event::offer::{OfferExerciseAction, OfferSubmissionId, OfferWindowId};
 use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash, RuleSettlement};
+use iaam_core::event::source_row::{
+    RefusedRow, RowName, SourceRowKey, SplitRefusal, SplitRefusalReason,
+};
 use iaam_core::event::{Confidence, Event, Relation};
 use iaam_core::ids::{
     AccountId, ClassificationRuleId, CustodyId, EventId, ImportSessionId, InstrumentId, OwnerId,
@@ -17,6 +23,8 @@ use iaam_core::ids::{
 use iaam_core::instrument::{AliasInterval, AliasNamespace, CurrencyRoles, Lineage, LineageReason};
 use iaam_core::money::{CurrencyCode, Money, PerUnitAmount, PostedMinor, Quantity};
 use iaam_core::numeric::decimal::Dec;
+use iaam_core::reconciliation::Dimension;
+use iaam_core::reconciliation::claim::AssertionPeriod;
 use iaam_core::reconciliation::evidence::IdentityScope;
 use iaam_core::retirement::AccountRetirement;
 use iaam_store::broker_operation_kinds::BrokerOperationKind;
@@ -534,6 +542,471 @@ impl BondReferenceData {
             })
             .unwrap();
     }
+}
+
+fn record_split_aliases(store: &SqliteStore, instrument: InstrumentId) {
+    let day = date!(2026 - 06 - 15);
+    for (namespace, value) in [
+        (AliasNamespace::MoexSecid, "TESTEQ"),
+        (AliasNamespace::Isin, "RU000A001234"),
+    ] {
+        store
+            .record_alias(&AliasRecord {
+                namespace,
+                value: value.to_owned(),
+                instrument,
+                interval: AliasInterval {
+                    valid_from: day,
+                    valid_to: day.next_day(),
+                },
+                source: MOEX_ISS_SPLIT_SOURCE,
+            })
+            .unwrap();
+    }
+}
+
+fn iss_split(
+    owner: OwnerId,
+    account: AccountId,
+    instrument: InstrumentId,
+    ratio: SplitRatio,
+) -> Event {
+    let day = date!(2026 - 06 - 15);
+    let identity = SplitIdentity {
+        secid: "TESTEQ".to_owned(),
+        isin: "RU000A001234".to_owned(),
+        reference: SplitIdentity::catalogue_reference("TESTEQ", day),
+    };
+    let provenance = Provenance::new(
+        MOEX_ISS_SPLIT_SOURCE,
+        RawHash::parse(&"9".repeat(64)).unwrap(),
+        ParserVersion("iss-splits/1".into()),
+    )
+    .with_source_operation_id(identity.row_key(day));
+    let idempotency_key = Some(identity.idempotency_key(account, day));
+    Event {
+        dates: EventDates::empty(),
+        provenance,
+        idempotency_key,
+        ..bond_event(
+            owner,
+            account,
+            1,
+            EventKind::CorporateAction {
+                action: CorporateAction::Split {
+                    instrument,
+                    effective_date: day,
+                    ratio,
+                    identity: Some(identity),
+                },
+            },
+            vec![],
+        )
+    }
+}
+
+#[test]
+fn iss_split_round_trips_for_two_accounts_and_remains_retracted_after_restore() {
+    let (mut source, owner, account, _) = populated();
+    let refs = BondReferenceData::new();
+    refs.register_in(&source, owner);
+    let other_account = AccountId::new_random();
+    source
+        .upsert_account(&AccountRecord {
+            id: other_account,
+            owner,
+            title: "Second account".into(),
+            institution: None,
+        })
+        .unwrap();
+    let ratio = SplitRatio::new(5000, 1).unwrap();
+    let first = iss_split(owner, account, refs.instrument, ratio);
+    let second = iss_split(owner, other_account, refs.instrument, ratio);
+    assert!(matches!(
+        source.append_event_in_order(&first, IdentityScope::Account),
+        Err(StoreError::SplitConflict { .. })
+    ));
+    record_split_aliases(&source, refs.instrument);
+    source
+        .append_event_in_order(&first, IdentityScope::Source)
+        .unwrap();
+    source
+        .append_event_in_order(&second, IdentityScope::Source)
+        .unwrap();
+    let retry = iss_split(owner, account, refs.instrument, ratio);
+    assert_eq!(
+        source
+            .append_event_in_order(&retry, IdentityScope::Source)
+            .unwrap(),
+        iaam_store::journal::Appended::Duplicate { existing: first.id }
+    );
+    let mut reversal = first.clone();
+    reversal.id = EventId::new_random();
+    reversal.relation = Relation::Reversal { target: first.id };
+    reversal.idempotency_key = None;
+    reversal.provenance = deposit(owner, account, 4, 1).provenance;
+    source
+        .append_event_in_order(&reversal, IdentityScope::Source)
+        .unwrap();
+
+    let bundle = source.export_bundle(owner).unwrap();
+    let archive = serde_json::to_string(&bundle).unwrap();
+    let bundle: Bundle = serde_json::from_str(&archive).unwrap();
+    let mut restored = SqliteStore::open_in_memory().unwrap();
+    restored.import_bundle(&bundle).unwrap();
+    assert_eq!(
+        restored.load_events(owner).unwrap(),
+        source.load_events(owner).unwrap()
+    );
+    assert!(matches!(
+        restored.append_event_in_order(&retry, IdentityScope::Source),
+        Err(StoreError::SplitConflict { .. })
+    ));
+    assert_eq!(
+        restored.import_bundle(&bundle).unwrap(),
+        ImportOutcome::Applied {
+            inserted: 0,
+            duplicates: 5
+        }
+    );
+}
+
+#[test]
+fn a_split_boundary_refusal_survives_the_same_v8_bundle_as_plain_refused_rows() {
+    let (mut source, owner, account, _) = populated();
+    let refs = BondReferenceData::new();
+    refs.register_in(&source, owner);
+    let day = date!(2026 - 06 - 15);
+    let row = |name: &str, split| RefusedRow {
+        key: SourceRowKey {
+            source: MOEX_ISS_SPLIT_SOURCE,
+            row: RowName::Given(name.to_owned()),
+        },
+        dimensions: [Dimension::Positions].into(),
+        split,
+    };
+    for (sequence, refused) in [
+        (2, row("plain", None)),
+        (
+            3,
+            row(
+                "dated",
+                Some(SplitRefusal {
+                    instrument: refs.instrument,
+                    effective_date: day,
+                    reason: SplitRefusalReason::LotNotRepresentable,
+                }),
+            ),
+        ),
+    ] {
+        let mut event = bond_event(
+            owner,
+            account,
+            sequence,
+            EventKind::ImportCoverageGap {
+                period: AssertionPeriod::between(day, day).unwrap(),
+                dimensions: [Dimension::Positions].into(),
+                refused: 1,
+                rows: vec![refused],
+            },
+            vec![],
+        );
+        event.dates = EventDates::empty();
+        event.validate_structure().unwrap();
+        source
+            .append_event_in_order(&event, IdentityScope::Source)
+            .unwrap();
+    }
+
+    let encoded = serde_json::to_value(source.export_bundle(owner).unwrap()).unwrap();
+    assert_eq!(encoded["bundle_version"], 8);
+    let gap_rows: Vec<_> = encoded["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["kind"]["ImportCoverageGap"]["rows"].as_array())
+        .flatten()
+        .collect();
+    assert_eq!(gap_rows.len(), 2);
+    assert_eq!(
+        gap_rows
+            .iter()
+            .filter(|row| row.get("split").is_some())
+            .count(),
+        1,
+        "only the dated refusal may change the legacy checksum representation"
+    );
+
+    let mut restored = SqliteStore::open_in_memory().unwrap();
+    let bundle: Bundle = serde_json::from_value(encoded).unwrap();
+    assert_eq!(
+        bundle.instruments.len(),
+        1,
+        "the refusal is the only reference"
+    );
+    restored.import_bundle(&bundle).unwrap();
+    assert_eq!(
+        restored.load_events(owner).unwrap(),
+        source.load_events(owner).unwrap()
+    );
+}
+
+fn legacy_split_conversion(
+    owner: OwnerId,
+    account: AccountId,
+    refs: &BondReferenceData,
+    day: time::Date,
+) -> Event {
+    let quantity = |value| Quantity(Dec::new(rust_decimal::Decimal::from(value)));
+    bond_event(
+        owner,
+        account,
+        2,
+        EventKind::CorporateAction {
+            action: CorporateAction::Conversion {
+                predecessor: refs.instrument,
+                successor: refs.instrument,
+                custody: refs.custody,
+                ratio: quantity(10).0,
+                quantity_in: quantity(2),
+                quantity_out: quantity(20),
+                fractional: FractionalTreatment::NotApplicable,
+                compensation: None,
+                effective_date: day,
+                record_date: None,
+                grounds: None,
+                basis_transfer: BasisTransferRule::CarryOver,
+            },
+        },
+        vec![
+            Leg::security(account, refs.custody, refs.instrument, quantity(-2)),
+            Leg::security(account, refs.custody, refs.instrument, quantity(20)),
+        ],
+    )
+}
+
+#[test]
+fn concurrent_split_and_legacy_conversion_cannot_both_take_effect() {
+    use std::path::PathBuf;
+    use std::sync::mpsc::channel;
+    use std::thread;
+    use std::time::Duration;
+
+    use iaam_core::event::kind::OpeningAssertions;
+    use iaam_store::journal::Appended;
+
+    struct TempDatabase(PathBuf);
+    impl Drop for TempDatabase {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("sqlite-wal"));
+            let _ = std::fs::remove_file(self.0.with_extension("sqlite-shm"));
+        }
+    }
+
+    for split_wins in [true, false] {
+        let (mut source, owner, account, _) = populated();
+        let refs = BondReferenceData::new();
+        refs.register_in(&source, owner);
+        record_split_aliases(&source, refs.instrument);
+        let split = iss_split(
+            owner,
+            account,
+            refs.instrument,
+            SplitRatio::new(1, 10).unwrap(),
+        );
+        let day = split.order.date();
+        let mut conversion = legacy_split_conversion(owner, account, &refs, day);
+        conversion.dates = EventDates::empty();
+        conversion.validate_structure().unwrap();
+        let quantity = Quantity(Dec::new(rust_decimal::Decimal::from(2)));
+        let mut opening = bond_event(
+            owner,
+            account,
+            0,
+            EventKind::OpeningPosition {
+                instrument: refs.instrument,
+                quantity,
+                cost_basis: None,
+                assertions: OpeningAssertions::default(),
+            },
+            vec![Leg::security(
+                account,
+                refs.custody,
+                refs.instrument,
+                quantity,
+            )],
+        );
+        opening.dates = EventDates::empty();
+        opening.order = EffectiveOrder::new(day.previous_day().unwrap(), 0);
+        source
+            .append_event_in_order(&opening, IdentityScope::Account)
+            .unwrap();
+
+        let (winner, loser) = if split_wins {
+            (split, conversion)
+        } else {
+            (conversion, split)
+        };
+        let winner_id = winner.id;
+        let loser_id = loser.id;
+        let path = TempDatabase(std::env::temp_dir().join(format!(
+            "iaam-store-split-concurrent-{}.sqlite",
+            owner.inner()
+        )));
+        let mut first = SqliteStore::open(&path.0).unwrap();
+        first
+            .import_bundle(&source.export_bundle(owner).unwrap())
+            .unwrap();
+        let mut second = SqliteStore::open(&path.0).unwrap();
+        let (start_tx, start_rx) = channel();
+        let (busy_tx, busy_rx) = channel();
+        let (retry_tx, retry_rx) = channel();
+        let grace = Duration::from_secs(5);
+        second
+            .connection_mut()
+            .busy_handler(Some(move |attempt| {
+                // No sleeps: prove SQLite actually saw the competing lock, then
+                // retry only after the first writer has committed.
+                attempt == 0 && busy_tx.send(()).is_ok() && retry_rx.recv_timeout(grace).is_ok()
+            }))
+            .unwrap();
+
+        let competing = thread::spawn(move || {
+            start_rx
+                .recv_timeout(grace)
+                .expect("first writer holds the lock");
+            second.append_event_in_order(&loser, IdentityScope::Account)
+        });
+        let winning_result = first.with_immediate_transaction(
+            |error| error,
+            |tx| {
+                let written = tx.append_event_in_order_within(&winner, IdentityScope::Account)?;
+                start_tx.send(()).unwrap();
+                busy_rx
+                    .recv_timeout(grace)
+                    .expect("second connection hit SQLITE_BUSY");
+                Ok(written)
+            },
+        );
+        retry_tx.send(()).unwrap();
+        assert_eq!(
+            winning_result.unwrap(),
+            Appended::Inserted { id: winner_id }
+        );
+        let refused = competing.join().unwrap();
+        assert!(
+            matches!(refused, Err(StoreError::SplitConflict { .. })),
+            "split_wins={split_wins}: {refused:?}"
+        );
+
+        let journal = first.load_events(owner).unwrap();
+        assert!(!journal.iter().any(|event| event.id == loser_id));
+        let effective = iaam_core::event::correction::resolve(&journal).unwrap();
+        let actions: Vec<_> = effective
+            .iter()
+            .filter_map(|event| {
+                matches!(event.kind, EventKind::CorporateAction { .. }).then_some(event.id)
+            })
+            .collect();
+        assert_eq!(actions, [winner_id]);
+    }
+}
+
+#[test]
+fn split_guard_refuses_remaps_and_overlapping_effects_but_accepts_a_batch_correction() {
+    let (mut source, owner, account, _) = populated();
+    let refs = BondReferenceData::new();
+    refs.register_in(&source, owner);
+    let ratio = SplitRatio::new(1, 10).unwrap();
+    let original = iss_split(owner, account, refs.instrument, ratio);
+    record_split_aliases(&source, refs.instrument);
+    source
+        .append_event_in_order(&original, IdentityScope::Account)
+        .unwrap();
+    for changed in [
+        iss_split(owner, account, refs.successor, ratio),
+        iss_split(
+            owner,
+            account,
+            refs.instrument,
+            SplitRatio::new(1, 11).unwrap(),
+        ),
+    ] {
+        assert!(matches!(
+            source.append_event_in_order(&changed, IdentityScope::Account),
+            Err(StoreError::SplitConflict { .. })
+        ));
+    }
+    let conversion = legacy_split_conversion(owner, account, &refs, original.order.date());
+    let mut target = SqliteStore::open_in_memory().unwrap();
+    target
+        .import_bundle(&source.export_bundle(owner).unwrap())
+        .unwrap();
+    assert!(matches!(
+        source.append_event_in_order(&conversion, IdentityScope::Account),
+        Err(StoreError::SplitConflict { .. })
+    ));
+    assert_eq!(source.load_events(owner).unwrap().len(), 3);
+
+    let mut reversal = deposit(owner, account, 4, 0);
+    reversal.relation = Relation::Reversal {
+        target: original.id,
+    };
+    source
+        .with_immediate_transaction(
+            |error| error,
+            |tx| {
+                tx.load_events_for_append_within(owner)?;
+                tx.append_events_in_order_within(
+                    &[conversion.clone(), reversal],
+                    IdentityScope::Account,
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(source.load_events(owner).unwrap().len(), 5);
+    target
+        .import_bundle(&source.export_bundle(owner).unwrap())
+        .unwrap();
+    assert_eq!(
+        target.load_events(owner).unwrap(),
+        source.load_events(owner).unwrap()
+    );
+    // The restored archive keeps the same one effect: the proven conversion
+    // replaces the retracted ISS fact, so nothing about the position is hidden
+    // by the round trip.
+    let journal = target.load_events(owner).unwrap();
+    let restored = iaam_core::event::correction::resolve(&journal).expect("effective history");
+    let actions: Vec<_> = restored
+        .iter()
+        .filter_map(|event| {
+            matches!(event.kind, EventKind::CorporateAction { .. }).then_some(event.id)
+        })
+        .collect();
+    assert_eq!(actions, [conversion.id]);
+
+    // An independent archive has the conversion but not the reversal; the
+    // destination must refuse the merge rather than keep both effects.
+    let mut independent = SqliteStore::open_in_memory().unwrap();
+    let mut bundle = source.export_bundle(owner).unwrap();
+    bundle.events.retain(|event| {
+        !matches!(event.relation, Relation::Reversal { .. }) && event.id != original.id
+    });
+    bundle.checksum = bundle.compute_checksum();
+    independent.import_bundle(&bundle).unwrap();
+    let other_split = iss_split(owner, account, refs.instrument, ratio);
+    assert!(matches!(
+        independent.append_event_in_order(&other_split, IdentityScope::Account),
+        Err(StoreError::SplitConflict { .. })
+    ));
+    let mut standalone = source.export_bundle(owner).unwrap();
+    standalone.events.retain(|event| event.id == original.id);
+    standalone.checksum = standalone.compute_checksum();
+    assert!(matches!(
+        independent.import_bundle(&standalone),
+        Err(StoreError::SplitConflict { .. })
+    ));
 }
 
 /// One event of each new kind. The test must fail when

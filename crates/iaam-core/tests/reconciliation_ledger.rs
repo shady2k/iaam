@@ -181,6 +181,7 @@ fn coverage_gap(
             refused,
             rows: (0..refused)
                 .map(|index| RefusedRow {
+                    split: None,
                     key: SourceRowKey {
                         source: channel.source,
                         row: RowName::Given(format!("row-{index}")),

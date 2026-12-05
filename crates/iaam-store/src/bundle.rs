@@ -39,7 +39,7 @@ use std::collections::HashSet;
 
 use iaam_core::custody::CustodyOrigin;
 use iaam_core::event::Event;
-use iaam_core::ids::OwnerId;
+use iaam_core::ids::{EventId, OwnerId};
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,7 +47,10 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::journal::find_duplicate;
+use crate::journal::reads::load_owner_events;
+use crate::journal::splits;
 use crate::journal::write::insert_event_in;
+use crate::reference::load_aliases;
 use crate::{SqliteStore, StoreError};
 
 /// Bundle format version.
@@ -1236,6 +1239,8 @@ pub const INSTRUMENT_REFERENCE_COLUMNS: &[(&str, &str)] = &[
 /// that test, not by construction, the same way the custody guard in that
 /// file holds `journal::CUSTODY_REFERENCE_COLUMNS` to the schema without
 /// re-deriving `Event::referenced_custodies` from it.
+/// A typed split refusal also names an instrument in its optional row details;
+/// this is evidence, not a foreign key from a posting.
 ///
 /// `lineage_parent` is walked transitively in the final `UNION`, because an
 /// instrument's row alone does not explain itself without its parent — and
@@ -1264,6 +1269,8 @@ pub const REFERENCE_CLOSURE_SQL: &str = "
           JOIN events e ON e.id = a.event WHERE e.owner = ?1 AND a.successor IS NOT NULL
         UNION SELECT o.instrument FROM event_offer_exercise o
           JOIN events e ON e.id = o.event WHERE e.owner = ?1 AND o.instrument IS NOT NULL
+        UNION SELECT json_extract(g.split_json, '$.instrument') FROM event_coverage_gap_rows g
+          JOIN events e ON e.id = g.event WHERE e.owner = ?1 AND g.split_json IS NOT NULL
         UNION SELECT n.lineage_parent FROM instruments n
           JOIN reached r ON n.id = r.id WHERE n.lineage_parent IS NOT NULL
     )
@@ -3594,19 +3601,75 @@ impl SqliteStore {
 
         let mut inserted = 0;
         let mut duplicates = 0;
+        let aliases = if bundle.events.iter().any(splits::is_iss_split) {
+            load_aliases(&transaction)?
+        } else {
+            Vec::new()
+        };
+        let alias_index = splits::IssAliases::new(&aliases);
+        // A split that already exists is verified against what the journal
+        // stored, and hydrating one event costs the same fixed statement count
+        // as a page of them (the header, the legs and one read per detail
+        // table). Reading each match on the spot made a repeat archive import
+        // pay that cost per split row; the matches are collected here and read
+        // in one batch after the loop.
+        let mut split_duplicates: Vec<(&Event, EventId)> = Vec::new();
         for event in &bundle.events {
-            if find_duplicate(
+            if let Some(existing) = find_duplicate(
                 &transaction,
                 event,
-                iaam_core::reconciliation::evidence::IdentityScope::Source,
-            )?
-            .is_some()
-            {
+                splits::identity_scope(
+                    event,
+                    iaam_core::reconciliation::evidence::IdentityScope::Source,
+                ),
+            )? {
+                if splits::is_iss_split(event) {
+                    if existing != event.id {
+                        // A correction in this archive may name this exact ID.
+                        // Skipping the event would drop part of the history.
+                        return Err(StoreError::SplitConflict {
+                            detail: format!(
+                                "ISS source row has different IDs {} and {} in archive and journal",
+                                event.id.inner(),
+                                existing.inner()
+                            ),
+                        });
+                    }
+                    split_duplicates.push((event, existing));
+                }
                 duplicates += 1;
                 continue;
             }
+            if splits::is_iss_split(event) {
+                alias_index.validate(event)?;
+            }
             insert_event_in(&transaction, event)?;
             inserted += 1;
+        }
+        if !split_duplicates.is_empty() {
+            let ids: Vec<EventId> = split_duplicates
+                .iter()
+                .map(|(_, existing)| *existing)
+                .collect();
+            let by_id: std::collections::BTreeMap<EventId, Event> =
+                crate::journal::read::hydrate(&transaction, &ids)?
+                    .into_iter()
+                    .map(|stored| (stored.id, stored))
+                    .collect();
+            for (event, existing) in split_duplicates {
+                let stored = by_id
+                    .get(&existing)
+                    .ok_or_else(|| StoreError::BundleCorrupted {
+                        detail: format!(
+                            "ISS source row points to missing event {}",
+                            existing.inner()
+                        ),
+                    })?;
+                splits::validate_iss_duplicate(event, stored)?;
+            }
+        }
+        if bundle.events.iter().any(splits::may_add_split_effect) {
+            splits::validate_effective_slots(&load_owner_events(&transaction, owner)?)?;
         }
 
         // After the events loop: this projection references `events (id)`.

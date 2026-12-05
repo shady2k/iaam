@@ -120,6 +120,8 @@ pub enum StoreError {
         value: String,
         instrument: String,
     },
+    #[error("split conflict: {detail}")]
+    SplitConflict { detail: String },
     #[error("archived bundle is corrupted: {detail}")]
     BundleCorrupted { detail: String },
     /// A migration left a child row pointing at a parent that is not there.
@@ -304,6 +306,8 @@ fn enable_wal(conn: &Connection) -> Result<(), StoreError> {
 /// blocking executor.
 pub struct SqliteStore {
     conn: Connection,
+    append_history: Option<(iaam_core::ids::OwnerId, Vec<iaam_core::event::Event>)>,
+    append_aliases: std::cell::RefCell<Option<Vec<reference::AliasRecord>>>,
 }
 
 impl SqliteStore {
@@ -378,7 +382,11 @@ impl SqliteStore {
         // this is not about load, but about preventing a report from failing during a write.
         enable_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            append_history: None,
+            append_aliases: std::cell::RefCell::new(None),
+        };
         schema::migrate(&store.conn)?;
         Ok(store)
     }
@@ -439,6 +447,8 @@ impl SqliteStore {
         convert: impl Fn(StoreError) -> E,
         work: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<T, E> {
+        self.append_history = None;
+        *self.append_aliases.get_mut() = None;
         self.end_abandoned_transaction().map_err(&convert)?;
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
@@ -446,6 +456,8 @@ impl SqliteStore {
         #[cfg(any(test, feature = "test-support"))]
         crate::fault::transaction_began();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self)));
+        self.append_history = None;
+        *self.append_aliases.get_mut() = None;
         match outcome {
             Ok(Ok(value)) => {
                 #[cfg(any(test, feature = "test-support"))]

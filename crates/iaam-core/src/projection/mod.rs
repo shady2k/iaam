@@ -21,20 +21,30 @@ pub mod stated_securities;
 
 pub use active_instruments::active_instruments;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::contour::{ContourDefinition, ContourId, ContourVersion};
 use crate::dates::EffectiveOrder;
 use crate::event::Event;
+use crate::event::corporate_action::{
+    BasisTransferRule, CorporateAction, FractionalTreatment, SplitRatio,
+};
 use crate::event::correction::{CorrectionError, resolve};
+use crate::event::kind::EventKind;
+use crate::event::quantity::{self, QuantityCut};
+use crate::event::source_row::SplitRefusalReason;
+use crate::money::Quantity;
 use crate::rules::{LotRuleVersion, RuleRegistry};
-use balances::BalanceError;
+use balances::{BalanceError, Balances, PositionKey};
 use flows::FlowError;
 use income::IncomeError;
 use invariants::{InvariantReport, InvariantViolation};
-use lots::{LotBook, LotError};
+use lots::{LotBook, LotError, LotKey, PositionFailure, UnprojectedPosition};
 use state::{LedgerState, StateHash};
+use time::Date;
 
 /// Projection format version. A snapshot built by another version
 /// cannot be advanced: the meaning of its fields may have changed.
@@ -43,7 +53,7 @@ use state::{LedgerState, StateHash};
 /// the event contents (`prefix_digest/v2`). Version 8 incorporates source-time
 /// ordering. Version 9 retains received income totals by account and kind.
 /// Older snapshots are incompatible and trigger a full recomputation.
-pub const PROJECTION_VERSION: u32 = 11;
+pub const PROJECTION_VERSION: u32 = 12;
 
 /// Immutable projection input: scope boundaries and rule versions.
 ///
@@ -266,9 +276,28 @@ impl Projection {
 
 /// Full recomputation from scratch. The reference for [`advance`].
 pub fn project(events: &[Event], ctx: &ProjectionContext) -> Result<Projection, ProjectionError> {
-    let state = LedgerState::new(LotBook::new(ctx.lot_rule));
+    project_through(events, ctx, Date::MAX)
+}
+
+/// Replay both accounting and security effects through their own date axes.
+/// Pass the correction-complete candidate journal, not an accounting pre-cut.
+pub fn project_through(
+    events: &[Event],
+    ctx: &ProjectionContext,
+    as_of: Date,
+) -> Result<Projection, ProjectionError> {
     let effective = resolve(events)?;
-    fold(state, &[], &effective, ctx)
+    let state = LedgerState::new(LotBook::new(ctx.lot_rule));
+    if effective
+        .iter()
+        .any(|event| quantity::uses_exchange_clock(event) || legacy_terms(event).is_some())
+    {
+        let (state, accounting) = replay_axes(state, &effective, as_of, ctx, false)?;
+        let invariants = invariants::check(&state, &events_through(&effective, as_of))?;
+        return Ok(projection_from(state, &accounting, ctx, invariants));
+    }
+    let end = effective.partition_point(|event| event.order.date() <= as_of);
+    fold(state, &[], &effective[..end], ctx)
 }
 
 /// Replays the journal for a returns report with incomplete lot history.
@@ -277,10 +306,32 @@ pub fn project_for_returns(
     events: &[Event],
     ctx: &ProjectionContext,
 ) -> Result<LedgerState, ProjectionError> {
+    project_for_returns_through(events, ctx, Date::MAX)
+}
+
+pub fn project_for_returns_through(
+    events: &[Event],
+    ctx: &ProjectionContext,
+    as_of: Date,
+) -> Result<LedgerState, ProjectionError> {
     let effective = resolve(events)?;
     let mut state = LedgerState::new(LotBook::new(ctx.lot_rule));
-    apply_events(&mut state, &effective, ctx, LotBook::apply_for_returns)?;
-    invariants::check(&state, &effective)?;
+    if effective
+        .iter()
+        .any(|event| quantity::uses_exchange_clock(event) || legacy_terms(event).is_some())
+    {
+        let (state, _) = replay_axes(state, &effective, as_of, ctx, true)?;
+        invariants::check(&state, &events_through(&effective, as_of))?;
+        return Ok(state);
+    }
+    let end = effective.partition_point(|event| event.order.date() <= as_of);
+    apply_events(
+        &mut state,
+        &effective[..end],
+        ctx,
+        LotBook::apply_for_returns,
+    )?;
+    invariants::check(&state, &effective[..end])?;
     Ok(state)
 }
 
@@ -329,6 +380,12 @@ pub fn advance(
     }
 
     let effective = resolve(events)?;
+    if events
+        .iter()
+        .any(|event| quantity::uses_exchange_clock(event) || legacy_terms(event).is_some())
+    {
+        return project(events, ctx);
+    }
     let split = match previous.through {
         None => 0,
         Some(through) => effective.partition_point(|event| event.order <= through),
@@ -369,21 +426,454 @@ fn fold(
         .copied()
         .collect();
     let invariants = invariants::check(&state, &all)?;
+    Ok(projection_from(state, &all, ctx, invariants))
+}
+
+fn projection_from(
+    state: LedgerState,
+    accounting: &[&Event],
+    ctx: &ProjectionContext,
+    invariants: InvariantReport,
+) -> Projection {
     let fingerprint = state.fingerprint();
-    let prefix_digest = state::prefix_digest(&all);
-    Ok(Projection {
+    let prefix_digest = state::prefix_digest(accounting);
+    Projection {
         snapshot: Snapshot {
             projection_version: PROJECTION_VERSION,
             contour: ctx.contour.id(),
             contour_version: ctx.contour.version(),
             lot_rule: ctx.lot_rule,
-            through: all.last().map(|event| event.order),
+            through: accounting.last().map(|event| event.order),
             state,
             fingerprint,
             prefix_digest,
         },
         invariants,
-    })
+    }
+}
+
+/// A streaming position and lot fold for an already sorted quantity history.
+/// It does not require a separate replay for each proposed split or transfer.
+#[derive(Debug, Clone)]
+pub struct QuantityFold {
+    balances: Balances,
+    book: LotBook,
+    untimed_api: BTreeMap<PositionKey, Date>,
+    last_movement: BTreeMap<PositionKey, Date>,
+}
+
+impl QuantityFold {
+    #[must_use]
+    pub fn new(ctx: &ProjectionContext) -> Self {
+        Self::with_rule(ctx.lot_rule)
+    }
+
+    #[must_use]
+    pub fn with_rule(lot_rule: LotRuleVersion) -> Self {
+        Self {
+            balances: Balances::new(),
+            book: LotBook::new(lot_rule),
+            untimed_api: BTreeMap::new(),
+            last_movement: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn balances(&self) -> &Balances {
+        &self.balances
+    }
+
+    #[must_use]
+    pub const fn book(&self) -> &LotBook {
+        &self.book
+    }
+
+    pub fn apply(&mut self, event: &Event, ctx: &ProjectionContext) -> Result<(), ProjectionError> {
+        self.apply_with_rules(event, ctx.rules)
+    }
+
+    pub fn apply_with_rules(
+        &mut self,
+        event: &Event,
+        rules: &RuleRegistry,
+    ) -> Result<(), ProjectionError> {
+        self.apply_effect(event, rules, true)
+    }
+
+    /// Check both the consolidated position and every existing lot, before changing either.
+    pub fn preflight_split(
+        &self,
+        event: &Event,
+    ) -> Result<Option<PositionFailure>, ProjectionError> {
+        let EventKind::CorporateAction {
+            action:
+                CorporateAction::Split {
+                    instrument,
+                    effective_date,
+                    ratio,
+                    ..
+                },
+        } = event.kind
+        else {
+            return Ok(None);
+        };
+        let key = PositionKey {
+            account: event.account,
+            instrument,
+        };
+        let lot = lot_key(key);
+        let source = event.provenance.source();
+        if let Some(failure) = self.book.unprojected_position(&lot) {
+            // The refusal must be a split refusal carrying this boundary, not
+            // whatever ordinary lot failure happened to be recorded first: an
+            // untyped failure excludes only the lots, so the balance would be
+            // rebuilt from trade legs and a later purchase would publish a
+            // quantity the split never touched. Keeping the split shape with
+            // its date and source blocks every dependent quantity.
+            return Ok(Some(if failure.reason.split_boundary().is_some() {
+                failure.reason
+            } else {
+                PositionFailure::SplitUnitsUnknown {
+                    source,
+                    effective_date,
+                }
+            }));
+        }
+        if self
+            .untimed_api
+            .get(&key)
+            .is_some_and(|&day| day.next_day().is_some_and(|next| next >= effective_date))
+        {
+            return Ok(Some(PositionFailure::SplitUnitsUnknown {
+                source,
+                effective_date,
+            }));
+        }
+        Ok(if !self.balances.split_quantity_is_exact(&key, ratio) {
+            Some(PositionFailure::SplitQuantityNotRepresentable {
+                source,
+                effective_date,
+            })
+        } else if !self.book.split_lots_are_exact(&lot, ratio) {
+            Some(PositionFailure::SplitLotNotRepresentable {
+                source,
+                effective_date,
+            })
+        } else {
+            None
+        })
+    }
+
+    /// Test a legacy conversion against the complete pre-boundary state. The
+    /// caller still establishes that the event was before all same-day trades.
+    pub fn legacy_split_matches(
+        &self,
+        event: &Event,
+        expected: SplitRatio,
+    ) -> Result<bool, ProjectionError> {
+        let Some((key, day, before, after, ratio)) = legacy_terms(event) else {
+            return Ok(false);
+        };
+        Ok(ratio == Some(expected)
+            && self.last_movement.get(&key).is_none_or(|last| *last < day)
+            && self.balances.position(&key) == Some(before)
+            && expected.apply(before) == Some(after)
+            && !self.book.is_unprojected(&lot_key(key))
+            && self.book.split_lots_are_exact(&lot_key(key), expected))
+    }
+
+    fn refuse(&mut self, event: &Event, key: PositionKey, reason: PositionFailure) {
+        self.book.exclude(UnprojectedPosition {
+            event: event.id,
+            key: lot_key(key),
+            reason,
+        });
+        self.balances.exclude_position(key);
+    }
+
+    fn apply_effect(
+        &mut self,
+        event: &Event,
+        rules: &RuleRegistry,
+        partial: bool,
+    ) -> Result<(), ProjectionError> {
+        let refusal_rows = quantity::split_refusals(event);
+        if !refusal_rows.is_empty() {
+            for row in refusal_rows {
+                let Some(split) = &row.split else { continue };
+                let source = row.key.source;
+                let effective_date = split.effective_date;
+                let reason = match split.reason {
+                    SplitRefusalReason::Unknown => PositionFailure::SplitUnitsUnknown {
+                        source,
+                        effective_date,
+                    },
+                    SplitRefusalReason::QuantityNotRepresentable => {
+                        PositionFailure::SplitQuantityNotRepresentable {
+                            source,
+                            effective_date,
+                        }
+                    }
+                    SplitRefusalReason::LotNotRepresentable => {
+                        PositionFailure::SplitLotNotRepresentable {
+                            source,
+                            effective_date,
+                        }
+                    }
+                    SplitRefusalReason::EquivalentInvalidated => {
+                        PositionFailure::SplitEquivalentInvalidated {
+                            source,
+                            effective_date,
+                        }
+                    }
+                };
+                self.refuse(
+                    event,
+                    PositionKey {
+                        account: event.account,
+                        instrument: split.instrument,
+                    },
+                    reason,
+                );
+            }
+            return Ok(());
+        }
+        if let EventKind::CorporateAction {
+            action:
+                CorporateAction::Split {
+                    instrument,
+                    effective_date,
+                    ratio,
+                    ..
+                },
+        } = event.kind
+        {
+            let key = PositionKey {
+                account: event.account,
+                instrument,
+            };
+            self.balances.observe_split(
+                key,
+                effective_date,
+                event.provenance.source(),
+                Some(ratio),
+            );
+            if let Some(reason) = self.preflight_split(event)? {
+                self.refuse(event, key, reason);
+                return Ok(());
+            }
+        }
+        if let Some((key, day, _, _, ratio)) = legacy_terms(event) {
+            self.balances
+                .observe_split(key, day, event.provenance.source(), ratio);
+            if let Some(ratio) = ratio
+                && self.legacy_split_matches(event, ratio)?
+            {
+                self.apply_effect(
+                    &Event {
+                        kind: EventKind::CorporateAction {
+                            action: CorporateAction::Split {
+                                instrument: key.instrument,
+                                effective_date: day,
+                                ratio,
+                                identity: None,
+                            },
+                        },
+                        legs: Vec::new(),
+                        ..event.clone()
+                    },
+                    rules,
+                    partial,
+                )?;
+            } else {
+                self.refuse(
+                    event,
+                    key,
+                    PositionFailure::SplitEquivalentInvalidated {
+                        source: event.provenance.source(),
+                        effective_date: day,
+                    },
+                );
+            }
+            return Ok(());
+        }
+        for leg in &event.legs {
+            let Some(instrument) = leg.instrument.filter(|_| leg.quantity.is_some()) else {
+                continue;
+            };
+            let key = PositionKey {
+                account: leg.account,
+                instrument,
+            };
+            let day = quantity::day(event);
+            self.last_movement.insert(key, day);
+            let untimed = quantity::moment(event).is_none() && event.order.source_time().is_none();
+            if untimed && quantity::uses_exchange_clock(event) {
+                self.untimed_api.insert(key, day);
+            }
+            if untimed
+                && let Some((effective_date, source)) = self.balances.position_boundary(&key)
+                && day == effective_date
+            {
+                self.refuse(
+                    event,
+                    key,
+                    PositionFailure::SplitUnitsUnknown {
+                        source,
+                        effective_date,
+                    },
+                );
+            }
+        }
+        if partial || affected_by_split_refusal(event, &self.book) {
+            self.book.apply_for_returns(event, rules)?;
+        } else {
+            self.book.apply(event, rules)?;
+        }
+        self.balances.apply_positions(event, |key| {
+            self.book
+                .unprojected_position(&lot_key(key))
+                .is_some_and(|failure| failure.reason.split_boundary().is_some())
+        })?;
+        // A conversion downstream from an unsupported pair can exclude its other side.
+        if let EventKind::CorporateAction {
+            action:
+                CorporateAction::Conversion {
+                    predecessor,
+                    successor,
+                    ..
+                },
+        } = event.kind
+            && affected_by_split_refusal(event, &self.book)
+        {
+            for instrument in [predecessor, successor] {
+                self.balances.exclude_position(PositionKey {
+                    account: event.account,
+                    instrument,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn affected_by_split_refusal(event: &Event, book: &LotBook) -> bool {
+    event
+        .legs
+        .iter()
+        .filter_map(|leg| {
+            leg.instrument.map(|instrument| LotKey {
+                account: leg.account,
+                instrument,
+            })
+        })
+        .any(|key| {
+            book.unprojected_position(&key)
+                .is_some_and(|failure| failure.reason.split_boundary().is_some())
+        })
+}
+
+fn lot_key(key: PositionKey) -> LotKey {
+    LotKey {
+        account: key.account,
+        instrument: key.instrument,
+    }
+}
+
+type LegacyTerms = (PositionKey, Date, Quantity, Quantity, Option<SplitRatio>);
+
+#[must_use]
+pub fn is_legacy_split(event: &Event) -> bool {
+    legacy_terms(event).is_some()
+}
+
+fn legacy_terms(event: &Event) -> Option<LegacyTerms> {
+    let EventKind::CorporateAction {
+        action:
+            CorporateAction::Conversion {
+                predecessor,
+                successor,
+                quantity_in,
+                quantity_out,
+                effective_date,
+                ratio,
+                basis_transfer: BasisTransferRule::CarryOver,
+                compensation: None,
+                fractional: FractionalTreatment::NotApplicable,
+                ..
+            },
+    } = event.kind
+    else {
+        return None;
+    };
+    if predecessor != successor || event.order.date() != effective_date {
+        return None;
+    }
+    let value = ratio.inner().normalize();
+    let exact_ratio = 10_u32
+        .checked_pow(value.scale())
+        .and_then(|before| SplitRatio::new(before, u32::try_from(value.mantissa()).ok()?));
+    Some((
+        PositionKey {
+            account: event.account,
+            instrument: predecessor,
+        },
+        effective_date,
+        quantity_in,
+        quantity_out,
+        exact_ratio,
+    ))
+}
+
+fn events_through<'a>(effective: &[&'a Event], as_of: Date) -> Vec<&'a Event> {
+    effective
+        .iter()
+        .copied()
+        .filter(|event| {
+            event.order.date() <= as_of
+                || quantity::has_effect(event)
+                    && quantity::includes(event, QuantityCut::Through(as_of))
+        })
+        .collect()
+}
+
+fn replay_axes<'a>(
+    mut state: LedgerState,
+    effective: &[&'a Event],
+    as_of: Date,
+    ctx: &ProjectionContext,
+    partial: bool,
+) -> Result<(LedgerState, Vec<&'a Event>), ProjectionError> {
+    let accounting: Vec<_> = effective
+        .iter()
+        .copied()
+        .filter(|event| event.order.date() <= as_of)
+        .collect();
+    let mut fold = QuantityFold::new(ctx);
+    for event in &accounting {
+        fold.balances.apply_cash(event)?;
+        state.parts_mut().2.apply(event, ctx.contour)?;
+        state.income_mut().apply(event)?;
+        state.prices_mut().observe(event);
+        state.observe(event);
+    }
+    let mut lot_effects: Vec<_> = effective
+        .iter()
+        .copied()
+        .filter(|event| {
+            if quantity::has_effect(event) {
+                quantity::includes(event, QuantityCut::Through(as_of))
+            } else {
+                event.order.date() <= as_of
+            }
+        })
+        .collect();
+    quantity::sort(&mut lot_effects);
+    for event in lot_effects {
+        fold.apply_effect(event, ctx.rules, partial)?;
+    }
+    state.set_quantity(fold.balances, fold.book);
+    Ok((state, accounting))
 }
 
 fn apply_events(
@@ -1020,6 +1510,557 @@ mod tests {
             project(&reversed, &ctx).unwrap().snapshot().fingerprint()
         );
     }
+    fn split_event(account: AccountId, instrument: InstrumentId, before: u32, after: u32) -> Event {
+        event_with(
+            account,
+            date!(2025 - 03 - 27),
+            40,
+            EventKind::CorporateAction {
+                action: CorporateAction::Split {
+                    instrument,
+                    effective_date: date!(2025 - 03 - 27),
+                    ratio: SplitRatio::new(before, after).unwrap(),
+                    identity: None,
+                },
+            },
+            vec![],
+        )
+    }
+
+    #[test]
+    fn refusal_marker_blocks_only_the_named_pair_from_its_exchange_day() {
+        use crate::event::source_row::{RefusedRow, RowName, SourceRowKey, SplitRefusal};
+        use crate::reconciliation::{Dimension, claim::AssertionPeriod};
+        use time::macros::datetime;
+
+        let account = AccountId::new_random();
+        let affected = PositionKey {
+            account,
+            instrument: InstrumentId::new_random(),
+        };
+        let unrelated = PositionKey {
+            account,
+            instrument: InstrumentId::new_random(),
+        };
+        let contour = contour_of(account);
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let before = date!(2025 - 03 - 26);
+        let effective_date = date!(2025 - 03 - 27);
+        let recorded = date!(2025 - 03 - 31);
+        let source = crate::event::corporate_action::MOEX_ISS_SPLIT_SOURCE;
+        let buy = api_fill(affected, datetime!(2025-03-26 20:59), before, 2);
+        let healthy = api_fill(unrelated, datetime!(2025-03-26 20:59), before, 7);
+        let trade = api_fill(affected, datetime!(2025-03-26 21:00), effective_date, 5);
+        let marker = event_with(
+            account,
+            recorded,
+            44,
+            EventKind::ImportCoverageGap {
+                period: AssertionPeriod::between(effective_date, recorded).unwrap(),
+                dimensions: [Dimension::Positions].into_iter().collect(),
+                refused: 1,
+                rows: vec![RefusedRow {
+                    key: SourceRowKey {
+                        source,
+                        row: RowName::Given("test-sec:2025-03-27".to_owned()),
+                    },
+                    dimensions: [Dimension::Positions].into_iter().collect(),
+                    split: Some(SplitRefusal {
+                        instrument: affected.instrument,
+                        effective_date,
+                        reason: SplitRefusalReason::Unknown,
+                    }),
+                }],
+            },
+            vec![],
+        );
+        let actions = [
+            buy,
+            healthy,
+            trade,
+            marker,
+            split_event(account, affected.instrument, 1, 10),
+        ];
+        let previous = project_through(&actions, &ctx, before).unwrap();
+        assert_eq!(
+            previous.state().balances().position(&affected),
+            Some(qty(2))
+        );
+        let state = project_through(&actions, &ctx, effective_date).unwrap();
+        let state = state.state();
+        assert_eq!(state.balances().position(&affected), None);
+        assert_eq!(state.balances().position(&unrelated), Some(qty(7)));
+        assert_eq!(
+            state.balances().cash(account, CurrencyCode::Rub),
+            Some(rub(-1400))
+        );
+        assert_eq!(
+            state
+                .book()
+                .unprojected_position(&lot_key(affected))
+                .unwrap()
+                .reason,
+            PositionFailure::SplitUnitsUnknown {
+                source,
+                effective_date
+            }
+        );
+    }
+
+    fn api_fill(
+        key: PositionKey,
+        execution: time::PrimitiveDateTime,
+        settlement: Date,
+        units: i64,
+    ) -> Event {
+        use crate::dates::{EventDates, SettledDate, TradeDate};
+        use crate::event::provenance::ParserVersion;
+        let gross = rub(units.abs() * 100);
+        let mut event = event_with(
+            key.account,
+            settlement,
+            2,
+            EventKind::Trade {
+                side: if units > 0 {
+                    TradeSide::Buy
+                } else {
+                    TradeSide::Sell
+                },
+                instrument: key.instrument,
+                quantity: qty(units.abs()),
+                gross,
+                fee: None,
+                accrued_interest: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+            },
+            vec![
+                Leg::security_without_custody(key.account, key.instrument, qty(units)),
+                Leg::cash(key.account, rub(-units * 100)),
+            ],
+        );
+        event.order = EffectiveOrder::with_source_time(settlement, execution.time(), 2);
+        event.dates =
+            EventDates::for_trade(TradeDate(execution.date()), Some(SettledDate(settlement)));
+        event.provenance = crate::event::provenance::Provenance::new(
+            event.provenance.source(),
+            event.provenance.raw_hash().clone(),
+            ParserVersion("tinkoff-api/14".to_owned()),
+        );
+        event
+    }
+
+    #[test]
+    fn a_lot_gap_at_a_split_keeps_the_boundary_refusal_and_blocks_later_quantities() {
+        // A sale the lots cannot explain leaves an ordinary lot refusal. At the
+        // split that must become a split refusal carrying its own date and
+        // source: an untyped failure withholds only the lots, so the balance
+        // would be rebuilt from the trade legs and the purchase after it would
+        // publish a quantity the split never converted.
+        use time::macros::datetime;
+
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let key = PositionKey {
+            account,
+            instrument,
+        };
+        let contour = contour_of(account);
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let unexplained = api_fill(key, datetime!(2025-03-25 10:00), date!(2025 - 03 - 25), -2);
+        let buy = api_fill(key, datetime!(2025-03-26 10:00), date!(2025 - 03 - 26), 2);
+        let split = split_event(account, instrument, 1, 10);
+        let source = split.provenance.source();
+        let later = api_fill(key, datetime!(2025-03-28 10:00), date!(2025 - 03 - 28), 3);
+
+        // The returns path is the partial one: a lot the journal cannot
+        // explain is recorded, not fatal, and that is exactly where the split
+        // must keep its own typed refusal.
+        let state = project_for_returns(&[unexplained, buy, split, later], &ctx).unwrap();
+        assert_eq!(
+            state.balances().position(&key),
+            None,
+            "a purchase after a refused split must not publish a quantity on its own"
+        );
+        assert_eq!(
+            state
+                .book()
+                .unprojected_position(&lot_key(key))
+                .unwrap()
+                .reason,
+            PositionFailure::SplitUnitsUnknown {
+                source,
+                effective_date: date!(2025 - 03 - 27),
+            }
+        );
+    }
+
+    #[test]
+    fn a_conversion_from_a_refused_boundary_withholds_the_successor_too() {
+        // The successor's units are the predecessor's units in another
+        // instrument. When the predecessor's boundary is unproven, the refusal
+        // must travel with the conversion: otherwise a later purchase of the
+        // successor alone rebuilds a balance that the conversion never
+        // established, and the report publishes a holding of three units.
+        use crate::event::corporate_action::{BasisTransferRule, FractionalTreatment};
+        use crate::event::source_row::{RefusedRow, RowName, SourceRowKey, SplitRefusal};
+        use crate::ids::CustodyId;
+        use crate::reconciliation::{Dimension, claim::AssertionPeriod};
+        use time::macros::datetime;
+
+        let account = AccountId::new_random();
+        let predecessor = InstrumentId::new_random();
+        let successor = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let contour = contour_of(account);
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let before = date!(2025 - 03 - 26);
+        let boundary = date!(2025 - 03 - 27);
+        let source = crate::event::corporate_action::MOEX_ISS_SPLIT_SOURCE;
+        let purchase = api_fill(
+            PositionKey {
+                account,
+                instrument: predecessor,
+            },
+            datetime!(2025-03-25 10:00),
+            before,
+            2,
+        );
+        let marker = event_with(
+            account,
+            boundary,
+            43,
+            EventKind::ImportCoverageGap {
+                period: AssertionPeriod::between(boundary, boundary).unwrap(),
+                dimensions: [Dimension::Positions].into_iter().collect(),
+                refused: 1,
+                rows: vec![RefusedRow {
+                    key: SourceRowKey {
+                        source,
+                        row: RowName::Given("test-predecessor:2025-03-27".to_owned()),
+                    },
+                    dimensions: [Dimension::Positions].into_iter().collect(),
+                    split: Some(SplitRefusal {
+                        instrument: predecessor,
+                        effective_date: boundary,
+                        reason: SplitRefusalReason::Unknown,
+                    }),
+                }],
+            },
+            vec![],
+        );
+        let conversion = event_with(
+            account,
+            boundary,
+            44,
+            EventKind::CorporateAction {
+                action: CorporateAction::Conversion {
+                    predecessor,
+                    successor,
+                    custody,
+                    ratio: qty(1).0,
+                    quantity_in: qty(2),
+                    quantity_out: qty(2),
+                    fractional: FractionalTreatment::NotApplicable,
+                    compensation: None,
+                    effective_date: boundary,
+                    record_date: None,
+                    grounds: None,
+                    basis_transfer: BasisTransferRule::CarryOver,
+                },
+            },
+            vec![
+                Leg::security(account, custody, predecessor, qty(-2)),
+                Leg::security(account, custody, successor, qty(2)),
+            ],
+        );
+        let later = api_fill(
+            PositionKey {
+                account,
+                instrument: successor,
+            },
+            datetime!(2025-03-28 10:00),
+            date!(2025 - 03 - 28),
+            3,
+        );
+        let state = project_for_returns(&[purchase, marker, conversion, later], &ctx).unwrap();
+        assert_eq!(
+            state.balances().position(&PositionKey {
+                account,
+                instrument: successor,
+            }),
+            None,
+            "a purchase after the converted refusal must not publish a quantity"
+        );
+        assert_eq!(
+            state
+                .book()
+                .unprojected_position(&lot_key(PositionKey {
+                    account,
+                    instrument: successor,
+                }))
+                .unwrap()
+                .reason
+                .split_boundary(),
+            Some((source, boundary)),
+            "the boundary refusal travels with the conversion"
+        );
+    }
+
+    #[test]
+    fn units_are_compared_rather_than_postings_at_a_boundary() {
+        // Account A holds two units before the split and records it, so it holds
+        // twenty in the new units. Account B is empty before the boundary and
+        // buys three the day after: those three are already in the new units
+        // even though B has no split of its own, and hiding them would drop a
+        // correct holding. An account that bought before the boundary without
+        // recording the split is the opposite case and stays unproven.
+        use time::macros::datetime;
+
+        let held = InstrumentId::new_random();
+        let before = AccountId::new_random();
+        let after = AccountId::new_random();
+        let crossed = AccountId::new_random();
+        let contour = crate::contour::ContourDefinition::new(
+            ContourId(uuid::Uuid::from_u128(3)),
+            ContourVersion(1),
+            [before, after, crossed],
+        );
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let key = |account| PositionKey {
+            account,
+            instrument: held,
+        };
+        let events = [
+            api_fill(
+                key(before),
+                datetime!(2025-03-26 10:00),
+                date!(2025 - 03 - 26),
+                2,
+            ),
+            api_fill(
+                key(after),
+                datetime!(2025 - 03 - 28 10:00),
+                date!(2025 - 03 - 28),
+                3,
+            ),
+            api_fill(
+                key(crossed),
+                datetime!(2025-03-26 10:00),
+                date!(2025 - 03 - 26),
+                3,
+            ),
+            split_event(before, held, 1, 10),
+        ];
+        let projected = project(&events, &ctx).unwrap();
+        let balances = projected.state().balances();
+        assert_eq!(balances.position(&key(before)), Some(qty(20)));
+        assert!(balances.position_has_current_units(&key(before)));
+        assert_eq!(balances.position(&key(after)), Some(qty(3)));
+        assert!(
+            balances.position_has_current_units(&key(after)),
+            "a purchase after the boundary is already in the new units"
+        );
+        assert_eq!(balances.position(&key(crossed)), Some(qty(3)));
+        assert!(
+            !balances.position_has_current_units(&key(crossed)),
+            "a holding that crossed the boundary unrecorded is not proven"
+        );
+    }
+
+    #[test]
+    fn moscow_boundary_selects_units_separately_from_settlement_and_replays_fifo() {
+        use time::macros::datetime;
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let key = PositionKey {
+            account,
+            instrument,
+        };
+        let contour = contour_of(account);
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let early = api_fill(key, datetime!(2025-03-26 19:59), date!(2025 - 03 - 28), 1);
+        let early_id = early.id;
+        let next = api_fill(key, datetime!(2025-03-26 20:59), date!(2025 - 03 - 28), 2);
+        let next_id = next.id;
+        let sale = api_fill(key, datetime!(2025-03-26 21:00), date!(2025 - 03 - 31), -5);
+        let late = api_fill(key, datetime!(2025-03-27 09:00), date!(2025 - 03 - 31), 1);
+        let late_id = late.id;
+        let split = split_event(account, instrument, 1, 10);
+        let pre = project_through(
+            &[early.clone(), next.clone(), sale.clone()],
+            &ctx,
+            date!(2025 - 03 - 26),
+        )
+        .unwrap();
+        assert_eq!(pre.state().balances().position(&key), Some(qty(3)));
+        assert_eq!(
+            pre.state().balances().cash(account, CurrencyCode::Rub),
+            None
+        );
+        let events = [sale, late, next, early, split];
+        let full = project_through(&events, &ctx, date!(2025 - 03 - 27)).unwrap();
+        assert_eq!(full.state().balances().position(&key), Some(qty(26)));
+        assert_eq!(
+            full.state().balances().cash(account, CurrencyCode::Rub),
+            None
+        );
+        assert!(full.state().flows().external().is_empty());
+        let lots = full.state().book().entry(&lot_key(key)).unwrap().lots();
+        assert_eq!(
+            lots.iter().map(|lot| lot.id.0).collect::<Vec<_>>(),
+            [early_id.inner(), next_id.inner(), late_id.inner()]
+        );
+        assert_eq!(
+            lots.iter()
+                .map(|lot| (lot.quantity, lot.cost_basis))
+                .collect::<Vec<_>>(),
+            [(qty(5), rub(50)), (qty(20), rub(200)), (qty(1), rub(100)),]
+        );
+        let warmed = advance(pre.snapshot(), &events, &ctx).unwrap();
+        assert_eq!(
+            warmed.state().balances().cash(account, CurrencyCode::Rub),
+            Some(rub(100))
+        );
+        assert_eq!(
+            warmed.state().fingerprint(),
+            project(&events, &ctx).unwrap().state().fingerprint()
+        );
+    }
+
+    #[test]
+    fn reverse_split_checks_each_lot_and_preserves_representable_fractions() {
+        use time::macros::datetime;
+        let account = AccountId::new_random();
+        let other = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let key = PositionKey {
+            account,
+            instrument,
+        };
+        let other_key = PositionKey {
+            account: other,
+            instrument,
+        };
+        let contour =
+            ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account, other]);
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let buy = |key, units| {
+            api_fill(
+                key,
+                datetime!(2025-03-25 12:00),
+                date!(2025 - 03 - 26),
+                units,
+            )
+        };
+        let unrelated = buy(other_key, 3);
+        let valid = project(
+            &[
+                buy(key, 2500),
+                buy(key, 2500),
+                split_event(account, instrument, 5000, 1),
+            ],
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(valid.state().balances().position(&key), Some(qty(1)));
+        let entry = valid.state().book().entry(&lot_key(key)).unwrap();
+        assert_eq!(
+            entry
+                .lots()
+                .iter()
+                .map(|lot| lot.quantity)
+                .collect::<Vec<_>>(),
+            [Quantity(Dec::new(Decimal::new(5, 1))); 2]
+        );
+        assert_eq!(entry.remaining_basis().unwrap(), Some(rub(500_000)));
+        let fractional = project(
+            &[buy(key, 5001), split_event(account, instrument, 5000, 1)],
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            fractional.state().balances().position(&key),
+            Some(Quantity(Dec::new(Decimal::new(10002, 4))))
+        );
+
+        let split = split_event(account, instrument, 3, 1);
+        let initially_valid = project(&[buy(key, 3), split.clone()], &ctx).unwrap();
+        assert_eq!(
+            initially_valid.state().balances().position(&key),
+            Some(qty(1))
+        );
+        let backfilled = advance(
+            initially_valid.snapshot(),
+            &[buy(key, 3), split.clone(), buy(key, 1)],
+            &ctx,
+        )
+        .unwrap();
+        assert!(matches!(
+            backfilled
+                .state()
+                .book()
+                .unprojected()
+                .next()
+                .unwrap()
+                .reason,
+            PositionFailure::SplitQuantityNotRepresentable { .. }
+        ));
+        let indivisible = project(&[buy(key, 1), buy(key, 2), split, unrelated], &ctx).unwrap();
+        assert_eq!(indivisible.state().balances().position(&key), None);
+        assert_eq!(
+            indivisible.state().balances().position(&other_key),
+            Some(qty(3))
+        );
+        assert_eq!(
+            indivisible
+                .state()
+                .balances()
+                .cash(account, CurrencyCode::Rub),
+            Some(rub(-300))
+        );
+        assert!(matches!(
+            indivisible
+                .state()
+                .book()
+                .unprojected()
+                .next()
+                .unwrap()
+                .reason,
+            PositionFailure::SplitLotNotRepresentable { .. }
+        ));
+    }
+
     #[test]
     fn an_old_event_without_source_time_still_projects() {
         let account = AccountId::new_random();

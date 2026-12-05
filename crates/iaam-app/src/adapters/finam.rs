@@ -745,6 +745,7 @@ async fn adapt_portfolio(
         positions: observations,
         observed_on,
         observed_at,
+        position_time: None,
     })
 }
 

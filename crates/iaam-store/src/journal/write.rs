@@ -29,6 +29,8 @@
 use rusqlite::{Connection, params};
 
 use iaam_core::event::Event;
+use iaam_core::event::corporate_action::CorporateAction;
+use iaam_core::event::kind::EventKind;
 use iaam_core::ids::OwnerId;
 
 use super::category_index;
@@ -89,6 +91,19 @@ pub const CUSTODY_REFERENCE_COLUMNS: &[(&str, &str)] = &[
 /// importer holds one transaction across many events and must not have this
 /// primitive commit or open one of its own.
 pub(crate) fn insert_event_in(tx: &Connection, event: &Event) -> Result<(), StoreError> {
+    if matches!(
+        event.kind,
+        EventKind::CorporateAction {
+            action: CorporateAction::Split { .. }
+        }
+    ) {
+        event
+            .validate_structure()
+            .map_err(|error| StoreError::InvalidValue {
+                field: "split",
+                value: error.to_string(),
+            })?;
+    }
     ensure_accounts_and_custodies_are_owned(tx, event)?;
 
     let (mut header, legs, detail) = to_rows(event)?;
@@ -562,14 +577,15 @@ fn insert_coverage_gap(tx: &Connection, detail: &CoverageGapDetail) -> Result<()
         write_result!(
             tx.execute(
                 "INSERT INTO event_coverage_gap_rows
-                 (event, ordinal, source, row_name_kind, row_name_value)
-             VALUES (?1,?2,?3,?4,?5)",
+                 (event, ordinal, source, row_name_kind, row_name_value, split_json)
+             VALUES (?1,?2,?3,?4,?5,?6)",
                 params![
                     row.event,
                     row.ordinal,
                     row.source,
                     row.row_name_kind,
                     row.row_name_value,
+                    row.split_json,
                 ],
             ),
             "insert_coverage_gap_rows_detail",
@@ -604,8 +620,9 @@ fn insert_corporate_action(tx: &Connection, row: &CorporateActionRow) -> Result<
             fractional, basis_transfer, effective_date, record_date, grounds,
             allocation_kind, allocation_gap, allocation_share,
             allocation_inputs_hash, allocation_known_as_of, allocation_algorithm,
-            posted_principal_minor, posted_principal_currency
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+            posted_principal_minor, posted_principal_currency,
+            split_before, split_after, split_secid, split_isin, split_reference
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
         params![
             row.event,
             row.action_kind,
@@ -632,6 +649,11 @@ fn insert_corporate_action(tx: &Connection, row: &CorporateActionRow) -> Result<
             row.allocation_algorithm,
             row.posted_principal_minor,
             row.posted_principal_currency,
+            row.split_before,
+            row.split_after,
+            row.split_secid,
+            row.split_isin,
+            row.split_reference,
         ],
     ), "insert_corporate_action_detail", "event_corporate_action", event_id = row.event, instrument_id = row.instrument, predecessor = row.predecessor, successor = row.successor, custody = row.custody)?;
     Ok(())

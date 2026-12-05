@@ -22,10 +22,14 @@ use crate::event::Event;
 use crate::event::correction::CorrectionError;
 use crate::event::kind::EventKind;
 use crate::event::leg::LegKind;
+use crate::event::quantity::{self, QuantityCut};
 use crate::ids::{AccountId, EventId, InstrumentId};
 use crate::money::{CurrencyCode, PostedMinor, Quantity};
 use crate::numeric::NumericError;
 use crate::projection::balances::{BalanceError, Balances, PositionKey};
+use crate::projection::lots::PositionFailure;
+use crate::projection::{ProjectionError, QuantityFold};
+use crate::rules::{LotRuleVersion, RuleRegistry};
 
 /// Account turnover over an interval.
 ///
@@ -209,6 +213,8 @@ pub enum ObserveError {
     #[error(transparent)]
     Correction(#[from] CorrectionError),
     #[error(transparent)]
+    Projection(Box<ProjectionError>),
+    #[error(transparent)]
     Numeric(#[from] NumericError),
 }
 
@@ -219,6 +225,8 @@ pub struct ObservedTotals {
     cash_closing: BTreeMap<CurrencyCode, PostedMinor>,
     positions_opening: BTreeMap<InstrumentId, Quantity>,
     positions_closing: BTreeMap<InstrumentId, Quantity>,
+    position_refusals: BTreeMap<(BalancePoint, InstrumentId), PositionFailure>,
+    split_remainders: BTreeMap<(BalancePoint, InstrumentId), Quantity>,
     turnover: BTreeMap<CurrencyCode, Turnover>,
     fees: BTreeMap<CurrencyCode, PostedMinor>,
     income: BTreeMap<CurrencyCode, PostedMinor>,
@@ -266,6 +274,20 @@ impl ObservedTotals {
             BalancePoint::Opening => self.positions_opening.get(&instrument).copied(),
             BalancePoint::Closing => self.positions_closing.get(&instrument).copied(),
         }
+    }
+
+    #[must_use]
+    pub fn position_refusal(
+        &self,
+        at: BalancePoint,
+        instrument: InstrumentId,
+    ) -> Option<PositionFailure> {
+        self.position_refusals.get(&(at, instrument)).copied()
+    }
+
+    #[must_use]
+    pub fn split_remainder(&self, at: BalancePoint, instrument: InstrumentId) -> Option<Quantity> {
+        self.split_remainders.get(&(at, instrument)).copied()
     }
 
     #[must_use]
@@ -378,6 +400,19 @@ pub fn observe(
     account: AccountId,
     period: AssertionPeriod,
 ) -> Result<ObservedTotals, ObserveError> {
+    observe_with_quantity_candidates(events, events, account, period)
+}
+
+pub(super) fn observe_with_quantity_candidates(
+    accounting: &[&Event],
+    quantity_candidates: &[&Event],
+    account: AccountId,
+    period: AssertionPeriod,
+) -> Result<ObservedTotals, ObserveError> {
+    let exchange = quantity_candidates.iter().any(|event| {
+        event.account == account
+            && (quantity::uses_exchange_clock(event) || crate::projection::is_legacy_split(event))
+    });
     let mut opening = Balances::new();
     let mut closing = Balances::new();
     // A fresh fold that sees only events dated exactly `period.from`: its
@@ -388,13 +423,13 @@ pub fn observe(
     let mut totals = ObservedTotals::default();
     // Chosen before the fold, because a baseline is a moment to cut the fold at
     // and the cut has to be known while the events are going past.
-    let chosen = choose_baselines(&stated_cash_balances(events, account), period);
+    let chosen = choose_baselines(&stated_cash_balances(accounting, account), period);
     let mut baseline_folds: Vec<(BalanceMoment, Balances)> = distinct_moments(&chosen)
         .into_iter()
         .map(|moment| (moment, Balances::new()))
         .collect();
 
-    for event in events {
+    for event in accounting {
         let date = event
             .dates
             .effective_date()
@@ -402,21 +437,28 @@ pub fn observe(
 
         for (moment, fold) in &mut baseline_folds {
             if moment.covers(date) {
-                fold.apply(event)?;
+                fold.apply_cash(event)?;
             }
         }
 
+        let apply = |fold: &mut Balances| {
+            if exchange || event.account != account {
+                fold.apply_cash(event)
+            } else {
+                fold.apply(event)
+            }
+        };
         let touches_us = event.legs.iter().any(|leg| leg.account == account);
         if date < period.from {
-            opening.apply(event)?;
-            closing.apply(event)?;
+            apply(&mut opening)?;
+            apply(&mut closing)?;
             if touches_us {
                 totals.before.include(date);
             }
         } else if period.contains(date) {
-            closing.apply(event)?;
+            apply(&mut closing)?;
             if date == period.from {
-                boundary.apply(event)?;
+                apply(&mut boundary)?;
             }
             if touches_us {
                 totals.within.include(date);
@@ -429,21 +471,96 @@ pub fn observe(
 
     snapshot_cash(&opening, account, &mut totals.cash_opening);
     snapshot_cash(&closing, account, &mut totals.cash_closing);
-    snapshot_positions(&opening, account, &mut totals.positions_opening);
-    snapshot_positions(&closing, account, &mut totals.positions_closing);
     snapshot_cash(&boundary, account, &mut totals.cash_excluded_from_opening);
-    snapshot_positions(
-        &boundary,
-        account,
-        &mut totals.position_excluded_from_opening,
-    );
+    if exchange {
+        observe_exchange_positions(quantity_candidates, account, period, &mut totals)?;
+    } else {
+        snapshot_positions(&opening, account, &mut totals.positions_opening);
+        snapshot_positions(&closing, account, &mut totals.positions_closing);
+        snapshot_positions(
+            &boundary,
+            account,
+            &mut totals.position_excluded_from_opening,
+        );
+    }
     // The anchor is asked of the whole journal, not of the interval: what
     // asserts the state before an account's first movement is a fact about the
     // account, and asking it per interval would make a March figure anchored
     // and the same account's April figure not.
-    record_anchors(&OpeningAnchors::of(events), account, &mut totals);
+    let cash_anchors = OpeningAnchors::of(accounting);
+    let position_anchors = exchange.then(|| {
+        let events: Vec<_> = accounting
+            .iter()
+            .copied()
+            .filter(|event| !quantity::has_effect(event))
+            .chain(quantity::select_effective(
+                quantity_candidates,
+                QuantityCut::Through(period.to),
+            ))
+            .collect();
+        OpeningAnchors::of(&events)
+    });
+    record_anchors(
+        &cash_anchors,
+        position_anchors.as_ref().unwrap_or(&cash_anchors),
+        account,
+        &mut totals,
+    );
     record_baselines(&chosen, &baseline_folds, account, &mut totals);
     Ok(totals)
+}
+
+fn observe_exchange_positions(
+    events: &[&Event],
+    account: AccountId,
+    period: AssertionPeriod,
+    totals: &mut ObservedTotals,
+) -> Result<(), ObserveError> {
+    let selected = quantity::select_effective(events, QuantityCut::Through(period.to));
+    let mut effects = selected
+        .into_iter()
+        .filter(|event| event.account == account)
+        .peekable();
+    let rules = RuleRegistry::with_defaults();
+    let mut fold = QuantityFold::with_rule(LotRuleVersion(1));
+    for at in [BalancePoint::Opening, BalancePoint::Closing] {
+        while let Some(event) = effects
+            .next_if(|event| at == BalancePoint::Closing || quantity::day(event) < period.from)
+        {
+            fold.apply_with_rules(event, &rules)
+                .map_err(|error| ObserveError::Projection(Box::new(error)))?;
+        }
+        let positions = match at {
+            BalancePoint::Opening => &mut totals.positions_opening,
+            BalancePoint::Closing => &mut totals.positions_closing,
+        };
+        snapshot_positions(fold.balances(), account, positions);
+        for failure in fold.book().unprojected() {
+            positions.remove(&failure.key.instrument);
+            totals
+                .position_refusals
+                .insert((at, failure.key.instrument), failure.reason);
+        }
+        for (&instrument, &quantity) in positions.iter() {
+            if fold
+                .balances()
+                .split_boundary(&PositionKey {
+                    account,
+                    instrument,
+                })
+                .is_some()
+            {
+                let remainder = quantity.0.inner().fract();
+                if !remainder.is_zero() {
+                    totals.split_remainders.insert(
+                        (at, instrument),
+                        Quantity(crate::numeric::decimal::Dec::new(remainder)),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every cash balance any source stated about this account, anywhere in the
@@ -589,7 +706,12 @@ fn record_baselines(
 /// stamping it «unasserted» would say a sum rests on an invented start when
 /// there is no sum — the caller compares such a claim against the absence of a
 /// record, which is a different question and is answered elsewhere.
-fn record_anchors(anchors: &OpeningAnchors, account: AccountId, totals: &mut ObservedTotals) {
+fn record_anchors(
+    cash_anchors: &OpeningAnchors,
+    position_anchors: &OpeningAnchors,
+    account: AccountId,
+    totals: &mut ObservedTotals,
+) {
     for currency in totals
         .cash_opening
         .keys()
@@ -599,7 +721,7 @@ fn record_anchors(anchors: &OpeningAnchors, account: AccountId, totals: &mut Obs
     {
         totals
             .cash_anchor
-            .insert(currency, anchors.cash(account, currency));
+            .insert(currency, cash_anchors.cash(account, currency));
     }
     for instrument in totals
         .positions_opening
@@ -610,7 +732,7 @@ fn record_anchors(anchors: &OpeningAnchors, account: AccountId, totals: &mut Obs
     {
         totals
             .position_anchor
-            .insert(instrument, anchors.position(account, instrument));
+            .insert(instrument, position_anchors.position(account, instrument));
     }
 }
 
@@ -745,6 +867,48 @@ mod tests {
 
     fn qty(units: i64) -> Quantity {
         Quantity(Dec::new(Decimal::from(units)))
+    }
+
+    #[test]
+    fn an_exchange_quantity_candidate_outside_the_accounting_prefix_moves_no_cash() {
+        use crate::dates::{EffectiveOrder, EventDates, SettledDate, TradeDate};
+        use crate::event::provenance::{ParserVersion, Provenance};
+        use time::macros::time;
+
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let day = march().to;
+        let settlement = day.next_day().unwrap();
+        let money = rub(100);
+        let mut trade = event_with(
+            account,
+            settlement,
+            1,
+            EventKind::Trade {
+                side: TradeSide::Buy,
+                instrument,
+                quantity: qty(2),
+                gross: money,
+                fee: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+                accrued_interest: None,
+            },
+            vec![
+                Leg::security_without_custody(account, instrument, qty(2)),
+                Leg::cash(account, rub(-100)),
+            ],
+        );
+        trade.dates = EventDates::for_trade(TradeDate(day), Some(SettledDate(settlement)));
+        trade.order = EffectiveOrder::with_source_time(settlement, time!(10:00), 1);
+        trade.provenance = Provenance::new(
+            trade.provenance.source(),
+            trade.provenance.raw_hash().clone(),
+            ParserVersion("tinkoff-api/test".to_owned()),
+        );
+        let observed = observe_with_quantity_candidates(&[], &[&trade], account, march()).unwrap();
+        assert_eq!(observed.positions_closing.get(&instrument), Some(&qty(2)));
+        assert!(observed.cash_closing.is_empty());
     }
 
     fn per_unit(text: &str) -> crate::money::PerUnitAmount {

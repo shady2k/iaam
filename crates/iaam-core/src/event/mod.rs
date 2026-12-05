@@ -8,6 +8,7 @@ pub mod leg;
 pub mod legs;
 pub mod offer;
 pub mod provenance;
+pub mod quantity;
 pub mod source_row;
 
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,12 @@ pub enum EventValidationError {
     },
     #[error("invalid redemption principal: {0}")]
     RedemptionPrincipal(#[from] crate::money::ReturnedPrincipalError),
+    #[error(
+        "split ratio is not reduced, positive and non-identity, or ISS provenance is incomplete"
+    )]
+    InvalidSplit,
+    #[error("split coverage gap must name one MOEX row and cover its boundary in positions")]
+    InvalidSplitGap,
     #[error("for {kind} basis_fee and basis_fee_exact must be present together")]
     BasisFeePresenceMismatch { kind: &'static str },
     #[error(
@@ -282,6 +289,7 @@ impl Event {
             },
             EventKind::CorporateAction { action } => match action {
                 CorporateAction::Conversion { custody, .. } => found.push(*custody),
+                CorporateAction::Split { .. } => {}
                 CorporateAction::PartialRedemption { custody, .. }
                 | CorporateAction::Redemption { custody, .. } => found.extend(*custody),
             },
@@ -801,6 +809,37 @@ impl Event {
         action: &CorporateAction,
     ) -> Result<(), EventValidationError> {
         match action {
+            CorporateAction::Split {
+                effective_date,
+                ratio,
+                identity,
+                ..
+            } => {
+                use corporate_action::{MOEX_ISS_SPLIT_SOURCE, SplitRatio};
+                if SplitRatio::new(ratio.before(), ratio.after()) != Some(*ratio) {
+                    return Err(EventValidationError::InvalidSplit);
+                }
+                if self.provenance.source() == MOEX_ISS_SPLIT_SOURCE {
+                    let Some(identity) = identity else {
+                        return Err(EventValidationError::InvalidSplit);
+                    };
+                    if identity.secid.is_empty()
+                        || identity.isin.is_empty()
+                        || identity.reference.is_empty()
+                        || self.provenance.source_operation_id()
+                            != Some(identity.row_key(*effective_date).as_str())
+                        || self.idempotency_key.as_deref()
+                            != Some(
+                                identity
+                                    .idempotency_key(self.account, *effective_date)
+                                    .as_str(),
+                            )
+                    {
+                        return Err(EventValidationError::InvalidSplit);
+                    }
+                }
+                self.expect_legs(name, &[])
+            }
             // Amortization pays cash, but the number of securities
             // does not change (§6.5). Hence **one** `Principal` leg and no
             // security leg: «quantity does not decrease» becomes
@@ -1149,6 +1188,18 @@ impl Event {
                 field: "refused",
                 value: format!("{refused} declared, {} rows listed", rows.len()),
             });
+        }
+        if rows.iter().any(|row| {
+            row.split.is_some_and(|split| {
+                rows.len() != 1
+                    || row.key.source != corporate_action::MOEX_ISS_SPLIT_SOURCE
+                    || split.effective_date != period.from
+                    || !row
+                        .dimensions
+                        .contains(&crate::reconciliation::Dimension::Positions)
+            })
+        }) {
+            return Err(EventValidationError::InvalidSplitGap);
         }
         let union: std::collections::BTreeSet<crate::reconciliation::Dimension> = rows
             .iter()
@@ -3431,6 +3482,7 @@ mod tests {
                 .collect(),
             refused: 1,
             rows: vec![RefusedRow {
+                split: None,
                 key: row_key("OP-1"),
                 dimensions: [Dimension::Cash].into_iter().collect(),
             }],
@@ -3447,6 +3499,7 @@ mod tests {
             dimensions: [Dimension::Cash].into_iter().collect(),
             refused: 2,
             rows: vec![RefusedRow {
+                split: None,
                 key: row_key("OP-1"),
                 dimensions: [Dimension::Cash].into_iter().collect(),
             }],

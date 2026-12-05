@@ -12,7 +12,7 @@ pub use candidate::{
     PriceProvenance, PriceQuery, PriceSelection, QuotationBasis, SelectedPrice,
     SourceExecutability, Uncovered, UncoveredReason, Venue, candidate_from_legacy_valuation,
 };
-pub use selection::{PriceDecision, PriceInputs, decide_price};
+pub use selection::{PriceDecision, PriceInputs, decide_price, decide_price_in_units};
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

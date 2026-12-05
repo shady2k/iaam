@@ -221,6 +221,7 @@ fn every_kind() -> Vec<Event> {
                 refused: 3,
                 rows: vec![
                     RefusedRow {
+                        split: None,
                         key: SourceRowKey {
                             source: SourceId::new_random(),
                             row: RowName::Given("OP-1".to_owned()),
@@ -228,6 +229,7 @@ fn every_kind() -> Vec<Event> {
                         dimensions: [Dimension::Cash].into_iter().collect(),
                     },
                     RefusedRow {
+                        split: None,
                         key: SourceRowKey {
                             source: SourceId::new_random(),
                             row: RowName::Given("OP-2".to_owned()),
@@ -235,6 +237,7 @@ fn every_kind() -> Vec<Event> {
                         dimensions: [Dimension::Cash].into_iter().collect(),
                     },
                     RefusedRow {
+                        split: None,
                         key: SourceRowKey {
                             source: SourceId::new_random(),
                             row: RowName::Given("OP-3".to_owned()),

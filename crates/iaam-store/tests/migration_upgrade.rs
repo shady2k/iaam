@@ -30,6 +30,8 @@ use uuid::Uuid;
 /// migration that adds a column or a table belongs here too**, in the same
 /// commit as the migration.
 fn rewind_later_migrations(conn: &rusqlite::Connection) {
+    conn.execute_batch("ALTER TABLE event_coverage_gap_rows DROP COLUMN split_json;")
+        .expect("remove version-25 split refusal metadata");
     conn.execute_batch(
         "DROP TABLE broker_blocked_arrivals; \
          DROP TABLE broker_portfolio_positions; \
@@ -700,6 +702,41 @@ fn a_version_eight_database_gains_the_sync_refusals_table() {
             .is_empty(),
         "the refusal settled through the migrated table"
     );
+}
+
+#[test]
+fn version_twenty_one_keeps_existing_conversion_and_does_not_certify_old_snapshots() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for (version, sql) in iaam_store::schema::MIGRATIONS {
+        if version <= 21 {
+            conn.execute_batch(sql).unwrap();
+        }
+    }
+    conn.execute_batch(
+        "INSERT INTO accounts (id, owner, title, created_at) VALUES ('a', 'o', 'Account', '2026-01-01T00:00:00Z');
+         INSERT INTO instruments (id, kind, symbol, title, denomination_currency, settlement_currency, quote_currency, created_at) VALUES
+             ('i', 'bond', 'BOND', 'Bond', 'RUB', 'RUB', 'RUB', '2026-01-01T00:00:00Z'),
+             ('j', 'bond', 'JOND', 'Other bond', 'RUB', 'RUB', 'RUB', '2026-01-01T00:00:00Z');
+         INSERT INTO custody_places (id, owner, title, origin, created_at) VALUES ('c', 'o', 'Custody', 'declared', '2026-01-01T00:00:00Z');
+         INSERT INTO events (id, owner, account, kind, effective_date, sequence, confidence, relation_kind, recorded_at, source, raw_hash, parser_version)
+             VALUES ('e', 'o', 'a', 'corporate_action', '2026-01-02', 1, 'known', 'none', '2026-01-02T00:00:00Z', 'file', 'hash', 'v1');
+         INSERT INTO event_corporate_action (event, action_kind, predecessor, successor, custody, quantity_in, quantity_out, ratio, fractional, basis_transfer, effective_date)
+             VALUES ('e', 'conversion', 'i', 'j', 'c', '10', '15', '1.5', 'not_applicable', 'carry_over', '2026-01-02');
+         INSERT INTO broker_portfolio_snapshots (id, owner, account, broker, source, as_of, observed_at, recorded_at, range_from, range_to)
+             VALUES ('s', 'o', 'a', 'tinkoff', 'src', 'current', 99, '2026-01-02T00:00:00Z', '2026-01-01', '2026-01-02');
+         PRAGMA user_version = 21;",
+    ).unwrap();
+    migrate(&conn).unwrap();
+    let old_row: (String, String, String, Option<i64>) = conn.query_row(
+        "SELECT predecessor, successor, ratio, split_before FROM event_corporate_action WHERE event = 'e'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(old_row, ("i".into(), "j".into(), "1.5".into(), None));
+    let proof: (i64, bool, Option<i64>, bool) = conn.query_row(
+        "SELECT observed_at, receipt_proven, position_effective_at, operation_coverage FROM broker_portfolio_snapshots WHERE id = 's'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(proof, (99, false, None, false));
 }
 
 #[test]

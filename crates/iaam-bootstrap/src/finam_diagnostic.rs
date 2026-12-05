@@ -16,6 +16,7 @@ use iaam_http::{BrokerEgress, Gateway, RequestAllowance};
 use iaam_store::{SqliteStore, broker_access::SoleOwner, documents::BrokerCode};
 use serde_json::{Map, Value, json};
 use time::{Date, format_description::well_known::Iso8601};
+use tracing::instrument::WithSubscriber;
 
 use crate::{Places, read_broker_key};
 
@@ -77,33 +78,58 @@ pub(super) async fn run(
     if (copy.dev(), copy.ino()) == (instance.dev(), instance.ino()) {
         return Err(DiagnosticError::Copy);
     }
-    let store = SqliteStore::open_read_only(&args.database_copy).map_err(|_| DiagnosticError::Database)?;
-    let stored = store.broker_egress().map_err(|_| DiagnosticError::Database)?;
+    let store =
+        SqliteStore::open_read_only(&args.database_copy).map_err(|_| DiagnosticError::Database)?;
+    let stored = store
+        .broker_egress()
+        .map_err(|_| DiagnosticError::Database)?;
     let egress = BrokerEgress::resolve(get, stored.enabled).map_err(|_| DiagnosticError::Egress)?;
     if egress == BrokerEgress::Off {
         return Err(DiagnosticError::Egress);
     }
     let key = read_broker_key(&places.broker_key.path).map_err(|_| DiagnosticError::Key)?;
     let token = credentials(&store, &key)?;
+    drop(store);
     let gateway = Gateway::production_uncached(egress, &places.database.path)
         .map_err(|_| DiagnosticError::Gateway)?;
     collect(&FinamClient::new(token, Arc::new(gateway)), from, to).await
 }
 
-fn credentials(store: &SqliteStore, key: &iaam_broker::credentials::Key) -> Result<BrokerToken, DiagnosticError> {
-    let SoleOwner::Single(owner) = store.sole_token_owner().map_err(|_| DiagnosticError::Database)? else {
+fn credentials(
+    store: &SqliteStore,
+    key: &iaam_broker::credentials::Key,
+) -> Result<BrokerToken, DiagnosticError> {
+    let SoleOwner::Single(owner) = store
+        .sole_token_owner()
+        .map_err(|_| DiagnosticError::Database)?
+    else {
         return Err(DiagnosticError::Access);
     };
     let broker = BrokerCode::parse("finam").expect("fixed broker code");
-    let access = store.find_broker_access(owner, &broker, Environment::Prod.code())
+    let access = store
+        .find_broker_access(owner, &broker, Environment::Prod.code())
         .map_err(|_| DiagnosticError::Database)?
         .ok_or(DiagnosticError::Access)?;
     open(key, &SealedToken::of(access.nonce, access.ciphertext)).map_err(|_| DiagnosticError::Key)
 }
 
 async fn collect(client: &FinamClient, from: Date, to: Date) -> Result<Value, DiagnosticError> {
+    // The ordinary gateway can trace broker-controlled metadata, such as
+    // response headers. This inspection keeps all of that inside the process.
+    collect_with_gateway(client, from, to)
+        .with_subscriber(tracing::subscriber::NoSubscriber::default())
+        .await
+}
+
+async fn collect_with_gateway(
+    client: &FinamClient,
+    from: Date,
+    to: Date,
+) -> Result<Value, DiagnosticError> {
     let allowance = RequestAllowance::new(32);
-    let mut accounts = client.get_account_ids(&allowance).await
+    let mut accounts = client
+        .get_account_ids(&allowance)
+        .await
         .map_err(|_| DiagnosticError::Read("account list"))?;
     accounts.sort_unstable();
     accounts.dedup();
@@ -112,11 +138,17 @@ async fn collect(client: &FinamClient, from: Date, to: Date) -> Result<Value, Di
     }
     let mut reports = Vec::new();
     for account in accounts {
-        let (portfolio, _) = client.get_portfolio(&account, &allowance).await
+        let (portfolio, _) = client
+            .get_portfolio(&account, &allowance)
+            .await
             .map_err(|_| DiagnosticError::Read("portfolio"))?;
-        let transactions = client.get_transactions(&account, from, to, &allowance).await
+        let transactions = client
+            .get_transactions(&account, from, to, &allowance)
+            .await
             .map_err(|error| history_error("transactions", error))?;
-        let trades = client.get_trades(&account, from, to, &allowance).await
+        let trades = client
+            .get_trades(&account, from, to, &allowance)
+            .await
             .map_err(|error| history_error("trades", error))?;
         let portfolio = decode(&portfolio, "portfolio")?;
         let transactions = decode(&transactions, "transactions")?;
@@ -133,9 +165,9 @@ async fn collect(client: &FinamClient, from: Date, to: Date) -> Result<Value, Di
 
 fn history_error(endpoint: &'static str, error: FinamError) -> DiagnosticError {
     match error {
-        FinamError::PartialResponse | FinamError::PartialTradesResponse | FinamError::RequestCeiling { .. } => {
-            DiagnosticError::PartialHistory
-        }
+        FinamError::PartialResponse
+        | FinamError::PartialTradesResponse
+        | FinamError::RequestCeiling { .. } => DiagnosticError::PartialHistory,
         FinamError::MalformedResponse => DiagnosticError::Shape(endpoint),
         _ => DiagnosticError::Read(endpoint),
     }
@@ -148,8 +180,13 @@ fn decode(body: &str, endpoint: &'static str) -> Result<Value, DiagnosticError> 
 type Row = Map<String, Value>;
 
 fn rows<'a>(body: &'a Value, key: &'static str) -> Result<Vec<&'a Row>, DiagnosticError> {
-    let list = body.get(key).and_then(Value::as_array).ok_or(DiagnosticError::Shape(key))?;
-    list.iter().map(|item| item.as_object().ok_or(DiagnosticError::Shape(key))).collect()
+    let list = body
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or(DiagnosticError::Shape(key))?;
+    list.iter()
+        .map(|item| item.as_object().ok_or(DiagnosticError::Shape(key)))
+        .collect()
 }
 
 /// Read either protobuf JSON spelling from one fixed field name.
@@ -173,7 +210,9 @@ mod tests {
     use std::time::Instant;
 
     use iaam_broker::credentials::{Key, seal};
+    use iaam_core::ids::OwnerId;
     use iaam_http::{GatewayError, HttpMethod, HttpRequest, HttpResponse, Outbound};
+    use iaam_store::tokens::{TokenRecord, TokenScope};
     use time::macros::date;
 
     use super::*;
@@ -207,37 +246,54 @@ mod tests {
                     "/v1/accounts/private-account" => {
                         assert_eq!(request.method(), HttpMethod::Get);
                         assert!(!request.logged_url().contains(ACCOUNT));
-                        (200, json!({
-                            "equity": {"value": "2761.90"},
-                            "portfolio_mc": {"available_cash": {"value": "6.5"}},
-                            "positions": [
-                                {"symbol": format!("{SYMBOL}@MISX"), "quantity": {"value":"251.4"}, "current_price":{"value":"10"}, "current_price_currency":"RUB", "flags":[UNKNOWN]},
-                                {"symbol": format!("{SYMBOL}@RUSX"), "quantity": {"value":"251.40"}, "currentPrice":{"value":"10.0"}, "currentPriceCurrency":"RUB", "flags":[UNKNOWN]},
-                                {"symbol":"invented-other-instrument", "quantity":{"value":"120.7"}, "current_price":{"value":"2"}, "current_price_currency":"RUB"},
-                            ]
-                        }))
+                        (
+                            200,
+                            json!({
+                                "equity": {"value": "2761.90"},
+                                "portfolio_mc": {"available_cash": {"value": "6.5"}},
+                                "positions": [
+                                    {"symbol": format!("{SYMBOL}@MISX"), "quantity": {"value":"251.4"}, "current_price":{"value":"10"}, "current_price_currency":"RUB", "flags":[UNKNOWN]},
+                                    {"symbol": format!("{SYMBOL}@RUSX"), "quantity": {"value":"251.40"}, "currentPrice":{"value":"10.0"}, "currentPriceCurrency":"RUB", "flags":[UNKNOWN]},
+                                    {"symbol":"invented-other-instrument", "quantity":{"value":"120.7"}, "current_price":{"value":"2"}, "current_price_currency":"RUB"},
+                                ]
+                            }),
+                        )
                     }
                     "/v1/accounts/private-account/transactions" => {
                         check_history_request(request);
-                        (200, json!({"transactions": [
-                            {"category":"BUY","transactionCategory":"BUY","transactionName":"Покупка","change":{"units":"10941"},"timestamp":"2026-01-04T14:05:37Z","trade":{"trade_id":"private-trade-id"}},
-                            {"category":"COMMISSION","transactionCategory":"COMMISSION","transactionName":UNKNOWN,"orderId":"private-order-id","timestamp":"2026-01-04T17:05:37+03:00","change":{"units":"9305"}},
-                        ]}))
+                        (
+                            200,
+                            json!({"transactions": [
+                                {"category":"BUY","transactionCategory":"BUY","transactionName":"Покупка","change":{"units":"10941"},"timestamp":"2026-01-04T14:05:37Z","trade":{"trade_id":"private-trade-id"}},
+                                {"category":"COMMISSION","transactionCategory":"COMMISSION","transactionName":UNKNOWN,"orderId":"private-order-id","timestamp":"2026-01-04T17:05:37+03:00","change":{"units":"9305"}},
+                            ]}),
+                        )
                     }
                     "/v1/accounts/private-account/trades" => {
                         check_history_request(request);
                         if self.reject {
-                            (422, json!({"error": format!("{TOKEN} {JWT} {ACCOUNT} {SYMBOL} {UNKNOWN}")}))
+                            tracing::warn!(account = ACCOUNT, broker_text = UNKNOWN, "broker refusal");
+                            (
+                                422,
+                                json!({"error": format!("{TOKEN} {JWT} {ACCOUNT} {SYMBOL} {UNKNOWN}")}),
+                            )
                         } else {
-                            (200, json!({"trades": [
-                                {"trade_id":"private-trade-id","order_id":"private-order-id","timestamp":"2026-01-04T14:05:37Z","commission":{"value":"9305"},"accrued_interest":{"value":"1995"},"amount":{"value":"9182"},(UNKNOWN):SYMBOL},
-                                {"trade_id":"private-second-id","order_id":"private-order-id","timestamp":"2026-01-04T14:08:09Z","commission":null},
-                            ]}))
+                            (
+                                200,
+                                json!({"trades": [
+                                    {"trade_id":"private-trade-id","order_id":"private-order-id","timestamp":"2026-01-04T14:05:37Z","commission":{"value":"9305"},"accrued_interest":{"value":"1995"},"amount":{"value":"9182"},(UNKNOWN):SYMBOL},
+                                    {"trade_id":"private-second-id","order_id":"private-order-id","timestamp":"2026-01-04T14:08:09Z","commission":null},
+                                ]}),
+                            )
                         }
                     }
                     _ => panic!("unexpected Finam endpoint"),
                 };
-                Ok(HttpResponse { status, body: body.to_string().into_bytes(), ..Default::default() })
+                Ok(HttpResponse {
+                    status,
+                    body: body.to_string().into_bytes(),
+                    ..Default::default()
+                })
             })
         }
     }
@@ -259,37 +315,127 @@ mod tests {
 
     #[tokio::test]
     async fn invented_contract_produces_comparisons_without_any_private_values() {
-        let report = collect(&client(false), date!(2026-01-04), date!(2026-01-05)).await.unwrap();
+        let report = collect(&client(false), date!(2026 - 01 - 04), date!(2026 - 01 - 05))
+            .await
+            .unwrap();
         let account = &report["accounts"][0];
         let portfolio = &account["portfolio"];
         let pair = &portfolio["venue_pairs"][0];
         assert_eq!(pair["venues"], json!(["MISX", "RUSX"]));
         assert_eq!(pair["quantity_relation"], "equal");
         assert_eq!(pair["misx_quantity_zero"], false);
-        assert_eq!(pair["matching_fields"], json!(["quantity", "current_price", "current_price_currency", "flags"]));
-        assert_eq!(portfolio["equity_check"], json!({
-            "status": "compared", "single_misx_matches": true, "single_rusx_matches": true, "sum_matches": false
-        }));
+        assert_eq!(
+            pair["matching_fields"],
+            json!([
+                "quantity",
+                "current_price",
+                "current_price_currency",
+                "flags"
+            ])
+        );
+        assert_eq!(
+            portfolio["equity_check"],
+            json!({
+                "status": "compared", "single_misx_matches": true, "single_rusx_matches": true, "sum_matches": false
+            })
+        );
         let history = &account["history"];
         assert_eq!(history["transaction_names"], json!(["unknown", "Покупка"]));
-        assert_eq!(history["commission_linkage"]["order_id"]["multiplicity"], json!(["many_trades_to_one_transaction"]));
-        assert_eq!(history["commission_linkage"]["timestamp"]["multiplicity"], json!(["one_to_one"]));
-        assert_eq!(history["commission_linkage"]["utc_day"]["multiplicity"], json!(["many_trades_to_one_transaction"]));
-        assert_eq!(history["trade_linkage"]["trade_id"]["multiplicity"], json!(["one_to_one"]));
-        assert!(history["trade_shapes"].to_string().contains("accrued_interest"));
+        assert_eq!(
+            history["commission_linkage"]["order_id"]["multiplicity"],
+            json!(["many_trades_to_one_transaction"])
+        );
+        assert_eq!(
+            history["commission_linkage"]["timestamp"]["multiplicity"],
+            json!(["one_to_one"])
+        );
+        assert_eq!(
+            history["commission_linkage"]["utc_day"]["multiplicity"],
+            json!(["many_trades_to_one_transaction"])
+        );
+        assert_eq!(
+            history["trade_linkage"]["trade_id"]["multiplicity"],
+            json!(["one_to_one"])
+        );
+        assert!(
+            history["trade_shapes"]
+                .to_string()
+                .contains("accrued_interest")
+        );
         assert!(history["trade_shapes"].to_string().contains("amount"));
         assert!(history["trade_shapes"].to_string().contains("commission"));
         let exported = report.to_string();
-        for secret in [ACCOUNT, JWT, TOKEN, SYMBOL, UNKNOWN, "private-order-id", "private-trade-id",
-            "251.4", "2761.90", "10941", "9305", "1995", "9182", "14:05:37"] {
+        for secret in [
+            ACCOUNT,
+            JWT,
+            TOKEN,
+            SYMBOL,
+            UNKNOWN,
+            "private-order-id",
+            "private-trade-id",
+            "251.4",
+            "2761.90",
+            "10941",
+            "9305",
+            "1995",
+            "9182",
+            "14:05:37",
+        ] {
             assert!(!exported.contains(secret));
         }
     }
 
     #[tokio::test]
     async fn a_broker_error_drops_the_entire_body_and_error_chain() {
-        let error = collect(&client(true), date!(2026-01-04), date!(2026-01-05)).await.unwrap_err();
-        assert_eq!(crate::format_error_chain(&error), "could not read Finam trades");
+        let reject_logs = tracing_subscriber::fmt()
+            .with_writer(|| -> std::io::Sink { panic!("the diagnostic emitted a log") })
+            .finish();
+        let error = collect(&client(true), date!(2026 - 01 - 04), date!(2026 - 01 - 05))
+            .with_subscriber(reject_logs)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::format_error_chain(&error),
+            "could not read Finam trades"
+        );
         assert_eq!(format!("{error:?}"), "Read(\"trades\")");
+    }
+
+    #[tokio::test]
+    async fn credential_read_uses_the_snapshot_and_the_command_refuses_a_database_alias() {
+        let folder = std::env::temp_dir().join(format!("iaam-finam-diagnostic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("fixture.sqlite");
+        let alias = folder.join("alias.sqlite");
+        let key = Key::from_bytes([7; 32]);
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.insert_token(&TokenRecord {
+            id: uuid::Uuid::new_v4(),
+            owner: OwnerId::new_random(),
+            label: "Fixture owner".to_owned(),
+            scope: TokenScope::Owner,
+            revoked: false,
+        }, "fixture-token-hash").unwrap();
+        crate::provision::store_credential_and_enable_egress(
+            &mut store, &key, "finam", Environment::Prod, TOKEN, false,
+        ).unwrap();
+        drop(store);
+        let store = SqliteStore::open_read_only(&path).unwrap();
+        assert_eq!(credentials(&store, &key).unwrap().expose(), TOKEN);
+        assert!(matches!(credentials(&store, &Key::from_bytes([8; 32])), Err(DiagnosticError::Key)));
+        drop(store);
+
+        std::fs::hard_link(&path, &alias).unwrap();
+        let result = run(Args {
+            database_copy: alias,
+            from: "2026-01-04".to_owned(),
+            to: "2026-01-05".to_owned(),
+        }, &|name| match name {
+            "IAAM_DATABASE" => Some(path.clone().into_os_string()),
+            "IAAM_BROKER_KEY_FILE" => Some(folder.join("unused-key").into_os_string()),
+            _ => None,
+        }).await;
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(matches!(result, Err(DiagnosticError::Copy)), "{result:?}");
     }
 }

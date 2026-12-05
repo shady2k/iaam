@@ -218,9 +218,14 @@ impl FinamClient {
             return Ok(serde_json::json!({ "trades": [] }).to_string());
         }
         let query = self.history_query(from, to)?;
-        let (body, _) = self.get_account(account_id, "/trades", &query, allowance).await?;
-        let value: Value = serde_json::from_str(&body).map_err(|_| FinamError::MalformedResponse)?;
-        let trades = value.get("trades").and_then(Value::as_array)
+        let (body, _) = self
+            .get_account(account_id, "/trades", &query, allowance)
+            .await?;
+        let value: Value =
+            serde_json::from_str(&body).map_err(|_| FinamError::MalformedResponse)?;
+        let trades = value
+            .get("trades")
+            .and_then(Value::as_array)
             .ok_or(FinamError::MalformedResponse)?;
         if trades.len() >= usize::try_from(self.transactions_limit).unwrap_or(usize::MAX) {
             return Err(FinamError::PartialTradesResponse);
@@ -335,7 +340,11 @@ impl FinamClient {
         Ok(transactions.clone())
     }
 
-    fn history_query(&self, from: Date, to: Date) -> Result<[(&'static str, String); 3], FinamError> {
+    fn history_query(
+        &self,
+        from: Date,
+        to: Date,
+    ) -> Result<[(&'static str, String); 3], FinamError> {
         let end = to.next_day().ok_or(FinamError::PartialResponse)?;
         Ok([
             ("interval.start_time", rfc3339_midnight(from)),
@@ -1129,12 +1138,14 @@ mod tests {
         );
         let (client, _time) = client_over(BUDGETS, &endpoint);
         assert_eq!(
-            client.get_trades(
-                "invented-account",
-                date!(2026 - 03 - 01),
-                date!(2026 - 03 - 01),
-                &RequestAllowance::new(10),
-            ).await,
+            client
+                .get_trades(
+                    "invented-account",
+                    date!(2026 - 03 - 01),
+                    date!(2026 - 03 - 01),
+                    &RequestAllowance::new(10),
+                )
+                .await,
             Err(FinamError::PartialTradesResponse)
         );
     }

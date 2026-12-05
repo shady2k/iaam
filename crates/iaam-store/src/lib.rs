@@ -699,17 +699,24 @@ mod tests {
 
     #[test]
     fn read_only_open_does_not_prepare_the_database_and_refuses_writes() {
-        let path = std::env::temp_dir().join(format!("iaam-read-only-{}.sqlite", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("iaam-read-only-{}.sqlite", uuid::Uuid::new_v4()));
         let fixture = Connection::open(&path).unwrap();
-        fixture.execute_batch("CREATE TABLE fixture(value); INSERT INTO fixture VALUES (42);").unwrap();
+        fixture
+            .execute_batch("CREATE TABLE fixture(value); INSERT INTO fixture VALUES (42);")
+            .unwrap();
         drop(fixture);
         let before = std::fs::read(&path).unwrap();
 
         let store = SqliteStore::open_read_only(&path).unwrap();
         let conn = store.connection();
-        let query_only: bool = conn.pragma_query_value(None, "query_only", |row| row.get(0)).unwrap();
+        let query_only: bool = conn
+            .pragma_query_value(None, "query_only", |row| row.get(0))
+            .unwrap();
         assert!(query_only);
-        let value: i64 = conn.query_row("SELECT value FROM fixture", [], |row| row.get(0)).unwrap();
+        let value: i64 = conn
+            .query_row("SELECT value FROM fixture", [], |row| row.get(0))
+            .unwrap();
         assert_eq!(value, 42);
         assert!(conn.execute("DELETE FROM fixture", []).is_err());
         // Prove the open flag independently of the connection pragma.
@@ -718,7 +725,10 @@ mod tests {
         drop(store);
         assert_eq!(std::fs::read(&path).unwrap(), before);
         std::fs::remove_file(&path).unwrap();
-        assert!(matches!(SqliteStore::open_read_only(&path), Err(StoreError::DatabaseMissing { .. })));
+        assert!(matches!(
+            SqliteStore::open_read_only(&path),
+            Err(StoreError::DatabaseMissing { .. })
+        ));
         assert!(!path.exists());
     }
 }

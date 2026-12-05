@@ -6,18 +6,34 @@ use serde_json::{Value, json};
 use super::{DiagnosticError, Row, field, rows};
 
 const POSITION_FIELDS: &[&str] = &[
-    "symbol", "isin", "quantity", "average_price", "current_price", "maintenance_margin",
-    "daily_pnl", "unrealized_pnl", "current_price_currency", "average_price_currency",
-    "instrument_type", "type", "flags", "is_blocked", "is_theoretical",
+    "symbol",
+    "isin",
+    "quantity",
+    "average_price",
+    "current_price",
+    "maintenance_margin",
+    "daily_pnl",
+    "unrealized_pnl",
+    "current_price_currency",
+    "average_price_currency",
+    "instrument_type",
+    "type",
+    "flags",
+    "is_blocked",
+    "is_theoretical",
 ];
 
 pub(super) fn summarize(body: &Value) -> Result<Value, DiagnosticError> {
     let positions = rows(body, "positions")?;
     let mut by_symbol = BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
     for row in &positions {
-        let Some((symbol, venue)) = field(row, "symbol").and_then(Value::as_str)
+        let Some((symbol, venue)) = field(row, "symbol")
+            .and_then(Value::as_str)
             .and_then(|symbol| symbol.rsplit_once('@'))
-            .filter(|(symbol, _)| !symbol.is_empty()) else { continue };
+            .filter(|(symbol, _)| !symbol.is_empty())
+        else {
+            continue;
+        };
         let (misx, rusx) = match venue {
             "MISX" | "RUSX" => by_symbol.entry(symbol).or_default(),
             _ => continue,
@@ -42,7 +58,9 @@ pub(super) fn summarize(body: &Value) -> Result<Value, DiagnosticError> {
         [(misx, rusx)] if !ambiguous_groups => compare_equity(body, &positions, misx, rusx),
         _ => None,
     };
-    let mut comparisons = pairs.into_iter().map(|(misx, rusx)| compare_fields(misx, rusx))
+    let mut comparisons = pairs
+        .into_iter()
+        .map(|(misx, rusx)| compare_fields(misx, rusx))
         .collect::<Vec<_>>();
     comparisons.sort_by_cached_key(Value::to_string);
     Ok(json!({
@@ -60,8 +78,10 @@ fn compare_fields(misx: &Row, rusx: &Row) -> Value {
         match (field(misx, key), field(rusx, key)) {
             (None, None) => missing.push(key),
             (Some(left), Some(right)) if left == right => matching.push(key),
-            (Some(left), Some(right)) if decimal(left).zip(decimal(right))
-                .is_some_and(|(left, right)| left == right) => matching.push(key),
+            (Some(left), Some(right)) if numeric_equal(key, left, right) =>
+            {
+                matching.push(key)
+            }
             _ => differing.push(key),
         }
     }
@@ -81,6 +101,11 @@ fn compare_fields(misx: &Row, rusx: &Row) -> Value {
         "misx_quantity_zero": left.map(|value| value.is_zero()),
         "rusx_quantity_zero": right.map(|value| value.is_zero()),
     })
+}
+
+fn numeric_equal(key: &str, left: &Value, right: &Value) -> bool {
+    matches!(key, "quantity" | "current_price" | "average_price" | "maintenance_margin" | "daily_pnl" | "unrealized_pnl")
+        && decimal(left).zip(decimal(right)).is_some_and(|(left, right)| left == right)
 }
 
 fn decimal(value: &Value) -> Option<Dec> {

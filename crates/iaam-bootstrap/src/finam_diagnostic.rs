@@ -343,9 +343,13 @@ mod tests {
 
     #[tokio::test]
     async fn invented_contract_produces_comparisons_without_any_private_values() {
-        let report = collect(&client(Broker::Sample), date!(2026 - 01 - 04), date!(2026 - 01 - 05))
-            .await
-            .unwrap();
+        let report = collect(
+            &client(Broker::Sample),
+            date!(2026 - 01 - 04),
+            date!(2026 - 01 - 05),
+        )
+        .await
+        .unwrap();
         let account = &report["accounts"][0];
         let portfolio = &account["portfolio"];
         let pair = &portfolio["venue_pairs"][0];
@@ -368,7 +372,10 @@ mod tests {
             })
         );
         let history = &account["history"];
-        assert_eq!(history["transaction_categories"], json!(["BUY", "COMMISSION"]));
+        assert_eq!(
+            history["transaction_categories"],
+            json!(["BUY", "COMMISSION"])
+        );
         assert_eq!(history["transaction_names"], json!(["unknown", "Покупка"]));
         assert_eq!(
             history["commission_linkage"]["order_id"]["multiplicity"],
@@ -419,10 +426,14 @@ mod tests {
         let reject_logs = tracing_subscriber::fmt()
             .with_writer(|| -> std::io::Sink { panic!("the diagnostic emitted a log") })
             .finish();
-        let error = collect(&client(Broker::Malformed), date!(2026 - 01 - 04), date!(2026 - 01 - 05))
-            .with_subscriber(reject_logs)
-            .await
-            .unwrap_err();
+        let error = collect(
+            &client(Broker::Malformed),
+            date!(2026 - 01 - 04),
+            date!(2026 - 01 - 05),
+        )
+        .with_subscriber(reject_logs)
+        .await
+        .unwrap_err();
         assert_eq!(
             crate::format_error_chain(&error),
             "Finam trades response has an unsupported shape"

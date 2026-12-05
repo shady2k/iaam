@@ -323,11 +323,20 @@ mod tests {
                 "unmatched_transaction_keys": false
             })
         );
-        assert_eq!(report["transaction_categories"], json!(["BUY", "missing", "unknown"]));
+        assert_eq!(
+            report["transaction_categories"],
+            json!(["BUY", "missing", "unknown"])
+        );
         assert_eq!(report["legacy_categories"], json!(["missing", "unknown"]));
         assert_eq!(report["commission_transaction_shapes"], json!([]));
         let exported = report.to_string();
-        for value in ["invented-id", "invented-unknown", "invented-legacy", "51337", "\"100\""] {
+        for value in [
+            "invented-id",
+            "invented-unknown",
+            "invented-legacy",
+            "51337",
+            "\"100\"",
+        ] {
             assert!(!exported.contains(value));
         }
     }

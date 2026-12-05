@@ -87,7 +87,8 @@ pub(super) async fn run(
     if egress == BrokerEgress::Off {
         return Err(DiagnosticError::Egress);
     }
-    let key = read_broker_key(&places.broker_key.path).map_err(|_| DiagnosticError::Key)?;
+    let key_place = places.broker_key.map_err(|_| DiagnosticError::Places)?;
+    let key = read_broker_key(&key_place.path).map_err(|_| DiagnosticError::Key)?;
     let token = credentials(&store, &key)?;
     drop(store);
     let gateway = Gateway::production_uncached(egress, &places.database.path)

@@ -273,7 +273,11 @@ mod tests {
                     "/v1/accounts/private-account/trades" => {
                         check_history_request(request);
                         if self.reject {
-                            tracing::warn!(account = ACCOUNT, broker_text = UNKNOWN, "broker refusal");
+                            tracing::warn!(
+                                account = ACCOUNT,
+                                broker_text = UNKNOWN,
+                                "broker refusal"
+                            );
                             (
                                 422,
                                 json!({"error": format!("{TOKEN} {JWT} {ACCOUNT} {SYMBOL} {UNKNOWN}")}),
@@ -404,38 +408,57 @@ mod tests {
 
     #[tokio::test]
     async fn credential_read_uses_the_snapshot_and_the_command_refuses_a_database_alias() {
-        let folder = std::env::temp_dir().join(format!("iaam-finam-diagnostic-{}", uuid::Uuid::new_v4()));
+        let folder =
+            std::env::temp_dir().join(format!("iaam-finam-diagnostic-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&folder).unwrap();
         let path = folder.join("fixture.sqlite");
         let alias = folder.join("alias.sqlite");
         let key = Key::from_bytes([7; 32]);
         let mut store = SqliteStore::open(&path).unwrap();
-        store.insert_token(&TokenRecord {
-            id: uuid::Uuid::new_v4(),
-            owner: OwnerId::new_random(),
-            label: "Fixture owner".to_owned(),
-            scope: TokenScope::Owner,
-            revoked: false,
-        }, "fixture-token-hash").unwrap();
+        store
+            .insert_token(
+                &TokenRecord {
+                    id: uuid::Uuid::new_v4(),
+                    owner: OwnerId::new_random(),
+                    label: "Fixture owner".to_owned(),
+                    scope: TokenScope::Owner,
+                    revoked: false,
+                },
+                "fixture-token-hash",
+            )
+            .unwrap();
         crate::provision::store_credential_and_enable_egress(
-            &mut store, &key, "finam", Environment::Prod, TOKEN, false,
-        ).unwrap();
+            &mut store,
+            &key,
+            "finam",
+            Environment::Prod,
+            TOKEN,
+            false,
+        )
+        .unwrap();
         drop(store);
         let store = SqliteStore::open_read_only(&path).unwrap();
         assert_eq!(credentials(&store, &key).unwrap().expose(), TOKEN);
-        assert!(matches!(credentials(&store, &Key::from_bytes([8; 32])), Err(DiagnosticError::Key)));
+        assert!(matches!(
+            credentials(&store, &Key::from_bytes([8; 32])),
+            Err(DiagnosticError::Key)
+        ));
         drop(store);
 
         std::fs::hard_link(&path, &alias).unwrap();
-        let result = run(Args {
-            database_copy: alias,
-            from: "2026-01-04".to_owned(),
-            to: "2026-01-05".to_owned(),
-        }, &|name| match name {
-            "IAAM_DATABASE" => Some(path.clone().into_os_string()),
-            "IAAM_BROKER_KEY_FILE" => Some(folder.join("unused-key").into_os_string()),
-            _ => None,
-        }).await;
+        let result = run(
+            Args {
+                database_copy: alias,
+                from: "2026-01-04".to_owned(),
+                to: "2026-01-05".to_owned(),
+            },
+            &|name| match name {
+                "IAAM_DATABASE" => Some(path.clone().into_os_string()),
+                "IAAM_BROKER_KEY_FILE" => Some(folder.join("unused-key").into_os_string()),
+                _ => None,
+            },
+        )
+        .await;
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(matches!(result, Err(DiagnosticError::Copy)), "{result:?}");
     }

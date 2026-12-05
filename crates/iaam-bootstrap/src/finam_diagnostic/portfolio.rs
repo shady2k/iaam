@@ -78,10 +78,7 @@ fn compare_fields(misx: &Row, rusx: &Row) -> Value {
         match (field(misx, key), field(rusx, key)) {
             (None, None) => missing.push(key),
             (Some(left), Some(right)) if left == right => matching.push(key),
-            (Some(left), Some(right)) if numeric_equal(key, left, right) =>
-            {
-                matching.push(key)
-            }
+            (Some(left), Some(right)) if numeric_equal(key, left, right) => matching.push(key),
             _ => differing.push(key),
         }
     }
@@ -104,8 +101,17 @@ fn compare_fields(misx: &Row, rusx: &Row) -> Value {
 }
 
 fn numeric_equal(key: &str, left: &Value, right: &Value) -> bool {
-    matches!(key, "quantity" | "current_price" | "average_price" | "maintenance_margin" | "daily_pnl" | "unrealized_pnl")
-        && decimal(left).zip(decimal(right)).is_some_and(|(left, right)| left == right)
+    matches!(
+        key,
+        "quantity"
+            | "current_price"
+            | "average_price"
+            | "maintenance_margin"
+            | "daily_pnl"
+            | "unrealized_pnl"
+    ) && decimal(left)
+        .zip(decimal(right))
+        .is_some_and(|(left, right)| left == right)
 }
 
 fn decimal(value: &Value) -> Option<Dec> {

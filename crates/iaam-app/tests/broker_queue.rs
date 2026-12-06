@@ -551,6 +551,9 @@ struct DailySheetSource {
 #[async_trait]
 impl OutboundHttp for DailySheetSource {
     async fn send(&self, request: HttpRequest) -> Result<OutboundResponse, AppError> {
+        if request.url().contains("/scripts/xml_metall.asp") {
+            return Ok(OutboundResponse { status: 200, body: b"<Metall><Record Date=\"26.08.2026\" Code=\"1\"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record></Metall>".to_vec(), raw_hash: RAW_HASH.to_owned() });
+        }
         assert!(
             request.url().contains("/scripts/XML_daily.asp"),
             "the market plan asked for {}",
@@ -1219,8 +1222,8 @@ async fn a_busy_market_series_does_not_restart_the_settled_broker_half() {
         .with_broker_sync(date!(2026 - 08 - 01)),
     );
     let first = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
-    assert_eq!(first.market.len(), 1, "{first:?}");
-    assert!(first.market[0].is_err(), "{first:?}");
+    assert_eq!(first.market.len(), 2, "{first:?}");
+    assert!(first.market.iter().any(Result::is_err), "{first:?}");
     assert_eq!(first.broker.len(), 1, "{first:?}");
     assert_eq!(broker.calls(), 1);
 

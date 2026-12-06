@@ -266,6 +266,10 @@ pub enum BasisGap {
     /// the share of cost returned through amortisation (§4.9). The fact is applied,
     /// but the realised result is uncomputable.
     AmortisationAllocationUnknown,
+    /// The disposal's proceeds arrived in another currency than the disposed
+    /// cost. Both sides are facts and are recorded as they are, but a realised
+    /// result would need an exchange rate this system does not hold.
+    CrossCurrencyProceeds,
 }
 
 impl BasisGap {
@@ -274,6 +278,7 @@ impl BasisGap {
         match self {
             Self::RestoredWithoutBasis => "restored_without_basis",
             Self::AmortisationAllocationUnknown => "amortisation_allocation_unknown",
+            Self::CrossCurrencyProceeds => "cross_currency_proceeds",
         }
     }
 }
@@ -1235,6 +1240,24 @@ impl LotBook {
                     settlement,
                 )
             }
+            CorporateAction::UnitRedemption {
+                instrument,
+                quantity,
+                compensation,
+                ..
+            } => self.dispose(
+                event,
+                DisposalFacts {
+                    key: LotKey {
+                        account: event.account,
+                        instrument: *instrument,
+                    },
+                    quantity: *quantity,
+                    proceeds: *compensation,
+                },
+                rules,
+                settlement,
+            ),
             CorporateAction::Conversion {
                 predecessor,
                 successor,
@@ -1714,11 +1737,21 @@ impl LotBook {
         // cost. It is not added to an uncomputable result: one gap makes
         // the entire instrument uncomputable, not «almost all of it».
         if entry.gap.is_none() {
-            let realized = proceeds.try_sub(result.basis_released)?;
-            entry.realized = Some(match entry.realized {
-                Some(previous) => previous.try_add(realized)?,
-                None => realized,
-            });
+            if proceeds.currency() == result.basis_released.currency() {
+                let realized = proceeds.try_sub(result.basis_released)?;
+                entry.realized = Some(match entry.realized {
+                    Some(previous) => previous.try_add(realized)?,
+                    None => realized,
+                });
+            } else {
+                // The units were acquired in one currency and paid out in
+                // another — a fund unit bought for dollars and redeemed for
+                // roubles, for example. The disposal and the money are both
+                // facts, so both stand; only the realised result needs an
+                // exchange rate this system does not hold, and mixing the two
+                // currencies here would be a lie dressed as arithmetic.
+                entry.mark_basis_gap(BasisGap::CrossCurrencyProceeds);
+            }
         }
         entry.ownership.observe(delta, settlement);
         Ok(())
@@ -2169,6 +2202,151 @@ mod tests {
         assert_eq!(entry.quantity().unwrap(), qty(0));
         assert_eq!(entry.released_basis(), Some(rub(800_000)));
         assert_eq!(entry.realized(), Some(rub(0)));
+    }
+
+    #[test]
+    fn a_unit_redemption_retires_only_the_units_it_names() {
+        let bond = Bond::new();
+        let rules = RuleRegistry::with_defaults();
+        let mut book = book_with_lots(&bond, vec![bond_lot(&bond, 10, 1_000_000)]);
+        let redemption = event_with(
+            bond.account,
+            date!(2026 - 12 - 15),
+            6,
+            EventKind::CorporateAction {
+                action: CorporateAction::UnitRedemption {
+                    instrument: bond.instrument,
+                    custody: Some(bond.custody),
+                    quantity: qty(4),
+                    principal_returned_per_unit: crate::money::ReturnedPrincipal::PerUnit(
+                        per_unit("100000"),
+                    ),
+                    compensation: rub(400_000),
+                    effective_date: date!(2026 - 12 - 15),
+                    record_date: None,
+                    grounds: None,
+                },
+            },
+            vec![
+                Leg::principal(bond.account, bond.instrument, rub(400_000)),
+                Leg::security(bond.account, bond.custody, bond.instrument, qty(-4)),
+            ],
+        );
+
+        book.apply(&redemption, &rules).unwrap();
+
+        let entry = book.entry(&bond.key()).unwrap();
+        assert_eq!(
+            entry.quantity().unwrap(),
+            qty(6),
+            "a partial redemption leaves the remaining units held"
+        );
+        // Four units of ten released 400 000 of a 1 000 000 basis.
+        assert_eq!(entry.released_basis(), Some(rub(400_000)));
+        assert_eq!(entry.realized(), Some(rub(0)));
+    }
+
+    #[test]
+    fn a_redemption_paid_in_another_currency_leaves_the_result_uncomputable() {
+        // The live case: a fund unit bought for dollars and partially redeemed
+        // for roubles. Both sides are facts; a realised result would need an
+        // exchange rate this system does not hold.
+        let bond = Bond::new();
+        let rules = RuleRegistry::with_defaults();
+        let mut book = LotBook::new(LotRuleVersion(1));
+        let entry = book.entries.entry(bond.key()).or_default();
+        entry.acquired_basis = Some(Money::new(PostedMinor::new(1_000_000), CurrencyCode::Usd));
+        entry.push_lot(Lot {
+            id: LotId::new_random(),
+            instrument: bond.instrument,
+            acquired: Some(crate::dates::TradeDate(date!(2024 - 03 - 01))),
+            quantity: qty(10),
+            cost_basis: Money::new(PostedMinor::new(1_000_000), CurrencyCode::Usd),
+            acquisition_basis: Some(Money::new(PostedMinor::new(1_000_000), CurrencyCode::Usd)),
+            accrued_interest_paid: None,
+            received_to_date: None,
+        });
+
+        let redemption = event_with(
+            bond.account,
+            date!(2026 - 12 - 15),
+            6,
+            EventKind::CorporateAction {
+                action: CorporateAction::UnitRedemption {
+                    instrument: bond.instrument,
+                    custody: Some(bond.custody),
+                    quantity: qty(4),
+                    principal_returned_per_unit: crate::money::ReturnedPrincipal::PerUnit(
+                        per_unit("100000"),
+                    ),
+                    compensation: rub(400_000),
+                    effective_date: date!(2026 - 12 - 15),
+                    record_date: None,
+                    grounds: None,
+                },
+            },
+            vec![
+                Leg::principal(bond.account, bond.instrument, rub(400_000)),
+                Leg::security(bond.account, bond.custody, bond.instrument, qty(-4)),
+            ],
+        );
+
+        book.apply(&redemption, &rules)
+            .expect("a cross-currency payment is a fact, not a failure");
+
+        let entry = book.entry(&bond.key()).unwrap();
+        assert_eq!(entry.quantity().unwrap(), qty(6));
+        assert_eq!(
+            entry.released_basis(),
+            Some(Money::new(PostedMinor::new(400_000), CurrencyCode::Usd)),
+            "the disposed cost stays in the currency it was acquired in"
+        );
+        assert_eq!(
+            entry.realized(),
+            None,
+            "a realised result across currencies is not computable"
+        );
+        assert_eq!(entry.gap(), Some(BasisGap::CrossCurrencyProceeds));
+    }
+
+    #[test]
+    fn a_unit_redemption_cannot_retire_more_than_the_position_holds() {
+        let bond = Bond::new();
+        let rules = RuleRegistry::with_defaults();
+        let mut book = book_with_lots(&bond, vec![bond_lot(&bond, 10, 1_000_000)]);
+        let too_many = event_with(
+            bond.account,
+            date!(2026 - 12 - 15),
+            6,
+            EventKind::CorporateAction {
+                action: CorporateAction::UnitRedemption {
+                    instrument: bond.instrument,
+                    custody: Some(bond.custody),
+                    quantity: qty(11),
+                    principal_returned_per_unit: crate::money::ReturnedPrincipal::PerUnit(
+                        per_unit("100000"),
+                    ),
+                    compensation: rub(1_100_000),
+                    effective_date: date!(2026 - 12 - 15),
+                    record_date: None,
+                    grounds: None,
+                },
+            },
+            vec![
+                Leg::principal(bond.account, bond.instrument, rub(1_100_000)),
+                Leg::security(bond.account, bond.custody, bond.instrument, qty(-11)),
+            ],
+        );
+
+        assert!(matches!(
+            book.apply(&too_many, &rules),
+            Err(LotError::InsufficientQuantity { .. })
+        ));
+        assert_eq!(
+            book.entry(&bond.key()).unwrap().quantity().unwrap(),
+            qty(10),
+            "a refused disposal leaves the position as it was"
+        );
     }
 
     #[test]

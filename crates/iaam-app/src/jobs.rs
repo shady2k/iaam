@@ -305,7 +305,8 @@ fn event_instruments(kind: &EventKind) -> Vec<InstrumentId> {
         EventKind::CorporateAction { action } => match action {
             CorporateAction::Split { instrument, .. }
             | CorporateAction::PartialRedemption { instrument, .. }
-            | CorporateAction::Redemption { instrument, .. } => vec![*instrument],
+            | CorporateAction::Redemption { instrument, .. }
+            | CorporateAction::UnitRedemption { instrument, .. } => vec![*instrument],
             CorporateAction::Conversion {
                 predecessor,
                 successor,
@@ -647,6 +648,7 @@ type Registered = Vec<(TargetKey, Arc<MarketSyncJob>)>;
 enum TargetKey {
     Moex(MoexSeries),
     CbrDaily,
+    CbrGold,
     CbrKeyRate,
 }
 
@@ -661,6 +663,7 @@ impl TargetKey {
                 instrument: series.instrument,
             },
             Self::CbrDaily => MarketSource::CbrDaily,
+            Self::CbrGold => MarketSource::CbrGold,
             Self::CbrKeyRate => MarketSource::CbrKeyRate,
         }
     }
@@ -710,6 +713,7 @@ impl MarketSyncJob {
                 ..
             } => format!("moex:{engine}:{market}:{board}:{secid}"),
             MarketSource::CbrDaily => "cbr_daily".to_owned(),
+            MarketSource::CbrGold => "cbr_gold".to_owned(),
             MarketSource::CbrDynamic {
                 cbr_currency_id, ..
             } => format!("cbr_dynamic:{cbr_currency_id}"),
@@ -776,7 +780,7 @@ impl MarketSyncJob {
             return Ok(None);
         };
         let result = self.run(from, to).await;
-        let published = matches!(&result, Ok(outcome) if outcome.published());
+        let published = matches!(&result, Ok(outcome) if self.advanced(outcome, to));
         // A series another run holds is not the slot's answer: its lease is
         // an availability limit, and the next tick after it expires is when
         // this run is worth making (§ADR 0042).
@@ -792,6 +796,16 @@ impl MarketSyncJob {
     /// Whether the source answers one sheet per day rather than one range.
     fn is_daily_sheet(&self) -> bool {
         matches!(self.source, MarketSource::CbrDaily)
+    }
+
+    /// Whether this run moved the series' boundary past `to`.
+    ///
+    /// A sheet series moves only on a sheet of its own: a window that ends on a
+    /// day the source answered with an earlier sheet is settled for the report
+    /// but has not published that day, and the next run must ask for it again.
+    fn advanced(&self, result: &MarketSyncResult, to: Date) -> bool {
+        result.published()
+            && (!self.is_daily_sheet() || result.own_through.is_some_and(|own| own >= to))
     }
 
     /// Run the series manually regardless of the time of day.
@@ -812,7 +826,7 @@ impl MarketSyncJob {
             return Ok(None);
         };
         let result = self.run(from, to).await;
-        let published = matches!(&result, Ok(outcome) if outcome.published());
+        let published = matches!(&result, Ok(outcome) if self.advanced(outcome, to));
         if result.is_ok() {
             self.state
                 .lock()
@@ -1213,6 +1227,7 @@ impl MarketScheduler {
                 // instance that holds nothing yet still needs the day's rates.
                 MarketSeries::CbrDaily => {
                     desired.insert(TargetKey::CbrDaily, slot);
+                    desired.insert(TargetKey::CbrGold, slot);
                 }
                 MarketSeries::CbrKeyRate => {
                     desired.insert(TargetKey::CbrKeyRate, general.unwrap_or(slot));

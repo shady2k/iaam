@@ -31,6 +31,14 @@ pub fn dynamic_request(from: Date, till: Date, cbr_currency_id: &str) -> HttpReq
         .with_query("VAL_NM_RQ", cbr_currency_id)
 }
 
+/// Accounting prices of precious metals over a period.
+#[must_use]
+pub fn metals_request(from: Date, till: Date) -> HttpRequest {
+    HttpRequest::get(Destination::CbrScripts, "/scripts/xml_metall.asp")
+        .with_query("date_req1", &dotted(from))
+        .with_query("date_req2", &dotted(till))
+}
+
 /// Date in the source format: `DD/MM/YYYY` in the request.
 fn dotted(date: Date) -> String {
     format!(

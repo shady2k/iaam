@@ -10,7 +10,7 @@ use iaam_store::market::{
 use iaam_store::reference::InstrumentRecord;
 use iaam_store::{SqliteStore, StoreError};
 use time::macros::{date, datetime};
-use time::{Duration, OffsetDateTime};
+use time::{Date, Duration, OffsetDateTime};
 
 fn store_with_instrument() -> (SqliteStore, InstrumentId) {
     let store = SqliteStore::open_in_memory().expect("in-memory database");
@@ -1702,4 +1702,354 @@ fn key_rates_are_returned_only_through_trade_and_knowledge_boundaries() {
         .expect("read key rates");
 
     assert_eq!(found, rows[..2].to_vec());
+}
+
+/// A carried rate is only as good as the series that published it.
+///
+/// The revised daily series keeps the weekend effective dates the source
+/// printed, so a successful run of it whose coverage spans Friday..Monday is
+/// evidence that the source published nothing between them. The series that
+/// came before it dropped those dates, so a run of it says nothing about the
+/// days it discarded — and is not evidence, however complete its coverage
+/// looks.
+#[test]
+fn only_the_revised_daily_series_evidences_a_carried_rate() {
+    let (mut store, _) = store_with_instrument();
+    let knowledge = "9999-12-31T23:59:59Z";
+
+    let publish_friday = |store: &mut SqliteStore, series_key: &str, observed_at: &str| {
+        let run = store
+            .begin_run(
+                SeriesKey {
+                    source_id: "cbr".to_owned(),
+                    dataset: "fx".to_owned(),
+                    series_key: series_key.to_owned(),
+                },
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 24),
+                lease(),
+            )
+            .expect("daily run started");
+        let mut friday = fx(observed_at, "80.5");
+        friday.trade_date = "2026-08-21".to_owned();
+        store
+            .record_fx(&run, "raw-daily", &[friday])
+            .expect("friday rate recorded");
+        store
+            .finish_run(
+                &run,
+                RunOutcome::Succeeded,
+                Some(Coverage {
+                    from: date!(2026 - 08 - 21),
+                    to: date!(2026 - 08 - 24),
+                }),
+            )
+            .expect("daily run published");
+    };
+
+    publish_friday(&mut store, "daily", "2026-08-21T12:00:00Z");
+    assert!(
+        !store
+            .cbr_carry_evidenced(
+                ("USD", "RUB"),
+                ("daily-verified-v2", None),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 22),
+                knowledge,
+            )
+            .expect("legacy evidence read"),
+        "the series that dropped weekend dates cannot speak for Saturday"
+    );
+
+    publish_friday(&mut store, "daily-verified-v2", "2026-08-24T12:00:00Z");
+    assert!(
+        store
+            .cbr_carry_evidenced(
+                ("USD", "RUB"),
+                ("daily-verified-v2", None),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 22),
+                knowledge,
+            )
+            .expect("verified evidence read"),
+        "the revised run's coverage carries Friday's rate over Saturday"
+    );
+    assert!(
+        !store
+            .cbr_carry_evidenced(
+                ("USD", "RUB"),
+                ("daily-verified-v2", None),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 25),
+                knowledge,
+            )
+            .expect("out-of-coverage read"),
+        "a day after the run's coverage has no evidence behind it"
+    );
+}
+
+/// The queue asks one sheet a day, so the run that carries Friday's rate
+/// covers Friday alone and the run that settles the weekend is a later one.
+/// The carry must be evidenced by their merged coverage, or every weekend
+/// stays uncovered in the ordinary cycle until somebody syncs a wide range by
+/// hand (ALX-2993).
+#[test]
+fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
+    let (mut store, _) = store_with_instrument();
+    let knowledge = "9999-12-31T23:59:59Z";
+
+    let publish = |store: &mut SqliteStore, from: Date, to: Date, rows: &[(Date, &str, &str)]| {
+        let run = store
+            .begin_run(
+                SeriesKey {
+                    source_id: "cbr".to_owned(),
+                    dataset: "fx".to_owned(),
+                    series_key: "daily-verified-v2".to_owned(),
+                },
+                from,
+                to,
+                lease(),
+            )
+            .expect("daily run started");
+        let rows: Vec<FxRow> = rows
+            .iter()
+            .map(|(day, code, value)| FxRow {
+                from_code: (*code).to_owned(),
+                to_code: "RUB".to_owned(),
+                trade_date: day.to_string(),
+                observed_at: format!("{day}T12:00:00Z"),
+                nominal: 1,
+                value: (*value).to_owned(),
+                unit_rate: (*value).to_owned(),
+            })
+            .collect();
+        store.record_fx(&run, "raw-daily", &rows).expect("rates");
+        store
+            .finish_run(&run, RunOutcome::Succeeded, Some(Coverage { from, to }))
+            .expect("daily run published");
+    };
+
+    // Friday's own sheet: the run covers the day it published.
+    publish(
+        &mut store,
+        date!(2026 - 08 - 21),
+        date!(2026 - 08 - 21),
+        &[(date!(2026 - 08 - 21), "USD", "80.5")],
+    );
+    // Saturday and Sunday have no sheet of their own; Monday's answer settles
+    // the weekend, and the run publishes Monday's row alone.
+    publish(
+        &mut store,
+        date!(2026 - 08 - 22),
+        date!(2026 - 08 - 24),
+        &[(date!(2026 - 08 - 24), "USD", "81")],
+    );
+
+    for day in [
+        date!(2026 - 08 - 22),
+        date!(2026 - 08 - 23),
+        date!(2026 - 08 - 24),
+    ] {
+        assert!(
+            store
+                .cbr_carry_evidenced(
+                    ("USD", "RUB"),
+                    ("daily-verified-v2", None),
+                    date!(2026 - 08 - 21),
+                    day,
+                    knowledge,
+                )
+                .expect("merged evidence"),
+            "Friday's rate is carried onto {day} by the two runs together"
+        );
+    }
+    assert!(
+        !store
+            .cbr_carry_evidenced(
+                ("USD", "RUB"),
+                ("daily-verified-v2", None),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 25),
+                knowledge,
+            )
+            .expect("out-of-coverage read"),
+        "no run reaches Tuesday"
+    );
+
+    // A day whose own sheet leaves the pair out is not carried over: the source
+    // published something for that day and the pair was not in it, so the
+    // absence is an answer. This is what keeps a currency the CBR dropped from
+    // being carried silently for ever.
+    publish(
+        &mut store,
+        date!(2026 - 08 - 23),
+        date!(2026 - 08 - 25),
+        &[(date!(2026 - 08 - 25), "EUR", "90")],
+    );
+    assert!(
+        !store
+            .cbr_carry_evidenced(
+                ("USD", "RUB"),
+                ("daily-verified-v2", None),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 25),
+                knowledge,
+            )
+            .expect("pair-specific evidence"),
+        "a day whose sheet carries another pair only is not a covered silence"
+    );
+    assert!(
+        store
+            .cbr_carry_evidenced(
+                ("EUR", "RUB"),
+                ("daily-verified-v2", None),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 25),
+                knowledge,
+            )
+            .is_ok(),
+        "the pair the day did publish is still legible"
+    );
+
+    // The evidence is the pair's, so gold is decided on the metals rows alone.
+    assert!(
+        !store
+            .cbr_carry_evidenced(
+                ("XAU", "RUB"),
+                ("XAU:RUB", None),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 22),
+                knowledge,
+            )
+            .expect("gold evidence"),
+        "a currency's coverage says nothing about gold"
+    );
+}
+
+/// A run that answered a range without publishing a row of its own still
+/// settles that range: the source answered, and the days it published nothing
+/// for lie inside the span the answer covers. Reading the boundary from the
+/// rows alone stopped it at the last published day, so a weekend synced by its
+/// own run never moved `complete_through` (ALX-2967 acceptance, v0.1.11).
+#[test]
+fn a_run_without_rows_still_moves_the_boundary_through_the_days_it_answered() {
+    let (mut store, _) = store_with_instrument();
+    let knowledge = "2099-01-01T00:00:00Z";
+
+    let publish = |store: &mut SqliteStore,
+                   from: Date,
+                   to: Date,
+                   series: &str,
+                   rows: &[(Date, &str, &str)]| {
+        let run = store
+            .begin_run(
+                SeriesKey {
+                    source_id: "cbr".to_owned(),
+                    dataset: "fx".to_owned(),
+                    series_key: series.to_owned(),
+                },
+                from,
+                to,
+                lease(),
+            )
+            .expect("run started");
+        let rows: Vec<FxRow> = rows
+            .iter()
+            .map(|(day, code, value)| FxRow {
+                from_code: (*code).to_owned(),
+                to_code: "RUB".to_owned(),
+                trade_date: day.to_string(),
+                observed_at: format!("{day}T12:00:00Z"),
+                nominal: 1,
+                value: (*value).to_owned(),
+                unit_rate: (*value).to_owned(),
+            })
+            .collect();
+        store.record_fx(&run, "raw", &rows).expect("rates");
+        store
+            .finish_run(&run, RunOutcome::Succeeded, Some(Coverage { from, to }))
+            .expect("run published");
+    };
+
+    // Friday's sheet, published by its own run.
+    publish(
+        &mut store,
+        date!(2026 - 08 - 21),
+        date!(2026 - 08 - 21),
+        "daily-verified-v2",
+        &[(date!(2026 - 08 - 21), "USD", "80.5")],
+    );
+    // The weekend answers with the sheet in effect: no row of its own, and the
+    // span it settled reaches Sunday.
+    publish(
+        &mut store,
+        date!(2026 - 08 - 22),
+        date!(2026 - 08 - 23),
+        "daily-verified-v2",
+        &[],
+    );
+
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("USD", "RUB"),
+                date!(2026 - 08 - 21),
+                knowledge,
+            )
+            .expect("boundary"),
+        Some(date!(2026 - 08 - 23)),
+        "the answered weekend is complete, not just the day that published a row"
+    );
+
+    // The daily sheet never carried gold, so it completes no metals pair —
+    // even though gold is quoted in rubles like the currencies are.
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("XAU", "RUB"),
+                date!(2026 - 08 - 21),
+                knowledge,
+            )
+            .expect("gold boundary"),
+        None,
+        "a currency sheet completes no metals pair"
+    );
+
+    // A metals run says nothing about a currency: its series is the pair's own.
+    publish(
+        &mut store,
+        date!(2026 - 08 - 24),
+        date!(2026 - 08 - 24),
+        "XAU:RUB",
+        &[(date!(2026 - 08 - 24), "XAU", "5000")],
+    );
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("USD", "RUB"),
+                date!(2026 - 08 - 21),
+                knowledge,
+            )
+            .expect("boundary"),
+        Some(date!(2026 - 08 - 23)),
+        "a metals run does not complete the dollar's series"
+    );
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("XAU", "RUB"),
+                date!(2026 - 08 - 24),
+                knowledge,
+            )
+            .expect("gold boundary"),
+        Some(date!(2026 - 08 - 24))
+    );
 }

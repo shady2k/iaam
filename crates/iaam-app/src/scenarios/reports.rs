@@ -1220,12 +1220,6 @@ pub async fn returns(
     let today = services.clock.today();
     let as_of = query.as_of.unwrap_or(today);
     let knowledge_as_of = OffsetDateTime::now_utc();
-    let fx = match query.fx.source() {
-        FxSource::CbrOfficial => {
-            official_fx_table(services, query.report_currency, as_of, knowledge_as_of).await?
-        }
-        FxSource::OwnerSupplied => query.fx.clone(),
-    };
     // Resolved once, and both slices below are taken from it. Planning a
     // session twice in one report would give one answer two readings of it,
     // which is the whole of what the single-planner design refuses.
@@ -1281,6 +1275,27 @@ pub async fn returns(
             (&partial, None)
         }
         Err(error) => return Err(error),
+    };
+    let dates: BTreeSet<Date> = state
+        .flows()
+        .external()
+        .iter()
+        .map(|flow| flow.date)
+        .filter(|date| *date <= as_of)
+        .chain(std::iter::once(as_of))
+        .collect();
+    let fx = match query.fx.source() {
+        FxSource::CbrOfficial => {
+            official_fx_table(
+                services,
+                query.report_currency,
+                &dates,
+                as_of,
+                knowledge_as_of,
+            )
+            .await?
+        }
+        FxSource::OwnerSupplied => query.fx.clone(),
     };
     let instruments: BTreeSet<InstrumentId> = state
         .balances()
@@ -1404,11 +1419,17 @@ async fn market_price_candidates(
         currency_roles.insert(*instrument, roles);
     }
 
-    let offer_kinds = {
+    // Both dictionaries are read once for the whole report: neither changes
+    // between two instruments, and asking per row would be the same reading N
+    // times.
+    let (offer_kinds, currencies) = {
         let store = services.market_store.lock().await;
-        store
-            .market_source_codes(MOEX_ISS_SOURCE_ID, "offer_kind")
-            .map_err(|error| AppError::Store(error.to_string()))?
+        let read = |domain: &str| {
+            store
+                .market_source_codes(MOEX_ISS_SOURCE_ID, domain)
+                .map_err(|error| AppError::Store(error.to_string()))
+        };
+        (read("offer_kind")?, read("currency")?)
     };
 
     let store = services.market_store.lock().await;
@@ -1445,6 +1466,7 @@ async fn market_price_candidates(
             instrument,
             &knowledge_as_of,
             &offer_kinds,
+            &currencies,
             currency_roles.get(&instrument).copied().flatten(),
         )? {
             schedules.insert(instrument, schedule);
@@ -1556,6 +1578,7 @@ fn market_candidate_from_row(row: PriceRow) -> Result<PriceCandidate, AppError> 
 async fn official_fx_table(
     services: &AppServices,
     report_currency: CurrencyCode,
+    dates: &BTreeSet<Date>,
     as_of: Date,
     knowledge_as_of: OffsetDateTime,
 ) -> Result<FxTable, AppError> {
@@ -1593,6 +1616,7 @@ async fn official_fx_table(
                 },
             )
             .map_err(|error| AppError::Store(error.to_string()))?;
+        let mut rates = BTreeMap::new();
         for row in rows {
             let date = Date::parse(
                 &row.trade_date,
@@ -1603,12 +1627,63 @@ async fn official_fx_table(
                 .unit_rate
                 .parse::<Decimal>()
                 .map_err(|error| AppError::Store(error.to_string()))?;
-            table = table.with_rate(
-                from,
-                report_currency,
-                date,
-                iaam_core::numeric::decimal::Dec::new(rate),
-            );
+            rates.insert(date, rate);
+        }
+        for &date in dates {
+            // An exact rate is always the answer, and a rate dated after the
+            // day is never one: the search below stops at the day itself.
+            // A day without a rate of its own borrows the last earlier one of
+            // the same pair only when the store holds the source's evidence
+            // that nothing was published for that pair in between — the merged
+            // coverage of successful runs that published it, not one run's and
+            // not the weekday's (ALX-2970, ALX-2993). Each pair is decided on
+            // its own evidence, so a currency's runs say nothing about gold and
+            // the metals series says nothing about a currency.
+            // The series this pair is read from. The daily sheet publishes the
+            // currencies it lists and speaks for none of the others; gold has
+            // the metals series alone. A pair that the daily sheet does not
+            // cover older than the queue's window is read dynamically
+            // (`XML_dynamic`), which writes the pair's own series — so both are
+            // asked, or history older than the window would lose its carried
+            // weekend rates.
+            let own_series = iaam_market::cbr::fx::fx_series_key(from, report_currency);
+            let series = match (from, report_currency) {
+                (CurrencyCode::Xau, CurrencyCode::Rub) => {
+                    (iaam_market::cbr::fx::XAU_RUB_SERIES, None)
+                }
+                (_, CurrencyCode::Rub) => (
+                    iaam_market::cbr::fx::CBR_DAILY_SERIES,
+                    Some(own_series.as_str()),
+                ),
+                _ => (own_series.as_str(), None),
+            };
+            let selected = match rates.get(&date) {
+                Some(rate) => Some(*rate),
+                None => match rates.range(..date).next_back() {
+                    Some((&previous, &rate))
+                        if store
+                            .cbr_carry_evidenced(
+                                (from_code, to_code),
+                                series,
+                                previous,
+                                date,
+                                &knowledge_as_of,
+                            )
+                            .map_err(|error| AppError::Store(error.to_string()))? =>
+                    {
+                        Some(rate)
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(rate) = selected {
+                table = table.with_rate(
+                    from,
+                    report_currency,
+                    date,
+                    iaam_core::numeric::decimal::Dec::new(rate),
+                );
+            }
         }
     }
     Ok(table)

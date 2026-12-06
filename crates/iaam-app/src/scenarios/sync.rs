@@ -3519,12 +3519,20 @@ async fn read_one(
         Ok(parsed) => parsed,
         Err(error) => return Ok(Read::refused(PARTIAL_MALFORMED, error.to_string())),
     };
-    if matches!((&request.source, &parsed), (MarketSource::CbrGold, ParsedObservations::Fx(rows)) if rows.is_empty())
-    {
-        return Ok(Read::refused(
-            PARTIAL_SHEET_ABSENT,
-            "no gold prices in response",
-        ));
+    // An empty metals answer is an answer: the file lists the prices of the
+    // days it published, and a range of non-publication days has none. The
+    // coverage below says how far the source answered, which is what carries
+    // the previous price onto those days.
+    if let MarketSource::CbrGold = request.source {
+        let today = OffsetDateTime::now_utc()
+            .to_offset(crate::jobs::market_offset())
+            .date();
+        if request.from > today {
+            return Ok(Read::refused(
+                PARTIAL_SHEET_ABSENT,
+                format!("{}: the range starts after today", request.from),
+            ));
+        }
     }
     // The answer's own days settle the coverage: the requested span is an ask,
     // not a fact about the days a CBR answer published (iaam-gteu6).
@@ -3857,14 +3865,24 @@ enum Publication {
 /// requested boundary.
 fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Coverage {
     let published_through = match (&request.source, parsed) {
-        (
-            MarketSource::CbrDynamic { .. } | MarketSource::CbrGold,
-            ParsedObservations::Fx(observations),
-        ) => observations
+        (MarketSource::CbrDynamic { .. }, ParsedObservations::Fx(observations)) => observations
             .iter()
             .map(|observation| observation.trade_date.0)
             .max()
             .map(|last| last.min(request.to)),
+        // The metals file answers a range: every day of it is answered, and a
+        // day without a price of its own is a day the source published none for
+        // — its price is the one the file declares in effect. The answer is
+        // capped at today, because a day that has not come has no price yet.
+        (MarketSource::CbrGold, _) => {
+            let today = OffsetDateTime::now_utc()
+                .to_offset(crate::jobs::market_offset())
+                .date();
+            return Coverage {
+                from: request.from,
+                to: request.to.min(today),
+            };
+        }
         _ => None,
     };
     let to = published_through.unwrap_or(request.to);
@@ -4503,6 +4521,16 @@ mod market_tests {
     /// The fixture is `windows-1251` and carries its own date in the root
     /// element; the parser reads the date from there, so two sheets of one
     /// range must differ in it or they collide on the same key.
+    /// A CBR date as the source writes it: `DD.MM.YYYY`.
+    fn dotted(day: Date) -> String {
+        format!(
+            "{:02}.{:02}.{}",
+            day.day(),
+            u8::from(day.month()),
+            day.year()
+        )
+    }
+
     fn daily_sheet_for(day: Date) -> Vec<u8> {
         let mut body =
             include_bytes!("../../../../tests/fixtures/market/cbr-xml-daily.xml").to_vec();
@@ -4801,13 +4829,23 @@ mod market_tests {
     #[tokio::test]
     async fn a_gold_range_run_covers_from_the_requested_start() {
         let disk = Disk::new();
-        let body = br#"<Metall>
-            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
-            <Record Date="05.12.2026" Code="1"><Buy>5001,00</Buy><Sell>5001,00</Sell></Record>
-            <Record Date="07.12.2026" Code="1"><Buy>5002,00</Buy><Sell>5002,00</Sell></Record>
-        </Metall>"#;
+        // The days are built from today, not written down: a range that ends in
+        // the future is capped at today, and a literal date would become a trap.
+        let today = OffsetDateTime::now_utc()
+            .to_offset(crate::jobs::market_offset())
+            .date();
+        let start = today - time::Duration::days(3);
+        let middle = today - time::Duration::days(1);
+        let body = format!(
+            r#"<Metall>
+            <Record Date="{start}" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="{middle}" Code="1"><Buy>5001,00</Buy><Sell>5001,00</Sell></Record>
+        </Metall>"#,
+            start = dotted(start),
+            middle = dotted(middle),
+        );
         let transport = FixtureTransport {
-            body: body.to_vec(),
+            body: body.into_bytes(),
             status: 200,
         };
         let result = sync_market(
@@ -4815,21 +4853,21 @@ mod market_tests {
             &transport,
             MarketSyncRequest {
                 source: MarketSource::CbrGold,
-                from: date!(2026 - 12 - 04),
-                to: date!(2026 - 12 - 07),
+                from: start,
+                to: today,
             },
         )
         .await
         .expect("sync");
         assert_eq!(result.status(), "succeeded");
-        assert_eq!(result.rows, 3);
+        assert_eq!(result.rows, 2);
         assert_eq!(
             result.covered,
             Some(Coverage {
-                from: date!(2026 - 12 - 04),
-                to: date!(2026 - 12 - 07),
+                from: start,
+                to: today,
             }),
-            "the span the answer settled, not its last date twice"
+            "the span the answer settled, not its last price date twice"
         );
         let complete = disk
             .reader()
@@ -4837,11 +4875,11 @@ mod market_tests {
                 "cbr",
                 "fx",
                 ("XAU", "RUB"),
-                date!(2026 - 12 - 04),
+                start,
                 "9999-12-31T23:59:59Z",
             )
             .expect("boundary");
-        assert_eq!(complete, Some(date!(2026 - 12 - 07)));
+        assert_eq!(complete, Some(today));
     }
 
     #[tokio::test]
@@ -5127,6 +5165,81 @@ mod market_tests {
                 )
                 .expect("pair boundary"),
             Some(date!(2026 - 08 - 26))
+        );
+    }
+
+    /// A metals range made only of days the CBR publishes no price for is
+    /// settled by the file's own answer: the prices it declares in effect are
+    /// the ones those days carry, and the run claims them instead of refusing.
+    #[tokio::test]
+    async fn a_gold_weekend_window_is_settled_by_the_file_in_effect() {
+        let disk = Disk::new();
+        let today = OffsetDateTime::now_utc()
+            .to_offset(crate::jobs::market_offset())
+            .date();
+        let price_day = today - time::Duration::days(3);
+        let first = FixtureTransport {
+            body: format!(
+                r#"<Metall><Record Date="{}" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record></Metall>"#,
+                dotted(price_day)
+            )
+            .into_bytes(),
+            status: 200,
+        };
+        let published = sync_market(
+            &disk.adapter,
+            &first,
+            MarketSyncRequest {
+                source: MarketSource::CbrGold,
+                from: price_day,
+                to: price_day,
+            },
+        )
+        .await
+        .expect("gold sync");
+        assert_eq!(published.status(), "succeeded");
+
+        // The window after it has no price of its own: the file answers with
+        // nothing, and that is the answer.
+        let weekend = FixtureTransport {
+            body: br#"<Metall></Metall>"#.to_vec(),
+            status: 200,
+        };
+        let settled = sync_market(
+            &disk.adapter,
+            &weekend,
+            MarketSyncRequest {
+                source: MarketSource::CbrGold,
+                from: price_day.next_day().expect("a next day"),
+                to: today,
+            },
+        )
+        .await
+        .expect("gold sync");
+        assert_eq!(settled.status(), "succeeded");
+        assert_eq!(
+            settled.rows, 0,
+            "no price is published under a day it has none for"
+        );
+        assert_eq!(
+            settled.covered,
+            Some(Coverage {
+                from: price_day.next_day().expect("a next day"),
+                to: today,
+            }),
+            "the file answered the whole requested span"
+        );
+        assert!(
+            disk.reader()
+                .cbr_carry_evidenced(
+                    ("XAU", "RUB"),
+                    (iaam_market::cbr::fx::XAU_RUB_SERIES, None),
+                    price_day,
+                    today,
+                    "9999-12-31T23:59:59Z"
+                )
+                .expect("gold evidence"),
+            "the price the file declared in effect is carried onto the days without one"
         );
     }
 

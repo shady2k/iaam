@@ -955,22 +955,36 @@ impl SqliteStore {
         knowledge_as_of: &str,
     ) -> Result<Option<Date>, StoreError> {
         let (from_code, to_code) = pair;
+        // A range source answers for every day it covered, including the days
+        // it published no row for: a weekend carries no sheet of its own and
+        // still lies inside the span the source answered for. That is the daily
+        // sheet, which carries every currency it lists, and the pair's own
+        // series; a run of the legacy weekend-filtered parser (`daily`) keeps
+        // proving only its own observation dates. Without this, a run that
+        // settled a weekend published no row and the boundary stopped before it,
+        // although the source had answered through it (iaam-1rr51.6).
         let mut statement = self.conn.prepare(
-            "SELECT DISTINCT
-                 CASE WHEN r.source_id = 'cbr' AND r.series_key IN ('daily', 'daily-verified-v2')
-                      THEN f.trade_date ELSE r.covered_from END AS first_day,
-                 CASE WHEN r.source_id = 'cbr' AND r.series_key IN ('daily', 'daily-verified-v2')
-                      THEN f.trade_date ELSE r.covered_to END AS last_day
-             FROM fx_observations AS f
-             JOIN sync_runs AS r ON r.id = f.sync_run_id
-             WHERE f.source_id = ?1 AND r.source_id = ?1 AND r.dataset = ?2
-               AND f.from_code = ?3 AND f.to_code = ?4
-               AND rtrim(f.observed_at, 'Z') <= rtrim(?5, 'Z')
-               AND rtrim(r.finished_at, 'Z') <= rtrim(?5, 'Z')
-               AND r.status = 'succeeded'
-               AND (r.source_id <> 'cbr' OR f.to_code = 'RUB')
-               AND f.trade_date BETWEEN r.covered_from AND r.covered_to
-               AND last_day >= ?6
+            "SELECT DISTINCT first_day, last_day FROM (
+                 SELECT r.covered_from AS first_day, r.covered_to AS last_day
+                 FROM sync_runs AS r
+                 WHERE r.source_id = ?1 AND r.dataset = ?2 AND r.status = 'succeeded'
+                   AND rtrim(r.finished_at, 'Z') <= rtrim(?5, 'Z')
+                   AND r.covered_from IS NOT NULL AND r.covered_to IS NOT NULL
+                   AND ?1 = 'cbr'
+                   AND r.series_key IN ('daily-verified-v2', ?3 || ':' || ?4)
+                 UNION
+                 SELECT f.trade_date AS first_day, f.trade_date AS last_day
+                 FROM fx_observations AS f
+                 JOIN sync_runs AS r ON r.id = f.sync_run_id
+                 WHERE f.source_id = ?1 AND r.source_id = ?1 AND r.dataset = ?2
+                   AND f.from_code = ?3 AND f.to_code = ?4
+                   AND rtrim(f.observed_at, 'Z') <= rtrim(?5, 'Z')
+                   AND rtrim(r.finished_at, 'Z') <= rtrim(?5, 'Z')
+                   AND r.status = 'succeeded'
+                   AND (r.source_id <> 'cbr' OR f.to_code = 'RUB')
+                   AND r.series_key = 'daily'
+             )
+             WHERE last_day >= ?6
              ORDER BY first_day, last_day",
         )?;
         let mut intervals = statement.query(params![

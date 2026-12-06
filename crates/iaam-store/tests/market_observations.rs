@@ -1925,3 +1925,115 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
         "a currency's coverage says nothing about gold"
     );
 }
+
+/// A run that answered a range without publishing a row of its own still
+/// settles that range: the source answered, and the days it published nothing
+/// for lie inside the span the answer covers. Reading the boundary from the
+/// rows alone stopped it at the last published day, so a weekend synced by its
+/// own run never moved `complete_through` (ALX-2967 acceptance, v0.1.11).
+#[test]
+fn a_run_without_rows_still_moves_the_boundary_through_the_days_it_answered() {
+    let (mut store, _) = store_with_instrument();
+    let knowledge = "2099-01-01T00:00:00Z";
+
+    let publish = |store: &mut SqliteStore,
+                   from: Date,
+                   to: Date,
+                   series: &str,
+                   rows: &[(Date, &str, &str)]| {
+        let run = store
+            .begin_run(
+                SeriesKey {
+                    source_id: "cbr".to_owned(),
+                    dataset: "fx".to_owned(),
+                    series_key: series.to_owned(),
+                },
+                from,
+                to,
+                lease(),
+            )
+            .expect("run started");
+        let rows: Vec<FxRow> = rows
+            .iter()
+            .map(|(day, code, value)| FxRow {
+                from_code: (*code).to_owned(),
+                to_code: "RUB".to_owned(),
+                trade_date: day.to_string(),
+                observed_at: format!("{day}T12:00:00Z"),
+                nominal: 1,
+                value: (*value).to_owned(),
+                unit_rate: (*value).to_owned(),
+            })
+            .collect();
+        store.record_fx(&run, "raw", &rows).expect("rates");
+        store
+            .finish_run(&run, RunOutcome::Succeeded, Some(Coverage { from, to }))
+            .expect("run published");
+    };
+
+    // Friday's sheet, published by its own run.
+    publish(
+        &mut store,
+        date!(2026 - 08 - 21),
+        date!(2026 - 08 - 21),
+        "daily-verified-v2",
+        &[(date!(2026 - 08 - 21), "USD", "80.5")],
+    );
+    // The weekend answers with the sheet in effect: no row of its own, and the
+    // span it settled reaches Sunday.
+    publish(
+        &mut store,
+        date!(2026 - 08 - 22),
+        date!(2026 - 08 - 23),
+        "daily-verified-v2",
+        &[],
+    );
+
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("USD", "RUB"),
+                date!(2026 - 08 - 21),
+                knowledge,
+            )
+            .expect("boundary"),
+        Some(date!(2026 - 08 - 23)),
+        "the answered weekend is complete, not just the day that published a row"
+    );
+
+    // A metals run says nothing about a currency: its series is the pair's own.
+    publish(
+        &mut store,
+        date!(2026 - 08 - 24),
+        date!(2026 - 08 - 24),
+        "XAU:RUB",
+        &[(date!(2026 - 08 - 24), "XAU", "5000")],
+    );
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("USD", "RUB"),
+                date!(2026 - 08 - 21),
+                knowledge,
+            )
+            .expect("boundary"),
+        Some(date!(2026 - 08 - 23)),
+        "a metals run does not complete the dollar's series"
+    );
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("XAU", "RUB"),
+                date!(2026 - 08 - 24),
+                knowledge,
+            )
+            .expect("gold boundary"),
+        Some(date!(2026 - 08 - 24))
+    );
+}

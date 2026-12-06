@@ -1090,10 +1090,17 @@ fn wire_sign(value: Option<&Value>) -> &'static str {
         .map(str::to_owned)
         .or_else(|| value.as_str().map(str::to_owned))
         .or_else(|| value.as_i64().map(|number| number.to_string()));
+    let nano = value.get("nano").and_then(Value::as_i64);
     match units.as_deref().map(str::trim) {
         Some(units) if units.starts_with('-') => "negative",
         Some(units) if !units.is_empty() && units != "0" => "positive",
-        Some(_) => "zero",
+        // A whole part of zero still carries the sign in its nanos: half a
+        // unit is a positive or a negative payment, not a zero one.
+        Some(_) => match nano {
+            Some(nano) if nano < 0 => "negative",
+            Some(nano) if nano > 0 => "positive",
+            _ => "zero",
+        },
         None => "unknown",
     }
 }
@@ -2288,5 +2295,33 @@ mod tests {
         );
         // The description request carries the instrument, never the account.
         assert!(!report.to_string().contains("private-currency-uid"));
+    }
+
+    #[test]
+    fn a_wire_sign_reads_the_nanos_a_zero_whole_part_leaves() {
+        assert_eq!(
+            wire_sign(Some(&json!({"units": "-3", "nano": 0}))),
+            "negative"
+        );
+        assert_eq!(
+            wire_sign(Some(&json!({"units": "3", "nano": 0}))),
+            "positive"
+        );
+        assert_eq!(wire_sign(Some(&json!({"units": "0", "nano": 0}))), "zero");
+        assert_eq!(
+            wire_sign(Some(&json!({"units": "0", "nano": -500_000_000}))),
+            "negative",
+            "half a unit is not a zero payment"
+        );
+        assert_eq!(
+            wire_sign(Some(&json!({"units": "0", "nano": 500_000_000}))),
+            "positive"
+        );
+        assert_eq!(
+            wire_sign(Some(&json!({}))),
+            "unknown",
+            "no value is no sign"
+        );
+        assert_eq!(wire_sign(None), "unknown");
     }
 }

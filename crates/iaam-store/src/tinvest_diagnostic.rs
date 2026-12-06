@@ -188,6 +188,7 @@ impl SqliteStore {
                AND events.effective_date >= ?2
                AND events.effective_date <= ?3
                AND access.broker = 'tinkoff'
+               AND events.relation_kind != 'reversal'
                AND NOT EXISTS (
                    SELECT 1 FROM events correction
                    WHERE correction.owner = events.owner
@@ -252,6 +253,7 @@ impl SqliteStore {
                AND events.effective_date >= ?2
                AND events.effective_date <= ?3
                AND legs.account = events.account
+               AND events.relation_kind != 'reversal'
                AND NOT EXISTS (
                    SELECT 1 FROM events correction
                    WHERE correction.owner = events.owner
@@ -302,6 +304,7 @@ impl SqliteStore {
                AND events.effective_date <= ?2
                AND legs.kind IN ('cash', 'fee', 'tax', 'principal')
                AND legs.currency IS NOT NULL
+               AND events.relation_kind != 'reversal'
                AND NOT EXISTS (
                    SELECT 1 FROM events correction
                    WHERE correction.owner = events.owner

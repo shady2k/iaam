@@ -330,6 +330,14 @@ pub enum MaterialIssue {
         account: AccountId,
         instrument: InstrumentId,
     },
+    /// The disposal's proceeds arrived in a currency other than the disposed
+    /// cost's, so the realised result is not computed: both sides are facts,
+    /// but converting one into the other needs an exchange rate the system
+    /// does not hold. The quantity, the cash and the released cost still stand.
+    CrossCurrencyProceeds {
+        account: AccountId,
+        instrument: InstrumentId,
+    },
     /// A negative cash balance is a liability in NAV (§15.9).
     NegativeCash {
         account: AccountId,
@@ -438,6 +446,7 @@ impl MaterialIssue {
             | Self::AccruedInterestMismatch { .. }
             | Self::RestoredWithoutBasis { .. }
             | Self::AmortisationAllocationUnknown { .. }
+            | Self::CrossCurrencyProceeds { .. }
             | Self::NegativeCash { .. }
             | Self::Discrepancy { .. }
             | Self::UnsupportedFinancing { .. }
@@ -2267,11 +2276,20 @@ fn data_quality(
         issues.push(MaterialIssue::RestoredWithoutBasis { account: *account });
     }
     for (key, lots) in state.book().iter() {
-        if matches!(lots.gap(), Some(BasisGap::AmortisationAllocationUnknown)) {
-            issues.push(MaterialIssue::AmortisationAllocationUnknown {
-                account: key.account,
-                instrument: key.instrument,
-            });
+        match lots.gap() {
+            Some(BasisGap::AmortisationAllocationUnknown) => {
+                issues.push(MaterialIssue::AmortisationAllocationUnknown {
+                    account: key.account,
+                    instrument: key.instrument,
+                });
+            }
+            Some(BasisGap::CrossCurrencyProceeds) => {
+                issues.push(MaterialIssue::CrossCurrencyProceeds {
+                    account: key.account,
+                    instrument: key.instrument,
+                });
+            }
+            Some(BasisGap::RestoredWithoutBasis) | None => {}
         }
     }
     for (account, money) in state.balances().negative_cash() {

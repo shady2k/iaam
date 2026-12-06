@@ -2922,6 +2922,14 @@ fn issue(value: &MaterialIssue) -> String {
             instrument.inner(),
             account.inner()
         ),
+        MaterialIssue::CrossCurrencyProceeds {
+            account,
+            instrument,
+        } => format!(
+            "instrument {} in account {} was paid out in a currency other than the cost basis: the realised result is not computed, the quantity and the cash are",
+            instrument.inner(),
+            account.inner()
+        ),
         MaterialIssue::NegativeCash { account, currency } => format!(
             "negative balance in account {} in {}",
             account.inner(),

@@ -7988,6 +7988,8 @@ async fn paired_fund_redemption_retires_exact_units_and_never_invents_a_twin_arr
 #[tokio::test]
 async fn paired_partial_fund_redemption_disposes_only_withdrawn_units_and_replays() {
     use iaam_app::ports::PendingFullRedemption;
+    use iaam_core::event::leg::LegKind;
+    use iaam_core::projection::lots::{LotBook, LotKey};
     use iaam_core::event::corporate_action::CorporateAction;
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
@@ -8016,7 +8018,8 @@ async fn paired_partial_fund_redemption_disposes_only_withdrawn_units_and_replay
         cash_posted: None,
         paid: None,
     };
-    let mut broker = api_with_claims(SourceId::new_random(), purchase, vec![]);
+    let source = SourceId::new_random();
+    let mut broker = api_with_claims(source, purchase, vec![]);
     let pending = |instrument, id: &str| PendingFullRedemption {
         blocked_tca_flag: false,
         withdrawn_quantity: Some(quantity),
@@ -8068,6 +8071,24 @@ async fn paired_partial_fund_redemption_disposes_only_withdrawn_units_and_replay
         })
         .collect();
     assert_eq!(redeemed, vec![(instrument, quantity)]);
+    let redemption = events.iter().find(|event| matches!(event.kind, EventKind::CorporateAction { action: CorporateAction::UnitRedemption { .. } })).unwrap();
+    assert_eq!(redemption.cash_effect(CurrencyCode::Rub).unwrap(), iaam_core::money::Money::new(PostedMinor::new(20_000), CurrencyCode::Rub));
+    assert!(iaam_core::projection::active_instruments::active_instruments(&events).unwrap().contains(&instrument));
+    assert_eq!(redemption.legs.iter().filter(|leg| leg.kind == LegKind::Principal).count(), 1);
+    let mut income = iaam_core::projection::income::IncomeLedger::default();
+    income.apply(redemption).unwrap();
+    let key = LotKey { account, instrument };
+    assert!(income.postings(&key).is_empty());
+    assert!(income.gap(&key).is_some());
+    let mut book = LotBook::new(iaam_core::rules::LotRuleVersion(1));
+    let rules = iaam_core::rules::RuleRegistry::with_defaults();
+    let mut ordered: Vec<_> = events.iter().collect();
+    ordered.sort_by_key(|event| event.dates.effective_date());
+    for event in ordered { book.apply(event, &rules).unwrap(); }
+    let position = book.entry(&LotKey { account, instrument }).unwrap();
+    assert_eq!(position.quantity().unwrap(), quantity);
+    assert_eq!(position.remaining_basis().unwrap().unwrap().amount().raw(), position.released_basis().unwrap().amount().raw());
+
     assert!(
         !events
             .iter()
@@ -8085,6 +8106,25 @@ async fn paired_partial_fund_redemption_disposes_only_withdrawn_units_and_replay
     .expect("repeat paired redemption sync");
     assert_eq!(again.set_aside, 1);
     assert!(again.duplicates >= 2);
+    assert_eq!(load_all(&services, owner).await.len(), events.len());
+    let mut oversized = pending(instrument, "invented-excess-redemption");
+    oversized.withdrawn_quantity = Some(iaam_core::money::Quantity(Dec::new("2.4690".parse().unwrap())));
+    broker.operations.as_mut().unwrap().pending_redemptions = vec![oversized];
+    let excess = sync_broker(&services, &principal(owner), &broker, account, date!(2026 - 03 - 01), date!(2026 - 03 - 31)).await.unwrap();
+    assert_eq!(excess.set_aside, 1);
+    let refusals = services.store.list_open_sync_refusals(owner, account, &source.inner().to_string(), date!(2026 - 03 - 01), date!(2026 - 03 - 31)).await.unwrap();
+    assert!(refusals.iter().any(|refusal| refusal.reason.contains("units never arrived") || refusal.reason.contains("exceed the holding")));
+    let after_excess = load_all(&services, owner).await;
+    assert!(after_excess.iter().any(|event| matches!(&event.kind, EventKind::ImportCoverageGap { dimensions: actual, .. } if actual == &dimensions(&[Dimension::Cash, Dimension::Positions]))));
+    broker.operations.as_mut().unwrap().pending_redemptions = vec![pending(instrument, "invented-final-redemption")];
+    let final_sync = sync_broker(&services, &principal(owner), &broker, account, date!(2026 - 03 - 01), date!(2026 - 03 - 31)).await.unwrap();
+    assert_eq!(final_sync.set_aside, 0, "{:?}", final_sync.recorded);
+    let final_events = load_all(&services, owner).await;
+    assert!(final_events.iter().any(|event| matches!(event.kind, EventKind::CorporateAction { action: CorporateAction::Redemption { instrument: actual, quantity: actual_quantity, .. } } if actual == instrument && actual_quantity == quantity)));
+    assert!(!iaam_core::projection::active_instruments::active_instruments(&final_events).unwrap().contains(&instrument));
+
+
+
 }
 
 #[derive(Clone, Copy, Debug, Default)]

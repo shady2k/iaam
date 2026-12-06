@@ -1752,7 +1752,7 @@ fn only_the_revised_daily_series_evidences_a_carried_rate() {
         !store
             .cbr_carry_evidenced(
                 ("USD", "RUB"),
-                Some("daily-verified-v2"),
+                ("daily-verified-v2", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 22),
                 knowledge,
@@ -1766,7 +1766,7 @@ fn only_the_revised_daily_series_evidences_a_carried_rate() {
         store
             .cbr_carry_evidenced(
                 ("USD", "RUB"),
-                Some("daily-verified-v2"),
+                ("daily-verified-v2", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 22),
                 knowledge,
@@ -1778,7 +1778,7 @@ fn only_the_revised_daily_series_evidences_a_carried_rate() {
         !store
             .cbr_carry_evidenced(
                 ("USD", "RUB"),
-                Some("daily-verified-v2"),
+                ("daily-verified-v2", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 25),
                 knowledge,
@@ -1854,7 +1854,7 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
             store
                 .cbr_carry_evidenced(
                     ("USD", "RUB"),
-                    Some("daily-verified-v2"),
+                    ("daily-verified-v2", None),
                     date!(2026 - 08 - 21),
                     day,
                     knowledge,
@@ -1867,7 +1867,7 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
         !store
             .cbr_carry_evidenced(
                 ("USD", "RUB"),
-                Some("daily-verified-v2"),
+                ("daily-verified-v2", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 25),
                 knowledge,
@@ -1876,10 +1876,10 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
         "no run reaches Tuesday"
     );
 
-    // A later run of the same series lends its coverage even when the day it
-    // settled carried no row of this pair: one CBR file answers for every pair
-    // it lists, and a weekend day has no row for any of them. The coverage is
-    // still the series', so it carries the dollar onto Tuesday.
+    // A day whose own sheet leaves the pair out is not carried over: the source
+    // published something for that day and the pair was not in it, so the
+    // absence is an answer. This is what keeps a currency the CBR dropped from
+    // being carried silently for ever.
     publish(
         &mut store,
         date!(2026 - 08 - 23),
@@ -1887,16 +1887,28 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
         &[(date!(2026 - 08 - 25), "EUR", "90")],
     );
     assert!(
-        store
+        !store
             .cbr_carry_evidenced(
                 ("USD", "RUB"),
-                Some("daily-verified-v2"),
+                ("daily-verified-v2", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 25),
                 knowledge,
             )
-            .expect("series coverage"),
-        "one file answers for every pair it lists, so its coverage carries them all"
+            .expect("pair-specific evidence"),
+        "a day whose sheet carries another pair only is not a covered silence"
+    );
+    assert!(
+        store
+            .cbr_carry_evidenced(
+                ("EUR", "RUB"),
+                ("daily-verified-v2", None),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 25),
+                knowledge,
+            )
+            .is_ok(),
+        "the pair the day did publish is still legible"
     );
 
     // The evidence is the pair's, so gold is decided on the metals rows alone.
@@ -1904,7 +1916,7 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
         !store
             .cbr_carry_evidenced(
                 ("XAU", "RUB"),
-                Some("XAU:RUB"),
+                ("XAU:RUB", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 22),
                 knowledge,

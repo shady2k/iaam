@@ -3669,16 +3669,16 @@ async fn read_moex(
 /// the one sheet that was fetched is a claim nobody made good on: a skipped
 /// weekday would leave a hole the boundary says does not exist.
 ///
-/// A day is covered when the sheet the source answers is dated that day: the
-/// file names its own date. A date the CBR holds no sheet for is not refused —
-/// the source answers with the latest sheet it has — so a holiday, a weekend
-/// and a sheet the CBR has not written yet look alike, and a response of any
-/// date moving the coverage would skip a business day for good. The earlier
-/// date is evidence of absence only once the source has published a later one:
-/// the archive then holds every sheet up to that later date and will not fill
-/// the day in afterwards. Without that evidence — a holiday that has just
-/// passed, or today's sheet before it is written — the day is not covered,
-/// nothing is published, and the run that follows asks for it again.
+/// A day is covered when the source answered for it: the sheet the CBR holds in
+/// effect is the answer to "which rates apply on this date", and its own `Date`
+/// says when it was written. A sheet dated later than the day asked is not an
+/// answer about it, and a `404` or a malformed reply covers nothing; either
+/// leaves the day open for the run that follows.
+///
+/// The queue moves its boundary on a sheet of the source's own, not on the
+/// run's success (`MarketSyncJob::advanced`), so a day settled by an earlier
+/// sheet is asked again and the CBR's own sheet replaces the carried rate when
+/// it appears. A range that would reach past today stops at today.
 async fn read_cbr_daily(
     transport: &dyn crate::ports::OutboundHttp,
     request: &MarketSyncRequest,
@@ -3746,7 +3746,20 @@ async fn read_cbr_daily(
         day += time::Duration::days(1);
     }
 
-    let end = request.to;
+    // A day that has not happened yet cannot be settled by an answer about it:
+    // the CBR answers a future date with the sheet it holds now, and the sheet
+    // of that date is written later, on the day itself. The queue never asks
+    // for a future day; a manual call can, and its answer must stop at today.
+    let today = OffsetDateTime::now_utc()
+        .to_offset(crate::jobs::market_offset())
+        .date();
+    let end = request.to.min(today);
+    if end < request.from {
+        return Ok(Read::refused(
+            PARTIAL_SHEET_ABSENT,
+            format!("{}: the range starts after today", request.from),
+        ));
+    }
     // Every day below the latest sheet is settled: the archive holds everything
     // up to that date. The latest day itself is settled by its own sheet, or —
     // where the source answered every day of the range with a sheet it declares
@@ -4566,7 +4579,7 @@ mod market_tests {
             reader
                 .cbr_carry_evidenced(
                     ("USD", "RUB"),
-                    Some(iaam_market::cbr::fx::CBR_DAILY_SERIES),
+                    (iaam_market::cbr::fx::CBR_DAILY_SERIES, None),
                     date!(2026 - 08 - 22),
                     date!(2026 - 08 - 23),
                     knowledge
@@ -4577,7 +4590,7 @@ mod market_tests {
             !reader
                 .cbr_carry_evidenced(
                     ("XAU", "RUB"),
-                    Some(iaam_market::cbr::fx::XAU_RUB_SERIES),
+                    (iaam_market::cbr::fx::XAU_RUB_SERIES, None),
                     date!(2026 - 08 - 22),
                     date!(2026 - 08 - 23),
                     knowledge
@@ -4588,7 +4601,7 @@ mod market_tests {
             !reader
                 .cbr_carry_evidenced(
                     ("USD", "RUB"),
-                    Some(iaam_market::cbr::fx::CBR_DAILY_SERIES),
+                    (iaam_market::cbr::fx::CBR_DAILY_SERIES, None),
                     date!(2026 - 08 - 22),
                     date!(2026 - 08 - 25),
                     knowledge
@@ -4647,7 +4660,7 @@ mod market_tests {
                 reader
                     .cbr_carry_evidenced(
                         ("USD", "RUB"),
-                        Some(iaam_market::cbr::fx::CBR_DAILY_SERIES),
+                        (iaam_market::cbr::fx::CBR_DAILY_SERIES, None),
                         date!(2026 - 08 - 21),
                         weekend,
                         knowledge,
@@ -4659,7 +4672,7 @@ mod market_tests {
                 !reader
                     .cbr_carry_evidenced(
                         ("XAU", "RUB"),
-                        Some(iaam_market::cbr::fx::XAU_RUB_SERIES),
+                        (iaam_market::cbr::fx::XAU_RUB_SERIES, None),
                         date!(2026 - 08 - 21),
                         weekend,
                         knowledge,
@@ -5115,6 +5128,110 @@ mod market_tests {
                 .expect("pair boundary"),
             Some(date!(2026 - 08 - 26))
         );
+    }
+
+    /// History older than the queue's window arrives through a dynamic read,
+    /// which writes the pair's own series. Its coverage must carry the pair onto
+    /// the days it has no sheet for — otherwise every weekend in that history
+    /// would lose the carried rate, which is the defect ALX-2967 fixes for the
+    /// daily sheet.
+    #[tokio::test]
+    async fn a_dynamic_series_carries_its_own_history() {
+        let disk = Disk::new();
+        let xml = br#"<ValCurs>
+            <Record Date="21.08.2026" Id="R01235"><Nominal>1</Nominal><Value>80,5000</Value><VunitRate>80,5000</VunitRate></Record>
+            <Record Date="24.08.2026" Id="R01235"><Nominal>1</Nominal><Value>81,0000</Value><VunitRate>81,0000</VunitRate></Record>
+        </ValCurs>"#;
+        let transport = FixtureTransport {
+            body: xml.to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDynamic {
+                    cbr_currency_id: "R01235".to_owned(),
+                    to: iaam_core::money::CurrencyCode::Rub,
+                },
+                from: date!(2026 - 08 - 21),
+                to: date!(2026 - 08 - 24),
+            },
+        )
+        .await
+        .expect("synchronisation");
+        assert_eq!(result.status(), "succeeded");
+
+        let series = iaam_market::cbr::fx::fx_series_key(
+            iaam_core::money::CurrencyCode::Usd,
+            iaam_core::money::CurrencyCode::Rub,
+        );
+        assert!(
+            disk.reader()
+                .cbr_carry_evidenced(
+                    ("USD", "RUB"),
+                    (
+                        iaam_market::cbr::fx::CBR_DAILY_SERIES,
+                        Some(series.as_str())
+                    ),
+                    date!(2026 - 08 - 21),
+                    date!(2026 - 08 - 23),
+                    "9999-12-31T23:59:59Z"
+                )
+                .expect("dynamic evidence"),
+            "the pair's own series covers the days it published nothing for"
+        );
+    }
+
+    /// A manual range that reaches past today stops at today: the CBR answers a
+    /// future date with the sheet it holds now, and that is not an answer about
+    /// a day whose own sheet is written when the day comes.
+    #[tokio::test]
+    async fn a_range_reaching_past_today_settles_only_through_today() {
+        let today = OffsetDateTime::now_utc()
+            .to_offset(crate::jobs::market_offset())
+            .date();
+        let tomorrow = today.next_day().expect("a next day");
+        let disk = Disk::new();
+        let transport = ScriptedTransport::new(move |request: &HttpRequest| {
+            let day = requested_day(&request.url());
+            let sheet = day.min(today);
+            (200, daily_sheet_for(sheet))
+        });
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDaily,
+                from: today,
+                to: tomorrow,
+            },
+        )
+        .await
+        .expect("synchronisation");
+
+        assert_eq!(result.status(), "succeeded");
+        assert_eq!(
+            result.covered.map(|coverage| coverage.to),
+            Some(today),
+            "the day that has not come is not claimed"
+        );
+        assert_eq!(
+            disk.reader()
+                .complete_through(&cbr_daily_series())
+                .expect("boundary"),
+            Some(today)
+        );
+        let future: i64 = disk
+            .reader()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM fx_observations WHERE trade_date > ?1",
+                [format!("{today}")],
+                |row| row.get(0),
+            )
+            .expect("future rows");
+        assert_eq!(future, 0, "no rate is published under a future date");
     }
 
     /// The CBR dynamics answer may end before the requested day, and the published rows

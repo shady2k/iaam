@@ -619,6 +619,31 @@ async fn a_board_list_that_cannot_be_read_falls_back_to_the_recorded_board() {
     }
 }
 
+/// The board list could not be read and the catalogue records no board either:
+/// no series can be named, and the queue says which of the two facts left it
+/// without one.
+#[tokio::test]
+async fn an_unread_board_list_with_no_recorded_board_names_both_facts() {
+    let instrument = InstrumentId::new_random();
+    let (services, source) = instance(
+        QueueSource::answering_boards(BoardsAnswer::Unreadable),
+        Some((instrument, None, Some("SBER"))),
+    )
+    .await;
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(shares()));
+
+    let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
+
+    assert!(results.is_empty(), "{results:?}");
+    assert_eq!(
+        source.count("/iss/history"),
+        0,
+        "no board was named and none is invented: {:?}",
+        source.urls()
+    );
+}
+
 /// The exchange answered, and it lists no board of the configured market: that
 /// is not a reason to ask the recorded board, which is a broker's own name and
 /// answers a well-formed empty block published as a success with no rows.

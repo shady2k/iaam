@@ -178,7 +178,7 @@ pub fn parse_boards(body: &[u8]) -> Result<Vec<MoexBoard>, MarketError> {
     // An empty string is not a name: a row carrying one cannot be read as a
     // board, and a path built from it would ask for nothing.
     let text = |row: &Value, at: Option<usize>| -> Option<String> {
-        row.get(at?)
+        row.get(at?)?
             .as_str()
             .filter(|text| !text.is_empty())
             .map(str::to_owned)

@@ -19,7 +19,7 @@
 //! instrument must not take the twenty that answered with it, so every target
 //! is attempted and reported; the run's status is the summary of those answers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iaam_core::event::Event;
 use iaam_core::ids::InstrumentId;
@@ -197,6 +197,10 @@ pub async fn sync_portfolio_market(
         &instruments,
         &aliases,
         &currencies(&events, &instruments, &active),
+        // The copied instrument's first dated fact: the start a code the
+        // catalogue states without an alias has no recorded beginning of its
+        // own, and the journal's first mention is the one fact that bounds it.
+        &crate::jobs::first_event_by_instrument(&events),
         request,
     );
     run_targets(services, &targets, request).await
@@ -247,6 +251,7 @@ fn plan_targets(
     instruments: &[InstrumentView],
     aliases: &[AliasView],
     currencies: &BTreeSet<CurrencyCode>,
+    first: &BTreeMap<InstrumentId, Date>,
     request: PortfolioMarketSyncRequest,
 ) -> Vec<MarketTarget> {
     let mut targets = Vec::new();
@@ -276,19 +281,45 @@ fn plan_targets(
             continue;
         };
         let codes = codes_on(aliases, *instrument, request.to);
-        if codes.len() != 1 {
-            targets.push(MarketTarget::Unresolved {
-                instrument: *instrument,
-                secid: None,
-                reason: if codes.is_empty() {
-                    "no_moex_secid_alias"
-                } else {
-                    "ambiguous_moex_secid_alias"
-                },
-            });
-            continue;
-        }
-        let (secid, secid_from) = codes.into_iter().next().expect("exactly one code");
+        let (secid, secid_from) = match codes.len() {
+            1 => codes.into_iter().next().expect("exactly one code"),
+            // Only a record with no MOEX code at all can be named by the ticker
+            // the broker recorded beside a venue (see `moex_code`): an expired
+            // alias says the code changed, and the broker's display symbol is
+            // not the new one.
+            0 if !has_moex_alias(aliases, *instrument) => {
+                match crate::moex_code::stated_secid(view) {
+                    Some(secid) => (
+                        secid.to_owned(),
+                        first.get(instrument).copied().unwrap_or(request.from),
+                    ),
+                    None => {
+                        targets.push(MarketTarget::Unresolved {
+                            instrument: *instrument,
+                            secid: None,
+                            reason: "no_moex_secid_alias",
+                        });
+                        continue;
+                    }
+                }
+            }
+            0 => {
+                targets.push(MarketTarget::Unresolved {
+                    instrument: *instrument,
+                    secid: None,
+                    reason: "no_moex_secid_alias",
+                });
+                continue;
+            }
+            _ => {
+                targets.push(MarketTarget::Unresolved {
+                    instrument: *instrument,
+                    secid: None,
+                    reason: "ambiguous_moex_secid_alias",
+                });
+                continue;
+            }
+        };
         // The market is a fact about the kind, and the board itself is read
         // from the source in `run_targets`: this function stays pure so the
         // naming rules are tested without a network.
@@ -311,6 +342,18 @@ fn plan_targets(
         targets.push(MarketTarget::CbrGold);
     }
     targets
+}
+
+/// Whether any MOEX code was ever recorded for the instrument, valid today or
+/// not.
+///
+/// The ticker stands in for a code the catalogue never recorded. A record whose
+/// code expired says the code changed, so the display symbol is not a
+/// substitute for it.
+fn has_moex_alias(aliases: &[AliasView], instrument: InstrumentId) -> bool {
+    aliases
+        .iter()
+        .any(|alias| alias.instrument == instrument && alias.namespace == "moex_secid")
 }
 
 /// The MOEX codes naming the instrument on `on`.
@@ -593,7 +636,14 @@ mod tests {
         let mut codes = BTreeSet::new();
         codes.insert(CurrencyCode::Rub);
         codes.insert(CurrencyCode::Xau);
-        let targets = plan_targets(&active, &instruments, &aliases, &codes, request());
+        let targets = plan_targets(
+            &active,
+            &instruments,
+            &aliases,
+            &codes,
+            &BTreeMap::new(),
+            request(),
+        );
         assert!(
             targets.contains(&MarketTarget::CbrGold),
             "a metal account is valued at the Central Bank's accounting price: {targets:?}"
@@ -612,7 +662,14 @@ mod tests {
         let aliases = [alias(bond, "XS0000000000")];
         let mut codes = BTreeSet::new();
         codes.insert(CurrencyCode::Usd);
-        let targets = plan_targets(&active, &instruments, &aliases, &codes, request());
+        let targets = plan_targets(
+            &active,
+            &instruments,
+            &aliases,
+            &codes,
+            &BTreeMap::new(),
+            request(),
+        );
         assert!(
             targets.contains(&MarketTarget::CbrDaily),
             "a dollar position is only worth roubles at an official rate: {targets:?}"
@@ -631,6 +688,7 @@ mod tests {
             &instruments,
             &aliases,
             &BTreeSet::from([CurrencyCode::Rub]),
+            &BTreeMap::new(),
             request(),
         );
         assert_eq!(
@@ -644,6 +702,61 @@ mod tests {
                 secid_from: date!(2026 - 01 - 01),
             }]
         );
+    }
+
+    /// The live acceptance of `v0.1.13`: every instrument the broker imports
+    /// carries a ticker and a venue and no `moex_secid` alias, and the run
+    /// skipped all 13 of them. The ticker beside a venue is the code.
+    #[test]
+    fn a_broker_imported_instrument_is_named_by_its_recorded_ticker() {
+        let fund = InstrumentId::new_random();
+        let active = BTreeSet::from([fund]);
+        let mut view = instrument(fund, "etf", "RUB");
+        view.symbol = "LQDT".to_owned();
+        let first = BTreeMap::from([(fund, date!(2026 - 11 - 15))]);
+        let targets = plan_targets(
+            &active,
+            &[view],
+            &[],
+            &BTreeSet::from([CurrencyCode::Rub]),
+            &first,
+            request(),
+        );
+        assert_eq!(
+            targets,
+            vec![MarketTarget::Moex {
+                instrument: fund,
+                engine: String::new(),
+                market: "shares".to_owned(),
+                board: String::new(),
+                secid: "LQDT".to_owned(),
+                // Nothing recorded when the code began naming the instrument:
+                // the first dated fact is the interval's beginning.
+                secid_from: date!(2026 - 11 - 15),
+            }]
+        );
+    }
+
+    /// An instrument with no alias and no venue is not known to be listed, so
+    /// the run names it rather than taking its symbol for an exchange code.
+    #[test]
+    fn an_instrument_with_no_venue_and_no_alias_is_named_as_unresolved() {
+        let unknown = InstrumentId::new_random();
+        let active = BTreeSet::from([unknown]);
+        let mut view = instrument(unknown, "share", "RUB");
+        view.metadata = None;
+        let targets = plan_targets(
+            &active,
+            &[view],
+            &[],
+            &BTreeSet::from([CurrencyCode::Rub]),
+            &BTreeMap::new(),
+            request(),
+        );
+        let MarketTarget::Unresolved { reason, .. } = &targets[0] else {
+            panic!("no code names no series: {targets:?}");
+        };
+        assert_eq!(*reason, "no_moex_secid_alias");
     }
 
     /// A ticker can name another security before the day it became this one's:
@@ -660,6 +773,7 @@ mod tests {
             &instruments,
             &[later],
             &BTreeSet::from([CurrencyCode::Rub]),
+            &BTreeMap::new(),
             request(),
         );
         let MarketTarget::Moex { secid_from, .. } = &targets[0] else {
@@ -679,6 +793,7 @@ mod tests {
             &instruments,
             &aliases,
             &BTreeSet::from([CurrencyCode::Rub]),
+            &BTreeMap::new(),
             request(),
         );
         let MarketTarget::Unresolved { reason, .. } = &targets[0] else {

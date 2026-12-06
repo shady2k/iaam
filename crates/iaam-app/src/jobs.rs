@@ -489,13 +489,16 @@ pub struct MoexSeries {
     /// read.
     pub board: String,
     pub secid: String,
-    /// First day this MOEX code names this instrument.
+    /// First day this MOEX code names this instrument, when a recorded alias
+    /// states one.
     ///
     /// A code can belong to one security and later to another. Asking for a
     /// year of history under today's code would file the earlier security's
     /// rows under this instrument, so the series starts no earlier than the
-    /// day the code became this instrument's.
-    pub secid_from: Date,
+    /// day the code became this instrument's. `None` is the code the catalogue
+    /// states through the broker's ticker alone: nothing recorded its start, so
+    /// the instrument's first dated fact is the interval's own beginning.
+    pub secid_from: Option<Date>,
 }
 
 impl MoexSeries {
@@ -575,11 +578,17 @@ pub fn moex_series(
     today: Date,
 ) -> (Vec<MoexSeries>, BTreeSet<(InstrumentId, MoexSkip)>) {
     let mut secids: BTreeMap<InstrumentId, BTreeSet<(String, Date)>> = BTreeMap::new();
-    for alias in aliases {
-        if alias.namespace != "moex_secid"
-            || alias.valid_from > today
-            || alias.valid_to.is_some_and(|end| today >= end)
-        {
+    // Which instruments have ever had a recorded MOEX code. An instrument whose
+    // code simply expired today is not one the ticker can stand in for: the
+    // record says the code changed, and the broker's display symbol is not an
+    // exchange code of its own.
+    let mut recorded: BTreeSet<InstrumentId> = BTreeSet::new();
+    for alias in aliases
+        .iter()
+        .filter(|alias| alias.namespace == "moex_secid")
+    {
+        recorded.insert(alias.instrument);
+        if alias.valid_from > today || alias.valid_to.is_some_and(|end| today >= end) {
             continue;
         }
         secids
@@ -611,17 +620,40 @@ pub fn moex_series(
     let mut series = Vec::new();
     let mut skipped = BTreeSet::new();
     for target in active {
-        let Some(codes) = secids.get(target) else {
-            skipped.insert((*target, MoexSkip::NoSecid));
-            continue;
+        let code = match secids.get(target) {
+            // Two codes valid today cannot be told apart: choosing one by
+            // spelling would name somebody else's series half the time.
+            Some(codes) if codes.len() != 1 => {
+                skipped.insert((*target, MoexSkip::AmbiguousSecid));
+                continue;
+            }
+            Some(codes) => {
+                let (secid, secid_from) = codes.iter().next().expect("exactly one active code");
+                (secid.clone(), Some(*secid_from))
+            }
+            // No alias at all: the catalogue may still name the code through
+            // the ticker the broker recorded beside a venue (see `moex_code`).
+            None if !recorded.contains(target) => {
+                let stated = instruments
+                    .iter()
+                    .find(|instrument| instrument.id == *target)
+                    .and_then(crate::moex_code::stated_secid);
+                let Some(stated) = stated else {
+                    skipped.insert((*target, MoexSkip::NoSecid));
+                    continue;
+                };
+                // Nothing recorded when the code began naming this instrument:
+                // the first dated fact of the journal is the interval's start.
+                (stated.to_owned(), None)
+            }
+            // A recorded code that does not name this instrument today: the
+            // ticker is not a substitute for it.
+            None => {
+                skipped.insert((*target, MoexSkip::NoSecid));
+                continue;
+            }
         };
-        // Two codes valid today cannot be told apart: choosing one by
-        // spelling would name somebody else's series half the time.
-        if codes.len() != 1 {
-            skipped.insert((*target, MoexSkip::AmbiguousSecid));
-            continue;
-        }
-        let (secid, secid_from) = codes.iter().next().expect("exactly one active code");
+        let (secid, secid_from) = code;
         // No recorded board is not a reason to refuse the instrument: the
         // exchange's own board list is what names the series, and the catalogue's
         // board is only the fallback for a list that cannot be read.
@@ -643,7 +675,7 @@ pub fn moex_series(
                     market: market.clone(),
                     board: board.clone(),
                     secid: secid.clone(),
-                    secid_from: *secid_from,
+                    secid_from,
                 });
             }
         }
@@ -1512,10 +1544,10 @@ impl MarketScheduler {
         for entry in series {
             // The code names this instrument only from `secid_from`: a request
             // reaching further back would file another security's rows here.
-            let Some(mut day) = first.get(&entry.instrument).copied() else {
+            let Some(day) = first.get(&entry.instrument).copied() else {
                 continue;
             };
-            day = day.max(entry.secid_from);
+            let day = entry.secid_from.map_or(day, |start| day.max(start));
             // The catalogue's board is a hint, not the answer: a broker prints
             // its own board name (`SPBRU`) and a fund moves between boards
             // (`iaam-84p7w`). The exchange's own board list decides, and the
@@ -2290,7 +2322,7 @@ mod tests {
             date!(2026 - 12 - 03),
         );
         assert!(skipped.is_empty(), "{skipped:?}");
-        assert_eq!(series[0].secid_from, date!(2026 - 01 - 15));
+        assert_eq!(series[0].secid_from, Some(date!(2026 - 01 - 15)));
     }
 
     #[test]
@@ -2352,11 +2384,64 @@ mod tests {
         );
         // The board the broker printed is not required any more: the exchange's
         // own list names the series, and the recorded board is only the fallback
-        // for a list that cannot be read.
+        // for a list that cannot be read. The second instrument has a venue and
+        // a ticker, so the catalogue names its code without an alias.
+        assert_eq!(series.len(), 2, "{series:?}");
+        let by_instrument = |id| {
+            series
+                .iter()
+                .find(|entry| entry.instrument == id)
+                .unwrap_or_else(|| panic!("no series for {id:?} in {series:?}"))
+        };
+        assert_eq!(
+            by_instrument(coded).board,
+            "",
+            "the catalogue records no board"
+        );
+        assert_eq!(by_instrument(coded).secid_from, Some(date!(2020 - 01 - 01)));
+        let stated = by_instrument(uncoded);
+        assert_eq!(stated.secid, "SBER", "the ticker the broker recorded");
+        assert_eq!(stated.board, "TQBR");
+        // Nothing recorded when the code began naming this instrument.
+        assert_eq!(stated.secid_from, None);
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    /// The live defect behind the `v0.1.13` acceptance: a catalogue filled by
+    /// broker imports carries a ticker and a venue and no `moex_secid` alias, so
+    /// every position was skipped and the exchange was never asked.
+    #[test]
+    fn a_broker_imported_instrument_is_followed_by_its_recorded_ticker() {
+        let fund = InstrumentId::new_random();
+        let mut active = BTreeSet::new();
+        active.insert(fund);
+        let mut view = catalogue_of_kind(fund, Some("SPBRU"), "etf");
+        view.symbol = "LQDT".to_owned();
+        let (series, skipped) =
+            moex_series(&active, &[view], &[], &shares(), date!(2026 - 12 - 03));
+        assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(series.len(), 1, "{series:?}");
-        assert_eq!(series[0].instrument, coded);
-        assert_eq!(series[0].board, "", "the catalogue records no board");
-        assert_eq!(skipped, BTreeSet::from([(uncoded, MoexSkip::NoSecid)]));
+        assert_eq!(series[0].secid, "LQDT");
+        assert_eq!(series[0].market, "shares");
+        assert_eq!(series[0].secid_from, None);
+    }
+
+    /// An instrument the broker placed at no venue is not known to be listed at
+    /// all, so its symbol is not taken for an exchange code.
+    #[test]
+    fn an_instrument_with_no_venue_and_no_alias_is_skipped() {
+        let unknown = InstrumentId::new_random();
+        let mut active = BTreeSet::new();
+        active.insert(unknown);
+        let (series, skipped) = moex_series(
+            &active,
+            &[catalogue_instrument(unknown, None)],
+            &[],
+            &shares(),
+            date!(2026 - 12 - 03),
+        );
+        assert!(series.is_empty(), "{series:?}");
+        assert_eq!(skipped, BTreeSet::from([(unknown, MoexSkip::NoSecid)]));
     }
 
     #[test]

@@ -417,10 +417,48 @@ async fn a_portfolio_sync_asks_the_board_the_exchange_names_not_the_recorded_one
     assert_eq!(moex[0].row_count, 2, "{:?}", moex[0]);
 }
 
+/// The live shape of the catalogue: a broker import records the ticker and the
+/// board it printed and no `moex_secid` alias at all. The run must still price
+/// the holding, which is what the `v0.1.13` acceptance found it did not.
 #[tokio::test]
-async fn a_holding_without_a_moex_code_is_named_rather_than_omitted() {
+async fn a_position_whose_instrument_has_only_the_broker_s_ticker_is_priced() {
     let fixture = fixture(Setup {
         alias_from: None,
+        ..Setup::default()
+    })
+    .await;
+    let outcome = sync_portfolio_market(
+        &fixture.services,
+        &principal(fixture.owner),
+        PortfolioMarketSyncRequest {
+            from: date!(2026 - 08 - 20),
+            to: date!(2026 - 08 - 21),
+        },
+    )
+    .await
+    .expect("portfolio market sync");
+
+    assert_eq!(outcome.status(), "succeeded", "{outcome:?}");
+    let moex = outcome
+        .targets
+        .iter()
+        .find(|target| matches!(target.target, MarketTarget::Moex { .. }))
+        .unwrap_or_else(|| panic!("no MOEX target: {outcome:?}"));
+    let MarketTarget::Moex { board, secid, .. } = &moex.target else {
+        unreachable!("found above")
+    };
+    assert_eq!(secid, SECID, "the ticker the broker recorded");
+    assert_eq!(board, "TQBR");
+    assert_eq!(moex.row_count, 2, "{:?}", moex.row_count);
+}
+
+#[tokio::test]
+async fn a_holding_without_a_moex_code_is_named_rather_than_omitted() {
+    // No alias and no venue: nothing in the catalogue says the instrument is
+    // listed anywhere, so its symbol is not taken for an exchange code.
+    let fixture = fixture(Setup {
+        alias_from: None,
+        recorded_board: None,
         ..Setup::default()
     })
     .await;

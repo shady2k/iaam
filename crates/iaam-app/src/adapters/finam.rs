@@ -967,21 +967,32 @@ fn row_unparsable(detail: impl Into<String>) -> RowRefusal {
 /// Digest of an execution's stable published fields, for the rows Finam
 /// prints without a `trade_id`.
 ///
-/// The digest covers the fields the row always carries — the moment, the
-/// symbol, the side, the size, the price, the accrued interest, the currency
-/// — and the two optional identifying fields when they are present. It never
-/// covers the row's position in the page, so the same window read twice
-/// yields the same key.
-fn fallback_execution_digest(trade: &ChannelOperation) -> String {
+/// The digest covers the account the execution belongs to and the fields the
+/// row always carries — the moment, the symbol, the side, the size, the price,
+/// the accrued interest, the currency — and the two optional identifying
+/// fields when they are present. The account is in the digest because an
+/// owner-wide `idempotency_key` would otherwise fold the same execution of two
+/// accounts into one identity. It never covers the row's position in the page,
+/// so the same window read twice yields the same key.
+fn fallback_execution_digest(account: AccountId, trade: &ChannelOperation) -> String {
+    // An absent field, a null and an empty string all mean "not stated": they
+    // must not turn one row into two identities when a later read spells the
+    // same absence differently.
     let optional = |keys: &[&str]| -> String {
         keys.iter()
-            .find_map(|key| trade.raw.get(*key))
+            .filter_map(|key| trade.raw.get(*key))
+            .find(|value| match value {
+                serde_json::Value::Null => false,
+                serde_json::Value::String(text) => !text.trim().is_empty(),
+                _ => true,
+            })
             .map(serde_json::Value::to_string)
             .unwrap_or_default()
     };
     let canonical = [
         "finam-trade-fallback/1".to_owned(),
-        optional(&["timestamp"]),
+        account.inner().to_string(),
+        optional(&["timestamp", "date"]),
         trade.symbol.clone().unwrap_or_default(),
         trade.source_kind.clone(),
         trade
@@ -1035,7 +1046,7 @@ async fn adapt_trades(
     let mut occurrences = std::collections::BTreeMap::<String, usize>::new();
     for mut trade in trades {
         if trade.rejection.is_none() && trade.operation_id.trim().is_empty() {
-            let digest = fallback_execution_digest(&trade);
+            let digest = fallback_execution_digest(account, &trade);
             let seen = occurrences.entry(digest.clone()).or_insert(0);
             let key = format!("fallback:{digest}#{seen}");
             *seen += 1;
@@ -2698,7 +2709,7 @@ mod tests {
     /// one fact: the adapter derives a deterministic key from the stable
     /// fields, identical rows take occurrence suffixes, a printed id keeps the
     /// exact key already stored by the live sync, and reading the same window
-    /// in another order changes no key (ALX-2965 acceptance, iaam-8gnx).
+    /// in another order changes no key (ALX-2965 acceptance, iaam-8bgnx).
     #[tokio::test]
     async fn executions_without_a_trade_id_get_deterministic_keys() {
         let without_id = |price: &str, comment: &str| {
@@ -2734,6 +2745,7 @@ mod tests {
             without_id("100", "first"),
         ];
 
+        let account = account();
         let mut keys = Vec::new();
         for trades in [&first[..], &second[..]] {
             let channel = channel(
@@ -2751,8 +2763,8 @@ mod tests {
             );
             let parsed = channel
                 .fetch_operations(
-                    account(),
-                    account().inner().to_string().as_str(),
+                    account,
+                    account.inner().to_string().as_str(),
                     date!(2025 - 06 - 01),
                     date!(2025 - 06 - 30),
                     broker_context(None),
@@ -2786,6 +2798,74 @@ mod tests {
         assert_eq!(fallback.len(), 2, "identical rows take their own suffixes");
         assert!(fallback.iter().any(|key| key.ends_with("#0")));
         assert!(fallback.iter().any(|key| key.ends_with("#1")));
+    }
+
+    /// A fallback identity is per account: the owner-wide `idempotency_key`
+    /// would otherwise conflict between two accounts that executed the same
+    /// trade at the same second, and the second account's fact would be
+    /// quarantined as changed content. The `date` alias and an absent optional
+    /// field must not split one row into two identities either.
+    #[tokio::test]
+    async fn a_fallback_identity_is_per_account_and_reads_the_date_alias() {
+        let row = |date: &str| {
+            json!({
+                "date": date,
+                "symbol": SYMBOL,
+                "side": "SIDE_BUY",
+                "size": { "value": "1" },
+                "price": { "value": "100" },
+                "currency": "rub",
+                "order_id": null,
+                "comment": "  ",
+            })
+        };
+        let keys_for = |account: AccountId, rows: Vec<serde_json::Value>| async move {
+            let channel = channel(
+                fake::gateway(
+                    vec![
+                        session_answer(),
+                        page(r#"{"transactions":[]}"#),
+                        page(&json!({ "trades": rows }).to_string()),
+                        asset_answer(),
+                    ],
+                    None,
+                )
+                .0,
+                directory(&[ISIN]).await.0,
+            );
+            let parsed = channel
+                .fetch_operations(
+                    account,
+                    account.inner().to_string().as_str(),
+                    date!(2025 - 06 - 01),
+                    date!(2025 - 06 - 30),
+                    broker_context(None),
+                )
+                .await
+                .expect("the rows are set aside, not fatal");
+            assert!(parsed.quarantined.is_empty(), "{:?}", parsed.quarantined);
+            parsed
+                .accepted
+                .iter()
+                .filter_map(|operation| operation.source_operation_id.clone())
+                .collect::<BTreeSet<_>>()
+        };
+
+        let first = AccountId::new_random();
+        let second = AccountId::new_random();
+        let one = keys_for(first, vec![row("2025-06-12T10:00:00Z")]).await;
+        let same_row_other_account = keys_for(second, vec![row("2025-06-12T10:00:00Z")]).await;
+        assert!(
+            one.is_disjoint(&same_row_other_account),
+            "the same execution of two accounts gets two identities: {one:?} vs {same_row_other_account:?}"
+        );
+
+        let two_days = keys_for(
+            first,
+            vec![row("2025-06-12T10:00:00Z"), row("2025-06-13T10:00:00Z")],
+        )
+        .await;
+        assert_eq!(two_days.len(), 2, "the date alias is part of the digest");
     }
 
     /// A refusal raised after the row was read is still a coverage gap of the

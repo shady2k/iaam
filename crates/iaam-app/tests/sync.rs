@@ -2957,6 +2957,8 @@ impl Transport for LendingIncomeFinam {
     async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
         let body = if request.path().ends_with("/v1/sessions") {
             r#"{"token":"invented-finam-session"}"#
+        } else if request.path().contains("/trades") {
+            r#"{"trades":[]}"#
         } else if request.path().contains("/transactions") {
             r#"{"transactions":[{"id":"invented-lending-income",
                 "timestamp":"2026-03-15T10:00:00Z", "category":"INCOME",
@@ -3103,6 +3105,13 @@ impl Transport for QuotingFinam {
                 ..Default::default()
             });
         }
+        if request.path().contains("/trades") {
+            return Ok(HttpResponse {
+                status: 200,
+                body: br#"{"trades":[]}"#.to_vec(),
+                ..Default::default()
+            });
+        }
         if request.path().contains("/transactions") {
             return Ok(HttpResponse {
                 status: 200,
@@ -3245,6 +3254,8 @@ impl Transport for CatalogueFinam {
     async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
         let body = if request.path().ends_with("/v1/sessions") {
             r#"{"token":"invented-finam-session"}"#
+        } else if request.path().contains("/trades") {
+            r#"{"trades":[]}"#
         } else if request.path().contains("/transactions") {
             r#"{"transactions":[{"id":"cccccccc-0000-0000-0000-000000000001",
                 "timestamp":"2026-03-15T10:00:00Z", "category":"DIVIDEND",
@@ -10756,6 +10767,8 @@ impl Transport for MidnightFinam {
     async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
         let body = if request.path().ends_with("/v1/sessions") {
             r#"{"token":"invented-finam-session"}"#
+        } else if request.path().contains("/trades") {
+            r#"{"trades":[]}"#
         } else if request.path().contains("/transactions") {
             r#"{"transactions":[]}"#
         } else if request.path().contains("/v1/accounts/") {

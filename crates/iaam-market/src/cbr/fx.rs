@@ -9,7 +9,7 @@ use iaam_core::numeric::decimal::Dec;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use rust_decimal::Decimal;
-use time::{Date, Month, Weekday};
+use time::{Date, Month};
 
 use crate::error::MarketError;
 use crate::observation::{FxObservation, ObservedAt, TradeDate};
@@ -57,7 +57,7 @@ pub fn fx_series_key(from: CurrencyCode, to: CurrencyCode) -> String {
 /// A file is not a pair, so its run keeps this name while its rows name their
 /// own pair; the read resolves a pair's rates through the runs that published
 /// them, not through this key.
-pub const CBR_DAILY_SERIES: &str = "daily";
+pub const CBR_DAILY_SERIES: &str = "daily-verified-v2";
 
 /// The currency a CBR identifier names (`R01235` is the US dollar).
 ///
@@ -139,7 +139,7 @@ pub fn parse_daily(xml: &str, observed_at: ObservedAt) -> Result<Vec<FxObservati
         .collect())
 }
 
-/// Parse the requested currency's official rates against the ruble, dropping weekends.
+/// Parse the requested currency's official rates against the ruble, preserving effective dates.
 pub fn parse_dynamic(
     xml: &str,
     cbr_currency_id: &str,
@@ -153,7 +153,6 @@ pub fn parse_dynamic(
     }
     Ok(raw
         .into_iter()
-        .filter(|rate| !matches!(rate.date.weekday(), Weekday::Saturday | Weekday::Sunday))
         .filter_map(|rate| {
             // XML_dynamic records contain only a CBR ID. Known
             // identifiers map to core’s exhaustive enum;
@@ -341,6 +340,90 @@ fn field_for(name: &[u8]) -> Option<Field> {
     }
 }
 
+/// Parse unambiguous CBR accounting prices for one gram of gold.
+///
+/// A date whose buy and sell prices disagree, or that carries no pair of
+/// prices at all, states no single accounting price: that date is skipped and
+/// the rest of the series is published. Refusing the whole response would hide
+/// every other day the source answered unambiguously. Only a response that has
+/// nothing left after the skips is refused.
+pub fn parse_gold(xml: &str, observed_at: ObservedAt) -> Result<Vec<FxObservation>, MarketError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut record: Option<(String, Date, Option<Decimal>, Option<Decimal>)> = None;
+    let mut field = None;
+    let mut rows = Vec::new();
+    let mut skipped = 0_usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(start)) if start.name().as_ref() == b"Record" => {
+                if record.is_some() {
+                    return Err(MarketError::Malformed("nested metal record".into()));
+                }
+                let code = attribute(&start, b"Code")?
+                    .ok_or_else(|| MarketError::Malformed("metal record missing Code".into()))?;
+                let date = attribute(&start, b"Date")?
+                    .ok_or_else(|| MarketError::Malformed("metal record missing Date".into()))?;
+                record = Some((code, parse_cbr_date(&date)?, None, None));
+            }
+            Ok(Event::Start(start)) if start.name().as_ref() == b"Buy" => field = Some(true),
+            Ok(Event::Start(start)) if start.name().as_ref() == b"Sell" => field = Some(false),
+            Ok(Event::Text(text)) if field.is_some() => {
+                let value = text
+                    .decode()
+                    .map_err(|error| MarketError::Malformed(error.to_string()))?;
+                if let Some((_, _, buy, sell)) = record.as_mut() {
+                    if field == Some(true) {
+                        *buy = Some(parse_cbr_decimal(value.trim())?);
+                    } else {
+                        *sell = Some(parse_cbr_decimal(value.trim())?);
+                    }
+                }
+            }
+            Ok(Event::End(end)) if end.name().as_ref() == b"Record" => {
+                let (code, date, buy, sell) = record.take().ok_or_else(|| {
+                    MarketError::Malformed("closed incomplete metal record".into())
+                })?;
+                // The metals file lists several metals; gold is the only one
+                // the core prices, and the others are not a defect in it.
+                if code != "1" {
+                    continue;
+                }
+                let unambiguous = match (buy, sell) {
+                    (Some(buy), Some(sell)) if buy == sell && buy > Decimal::ZERO => Some(buy),
+                    _ => None,
+                };
+                let Some(price) = unambiguous else {
+                    skipped += 1;
+                    continue;
+                };
+                rows.push(FxObservation {
+                    from: CurrencyCode::Xau,
+                    to: CurrencyCode::Rub,
+                    trade_date: TradeDate(date),
+                    observed_at,
+                    nominal: 1,
+                    value: Dec::new(price),
+                    unit_rate: Dec::new(price),
+                });
+            }
+            Ok(Event::End(_)) => field = None,
+            Ok(Event::Eof) => break,
+            Err(error) => return Err(MarketError::Malformed(format!("CBR metal XML: {error}"))),
+            _ => {}
+        }
+    }
+    if record.is_some() {
+        return Err(MarketError::Malformed("truncated metal record".into()));
+    }
+    if rows.is_empty() && skipped > 0 {
+        return Err(MarketError::Malformed(
+            "no unambiguous gold accounting price".into(),
+        ));
+    }
+    Ok(rows)
+}
+
 fn attribute(start: &BytesStart<'_>, key: &[u8]) -> Result<Option<String>, MarketError> {
     for attribute in start.attributes() {
         let attribute = attribute
@@ -412,7 +495,7 @@ mod tests {
             "the dynamic run is named from the identifier"
         );
         assert_eq!(currency_for_cbr_id("R99999"), None);
-        assert_eq!(CBR_DAILY_SERIES, "daily");
+        assert_eq!(CBR_DAILY_SERIES, "daily-verified-v2");
     }
 
     #[test]
@@ -566,21 +649,60 @@ mod tests {
     }
 
     #[test]
-    fn the_series_covers_business_days_only() {
-        let text = decode_cp1251(DYNAMIC);
-        let series = parse_dynamic(&text, "R01235", observed()).expect("parsing");
-        assert!(parse_dynamic(&text, "R01239", observed()).is_err());
-        assert!(!series.is_empty());
-        let has_weekend = series.iter().any(|o| {
-            matches!(
-                o.trade_date.0.weekday(),
-                time::Weekday::Saturday | time::Weekday::Sunday
-            )
-        });
+    fn dynamic_rates_preserve_weekend_effective_dates() {
         assert!(
-            !has_weekend,
-            "the CBR series has no weekends—a Sunday rate does not exist"
+            !parse_dynamic(&decode_cp1251(DYNAMIC), "R01235", observed())
+                .expect("fixture")
+                .is_empty()
         );
+        let xml = r#"<ValCurs><Record Date="05.12.2026" Id="R01235"><Nominal>1</Nominal><Value>100,00</Value><VunitRate>100,00</VunitRate></Record></ValCurs>"#;
+        let series = parse_dynamic(xml, "R01235", observed()).expect("parsing");
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].trade_date.0, date!(2026 - 12 - 05));
+        assert!(parse_dynamic(xml, "R01239", observed()).is_err());
+    }
+
+    #[test]
+    fn gold_requires_matching_buy_and_sell_per_gram() {
+        let xml = r#"<Metall><Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record><Record Date="05.12.2026" Code="2"><Buy>50,00</Buy><Sell>51,00</Sell></Record></Metall>"#;
+        let rows = parse_gold(xml, observed()).expect("gold prices");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].from, CurrencyCode::Xau);
+        assert_eq!(rows[0].to, CurrencyCode::Rub);
+        assert_eq!(rows[0].nominal, 1);
+        assert_eq!(rows[0].unit_rate.inner().to_string(), "5000.00");
+    }
+
+    /// One date that names no single accounting price costs that date, not the
+    /// series: the source answered several dates, and the others are exact.
+    #[test]
+    fn a_divergent_gold_date_is_skipped_and_the_rest_is_published() {
+        let xml = r#"<Metall>
+            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5001,00</Sell></Record>
+            <Record Date="08.12.2026" Code="1"><Buy>5100,00</Buy><Sell>5100,00</Sell></Record>
+        </Metall>"#;
+        let rows = parse_gold(xml, observed()).expect("the unambiguous dates");
+        let dates: Vec<Date> = rows.iter().map(|row| row.trade_date.0).collect();
+        assert_eq!(dates, vec![date!(2026 - 12 - 04), date!(2026 - 12 - 08)]);
+
+        // A date carrying no pair of prices at all is the same kind of gap.
+        let incomplete = r#"<Metall>
+            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy></Record>
+        </Metall>"#;
+        assert_eq!(
+            parse_gold(incomplete, observed())
+                .expect("the complete date")
+                .len(),
+            1
+        );
+
+        // Nothing left after the skip is a refusal, not an empty series.
+        let all_divergent = r#"<Metall>
+            <Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5001,00</Sell></Record>
+        </Metall>"#;
+        assert!(parse_gold(all_divergent, observed()).is_err());
     }
 
     #[test]

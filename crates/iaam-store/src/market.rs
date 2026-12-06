@@ -829,6 +829,81 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Whether `day` may borrow the pair's rate of `rate_date`: the source
+    /// itself published nothing for that pair between them.
+    ///
+    /// Two things must hold, and neither of them is a weekday (ALX-2970). The
+    /// pair's rate on `rate_date` is published by a successful run, and every
+    /// day after it up to `day` lies inside the coverage of a successful run
+    /// that published this pair itself — a run's coverage says nothing about a
+    /// pair the run never wrote.
+    ///
+    /// The coverages are merged instead of being required to be one run's. The
+    /// queue asks the CBR's daily sheet one day at a time, so the run that
+    /// carries Friday's rate covers Friday alone and the run that settles the
+    /// weekend is a later, wider one; demanding a single wide run would leave
+    /// every weekend uncovered in the ordinary cycle.
+    ///
+    /// A run of the daily series from before the revised parser (`daily`) is
+    /// never evidence: that parser dropped the weekend effective dates, so its
+    /// coverage cannot say what the source published on them.
+    pub fn cbr_carry_evidenced(
+        &self,
+        pair: (&str, &str),
+        rate_date: Date,
+        day: Date,
+        knowledge: &str,
+    ) -> Result<bool, StoreError> {
+        if day <= rate_date {
+            return Ok(false);
+        }
+        let (from_code, to_code) = pair;
+        let published: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fx_observations f
+             JOIN sync_runs r ON r.id = f.sync_run_id
+             WHERE r.source_id = 'cbr' AND r.dataset = 'fx' AND r.status = 'succeeded'
+               AND r.series_key <> 'daily'
+               AND f.from_code = ?1 AND f.to_code = ?2 AND f.trade_date = ?3
+               AND rtrim(f.observed_at, 'Z') <= rtrim(?4, 'Z')
+               AND rtrim(r.finished_at, 'Z') <= rtrim(?4, 'Z'))",
+            params![from_code, to_code, format_date(rate_date), knowledge],
+            |row| row.get(0),
+        )?;
+        if published == 0 {
+            return Ok(false);
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT r.covered_from, r.covered_to FROM sync_runs r
+             WHERE r.source_id = 'cbr' AND r.dataset = 'fx' AND r.status = 'succeeded'
+               AND r.series_key <> 'daily'
+               AND r.covered_from IS NOT NULL AND r.covered_to IS NOT NULL
+               AND rtrim(r.finished_at, 'Z') <= rtrim(?1, 'Z')
+               AND EXISTS (SELECT 1 FROM fx_observations f
+                           WHERE f.sync_run_id = r.id
+                             AND f.from_code = ?2 AND f.to_code = ?3)
+             ORDER BY r.covered_from",
+        )?;
+        let mut intervals = statement.query(params![knowledge, from_code, to_code])?;
+        let mut covered_through = rate_date;
+        while let Some(interval) = intervals.next()? {
+            let from = parse_date(&interval.get::<_, String>(0)?)?;
+            let to = parse_date(&interval.get::<_, String>(1)?)?;
+            // Sorted by start: an interval that begins after the covered span
+            // ends leaves a day nobody published, and every later one begins
+            // even further away.
+            if from > covered_through && covered_through.next_day() != Some(from) {
+                break;
+            }
+            if to > covered_through {
+                covered_through = to;
+            }
+            if covered_through >= day {
+                return Ok(true);
+            }
+        }
+        Ok(covered_through >= day)
+    }
+
     /// Return the contiguous FX coverage starting at the requested date, as of the time of
     /// knowledge. Each successful run must have published the pair itself.
     /// A CBR daily observation proves its own date, even if the run recorded a wider request.
@@ -843,9 +918,9 @@ impl SqliteStore {
         let (from_code, to_code) = pair;
         let mut statement = self.conn.prepare(
             "SELECT DISTINCT
-                 CASE WHEN r.source_id = 'cbr' AND r.series_key = 'daily'
+                 CASE WHEN r.source_id = 'cbr' AND r.series_key IN ('daily', 'daily-verified-v2')
                       THEN f.trade_date ELSE r.covered_from END AS first_day,
-                 CASE WHEN r.source_id = 'cbr' AND r.series_key = 'daily'
+                 CASE WHEN r.source_id = 'cbr' AND r.series_key IN ('daily', 'daily-verified-v2')
                       THEN f.trade_date ELSE r.covered_to END AS last_day
              FROM fx_observations AS f
              JOIN sync_runs AS r ON r.id = f.sync_run_id

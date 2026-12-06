@@ -48,6 +48,13 @@ pub use iaam_store::market::{
 };
 pub use iaam_store::reference::CashAssetClass;
 pub use iaam_store::reference::{BrokerSyncTarget, BrokerSyncTargets};
+/// The schedule and issue-term rows a market publication writes beside its
+/// prices, and the outcome of writing them. Store vocabulary, as the market
+/// rows above.
+pub use iaam_store::schedule::{
+    CouponPeriodRow, IssueTermsRow, OfferWindowRow, PrincipalRepaymentRow, ScheduleSnapshotRow,
+    SnapshotOutcome,
+};
 pub use iaam_store::sync_refusals::{SyncRefusalFilter, SyncRefusalRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -459,16 +466,54 @@ pub trait StoreTx {
         receipt: &str,
     ) -> Result<(), AppError>;
 
+    /// One area of the source's own code dictionary, read inside the caller's
+    /// transaction.
+    ///
+    /// A publication translates the codes of the schedule it writes through
+    /// this dictionary, and it does so in the same transaction: a schedule
+    /// whose codes were checked against a reading taken before the write could
+    /// be stored with a code the dictionary no longer knows.
+    fn market_source_codes(
+        &mut self,
+        source_id: &str,
+        domain: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, AppError>;
+
+    /// Write the payment schedule snapshot inside the caller's transaction.
+    fn record_schedule_snapshot(
+        &mut self,
+        header: &ScheduleSnapshotRow,
+        coupon_periods: &[CouponPeriodRow],
+        principal_repayments: &[PrincipalRepaymentRow],
+        offer_windows: &[OfferWindowRow],
+    ) -> Result<SnapshotOutcome, AppError>;
+
+    /// Record the snapshot's completeness verdict inside the caller's
+    /// transaction.
+    fn record_schedule_completeness(
+        &mut self,
+        snapshot_id: &str,
+        fetch_exhausted: bool,
+        structurally_validated: bool,
+        incomplete_reason: Option<&str>,
+        pages_seen: &[u32],
+    ) -> Result<(), AppError>;
+
+    /// Record an observation of the issue terms inside the caller's
+    /// transaction.
+    fn record_issue_terms(&mut self, row: &IssueTermsRow) -> Result<(), AppError>;
+
     /// Write one page of price observations to an unfinished run.
     ///
-    /// The five methods from here to [`StoreTx::finish_run`] are the steps of
+    /// The methods from here to [`StoreTx::finish_run`] are the steps of
     /// one market publication, and they are separate steps rather than one
     /// call because a response carries prices and accrued interest in the same
-    /// rows, FX and key rates in others. A caller puts the steps its response
-    /// produced in one [`Store::transact`], which is what makes the
-    /// publication whole: before that change each step committed on its own,
-    /// so a kill between two of them left observations no reader can see and
-    /// no completed run that names them (ADR 0042 point 1).
+    /// rows, FX and key rates in others, and a bond's prices come with the
+    /// schedule and issue terms they are quoted against. A caller puts the
+    /// steps its response produced in one [`Store::transact`], which is what
+    /// makes the publication whole: before that change each step committed on
+    /// its own, so a kill between two of them left observations no reader can
+    /// see and no completed run that names them (ADR 0042 point 1).
     ///
     /// The store's own page methods open no transaction either; they are
     /// reachable only through this handle, so this is not a second way in.

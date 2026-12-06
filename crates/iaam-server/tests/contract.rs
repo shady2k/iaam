@@ -6959,6 +6959,12 @@ fn finam_transactions_page() -> String {
     .to_string()
 }
 
+/// The trades endpoint's answer: the sync reads it beside the transactions
+/// page and it carries no execution in this sample.
+fn finam_trades_page() -> String {
+    json!({ "trades": [] }).to_string()
+}
+
 fn finam_portfolio() -> String {
     json!({
         "accountId": "d0c7aa0f-6f2e-4a5b-8c3d-9e0f1a2b3c4d",
@@ -6986,10 +6992,10 @@ fn finam_sessions_details() -> String {
 
 /// `POST /v1/brokers/finam/sync` reaches the registry's Finam channel: the
 /// invented page comes back as recorded operations, and the broker token
-/// stays off the response. The script answers four requests: the session
+/// stays off the response. The script answers five requests: the session
 /// exchange, the accounts listing (no binding stands, the access sees
-/// exactly one account, and the sync takes it), the transactions page, then
-/// the portfolio.
+/// exactly one account, and the sync takes it), the transactions page, the
+/// trades page, then the portfolio.
 #[tokio::test]
 async fn the_finam_sync_route_records_operations_from_the_finam_channel() {
     // One asset read for the one distinct symbol of the sync: the trade
@@ -6998,6 +7004,7 @@ async fn the_finam_sync_route_records_operations_from_the_finam_channel() {
         finam_session_token(),
         finam_sessions_details(),
         finam_transactions_page(),
+        finam_trades_page(),
         json!({
             "isin": FINAM_ISIN,
             "ticker": "IZPA",
@@ -36460,6 +36467,69 @@ async fn a_market_sync_through_the_route_records_the_quote_it_fetched() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Counts source calls and never answers with anything useful: a test that
+/// expects no outbound request must fail if one happens.
+struct CountingMarketSource {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl OutboundHttp for CountingMarketSource {
+    async fn send(&self, request: iaam_http::HttpRequest) -> Result<OutboundResponse, AppError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("the source was called for a request refused before it: {request:?}");
+    }
+}
+
+/// A bond whose catalogue identity the store does not hold is refused by name
+/// before the source is called and before a run is written.
+///
+/// The complaint this pins down was a 500 `store_unavailable` wrapping a
+/// foreign-key failure: the cause lived in the store and the caller learned
+/// nothing. The refusal is the catalogue's answer, and it is cheap: no lease,
+/// no outbound request, no run row to explain later.
+#[tokio::test]
+async fn a_market_sync_for_an_unknown_instrument_answers_not_found_before_the_source() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (harness, path) = harness_on_disk_with_http(Arc::new(CountingMarketSource {
+        calls: calls.clone(),
+    }))
+    .await;
+    let body = json!({
+        "source": {
+            "source": "moex",
+            "instrument": Uuid::new_v4(),
+            "engine": "stock",
+            "market": "bonds",
+            "board": "TQOB",
+            "secid": "SU26212RMFS9"
+        },
+        "from": "2026-08-20",
+        "to": "2026-08-26"
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/market/sync", &harness.owner_token, &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    assert_eq!(response["code"], "not_found", "{response}");
+    let message = response["message"].as_str().unwrap_or_default();
+    assert!(message.contains("instrument"), "{message}");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the source is not called for an identity the catalogue refuses"
+    );
+    let runs: i64 = SqliteStore::open(&path)
+        .expect("second connection")
+        .connection()
+        .query_row("SELECT COUNT(*) FROM sync_runs", [], |row| row.get(0))
+        .expect("run rows");
+    assert_eq!(runs, 0, "a refused request writes no run");
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Sync the CBR key rate through a market source that fails with `error`.
 async fn market_sync_through_failing_source(error: AppError) -> (StatusCode, HeaderMap, Value) {
     let harness = harness_with_http(Arc::new(FailingMarket { error })).await;
@@ -36584,18 +36654,22 @@ async fn a_second_sync_of_one_series_answers_409_naming_when_the_lease_ends() {
     );
 }
 
-/// The rows a CBR sync writes: a run named after the daily file, and rows named by
-/// their pair. The sync side of the chain is proven through the doubles in
-/// `iaam-app`; this harness's market store is a separate database from the journal's,
-/// so the sync is not run twice here — what the read must resolve is seeded as the
-/// sync leaves it.
+/// The rows a CBR sync writes: a run named after the revised daily series —
+/// the file's own name, not the pair's — and rows named by their pair. The sync
+/// side of the chain is proven through the doubles in `iaam-app`; this harness's
+/// market store is a separate database from the journal's, so the sync is not run
+/// twice here — what the read must resolve is seeded as the sync leaves it.
+///
+/// The name matters: a run of the series the synced parser publishes is the one
+/// whose coverage evidences a carried rate, while the older `daily` series is
+/// read for its rows and never for its coverage.
 async fn seed_daily_cbr_rate(harness: &Harness) {
     let mut store = harness.market_store.lock().await;
     let lease_expires_at = OffsetDateTime::now_utc() + TimeDuration::days(1);
     let file = SeriesKey {
         source_id: "cbr".into(),
         dataset: "fx".into(),
-        series_key: "daily".into(),
+        series_key: "daily-verified-v2".into(),
     };
     let run = store
         .begin_run(
@@ -36656,6 +36730,70 @@ async fn a_daily_cbr_rate_is_read_back_through_the_fx_route() {
     assert_eq!(rows[0]["value"], "84.4635");
     assert_eq!(rows[0]["date"], "2026-08-26");
     assert_eq!(rows[0]["source"], "cbr");
+}
+
+/// The metals series is read the same way the currencies are, in roubles per
+/// gram, and the boundary it answers with is the span its run settled rather
+/// than its last rate date. Gold is its own series, so a client asks for it by
+/// its own pair and is never handed a currency's rate.
+#[tokio::test]
+async fn a_gold_series_is_read_back_per_gram_through_the_fx_route() {
+    let harness = harness().await;
+    {
+        let mut store = harness.market_store.lock().await;
+        let lease_expires_at = OffsetDateTime::now_utc() + TimeDuration::days(1);
+        let run = store
+            .begin_run(
+                SeriesKey {
+                    source_id: "cbr".into(),
+                    dataset: "fx".into(),
+                    series_key: "XAU:RUB".into(),
+                },
+                date!(2026 - 12 - 04),
+                date!(2026 - 12 - 07),
+                lease_expires_at,
+            )
+            .expect("metals run");
+        store
+            .record_fx(
+                &run,
+                &"e".repeat(64),
+                &[FxRow {
+                    from_code: "XAU".into(),
+                    to_code: "RUB".into(),
+                    trade_date: "2026-12-04".into(),
+                    observed_at: "2026-12-07T12:00:00Z".into(),
+                    nominal: 1,
+                    value: "12450.50".into(),
+                    unit_rate: "12450.50".into(),
+                }],
+            )
+            .expect("gram price");
+        store
+            .finish_run(
+                &run,
+                RunOutcome::Succeeded,
+                Some(Coverage {
+                    from: date!(2026 - 12 - 04),
+                    to: date!(2026 - 12 - 07),
+                }),
+            )
+            .expect("metals publication");
+    }
+
+    let path = "/v1/market/fx?base=XAU&quote=RUB&from=2026-12-04&to=2026-12-07&knowledge_as_of=2099-01-01T00:00:00Z";
+    let (status, series) = call(&harness.router, get(path, Some(&harness.owner_token))).await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    let rows = series["rows"].as_array().expect("rate rows");
+    assert_eq!(rows.len(), 1, "{series}");
+    assert_eq!(rows[0]["base"], "XAU");
+    assert_eq!(rows[0]["quote"], "RUB");
+    assert_eq!(rows[0]["nominal"], 1, "one gram, not a kilogram");
+    assert_eq!(rows[0]["value"], "12450.50");
+    assert_eq!(
+        series["complete_through"], "2026-12-07",
+        "the run's own span, not its last rate date: {series}"
+    );
 }
 
 /// A daily observation and a dynamic observation carrying the same value only

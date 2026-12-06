@@ -1752,6 +1752,7 @@ fn only_the_revised_daily_series_evidences_a_carried_rate() {
         !store
             .cbr_carry_evidenced(
                 ("USD", "RUB"),
+                ("daily-verified-v2", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 22),
                 knowledge,
@@ -1765,6 +1766,7 @@ fn only_the_revised_daily_series_evidences_a_carried_rate() {
         store
             .cbr_carry_evidenced(
                 ("USD", "RUB"),
+                ("daily-verified-v2", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 22),
                 knowledge,
@@ -1776,6 +1778,7 @@ fn only_the_revised_daily_series_evidences_a_carried_rate() {
         !store
             .cbr_carry_evidenced(
                 ("USD", "RUB"),
+                ("daily-verified-v2", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 25),
                 knowledge,
@@ -1849,7 +1852,13 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
     ] {
         assert!(
             store
-                .cbr_carry_evidenced(("USD", "RUB"), date!(2026 - 08 - 21), day, knowledge)
+                .cbr_carry_evidenced(
+                    ("USD", "RUB"),
+                    ("daily-verified-v2", None),
+                    date!(2026 - 08 - 21),
+                    day,
+                    knowledge,
+                )
                 .expect("merged evidence"),
             "Friday's rate is carried onto {day} by the two runs together"
         );
@@ -1858,6 +1867,7 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
         !store
             .cbr_carry_evidenced(
                 ("USD", "RUB"),
+                ("daily-verified-v2", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 25),
                 knowledge,
@@ -1866,8 +1876,10 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
         "no run reaches Tuesday"
     );
 
-    // A later run that never published this pair cannot lend its coverage to
-    // it: coverage of a run is a statement about the rows that run wrote.
+    // A day whose own sheet leaves the pair out is not carried over: the source
+    // published something for that day and the pair was not in it, so the
+    // absence is an answer. This is what keeps a currency the CBR dropped from
+    // being carried silently for ever.
     publish(
         &mut store,
         date!(2026 - 08 - 23),
@@ -1878,12 +1890,25 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
         !store
             .cbr_carry_evidenced(
                 ("USD", "RUB"),
+                ("daily-verified-v2", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 25),
                 knowledge,
             )
             .expect("pair-specific evidence"),
-        "a run of another pair is not evidence for the dollar"
+        "a day whose sheet carries another pair only is not a covered silence"
+    );
+    assert!(
+        store
+            .cbr_carry_evidenced(
+                ("EUR", "RUB"),
+                ("daily-verified-v2", None),
+                date!(2026 - 08 - 21),
+                date!(2026 - 08 - 25),
+                knowledge,
+            )
+            .is_ok(),
+        "the pair the day did publish is still legible"
     );
 
     // The evidence is the pair's, so gold is decided on the metals rows alone.
@@ -1891,6 +1916,7 @@ fn a_carry_is_evidenced_by_the_merged_coverage_of_short_runs() {
         !store
             .cbr_carry_evidenced(
                 ("XAU", "RUB"),
+                ("XAU:RUB", None),
                 date!(2026 - 08 - 21),
                 date!(2026 - 08 - 22),
                 knowledge,

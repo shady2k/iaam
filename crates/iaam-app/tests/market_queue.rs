@@ -648,8 +648,8 @@ async fn a_holiday_settles_when_a_later_sheet_exists() {
     let holiday = holiday[0].as_ref().expect("an answer");
     assert_eq!(
         holiday.status(),
-        "partial",
-        "a day nobody answered for is not covered"
+        "succeeded",
+        "the source answered Thursday with the sheet it holds in effect"
     );
     assert_eq!(holiday.rows, 0, "the earlier sheet is not published again");
 

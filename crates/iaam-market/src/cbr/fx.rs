@@ -59,6 +59,12 @@ pub fn fx_series_key(from: CurrencyCode, to: CurrencyCode) -> String {
 /// them, not through this key.
 pub const CBR_DAILY_SERIES: &str = "daily-verified-v2";
 
+/// The series the accounting prices of gold are published under, in rubles per
+/// gram. It is a series of its own, because the metals file is a different CBR
+/// answer from the daily currency sheet and its validity dates are proven
+/// separately (ALX-2970).
+pub const XAU_RUB_SERIES: &str = "XAU:RUB";
+
 /// The currency a CBR identifier names (`R01235` is the US dollar).
 ///
 /// A dynamic response carries only the identifier, so a run that fetches one

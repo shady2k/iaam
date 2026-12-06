@@ -2268,6 +2268,7 @@ fn market_source(source: MarketSourceDto) -> MarketSource {
             instrument: InstrumentId(instrument),
         },
         MarketSourceDto::CbrDaily => MarketSource::CbrDaily,
+        MarketSourceDto::CbrGold => MarketSource::CbrGold,
         MarketSourceDto::CbrDynamic {
             cbr_currency_id,
             to,

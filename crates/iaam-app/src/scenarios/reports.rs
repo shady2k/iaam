@@ -1639,6 +1639,24 @@ async fn official_fx_table(
             // not the weekday's (ALX-2970, ALX-2993). Each pair is decided on
             // its own evidence, so a currency's runs say nothing about gold and
             // the metals series says nothing about a currency.
+            // The series this pair is read from. The daily sheet publishes the
+            // currencies it lists and speaks for none of the others; gold has
+            // the metals series alone. A pair that the daily sheet does not
+            // cover older than the queue's window is read dynamically
+            // (`XML_dynamic`), which writes the pair's own series — so both are
+            // asked, or history older than the window would lose its carried
+            // weekend rates.
+            let own_series = iaam_market::cbr::fx::fx_series_key(from, report_currency);
+            let series = match (from, report_currency) {
+                (CurrencyCode::Xau, CurrencyCode::Rub) => {
+                    (iaam_market::cbr::fx::XAU_RUB_SERIES, None)
+                }
+                (_, CurrencyCode::Rub) => (
+                    iaam_market::cbr::fx::CBR_DAILY_SERIES,
+                    Some(own_series.as_str()),
+                ),
+                _ => (own_series.as_str(), None),
+            };
             let selected = match rates.get(&date) {
                 Some(rate) => Some(*rate),
                 None => match rates.range(..date).next_back() {
@@ -1646,6 +1664,7 @@ async fn official_fx_table(
                         if store
                             .cbr_carry_evidenced(
                                 (from_code, to_code),
+                                series,
                                 previous,
                                 date,
                                 &knowledge_as_of,

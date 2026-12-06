@@ -10624,6 +10624,10 @@ pub enum MarketSourceDto {
         instrument: Uuid,
     },
     CbrDaily,
+    /// The CBR's accounting prices of gold and the other metals, in rubles per
+    /// gram. A series of its own, apart from the daily currency sheet: it is a
+    /// different file, published on its own days.
+    CbrGold,
     CbrDynamic {
         cbr_currency_id: String,
         to: CurrencyDto,

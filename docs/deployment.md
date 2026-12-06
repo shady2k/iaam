@@ -460,20 +460,23 @@ security before that date — and reaches back to the instrument's first dated
 fact, including the conversion that brought it into the book.
 
 `cbr_daily` answers one sheet per date, so a range is asked for a sheet at a
-time. A day is covered when the sheet the source answers is dated that day: the
-file names its own date. A date the CBR holds no sheet for is not refused — the
-source answers with the latest sheet it has, as the live file did on 2026-12-03
-for a public holiday and for a Saturday — so an earlier date settles a day only
-after the source has published a later one: the archive then holds every sheet
-up to that later date and will not fill the day in. Until that evidence is in
-hand, a day without a sheet of its own is not covered: the run publishes
-nothing, ends `partial` with `source_sheet_absent`, and the next run asks for
-the day again, so a business day whose sheet is not out yet is never skipped.
-The rows of another date's sheet belong to that date and are not published a
-second time. A `404` says the same as an earlier date — the day has no sheet —
-and is settled by a later sheet in the same way; any other refusal is a gap
-that this run does not claim. A range that ends on a weekend ends at its last
-business day, because a weekend carries no sheet to ask for.
+time. The CBR is asked which rates are *in effect* on a date, and the sheet it
+answers carries the effective date in its own `Date`: a sheet dated the day
+asked covers that day, and a sheet dated earlier covers the day too — the
+source has said those are the rates in effect on it, which is what the live
+file did on 2026-12-03 for a public holiday and for a Saturday. Such a run ends
+`succeeded`, records the coverage of the days it answered for, and publishes
+the earlier sheet's rows only under their own date.
+
+The queue's boundary moves on a sheet of the source's own for the window's last
+day, not on a run's success: a day settled by an earlier sheet is asked again
+on the next slot, and the sheet the CBR writes for it later replaces the
+carried rate. That is what keeps a business day whose sheet is not out yet from
+being skipped. A range that would reach past today stops at today — a future
+date has no sheet yet, and the CBR answers it with the one it holds now. A
+`404` covers nothing, and neither does a malformed answer; either leaves the day
+open for the next run. The rows of another date's sheet belong to that date and
+are not published a second time.
 
 The queue runs its targets one after another, once per Moscow slot at
 `IAAM_MARKET_SYNC_AT`, and between runs it reads neither the journal nor the

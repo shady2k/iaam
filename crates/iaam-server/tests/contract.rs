@@ -36467,6 +36467,83 @@ async fn a_market_sync_through_the_route_records_the_quote_it_fetched() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The CBR's metals file, handed to one sync: the route parses and records
+/// what a real source would have answered, without leaving the process.
+struct CbrGoldFixture;
+
+#[async_trait::async_trait]
+impl OutboundHttp for CbrGoldFixture {
+    async fn send(&self, _request: iaam_http::HttpRequest) -> Result<OutboundResponse, AppError> {
+        Ok(OutboundResponse {
+            status: 200,
+            body: br#"<Metall><Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record></Metall>"#
+                .to_vec(),
+            raw_hash: "b".repeat(64),
+        })
+    }
+}
+
+/// The gold series is a source of the manual sync like the daily sheet is: a
+/// request through the route fetches it and writes it under its own series.
+///
+/// The source variant is the whole point of this test. The run, the parser and
+/// the series existed before it did, and the route refused the name `cbr_gold`
+/// with a 422 while everything behind it worked: the gap was in the API layer,
+/// and nothing but a request through the route can see it. The rows are read
+/// back from the database the route wrote to — the harness keeps its reference
+/// read on a separate in-memory market store, so `/v1/market/fx` is exercised
+/// by `market_reference_routes_require_auth_and_preserve_provenance` instead.
+#[tokio::test]
+async fn a_cbr_gold_sync_through_the_route_publishes_rubles_per_gram() {
+    let (harness, path) = harness_on_disk_with_http(Arc::new(CbrGoldFixture)).await;
+    let body = json!({
+        "source": { "source": "cbr_gold" },
+        "from": "2026-12-05",
+        "to": "2026-12-05"
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/market/sync", &harness.owner_token, &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "succeeded", "{response}");
+    assert_eq!(response["row_count"], 1, "{response}");
+
+    let reader = SqliteStore::open(&path).expect("second connection");
+    let stored = reader
+        .fx_between(
+            "cbr",
+            "fx",
+            "XAU",
+            "RUB",
+            iaam_store::market::MarketWindow {
+                from: "2026-12-05",
+                to: "2026-12-05",
+                knowledge_as_of: "2099-01-01T00:00:00Z",
+            },
+        )
+        .expect("stored rates");
+    assert_eq!(stored.len(), 1, "one accounting price");
+    assert_eq!(stored[0].trade_date, "2026-12-05");
+    assert_eq!(stored[0].unit_rate, "5000.00", "rubles per gram");
+    assert_eq!(stored[0].nominal, 1);
+    let series: String = reader
+        .connection()
+        .query_row(
+            "SELECT r.series_key FROM sync_runs r JOIN fx_observations f ON f.sync_run_id = r.id
+             WHERE f.from_code = 'XAU' AND f.to_code = 'RUB'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the series it was published under");
+    assert_eq!(
+        series, "XAU:RUB",
+        "gold is published under its own series, not the currency sheet's"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Counts source calls and never answers with anything useful: a test that
 /// expects no outbound request must fail if one happens.
 struct CountingMarketSource {

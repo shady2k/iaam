@@ -108,15 +108,33 @@ fn version_twenty_five_preserves_redemption_and_accepts_unit_redemption() {
          PRAGMA user_version = 25;",
     ).unwrap();
     migrate(&conn).unwrap();
-    let old: String = conn.query_row("SELECT action_kind FROM event_corporate_action WHERE event = 'old'", [], |r| r.get(0)).unwrap();
+    let old: String = conn
+        .query_row(
+            "SELECT action_kind FROM event_corporate_action WHERE event = 'old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(old, "redemption");
     conn.execute_batch(
         "INSERT INTO event_corporate_action (event, action_kind, instrument, quantity, posted_principal_minor, posted_principal_currency, effective_date)
          VALUES ('new', 'unit_redemption', 'i', '3', 100, 'RUB', '2026-01-02');",
     ).unwrap();
-    let new: String = conn.query_row("SELECT action_kind FROM event_corporate_action WHERE event = 'new'", [], |r| r.get(0)).unwrap();
+    let new: String = conn
+        .query_row(
+            "SELECT action_kind FROM event_corporate_action WHERE event = 'new'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(new, "unit_redemption");
-    assert!(conn.execute("UPDATE event_corporate_action SET instrument = NULL WHERE event = 'new'", []).is_err());
+    assert!(
+        conn.execute(
+            "UPDATE event_corporate_action SET instrument = NULL WHERE event = 'new'",
+            []
+        )
+        .is_err()
+    );
     assert!(conn.execute("UPDATE event_corporate_action SET posted_principal_minor = NULL, posted_principal_currency = NULL WHERE event = 'new'", []).is_err());
 }
 

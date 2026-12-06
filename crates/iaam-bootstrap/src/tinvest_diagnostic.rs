@@ -1065,33 +1065,45 @@ mod tests {
         // A buy: cash and fee leave, the security arrives.
         event(
             conn,
-            "66666666-6666-6666-6666-666666666666",
-            "trade",
-            "2026-01-05",
-            Some(OPERATION),
-            Some("OPERATION_TYPE_BUY"),
+            Event {
+                id: "66666666-6666-6666-6666-666666666666",
+                kind: "trade",
+                day: "2026-01-05",
+                source: Source {
+                    operation: Some(OPERATION),
+                    kind: Some("OPERATION_TYPE_BUY"),
+                },
+            },
             &[("cash", -731_900, "rub"), ("fee", -8_300, "rub")],
             Some(("-2", INSTRUMENT)),
         );
         // A deposit: money enters.
         event(
             conn,
-            "77777777-7777-7777-7777-777777777777",
-            "cash_in",
-            "2026-01-06",
-            Some("private-deposit-operation"),
-            Some("OPERATION_TYPE_INPUT"),
+            Event {
+                id: "77777777-7777-7777-7777-777777777777",
+                kind: "cash_in",
+                day: "2026-01-06",
+                source: Source {
+                    operation: Some("private-deposit-operation"),
+                    kind: Some("OPERATION_TYPE_INPUT"),
+                },
+            },
             &[("cash", 1_543_210, "rub")],
             None,
         );
         // A partial redemption: principal arrives, the position shrinks.
         event(
             conn,
-            "88888888-8888-8888-8888-888888888888",
-            "corporate_action",
-            "2026-01-07",
-            Some("private-redemption-operation"),
-            Some("OPERATION_TYPE_BOND_REPAYMENT"),
+            Event {
+                id: "88888888-8888-8888-8888-888888888888",
+                kind: "corporate_action",
+                day: "2026-01-07",
+                source: Source {
+                    operation: Some("private-redemption-operation"),
+                    kind: Some("OPERATION_TYPE_BOND_REPAYMENT"),
+                },
+            },
             &[("principal", 431_190, "rub")],
             Some(("-1", INSTRUMENT)),
         );
@@ -1131,19 +1143,33 @@ mod tests {
         store
     }
 
-    // A fixture row is naturally a row of columns; naming them at the call
-    // site is what keeps each invented event readable.
-    #[allow(clippy::too_many_arguments)]
+    /// How the channel recorded one invented event: the broker's own operation
+    /// identifier and its word for the kind, where the row carried them.
+    struct Source<'a> {
+        operation: Option<&'a str>,
+        kind: Option<&'a str>,
+    }
+
+    /// One invented journal event's own columns, beside its legs.
+    struct Event<'a> {
+        id: &'a str,
+        kind: &'a str,
+        day: &'a str,
+        source: Source<'a>,
+    }
+
     fn event(
         conn: &rusqlite::Connection,
-        id: &str,
-        kind: &str,
-        day: &str,
-        operation: Option<&str>,
-        source_kind: Option<&str>,
+        row: Event<'_>,
         money_legs: &[(&str, i64, &str)],
         security: Option<(&str, &str)>,
     ) {
+        let Event {
+            id,
+            kind,
+            day,
+            source,
+        } = row;
         conn.execute(
             "INSERT INTO events
                  (id, owner, account, kind, effective_date, sequence, confidence,
@@ -1158,8 +1184,8 @@ mod tests {
                 kind,
                 day,
                 SOURCE,
-                operation,
-                source_kind
+                source.operation,
+                source.kind
             ],
         )
         .expect("event");

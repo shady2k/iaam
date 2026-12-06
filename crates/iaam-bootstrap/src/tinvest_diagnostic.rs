@@ -944,6 +944,7 @@ mod tests {
     use std::time::Instant;
 
     use iaam_broker::credentials::{Key, seal};
+    use iaam_broker::environment::Method;
     use iaam_http::{GatewayError, HttpRequest, HttpResponse, Outbound};
     use rusqlite::params;
     use time::macros::date;
@@ -1417,5 +1418,331 @@ mod tests {
         assert_eq!(bucket(1_234_567), "positive:ge_10000");
         // Two values of the same order and sign are indistinguishable.
         assert_eq!(bucket(2_000), bucket(9_000));
+    }
+
+    fn invented_account(byte: u8) -> AccountId {
+        AccountId(uuid::Uuid::from_bytes([byte; 16]))
+    }
+
+    #[test]
+    fn host_requests_counts_two_calls_per_account_plus_the_two_documents() {
+        assert_eq!(host_requests(0), 2);
+        assert_eq!(host_requests(3), 8);
+        // A count that cannot be a request count saturates instead of wrapping.
+        assert_eq!(host_requests(usize::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn days_inclusive_counts_both_ends() {
+        assert_eq!(
+            days_inclusive(date!(2026 - 01 - 05), date!(2026 - 01 - 05)),
+            1
+        );
+        assert_eq!(
+            days_inclusive(date!(2026 - 01 - 05), date!(2026 - 01 - 07)),
+            3
+        );
+    }
+
+    #[test]
+    fn every_broker_failure_reduces_to_a_kind_and_a_status() {
+        let cases = [
+            (
+                TinkoffError::Unreachable {
+                    status: Some(503),
+                    attempts: 3,
+                    retry_after: std::time::Duration::from_secs(5),
+                },
+                "unreachable",
+                Some(503),
+            ),
+            (
+                TinkoffError::Unreachable {
+                    status: None,
+                    attempts: 1,
+                    retry_after: std::time::Duration::ZERO,
+                },
+                "unreachable",
+                None,
+            ),
+            (
+                TinkoffError::RequestCeiling { ceiling: 10 },
+                "request_ceiling",
+                None,
+            ),
+            (TinkoffError::InvalidToken, "invalid_token", None),
+            (
+                TinkoffError::MethodUnavailable {
+                    method: Method::Portfolio,
+                    environment: Environment::Prod,
+                },
+                "method_unavailable",
+                None,
+            ),
+            (
+                TinkoffError::UnexpectedStatus {
+                    status: 418,
+                    body: "private body".to_owned(),
+                },
+                "unexpected_status",
+                Some(418),
+            ),
+            (TinkoffError::PartialResponse, "partial_response", None),
+            (TinkoffError::MalformedResponse, "malformed_response", None),
+            (
+                TinkoffError::RequestSerialization,
+                "request_serialization",
+                None,
+            ),
+            (
+                TinkoffError::Transport(iaam_http::HttpError::Network),
+                "transport",
+                None,
+            ),
+            (
+                TinkoffError::Gateway(GatewayError::SecondGateway),
+                "gateway",
+                None,
+            ),
+        ];
+        for (error, kind, status) in cases {
+            let view = error_view(&error);
+            assert_eq!(view["error_kind"], kind, "{kind}");
+            assert_eq!(
+                view["status_code"],
+                status.map_or(Value::Null, |status| json!(status)),
+                "{kind}"
+            );
+            assert!(!view.to_string().contains("private body"), "no body");
+        }
+    }
+
+    #[test]
+    fn an_amount_is_units_and_nanos_in_minor_units() {
+        assert_eq!(
+            amount_minor(&json!({"units": "12", "nano": 0})),
+            Some(1_200)
+        );
+        assert_eq!(amount_minor(&json!({"units": "-3", "nano": 0})), Some(-300));
+        // A nano is a billionth and a minor unit a hundredth: it truncates to
+        // the hundredth, which is all the bucket needs.
+        assert_eq!(
+            amount_minor(&json!({"units": "1", "nano": 990_000_000})),
+            Some(199)
+        );
+        assert_eq!(amount_minor(&json!({"nano": 0})), Some(0));
+        assert_eq!(
+            amount_minor(&json!({"units": "not a number", "nano": 0})),
+            None
+        );
+        assert_eq!(
+            amount_minor(&json!({"units": "9223372036854775807", "nano": 0})),
+            None,
+            "an amount that overflows a minor unit is not guessed"
+        );
+    }
+
+    #[test]
+    fn money_is_a_currency_and_its_minor_amount_or_nothing() {
+        assert_eq!(
+            money(Some(&json!({"units": "5", "nano": 0, "currency": "rub"}))),
+            Some(("RUB".to_owned(), 500))
+        );
+        assert_eq!(money(Some(&json!({"units": "5", "nano": 0}))), None);
+        assert_eq!(
+            money(Some(&json!({"units": "5", "nano": 0, "currency": 7}))),
+            None
+        );
+        assert_eq!(money(None), None);
+    }
+
+    #[test]
+    fn broker_cash_rows_keep_only_currency_positions_and_sum_them() {
+        let body = json!({
+            "positions": [
+                {"instrumentType": "currency", "currency": "rub",
+                 "quantity": {"units": "10", "nano": 0}},
+                {"instrumentType": "currency", "currency": "rub",
+                 "quantity": {"units": "5", "nano": 0}},
+                {"instrumentType": "currency", "currency": "usd",
+                 "quantity": {"units": "2", "nano": 0}},
+                {"instrumentType": "share", "currency": "rub",
+                 "quantity": {"units": "999", "nano": 0}},
+                {"instrumentType": "currency", "quantity": {"units": "1", "nano": 0}},
+                {"instrumentType": "currency", "currency": "rub"},
+            ]
+        })
+        .to_string();
+        let rows = broker_cash_rows(&body);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.currency.as_str(), row.minor))
+                .collect::<Vec<_>>(),
+            vec![("RUB", 1_500), ("USD", 200)]
+        );
+        assert!(broker_cash_rows("not json").is_empty());
+        assert!(broker_cash_rows("{}").is_empty());
+    }
+
+    #[test]
+    fn broker_operation_rows_name_the_kind_and_keep_the_payment() {
+        let body = json!({"operations": [
+            {"id": "private-id", "operationType": "OPERATION_TYPE_BUY",
+             "payment": {"units": "-7", "nano": 0, "currency": "rub"}},
+            {"id": "", "operationType": UNKNOWN_CODE},
+            {"operationType": "OPERATION_TYPE_BUY",
+             "payment": {"units": "1", "nano": 0}},
+        ]})
+        .to_string();
+        let rows = broker_operation_rows(&body);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].kind, "buy");
+        assert_eq!(rows[0].currency, "RUB");
+        assert_eq!(rows[0].payment, Some(-700));
+        assert_eq!(rows[0].operation_id.as_deref(), Some("private-id"));
+        assert_eq!(rows[1].kind, "other");
+        assert_eq!(rows[1].payment, None);
+        assert_eq!(rows[1].operation_id, None, "an empty id is no id");
+        assert_eq!(rows[2].payment, None, "a payment without currency is none");
+        assert!(broker_operation_rows("not json").is_empty());
+        assert!(broker_operation_rows("{}").is_empty());
+    }
+
+    #[test]
+    fn every_payload_variant_has_a_kind_code_and_an_unknown_one_is_other() {
+        let known = [
+            "CurrencyExchange",
+            "Deposit",
+            "Withdrawal",
+            "Refund",
+            "Transfer",
+            "OwnAccountMovement",
+            "Buy",
+            "Sell",
+            "SecuritiesTransferOut",
+            "Income",
+            "Fee",
+            "Tax",
+            "OpeningCash",
+            "StatedSecuritiesValue",
+            "OpeningPosition",
+            "Valuation",
+        ];
+        let mut codes = std::collections::BTreeSet::new();
+        for variant in known {
+            let code = operation_kind_code(variant);
+            assert_ne!(code, "other", "{variant} must be named");
+            assert!(codes.insert(code), "{variant} shares a code");
+        }
+        assert_eq!(operation_kind_code("Invented"), "other");
+    }
+
+    #[test]
+    fn payment_sign_follows_the_operation_kind() {
+        for kind in ["deposit", "refund", "income", "sell"] {
+            assert_eq!(payment_sign(kind, None), "positive", "{kind}");
+        }
+        for kind in ["withdrawal", "transfer", "fee", "buy"] {
+            assert_eq!(payment_sign(kind, None), "negative", "{kind}");
+        }
+        for kind in ["tax", "opening_cash", "stated_securities_value"] {
+            assert_eq!(payment_sign(kind, None), "unknown", "{kind}");
+            assert_eq!(
+                payment_sign(kind, Some(&json!({"amount_minor": -5}))),
+                "negative",
+                "{kind}"
+            );
+            assert_eq!(
+                payment_sign(kind, Some(&json!({"amount_minor": 5}))),
+                "positive",
+                "{kind}"
+            );
+        }
+        assert_eq!(payment_sign("own_account_movement", None), "unknown");
+        assert_eq!(
+            payment_sign("own_account_movement", Some(&json!({"movement": "in"}))),
+            "positive"
+        );
+        assert_eq!(
+            payment_sign("own_account_movement", Some(&json!({"movement": "out"}))),
+            "negative"
+        );
+        assert_eq!(payment_sign("currency_exchange", None), "both");
+        for kind in ["securities_transfer_out", "opening_position", "valuation"] {
+            assert_eq!(payment_sign(kind, None), "none", "{kind}");
+        }
+        assert_eq!(payment_sign("invented", None), "unknown");
+    }
+
+    #[test]
+    fn operation_day_prefers_the_trade_date() {
+        assert_eq!(
+            operation_day(&json!({"settled": "2026-01-09", "trade": "2026-01-05"})),
+            Some(date!(2026 - 01 - 05))
+        );
+        assert_eq!(
+            operation_day(&json!({"paid": "2026-01-07"})),
+            Some(date!(2026 - 01 - 07))
+        );
+        assert_eq!(operation_day(&json!({"settled": "not a date"})), None);
+        assert_eq!(operation_day(&json!({})), None);
+    }
+
+    fn copy_with_withdrawal(day: &str, instrument: &str, quantity: &str) -> CopyRows {
+        CopyRows {
+            account: invented_account(1),
+            refusals: Vec::new(),
+            events: Vec::new(),
+            withdrawals: vec![DiagnosticSecurityLeg {
+                account: invented_account(1),
+                instrument: instrument.to_owned(),
+                quantity: quantity.to_owned(),
+                day: day.to_owned(),
+            }],
+            cash: Vec::new(),
+            instrument_kinds: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn withdrawal_window_names_the_nearest_withdrawal_of_the_same_instrument() {
+        let account = copy_with_withdrawal("2026-01-05", "instrument", "-1");
+        let payload = json!({"dates": {"trade": "2026-01-05"}});
+        assert_eq!(
+            withdrawal_window(Some("instrument"), &Some(payload.clone()), &account),
+            "same_day"
+        );
+        assert_eq!(
+            withdrawal_window(None, &Some(payload.clone()), &account),
+            "instrument_absent"
+        );
+        assert_eq!(
+            withdrawal_window(Some("instrument"), &Some(json!({})), &account),
+            "date_absent"
+        );
+        assert_eq!(
+            withdrawal_window(Some("other"), &Some(payload.clone()), &account),
+            "none",
+            "another instrument's withdrawal is not this one's"
+        );
+        // A receipt is no withdrawal.
+        let receipt = copy_with_withdrawal("2026-01-05", "instrument", "1");
+        assert_eq!(
+            withdrawal_window(Some("instrument"), &Some(payload.clone()), &receipt),
+            "none"
+        );
+        for (day, bucket) in [
+            ("2026-01-08", "1_to_7_days"),
+            ("2026-01-16", "8_to_30_days"),
+            ("2026-02-20", "31_to_60_days"),
+            ("2026-04-01", "none"),
+        ] {
+            let account = copy_with_withdrawal(day, "instrument", "-1");
+            assert_eq!(
+                withdrawal_window(Some("instrument"), &Some(payload.clone()), &account),
+                bucket,
+                "{day}"
+            );
+        }
     }
 }

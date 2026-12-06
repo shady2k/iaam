@@ -2740,6 +2740,29 @@ fn wait_for_file(path: &Path, child: &mut Child, what: &str) {
     }
 }
 
+/// Publishes an inter-process marker atomically: a reader that finds the path
+/// finds all of its contents. The sibling temporary file shares the target's
+/// directory, so the rename stays within one filesystem, and the target only
+/// appears once every byte has reached it. A non-atomic write leaves a reader
+/// that polls for the path (see `wait_for_file`) able to observe the empty file
+/// between creation and the first written byte, and a reader that then kills
+/// the writer keeps it empty forever.
+fn write_marker(path: &Path, contents: &str, what: &str) {
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .unwrap_or_else(|| panic!("{what}: marker path has no file name"));
+    let temporary = path.with_file_name(format!(
+        ".{}.{}-{sequence}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    std::fs::write(&temporary, contents)
+        .unwrap_or_else(|error| panic!("{what}: write temporary marker: {error}"));
+    std::fs::rename(&temporary, path)
+        .unwrap_or_else(|error| panic!("{what}: publish marker: {error}"));
+}
+
 fn process_record_text(records: &[SendRecord], locally_refused: usize) -> String {
     let mut text = String::new();
     for record in records {
@@ -2870,8 +2893,7 @@ async fn process_child() {
             )
             .await
             .unwrap_or_else(|error| panic!("owner send: {error}"));
-        std::fs::write(&ready, "ready")
-            .unwrap_or_else(|error| panic!("owner ready marker: {error}"));
+        write_marker(&ready, "ready", "owner ready marker");
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done.exists() {
             assert!(
@@ -2883,8 +2905,7 @@ async fn process_child() {
         let records = records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::fs::write(&result, process_record_text(&records, 0))
-            .unwrap_or_else(|error| panic!("owner result: {error}"));
+        write_marker(&result, &process_record_text(&records, 0), "owner result");
         return;
     }
 
@@ -2921,9 +2942,8 @@ async fn process_child() {
     let records = records
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    std::fs::write(&result, process_record_text(&records, 1))
-        .unwrap_or_else(|error| panic!("contender result: {error}"));
-    std::fs::write(&done, "done").unwrap_or_else(|error| panic!("contender done marker: {error}"));
+    write_marker(&result, &process_record_text(&records, 1), "contender result");
+    write_marker(&done, "done", "contender done marker");
 }
 
 fn process_measurements() -> (Measurements, Measurements) {
@@ -3055,8 +3075,7 @@ async fn killed_process_child() {
         Destination::TinkoffSandbox.base_url(),
         "OperationsService",
     );
-    std::fs::write(&record, line)
-        .unwrap_or_else(|error| panic!("write killed-process record: {error}"));
+    write_marker(&record, &line, "killed-process record");
     std::future::pending::<()>().await;
 }
 

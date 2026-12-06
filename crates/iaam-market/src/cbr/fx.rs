@@ -341,12 +341,19 @@ fn field_for(name: &[u8]) -> Option<Field> {
 }
 
 /// Parse unambiguous CBR accounting prices for one gram of gold.
+///
+/// A date whose buy and sell prices disagree, or that carries no pair of
+/// prices at all, states no single accounting price: that date is skipped and
+/// the rest of the series is published. Refusing the whole response would hide
+/// every other day the source answered unambiguously. Only a response that has
+/// nothing left after the skips is refused.
 pub fn parse_gold(xml: &str, observed_at: ObservedAt) -> Result<Vec<FxObservation>, MarketError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut record: Option<(String, Date, Option<Decimal>, Option<Decimal>)> = None;
     let mut field = None;
     let mut rows = Vec::new();
+    let mut skipped = 0_usize;
     loop {
         match reader.read_event() {
             Ok(Event::Start(start)) if start.name().as_ref() == b"Record" => {
@@ -377,27 +384,28 @@ pub fn parse_gold(xml: &str, observed_at: ObservedAt) -> Result<Vec<FxObservatio
                 let (code, date, buy, sell) = record.take().ok_or_else(|| {
                     MarketError::Malformed("closed incomplete metal record".into())
                 })?;
-                if code == "1" {
-                    let (Some(buy), Some(sell)) = (buy, sell) else {
-                        return Err(MarketError::Malformed(
-                            "gold record missing Buy or Sell".into(),
-                        ));
-                    };
-                    if buy != sell || buy <= Decimal::ZERO {
-                        return Err(MarketError::Malformed(
-                            "ambiguous gold accounting price".into(),
-                        ));
-                    }
-                    rows.push(FxObservation {
-                        from: CurrencyCode::Xau,
-                        to: CurrencyCode::Rub,
-                        trade_date: TradeDate(date),
-                        observed_at,
-                        nominal: 1,
-                        value: Dec::new(buy),
-                        unit_rate: Dec::new(buy),
-                    });
+                // The metals file lists several metals; gold is the only one
+                // the core prices, and the others are not a defect in it.
+                if code != "1" {
+                    continue;
                 }
+                let unambiguous = match (buy, sell) {
+                    (Some(buy), Some(sell)) if buy == sell && buy > Decimal::ZERO => Some(buy),
+                    _ => None,
+                };
+                let Some(price) = unambiguous else {
+                    skipped += 1;
+                    continue;
+                };
+                rows.push(FxObservation {
+                    from: CurrencyCode::Xau,
+                    to: CurrencyCode::Rub,
+                    trade_date: TradeDate(date),
+                    observed_at,
+                    nominal: 1,
+                    value: Dec::new(price),
+                    unit_rate: Dec::new(price),
+                });
             }
             Ok(Event::End(_)) => field = None,
             Ok(Event::Eof) => break,
@@ -407,6 +415,11 @@ pub fn parse_gold(xml: &str, observed_at: ObservedAt) -> Result<Vec<FxObservatio
     }
     if record.is_some() {
         return Err(MarketError::Malformed("truncated metal record".into()));
+    }
+    if rows.is_empty() && skipped > 0 {
+        return Err(MarketError::Malformed(
+            "no unambiguous gold accounting price".into(),
+        ));
     }
     Ok(rows)
 }
@@ -658,8 +671,38 @@ mod tests {
         assert_eq!(rows[0].to, CurrencyCode::Rub);
         assert_eq!(rows[0].nominal, 1);
         assert_eq!(rows[0].unit_rate.inner().to_string(), "5000.00");
-        let divergent = xml.replace("<Sell>5000,00</Sell>", "<Sell>5001,00</Sell>");
-        assert!(parse_gold(&divergent, observed()).is_err());
+    }
+
+    /// One date that names no single accounting price costs that date, not the
+    /// series: the source answered several dates, and the others are exact.
+    #[test]
+    fn a_divergent_gold_date_is_skipped_and_the_rest_is_published() {
+        let xml = r#"<Metall>
+            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5001,00</Sell></Record>
+            <Record Date="08.12.2026" Code="1"><Buy>5100,00</Buy><Sell>5100,00</Sell></Record>
+        </Metall>"#;
+        let rows = parse_gold(xml, observed()).expect("the unambiguous dates");
+        let dates: Vec<Date> = rows.iter().map(|row| row.trade_date.0).collect();
+        assert_eq!(dates, vec![date!(2026 - 12 - 04), date!(2026 - 12 - 08)]);
+
+        // A date carrying no pair of prices at all is the same kind of gap.
+        let incomplete = r#"<Metall>
+            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy></Record>
+        </Metall>"#;
+        assert_eq!(
+            parse_gold(incomplete, observed())
+                .expect("the complete date")
+                .len(),
+            1
+        );
+
+        // Nothing left after the skip is a refusal, not an empty series.
+        let all_divergent = r#"<Metall>
+            <Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5001,00</Sell></Record>
+        </Metall>"#;
+        assert!(parse_gold(all_divergent, observed()).is_err());
     }
 
     #[test]

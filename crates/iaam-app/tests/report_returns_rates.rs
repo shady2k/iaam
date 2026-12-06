@@ -2,19 +2,27 @@
 //!
 //! Which rate a day gets, and what stays a refusal, is decided here against a
 //! real store and the real scenario: an exact observation of the day wins, a
-//! day without one borrows the last earlier rate only when a successful revised
-//! daily run proves the source published nothing in between, gold is never
-//! borrowed from a currency rule, and a rate dated after the report day is
-//! never used.
+//! day without one borrows the last earlier rate of its own pair only when the
+//! merged coverage of successful runs proves the source published nothing in
+//! between, and a rate dated after the report day is never used. The queue
+//! sequence at the end runs the real sync, one sheet window at a time, because
+//! a single wide run is not what the instance does.
 
 use std::str::FromStr;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use iaam_app::AppServices;
 use iaam_app::adapters::sqlite::SqliteAdapter;
-use iaam_app::ports::{AccountView, Clock, CustodyUpsert, InstrumentUpsert, Principal, Scope};
+use iaam_app::error::AppError;
+use iaam_app::jobs::{MarketSchedule, ScheduleState};
+use iaam_app::ports::{
+    AccountView, Clock, CustodyUpsert, InstrumentUpsert, OutboundHttp, OutboundResponse, Principal,
+    Scope,
+};
 use iaam_app::scenarios::market_reference::{MarketFxQuery, list_market_fx};
 use iaam_app::scenarios::reports::{HeldScope, ReturnsQuery, returns};
+use iaam_app::sync::{MarketSource, MarketSyncRequest, sync_market};
 use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
 use iaam_core::custody::CustodyOrigin;
 use iaam_core::event::provenance::ParserVersion;
@@ -24,6 +32,7 @@ use iaam_core::money::CurrencyCode;
 use iaam_core::numeric::decimal::Dec;
 use iaam_core::returns::{NotComputable, ReturnsReport};
 use iaam_core::valuation::{FxSource, FxTable};
+use iaam_http::HttpRequest;
 use iaam_ingest::dedup::IdentityScope;
 use iaam_ingest::normalize;
 use iaam_ingest::operation::{
@@ -49,17 +58,48 @@ impl Clock for FixedClock {
     }
 }
 
-async fn services(custody_places: &[CustodyRecord]) -> AppServices {
-    let store =
-        SqliteStore::open_in_memory().unwrap_or_else(|error| panic!("memory store: {error}"));
+/// A directory the test owns, removed when it ends.
+///
+/// The market store is a second connection to the same database, as an instance
+/// has it (ADR 0042): the sync publishes through the main connection while the
+/// report reads through the market one, and both must see the same rows.
+struct Scratch {
+    directory: std::path::PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        let directory = std::env::temp_dir().join(format!("iaam-returns-rates-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        Self { directory }
+    }
+
+    fn database(&self) -> std::path::PathBuf {
+        self.directory.join("iaam.sqlite")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+async fn services(custody_places: &[CustodyRecord]) -> (AppServices, Arc<SqliteAdapter>, Scratch) {
+    let scratch = Scratch::new();
+    let path = scratch.database();
+    let store = SqliteStore::open(&path).unwrap_or_else(|error| panic!("store: {error}"));
     let adapter = Arc::new(SqliteAdapter::new(store));
-    let services = AppServices::new(
+    let market = SqliteStore::open_existing(&path)
+        .unwrap_or_else(|error| panic!("market connection: {error}"));
+    let mut services = AppServices::new(
         adapter.clone(),
         adapter.clone(),
         adapter.clone(),
-        adapter,
+        adapter.clone(),
         Arc::new(FixedClock(date!(2026 - 08 - 26))),
     );
+    services.market_store = Arc::new(tokio::sync::Mutex::new(market));
     for place in custody_places {
         services
             .directory
@@ -75,7 +115,7 @@ async fn services(custody_places: &[CustodyRecord]) -> AppServices {
             .await
             .unwrap_or_else(|error| panic!("insert custody place: {error}"));
     }
-    services
+    (services, adapter, scratch)
 }
 
 fn principal(owner: OwnerId) -> Principal {
@@ -310,6 +350,11 @@ struct Fixture {
     account: AccountId,
     contour: ContourDefinition,
     services: AppServices,
+    /// The same store through the port the market sync writes with: the queue
+    /// sequence test drives real runs and then reads the report from it.
+    adapter: Arc<SqliteAdapter>,
+    /// Keeps the database file alive for the test's duration.
+    scratch: Scratch,
 }
 
 async fn fixture() -> Fixture {
@@ -317,7 +362,7 @@ async fn fixture() -> Fixture {
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
     let custody = CustodyId::new_random();
-    let services = services(&[CustodyRecord {
+    let (services, adapter, scratch) = services(&[CustodyRecord {
         id: custody,
         owner,
         title: "Main Custody".to_owned(),
@@ -350,6 +395,8 @@ async fn fixture() -> Fixture {
         account,
         contour,
         services,
+        adapter,
+        scratch,
     }
 }
 
@@ -608,21 +655,29 @@ async fn a_future_rate_is_never_used() {
 }
 
 #[tokio::test]
-async fn gold_is_read_per_gram_and_never_carried() {
+async fn gold_carries_its_own_evidenced_rate_and_refuses_without_it() {
     let fixture = fixture().await;
-    // A thousand dollars and one gram of gold, both from outside.
+    // A thousand dollars and one gram of gold arrive from outside on a Monday.
     fixture
-        .deposit(dollars(100_000), date!(2026 - 08 - 20))
+        .deposit(dollars(100_000), date!(2026 - 08 - 03))
         .await;
     fixture
         .deposit(
             OperationKind::Deposit {
-                amount_minor: 1,
+                amount_minor: 10_000,
                 currency: CurrencyCode::Xau,
             },
-            date!(2026 - 08 - 20),
+            date!(2026 - 08 - 03),
         )
         .await;
+    seed_rates(
+        &fixture.services,
+        VERIFIED_DAILY_SERIES,
+        (CurrencyCode::Usd, CurrencyCode::Rub),
+        (date!(2026 - 08 - 03), date!(2026 - 08 - 03)),
+        &[(date!(2026 - 08 - 03), "80")],
+    )
+    .await;
     seed_rates(
         &fixture.services,
         VERIFIED_DAILY_SERIES,
@@ -635,8 +690,16 @@ async fn gold_is_read_per_gram_and_never_carried() {
         ],
     )
     .await;
-    // The accounting price of one gram, published on Friday and evidenced
-    // through Monday exactly as the currencies' run is.
+    // Gold is decided on the metals rows alone: Monday's gram price, and
+    // Friday's published by a run that settled through Monday.
+    seed_rates(
+        &fixture.services,
+        "XAU:RUB",
+        (CurrencyCode::Xau, CurrencyCode::Rub),
+        (date!(2026 - 08 - 03), date!(2026 - 08 - 03)),
+        &[(date!(2026 - 08 - 03), "4900")],
+    )
+    .await;
     seed_rates(
         &fixture.services,
         "XAU:RUB",
@@ -665,15 +728,200 @@ async fn gold_is_read_per_gram_and_never_carried() {
         "market/fx answers roubles per gram"
     );
 
-    // Saturday: the currencies would carry Friday's rate, gold must not.
-    let report = fixture.returns_as_of(date!(2026 - 08 - 22)).await;
-
+    // Saturday has no gold price of its own; Friday's is carried on the
+    // metals series' own coverage.
+    let saturday = fixture.returns_as_of(date!(2026 - 08 - 22)).await;
     assert_eq!(
-        report.terminal_value.reason(),
+        saturday.terminal_value,
+        iaam_core::returns::Computed::Value(dec("87281.39")),
+        "1000 USD at 82, one gram at 5000, and the share"
+    );
+    assert!(
+        saturday.xirr.value().is_some(),
+        "the carried gram price makes the rate computable: {:?}",
+        saturday.xirr
+    );
+
+    // A week later the dollars are still covered and gold is not: the pair
+    // fails on its own evidence, not on the currencies'.
+    seed_rates(
+        &fixture.services,
+        VERIFIED_DAILY_SERIES,
+        (CurrencyCode::Usd, CurrencyCode::Rub),
+        (date!(2026 - 08 - 25), date!(2026 - 08 - 28)),
+        &[
+            (date!(2026 - 08 - 25), "83"),
+            (date!(2026 - 08 - 26), "83"),
+            (date!(2026 - 08 - 27), "83"),
+            (date!(2026 - 08 - 28), "83"),
+        ],
+    )
+    .await;
+    let uncovered = fixture.returns_as_of(date!(2026 - 08 - 28)).await;
+    assert_eq!(
+        uncovered.terminal_value.reason(),
         Some(&missing(
             (CurrencyCode::Xau, CurrencyCode::Rub),
-            date!(2026 - 08 - 22)
+            date!(2026 - 08 - 28)
         )),
-        "a weekend without its own accounting price stays uncovered, whatever the currency run covers"
+        "no metals run covers the day, so the gram has no price"
+    );
+}
+
+// ---- the queue's own sequence ----
+
+/// One CBR daily sheet as the source writes it: its own date and one rate.
+fn daily_sheet(day: Date, usd_rate: &str) -> Vec<u8> {
+    format!(
+        "<ValCurs Date=\"{:02}.{:02}.{}\"><Valute ID=\"R01235\"><CharCode>USD</CharCode>\
+         <Nominal>1</Nominal><Value>{usd_rate}</Value><VunitRate>{usd_rate}</VunitRate>\
+         </Valute></ValCurs>",
+        day.day(),
+        day.month() as u8,
+        day.year()
+    )
+    .into_bytes()
+}
+
+/// The date a daily-sheet request asks for.
+fn requested_day(url: &str) -> Date {
+    let raw = url
+        .split("date_req=")
+        .nth(1)
+        .expect("a daily request names a date")
+        .split('&')
+        .next()
+        .expect("a date")
+        .replace("%2F", "/");
+    let mut parts = raw
+        .split('/')
+        .map(|part| part.parse::<u32>().expect("number"));
+    let (day, month, year) = (
+        parts.next().expect("day"),
+        parts.next().expect("month"),
+        parts.next().expect("year"),
+    );
+    Date::from_calendar_date(
+        i32::try_from(year).expect("year"),
+        time::Month::try_from(u8::try_from(month).expect("month")).expect("month"),
+        u8::try_from(day).expect("day"),
+    )
+    .expect("a calendar date")
+}
+
+/// The CBR's daily sheets for the week the queue sequence covers.
+///
+/// Saturday published a sheet of its own with a Saturday effective rate;
+/// Sunday and Monday have none, so the source answers Saturday's for both —
+/// the holiday shape the queue has to settle rather than consume.
+struct CbrSheets;
+
+#[async_trait]
+impl OutboundHttp for CbrSheets {
+    async fn send(&self, request: HttpRequest) -> Result<OutboundResponse, AppError> {
+        let url = request.url();
+        assert!(
+            url.contains("/scripts/XML_daily.asp"),
+            "the queue asked for {url}"
+        );
+        let day = requested_day(&url);
+        let sheet = match day {
+            d if d == date!(2026 - 08 - 23) || d == date!(2026 - 08 - 24) => date!(2026 - 08 - 22),
+            other => other,
+        };
+        let usd_rate = match sheet {
+            d if d == date!(2026 - 08 - 22) => "90,0000",
+            d if d == date!(2026 - 08 - 25) => "85,0000",
+            _ => "80,0000",
+        };
+        Ok(OutboundResponse {
+            status: 200,
+            body: daily_sheet(sheet, usd_rate),
+            raw_hash: "a".repeat(64),
+        })
+    }
+}
+
+/// The ordinary queue cycle, not one wide run: the sheet's window is one day
+/// at a time, so the run that carries Friday's rate covers Friday alone and
+/// the weekend is settled by a later one. The report must still carry the
+/// rate onto Sunday and Monday; a day no run covers stays a refusal.
+#[tokio::test]
+async fn the_queue_sequence_carries_the_weekend_rate_into_the_report() {
+    let fixture = fixture().await;
+    fixture
+        .deposit(dollars(100_000), date!(2026 - 08 - 14))
+        .await;
+
+    let schedule = MarketSchedule::default();
+    let mut state = ScheduleState::never();
+    let mut slots: Vec<(Date, &'static str)> = Vec::new();
+    for slot in [
+        date!(2026 - 08 - 21),
+        date!(2026 - 08 - 22),
+        date!(2026 - 08 - 23),
+        date!(2026 - 08 - 24),
+        date!(2026 - 08 - 25),
+    ] {
+        let (from, to) = schedule
+            .sheet_window(slot, &state)
+            .unwrap_or_else(|| panic!("the slot lost its window: {slot}"));
+        let result = sync_market(
+            fixture.adapter.as_ref(),
+            &CbrSheets,
+            MarketSyncRequest {
+                source: MarketSource::CbrDaily,
+                from,
+                to,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("sync {slot}: {error}"));
+        slots.push((slot, result.status()));
+        // The queue advances its boundary on publication alone.
+        if result.published() {
+            state = ScheduleState::after(slot);
+        }
+    }
+    assert_eq!(
+        slots,
+        vec![
+            (date!(2026 - 08 - 21), "succeeded"),
+            (date!(2026 - 08 - 22), "succeeded"),
+            (date!(2026 - 08 - 23), "partial"),
+            (date!(2026 - 08 - 24), "partial"),
+            (date!(2026 - 08 - 25), "succeeded"),
+        ],
+        "the weekend slots published nothing and Tuesday settled them"
+    );
+
+    // Sunday: Saturday's rate is carried, and the report answers.
+    let sunday = fixture.returns_as_of(date!(2026 - 08 - 23)).await;
+    assert_eq!(
+        sunday.terminal_value,
+        iaam_core::returns::Computed::Value(dec("90281.39")),
+        "1000 USD at Saturday's 90, plus the share"
+    );
+
+    // Monday: the same carried rate, and the rate itself is computable.
+    let monday = fixture.returns_as_of(date!(2026 - 08 - 24)).await;
+    assert_eq!(
+        monday.terminal_value,
+        iaam_core::returns::Computed::Value(dec("90281.39"))
+    );
+    assert!(
+        monday.xirr.value().is_some(),
+        "the carried rate is enough for the rate: {:?}",
+        monday.xirr
+    );
+
+    // A day after every run's coverage stays a refusal.
+    let uncovered = fixture.returns_as_of(date!(2026 - 08 - 28)).await;
+    assert_eq!(
+        uncovered.terminal_value.reason(),
+        Some(&missing(
+            (CurrencyCode::Usd, CurrencyCode::Rub),
+            date!(2026 - 08 - 28)
+        ))
     );
 }

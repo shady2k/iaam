@@ -1625,22 +1625,19 @@ async fn official_fx_table(
         for &date in dates {
             // An exact rate is always the answer, and a rate dated after the
             // day is never one: the search below stops at the day itself.
-            // A day without a rate of its own borrows the last earlier one
-            // only when the store holds the source's evidence that nothing
-            // was published in between — the coverage of a successful
-            // revised daily run over `rate_date..date` that carries a row on
-            // `rate_date`. The weekday is not evidence (ALX-2970): Saturday
-            // is not a licence to carry, and Monday is not one either.
+            // A day without a rate of its own borrows the last earlier one of
+            // the same pair only when the store holds the source's evidence
+            // that nothing was published for that pair in between — the merged
+            // coverage of successful runs that published it, not one run's and
+            // not the weekday's (ALX-2970, ALX-2993). Each pair is decided on
+            // its own evidence, so a currency's runs say nothing about gold and
+            // the metals series says nothing about a currency.
             let selected = match rates.get(&date) {
                 Some(rate) => Some(*rate),
-                // Gold's accounting price is published for the days the source
-                // publishes it, and a currency's carry rule says nothing about
-                // it: a weekend without its own gold price stays uncovered.
-                None if from == CurrencyCode::Xau => None,
                 None => match rates.range(..date).next_back() {
                     Some((&previous, &rate))
                         if store
-                            .cbr_verified_weekend(
+                            .cbr_carry_evidenced(
                                 (from_code, to_code),
                                 previous,
                                 date,

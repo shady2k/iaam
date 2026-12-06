@@ -3725,10 +3725,11 @@ fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Cov
     };
     let to = published_through.unwrap_or(request.to);
     Coverage {
-        from: if matches!(
-            request.source,
-            MarketSource::CbrDaily | MarketSource::CbrGold
-        ) {
+        // Only the daily sheet files one day at a time; a range source covers
+        // the span it asked for as far as it published, so a metals run that
+        // answers Thursday through Monday covers Thursday through Monday and
+        // not just its last rate date.
+        from: if matches!(request.source, MarketSource::CbrDaily) {
             to
         } else {
             request.from
@@ -4340,7 +4341,7 @@ mod market_tests {
         let knowledge = "9999-12-31T23:59:59Z";
         assert!(
             reader
-                .cbr_verified_weekend(
+                .cbr_carry_evidenced(
                     ("USD", "RUB"),
                     date!(2026 - 08 - 22),
                     date!(2026 - 08 - 23),
@@ -4350,7 +4351,7 @@ mod market_tests {
         );
         assert!(
             !reader
-                .cbr_verified_weekend(
+                .cbr_carry_evidenced(
                     ("XAU", "RUB"),
                     date!(2026 - 08 - 22),
                     date!(2026 - 08 - 23),
@@ -4360,7 +4361,7 @@ mod market_tests {
         );
         assert!(
             !reader
-                .cbr_verified_weekend(
+                .cbr_carry_evidenced(
                     ("USD", "RUB"),
                     date!(2026 - 08 - 22),
                     date!(2026 - 08 - 25),
@@ -4418,13 +4419,13 @@ mod market_tests {
         for weekend in [date!(2026 - 08 - 22), date!(2026 - 08 - 23)] {
             assert!(
                 reader
-                    .cbr_verified_weekend(("USD", "RUB"), date!(2026 - 08 - 21), weekend, knowledge)
+                    .cbr_carry_evidenced(("USD", "RUB"), date!(2026 - 08 - 21), weekend, knowledge)
                     .expect("weekend evidence"),
                 "Friday's rate is carried over {weekend}, evidenced by the run's coverage"
             );
             assert!(
                 !reader
-                    .cbr_verified_weekend(("XAU", "RUB"), date!(2026 - 08 - 21), weekend, knowledge)
+                    .cbr_carry_evidenced(("XAU", "RUB"), date!(2026 - 08 - 21), weekend, knowledge)
                     .expect("gold evidence"),
                 "a currency's weekend evidence says nothing about gold"
             );
@@ -4462,7 +4463,7 @@ mod market_tests {
         assert!(
             !disk
                 .reader()
-                .cbr_verified_weekend(
+                .cbr_carry_evidenced(
                     ("USD", "RUB"),
                     date!(2026 - 08 - 21),
                     date!(2026 - 08 - 22),
@@ -4517,13 +4518,85 @@ mod market_tests {
                 .into_bytes(),
             status: 200,
         };
+        let refused = sync_market(&disk.adapter, &bad, request())
+            .await
+            .expect("refusal");
+        assert_eq!(refused.status(), "partial");
+        assert_eq!(refused.reason_code, Some("malformed_response"));
+
+        // One divergent date costs that date alone: the source's other days
+        // are exact and are published.
+        let mixed = br#"<Metall>
+            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="05.12.2026" Code="1"><Buy>5002,00</Buy><Sell>5001,00</Sell></Record>
+        </Metall>"#;
+        let transport = FixtureTransport {
+            body: mixed.to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrGold,
+                from: date!(2026 - 12 - 04),
+                to: date!(2026 - 12 - 05),
+            },
+        )
+        .await
+        .expect("the unambiguous date");
+        assert_eq!(result.status(), "succeeded");
+        assert_eq!(result.rows, 1, "only the date that names one price");
+    }
+
+    /// A metals answer is a range: it names every date it published, so its
+    /// coverage runs from the requested start to the last published date — a
+    /// run that covered only its own last date would leave every earlier day
+    /// looking unpublished.
+    #[tokio::test]
+    async fn a_gold_range_run_covers_from_the_requested_start() {
+        let disk = Disk::new();
+        let body = br#"<Metall>
+            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="05.12.2026" Code="1"><Buy>5001,00</Buy><Sell>5001,00</Sell></Record>
+            <Record Date="07.12.2026" Code="1"><Buy>5002,00</Buy><Sell>5002,00</Sell></Record>
+        </Metall>"#;
+        let transport = FixtureTransport {
+            body: body.to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrGold,
+                from: date!(2026 - 12 - 04),
+                to: date!(2026 - 12 - 07),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "succeeded");
+        assert_eq!(result.rows, 3);
         assert_eq!(
-            sync_market(&disk.adapter, &bad, request())
-                .await
-                .expect("refusal")
-                .status(),
-            "partial"
+            result.covered,
+            Some(Coverage {
+                from: date!(2026 - 12 - 04),
+                to: date!(2026 - 12 - 07),
+            }),
+            "the span the answer settled, not its last date twice"
         );
+        let complete = disk
+            .reader()
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("XAU", "RUB"),
+                date!(2026 - 12 - 04),
+                "9999-12-31T23:59:59Z",
+            )
+            .expect("boundary");
+        assert_eq!(complete, Some(date!(2026 - 12 - 07)));
     }
 
     #[tokio::test]

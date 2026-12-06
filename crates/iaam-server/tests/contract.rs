@@ -36544,6 +36544,174 @@ async fn a_cbr_gold_sync_through_the_route_publishes_rubles_per_gram() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The market sync and the market reference read share one database in
+/// production, but the harness keeps the reference read on its own in-memory
+/// store. This harness points both at one file, so a boundary a sync moved is
+/// visible to the read that follows it.
+async fn harness_on_disk_sharing_market_store(
+    http: Arc<dyn OutboundHttp>,
+) -> (Harness, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!("iaam-contract-{}.db", Uuid::new_v4()));
+    let store = SqliteStore::open(&path).expect("file-backed database");
+    let market_store = SqliteStore::open(&path).expect("second connection to the same file");
+    let harness = harness_with_market_store(
+        store,
+        market_store,
+        HarnessSetup {
+            channel_factory: None,
+            provisioned: true,
+            with_account: true,
+            with_broker_access: false,
+            broker_access_broker: None,
+            rate_limit: GENEROUS_RATE_LIMIT,
+            http,
+            broker_gateway: None,
+        },
+    )
+    .await;
+    (harness, path)
+}
+
+/// A CBR date as the source writes it: `DD.MM.YYYY`.
+fn dotted(day: time::Date) -> String {
+    format!(
+        "{:02}.{:02}.{}",
+        day.day(),
+        u8::from(day.month()),
+        day.year()
+    )
+}
+
+/// The CBR answering a day it publishes nothing for with the sheet in effect.
+struct CbrQuietDayFixture {
+    sheet: time::Date,
+}
+
+#[async_trait::async_trait]
+impl OutboundHttp for CbrQuietDayFixture {
+    async fn send(&self, request: iaam_http::HttpRequest) -> Result<OutboundResponse, AppError> {
+        let url = request.url();
+        let body = if url.contains("/scripts/xml_metall.asp") {
+            let dotted = dotted(self.sheet);
+            format!(
+                r#"<Metall><Record Date="{dotted}" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record></Metall>"#
+            )
+            .into_bytes()
+        } else {
+            // The real file, moved to the day it answers for: the entries and
+            // their encoding are what the parser reads.
+            let dotted = dotted(self.sheet);
+            let source = include_bytes!("../../../tests/fixtures/market/cbr-xml-daily.xml");
+            let from = b"26.08.2026";
+            let mut body = Vec::with_capacity(source.len());
+            let mut rest = &source[..];
+            while let Some(at) = rest.windows(from.len()).position(|window| window == from) {
+                body.extend_from_slice(&rest[..at]);
+                body.extend_from_slice(dotted.as_bytes());
+                rest = &rest[at + from.len()..];
+            }
+            body.extend_from_slice(rest);
+            body
+        };
+        Ok(OutboundResponse {
+            status: 200,
+            body,
+            raw_hash: "c".repeat(64),
+        })
+    }
+}
+
+/// A range that ends on a day the CBR publishes nothing for is settled through
+/// that day, and the reference read follows it: both the currency boundary of
+/// the daily series and the gold boundary of the metals series reach the day
+/// the source answered, not the last day that carried a row of its own.
+///
+/// This is the shape the live acceptance of `v0.1.11` asked for: `/v1/market/sync`
+/// answers `succeeded` with the coverage, and `/v1/market/fx` reports
+/// `complete_through` at that day for both pairs.
+#[tokio::test]
+async fn a_quiet_cbr_day_moves_both_completeness_boundaries() {
+    let sheet = OffsetDateTime::now_utc()
+        .to_offset(time::UtcOffset::from_hms(3, 0, 0).expect("Moscow"))
+        .date()
+        - time::Duration::days(1);
+    let quiet = sheet.next_day().expect("a next day");
+    let (harness, path) =
+        harness_on_disk_sharing_market_store(Arc::new(CbrQuietDayFixture { sheet })).await;
+
+    let daily = json!({
+        "source": { "source": "cbr_daily" },
+        "from": sheet.to_string(),
+        "to": quiet.to_string()
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/market/sync", &harness.owner_token, &daily),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "succeeded", "{response}");
+    assert_eq!(
+        response["covered_to"],
+        quiet.to_string(),
+        "the day the source answered is covered: {response}"
+    );
+
+    // The currency sheet never carried gold: before the metals run, the metals
+    // pair has no boundary at all.
+    let (status, series) = call(
+        &harness.router,
+        get(
+            &format!("/v1/market/fx?base=XAU&quote=RUB&from={sheet}&to={quiet}&knowledge_as_of=2099-01-01T00:00:00Z"),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(
+        series["complete_through"],
+        serde_json::Value::Null,
+        "the currency sheet completes no metals pair: {series}"
+    );
+
+    let gold = json!({
+        "source": { "source": "cbr_gold" },
+        "from": sheet.to_string(),
+        "to": quiet.to_string()
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/market/sync", &harness.owner_token, &gold),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "succeeded", "{response}");
+
+    let xau_after = format!(
+        "/v1/market/fx?base=XAU&quote=RUB&from={sheet}&to={quiet}&knowledge_as_of=2099-01-01T00:00:00Z"
+    );
+    let (status, series) = call(&harness.router, get(&xau_after, Some(&harness.owner_token))).await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(
+        series["complete_through"],
+        quiet.to_string(),
+        "the metals series completes the day the file answered: {series}"
+    );
+
+    let usd = format!(
+        "/v1/market/fx?base=USD&quote=RUB&from={sheet}&to={quiet}&knowledge_as_of=2099-01-01T00:00:00Z"
+    );
+    let (status, series) = call(&harness.router, get(&usd, Some(&harness.owner_token))).await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(
+        series["complete_through"],
+        quiet.to_string(),
+        "the daily boundary reaches the day the source answered: {series}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Counts source calls and never answers with anything useful: a test that
 /// expects no outbound request must fail if one happens.
 struct CountingMarketSource {

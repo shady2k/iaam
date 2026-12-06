@@ -7513,6 +7513,20 @@ mod tests {
     use iaam_core::numeric::xirr::SolverRefusal;
     use iaam_core::reconciliation::evidence::{Evidence, Ground, SourceChannel};
 
+    #[test]
+    fn a_cross_currency_disposal_says_which_of_the_two_it_is() {
+        // The sentence is the only thing the owner reads about this gap: it
+        // must say that the realised result is missing and that the quantity
+        // and the cash are not.
+        let text = issue(&MaterialIssue::CrossCurrencyProceeds {
+            account: iaam_core::ids::AccountId::new_random(),
+            instrument: iaam_core::ids::InstrumentId::new_random(),
+        });
+        assert!(text.contains("paid out in a currency other than the cost basis"));
+        assert!(text.contains("the realised result is not computed"));
+        assert!(text.contains("the quantity and the cash are"));
+    }
+
     fn amount(value: &str) -> AmountDto {
         AmountDto {
             amount: value.to_owned(),

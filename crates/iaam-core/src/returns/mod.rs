@@ -2539,6 +2539,99 @@ mod tests {
         BTreeMap::new();
 
     #[test]
+    fn a_redemption_paid_in_another_currency_is_disclosed_not_refused() {
+        // The live shape: units bought for dollars, redeemed for roubles. The
+        // report must answer — with the realised result disclosed as
+        // uncomputable — instead of failing the projection.
+        use crate::event::corporate_action::CorporateAction;
+        use crate::money::ReturnedPrincipal;
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let bought = date!(2026 - 03 - 01);
+        let redeemed = date!(2026 - 03 - 15);
+        let units = Quantity(dec("2"));
+        let usd = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Usd);
+        let rub = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Rub);
+        let events = [
+            event_with(
+                account,
+                bought,
+                1,
+                EventKind::Trade {
+                    side: crate::event::kind::TradeSide::Buy,
+                    instrument,
+                    quantity: units,
+                    gross: usd(20_000),
+                    fee: None,
+                    accrued_interest: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                },
+                vec![
+                    Leg::cash(account, usd(-20_000)),
+                    Leg::security(account, custody, instrument, units),
+                ],
+            ),
+            event_with(
+                account,
+                redeemed,
+                2,
+                EventKind::CorporateAction {
+                    action: CorporateAction::UnitRedemption {
+                        instrument,
+                        custody: Some(custody),
+                        quantity: units,
+                        principal_returned_per_unit: ReturnedPrincipal::Posted(rub(20_000)),
+                        compensation: rub(20_000),
+                        effective_date: redeemed,
+                        record_date: None,
+                        grounds: None,
+                    },
+                },
+                vec![
+                    Leg::principal(account, instrument, rub(20_000)),
+                    Leg::security(account, custody, instrument, Quantity(dec("-2"))),
+                ],
+            ),
+        ];
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let request = ReturnsRequest {
+            contour: &contour,
+            as_of: redeemed,
+            report_currency: CurrencyCode::Rub,
+            fx: &fx,
+            solver_policy: SolverPolicy::returns_default(),
+            coordinate: KnowledgeCoordinate::default(),
+            ledger: &ledger,
+            perimeter: &perimeter,
+            market_prices: &[],
+            bond_schedules: &EMPTY_BOND_SCHEDULES,
+            accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+        };
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let state = project(&events, &ctx).expect("a cross-currency payment projects");
+        let report = returns_report(state.state(), &request);
+        assert!(
+            report
+                .data_quality
+                .material_issues
+                .iter()
+                .any(|issue| matches!(issue, MaterialIssue::CrossCurrencyProceeds { .. })),
+            "the report names the uncomputable realised result: {:?}",
+            report.data_quality.material_issues
+        );
+    }
+
+    #[test]
     fn returns_does_not_revalue_split_units_using_old_prices() {
         use crate::event::corporate_action::{CorporateAction, SplitRatio};
         use crate::event::kind::OpeningAssertions;

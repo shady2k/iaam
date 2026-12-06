@@ -2046,11 +2046,12 @@ pub struct PortfolioMarketSyncRequestDto {
 /// What one source of a portfolio-wide run did.
 ///
 /// `source` names what was read. `moex` carries the instrument and the resolved
-/// venue; `cbr_daily` and `cbr_gold` carry no instrument, because one answer
-/// covers every currency or the metals sheet. `skipped` is a holding no series
-/// could be named for, and `reason_code` says which rule refused it — a holding
-/// left unvalued is the fact a caller needs, and a run that listed only its
-/// successes would look complete.
+/// venue, and a `moex` target that failed names the venue it was asked about
+/// with no board: the exchange's board list is what could not be read. `cbr_daily`
+/// and `cbr_gold` carry no instrument, because one answer covers every currency
+/// or the metals sheet. `skipped` is a holding no series could be named for, and
+/// `reason_code` says which rule refused it — a holding left unvalued is the fact
+/// a caller needs, and a run that listed only its successes would look complete.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MarketTargetOutcomeDto {
     /// `moex`, `cbr_daily`, `cbr_gold` or `skipped`.
@@ -2085,12 +2086,15 @@ impl MarketTargetOutcomeDto {
                 market,
                 board,
                 secid,
+                ..
             } => (
                 "moex",
                 Some(instrument.inner().to_string()),
                 Some(engine.clone()),
                 Some(market.clone()),
-                Some(board.clone()),
+                // A failed board lookup names no board: the list that names one
+                // is what could not be read.
+                Some(board.clone()).filter(|board| !board.is_empty()),
                 Some(secid.clone()),
             ),
             MarketTarget::CbrDaily => ("cbr_daily", None, None, None, None, None),
@@ -2124,8 +2128,9 @@ impl MarketTargetOutcomeDto {
 /// they are valued with.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PortfolioMarketSyncOutcomeDto {
-    /// `succeeded` when every attempted source published, `failed` when none
-    /// did, `partial` otherwise.
+    /// `succeeded` when every source the run had to read published, `failed` when
+    /// none did, `partial` otherwise. A holding of a kind the exchange does not
+    /// price does not lower the status: nothing was owed for it.
     pub status: String,
     /// One answer per source the run named, in the order it read them.
     pub targets: Vec<MarketTargetOutcomeDto>,

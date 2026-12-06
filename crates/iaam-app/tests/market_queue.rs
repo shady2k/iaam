@@ -68,12 +68,28 @@ impl Clock for FixedClock {
 /// different sheet — the way the source answers a date it holds no sheet for.
 /// A test hook run with every request's URL, for tests that stop or observe
 /// the queue at a point in the pass.
+/// What the exchange answers when the queue asks where a security is listed.
+#[derive(Clone, Copy, Default)]
+enum BoardsAnswer {
+    /// The verified shape: the board the broker recorded and the one the fund
+    /// trades on now.
+    #[default]
+    Listed,
+    /// The exchange answered, and it lists no board of the configured market.
+    NoBoardInMarket,
+    /// The answer cannot be read as a boards block.
+    Unreadable,
+    /// The exchange could not be reached.
+    Unreachable,
+}
+
 type RequestHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct QueueSource {
     sent: Mutex<BTreeMap<String, usize>>,
     urls: Mutex<Vec<String>>,
     refuse_moex: bool,
+    boards: BoardsAnswer,
     refuse_daily: Mutex<BTreeMap<Date, u16>>,
     sheet_dated: Mutex<BTreeMap<Date, Date>>,
     /// Runs before each answer, so a test can stop the queue mid-pass.
@@ -86,9 +102,17 @@ impl QueueSource {
             sent: Mutex::new(BTreeMap::new()),
             urls: Mutex::new(Vec::new()),
             refuse_moex: false,
+            boards: BoardsAnswer::Listed,
             refuse_daily: Mutex::new(BTreeMap::new()),
             sheet_dated: Mutex::new(BTreeMap::new()),
             on_request: Mutex::new(None),
+        }
+    }
+
+    fn answering_boards(boards: BoardsAnswer) -> Self {
+        Self {
+            boards,
+            ..Self::new()
         }
     }
 
@@ -201,6 +225,32 @@ impl OutboundHttp for QueueSource {
             // Where the exchange lists the security: the board the broker
             // recorded is one of these, and the queue is expected to ask the
             // one the exchange makes primary rather than trusting the record.
+            match self.boards {
+                BoardsAnswer::Unreadable => {
+                    return Ok(OutboundResponse {
+                        status: 200,
+                        body: b"{\"boards\": ".to_vec(),
+                        raw_hash: RAW_HASH.to_owned(),
+                    });
+                }
+                BoardsAnswer::Unreachable => {
+                    return Err(AppError::SourceRefused {
+                        origin: "moex-iss".to_owned(),
+                        detail: "connection refused".to_owned(),
+                    });
+                }
+                BoardsAnswer::NoBoardInMarket => {
+                    return Ok(OutboundResponse {
+                        status: 200,
+                        body: br#"{"boards":{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+                  ["SBER","TQTF","stock","bonds",0,0,"2022-07-22","2026-06-19"]
+                ]}}"#
+                            .to_vec(),
+                        raw_hash: RAW_HASH.to_owned(),
+                    });
+                }
+                BoardsAnswer::Listed => {}
+            }
             let secid = url
                 .split("/iss/securities/")
                 .nth(1)
@@ -515,10 +565,11 @@ async fn a_refusing_source_does_not_stop_the_rest_of_the_pass() {
     );
 }
 
+/// The catalogue records no board for the instrument and the exchange names
+/// one: the board list is what decides, so the instrument is followed rather
+/// than dropped for the metadata a broker did not print.
 #[tokio::test]
-async fn an_instrument_the_catalogue_cannot_name_is_not_synchronised() {
-    // The alias is there, the board is not: the queue must not invent a board,
-    // because the series it named would be somebody else's security.
+async fn an_instrument_without_a_recorded_board_is_followed_on_the_exchange_s() {
     let instrument = InstrumentId::new_random();
     let (services, source) =
         instance(QueueSource::new(), Some((instrument, None, Some("SBER")))).await;
@@ -527,8 +578,70 @@ async fn an_instrument_the_catalogue_cannot_name_is_not_synchronised() {
 
     let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
 
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(results[0].is_ok(), "{results:?}");
+    let asked = source.urls();
+    assert!(
+        asked.iter().any(|url| url.contains("/iss/securities/")),
+        "the queue asks the exchange where the security is listed: {asked:?}"
+    );
+    assert_eq!(
+        source.count("/boards/TQBR/"),
+        1,
+        "the board is the exchange's, not one invented from the ticker: {asked:?}"
+    );
+}
+
+/// The board list could not be read: the recorded board is the stand-in, which
+/// is the behaviour the queue had before the exchange was asked.
+#[tokio::test]
+async fn a_board_list_that_cannot_be_read_falls_back_to_the_recorded_board() {
+    for answer in [BoardsAnswer::Unreachable, BoardsAnswer::Unreadable] {
+        let instrument = InstrumentId::new_random();
+        let (services, source) = instance(
+            QueueSource::answering_boards(answer),
+            Some((instrument, Some("TQTF"), Some("SBER"))),
+        )
+        .await;
+        let scheduler = MarketScheduler::new(services);
+        scheduler.set_plan(plan(shares()));
+
+        let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
+
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_ok(), "{results:?}");
+        assert_eq!(
+            source.count("/boards/TQTF/"),
+            1,
+            "the recorded board is what is asked when the list cannot be read: {:?}",
+            source.urls()
+        );
+    }
+}
+
+/// The exchange answered, and it lists no board of the configured market: that
+/// is not a reason to ask the recorded board, which is a broker's own name and
+/// answers a well-formed empty block published as a success with no rows.
+#[tokio::test]
+async fn a_market_the_exchange_lists_no_board_for_is_skipped_without_a_fallback() {
+    let instrument = InstrumentId::new_random();
+    let (services, source) = instance(
+        QueueSource::answering_boards(BoardsAnswer::NoBoardInMarket),
+        Some((instrument, Some("TQTF"), Some("SBER"))),
+    )
+    .await;
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(shares()));
+
+    let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
+
     assert!(results.is_empty(), "{results:?}");
-    assert_eq!(source.total(), 0);
+    assert_eq!(
+        source.count("/iss/history"),
+        0,
+        "the recorded board is not a substitute for an exchange that listed none: {:?}",
+        source.urls()
+    );
 }
 
 /// A process that starts before the evening still owes the slot that came

@@ -19,6 +19,23 @@
 //! be the one that carried the earlier or later days, and only that board is
 //! added; the rest are left alone, so one day is not published twice under two
 //! boards whose prices differ by nothing a reader could see.
+//!
+//! Board and market are not the whole address: MOEX ISS lists `shares` and
+//! `bonds` under more than one engine (`otc/shares`, `offboard/bonds`), and only
+//! the `stock` engine carries the quotation basis and the bond schedules the
+//! valuation needs. The engine is therefore part of the question, never a
+//! detail of the answer.
+//!
+//! **Known limit.** A move that leaves the old and the new board sharing days —
+//! `SBER`'s `EQBR` (`2011-11-21..2013-08-30`) and `TQBR`
+//! (`2013-03-25..`) overlap through the T+0→T+2 transition — keeps the early
+//! days of the overlap out of reach: the old board's window meets the primary's,
+//! so it is not added, and the days before the primary's `history_from` have no
+//! board of this answer. `LQDT`'s move (`TQTF` till 2026-06-19, `TQBR` from
+//! 2026-06-22) leaves a gap between the windows and is read whole. Splitting an
+//! overlapping window is left undone rather than guessed: the day a board
+//! stopped carrying a security is a fact the exchange states, and the day it
+//! lost it to another board is not.
 
 use iaam_core::instrument::InstrumentKind;
 use iaam_http::{Destination, HttpRequest};
@@ -65,10 +82,19 @@ impl MoexBoard {
     ///
     /// A bound the exchange left out is not a reason to refuse: the other bound
     /// still says which days the board cannot carry.
+    ///
+    /// A board the exchange still trades on is not refused for ending before
+    /// the interval starts: `history_till` is the last session the exchange has
+    /// published, not the day the security left the board, so on a weekend, on
+    /// the current day, or on a Monday before the day's history is out, an
+    /// active board's window ends before the interval begins. A board that is
+    /// no longer traded is the other case: its `history_till` is the day it
+    /// stopped carrying the security, and a window ending before the interval
+    /// is a board of other days.
     #[must_use]
     pub fn intersects(&self, from: Date, to: Date) -> bool {
         self.history_from.is_none_or(|start| start <= to)
-            && self.history_till.is_none_or(|end| end >= from)
+            && (self.is_traded || self.history_till.is_none_or(|end| end >= from))
     }
 
     /// The board's window meets another board's.
@@ -85,13 +111,28 @@ impl MoexBoard {
     }
 
     /// The board says anything about when it carried the security.
+    ///
+    /// A window is the evidence: an auxiliary board is regularly listed as
+    /// traded with no history at all, and such a row says nothing about the
+    /// days in question while its missing bounds would claim every day there
+    /// is. The one board without a window that still says something is an
+    /// active primary board: the exchange's own answer to "where does this
+    /// trade now".
     fn has_evidence(&self) -> bool {
-        self.is_traded || self.history_from.is_some() || self.history_till.is_some()
+        self.history_from.is_some()
+            || self.history_till.is_some()
+            || (self.is_traded && self.is_primary)
     }
 
-    /// Prefer a traded board, then the primary one, then a stable name.
+    /// Prefer the primary board, then a traded one, then a stable name.
+    ///
+    /// The primary board comes first because it is the exchange's own answer:
+    /// a delisted security keeps a primary board that no longer trades, and an
+    /// auxiliary board that still does must not take its place. Choosing the
+    /// traded one first let an empty auxiliary row displace the board that
+    /// actually carried the days asked for.
     fn preference(&self) -> (bool, bool, &str) {
-        (!self.is_traded, !self.is_primary, self.board.as_str())
+        (!self.is_primary, !self.is_traded, self.board.as_str())
     }
 }
 
@@ -134,8 +175,13 @@ pub fn parse_boards(body: &[u8]) -> Result<Vec<MoexBoard>, MarketError> {
             "boards block without boardid, engine or market".to_owned(),
         ));
     };
+    // An empty string is not a name: a row carrying one cannot be read as a
+    // board, and a path built from it would ask for nothing.
     let text = |row: &Value, at: Option<usize>| -> Option<String> {
-        row.get(at?)?.as_str().map(str::to_owned)
+        row.get(at?)
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
     };
     // The exchange prints flags as numbers in the verified answer and the same
     // contract is read by other clients as strings; both spellings are the same
@@ -152,8 +198,8 @@ pub fn parse_boards(body: &[u8]) -> Result<Vec<MoexBoard>, MarketError> {
     };
     let date = |row: &Value, at: Option<usize>| -> Result<Option<Date>, MarketError> {
         match text(row, at) {
-            Some(text) if !text.is_empty() => parse_date(&text).map(Some),
-            _ => Ok(None),
+            Some(text) => parse_date(&text).map(Some),
+            None => Ok(None),
         }
     };
     let mut boards = Vec::with_capacity(rows.len());
@@ -201,11 +247,17 @@ pub const fn market_for(kind: InstrumentKind) -> Option<&'static str> {
     }
 }
 
-/// The boards that carried this security over `[from, to]`, in day order.
+/// The boards of one engine and market that carried this security over
+/// `[from, to]`, in day order.
 ///
-/// Empty means the exchange lists no board in this market carrying any day of
-/// the interval, which is a refusal the caller names — not a licence to use a
-/// board the exchange never stated.
+/// Empty means the exchange lists no board of this engine and market carrying
+/// any day of the interval, which is a refusal the caller names — not a licence
+/// to use a board the exchange never stated.
+///
+/// The engine is part of the address, not a detail: `otc/shares` and
+/// `offboard/bonds` are well-formed boards whose observations the parser can
+/// only record with an unknown quotation basis, and whose bonds carry no
+/// schedule. A board of another engine is never an answer.
 ///
 /// The primary board is taken first, because it is the exchange's own answer to
 /// "where does this trade today". A second board is added only when its window
@@ -214,10 +266,19 @@ pub const fn market_for(kind: InstrumentKind) -> Option<&'static str> {
 /// twice. Boards whose windows overlap the primary's describe other trading
 /// modes of the same days (`SMAL`, `SPEQ`) and are left out.
 #[must_use]
-pub fn resolve_boards(boards: &[MoexBoard], market: &str, from: Date, to: Date) -> Vec<MoexBoard> {
+pub fn resolve_boards(
+    boards: &[MoexBoard],
+    engine: &str,
+    market: &str,
+    from: Date,
+    to: Date,
+) -> Vec<MoexBoard> {
     let mut candidates: Vec<&MoexBoard> = boards
         .iter()
-        .filter(|board| board.market.eq_ignore_ascii_case(market) && board.has_evidence())
+        .filter(|board| {
+            board.engine.eq_ignore_ascii_case(engine) && board.market.eq_ignore_ascii_case(market)
+        })
+        .filter(|board| board.has_evidence())
         .filter(|board| board.intersects(from, to))
         .collect();
     candidates.sort_by(|left, right| left.preference().cmp(&right.preference()));
@@ -274,6 +335,7 @@ mod tests {
         let parsed = boards(LQDT);
         let resolved = resolve_boards(
             &parsed,
+            "stock",
             "shares",
             date!(2026 - 11 - 15),
             date!(2026 - 12 - 05),
@@ -289,6 +351,7 @@ mod tests {
         let parsed = boards(LQDT);
         let resolved = resolve_boards(
             &parsed,
+            "stock",
             "shares",
             date!(2022 - 08 - 01),
             date!(2022 - 08 - 31),
@@ -302,6 +365,7 @@ mod tests {
         let parsed = boards(LQDT);
         let resolved = resolve_boards(
             &parsed,
+            "stock",
             "shares",
             date!(2026 - 01 - 01),
             date!(2026 - 12 - 05),
@@ -315,6 +379,7 @@ mod tests {
         let parsed = boards(LQDT);
         let resolved = resolve_boards(
             &parsed,
+            "stock",
             "shares",
             date!(2026 - 12 - 01),
             date!(2026 - 12 - 05),
@@ -332,6 +397,7 @@ mod tests {
         let parsed = boards(LQDT);
         let resolved = resolve_boards(
             &parsed,
+            "stock",
             "bonds",
             date!(2026 - 12 - 01),
             date!(2026 - 12 - 05),
@@ -354,12 +420,129 @@ mod tests {
         );
         let resolved = resolve_boards(
             &parsed,
+            "stock",
             "shares",
             date!(2026 - 11 - 01),
             date!(2026 - 12 - 05),
         );
         assert_eq!(resolved.len(), 1, "{resolved:?}");
         assert_eq!(resolved[0].board, "TQBR");
+    }
+
+    /// The exchange's `history_till` is the last published session, not the day
+    /// the security left the board: on a weekend, or on a Monday before the
+    /// day's history is out, an active primary board ends before the interval
+    /// starts and still answers it.
+    #[test]
+    fn a_weekend_interval_is_answered_by_the_board_that_still_trades() {
+        let parsed = boards(LQDT);
+        for (from, to) in [
+            (date!(2026 - 12 - 05), date!(2026 - 12 - 06)),
+            (date!(2026 - 12 - 07), date!(2026 - 12 - 07)),
+        ] {
+            let resolved = resolve_boards(&parsed, "stock", "shares", from, to);
+            assert_eq!(resolved.len(), 1, "{from}..{to}: {resolved:?}");
+            assert_eq!(resolved[0].board, "TQBR", "{from}..{to}");
+        }
+    }
+
+    /// A board that no longer trades is the other case: its `history_till` is
+    /// the day it stopped carrying the security, and an interval after that day
+    /// is not its own.
+    #[test]
+    fn a_days_after_the_move_are_not_asked_of_the_board_it_left() {
+        let parsed = boards(LQDT);
+        let resolved = resolve_boards(
+            &parsed,
+            "stock",
+            "shares",
+            date!(2026 - 07 - 01),
+            date!(2026 - 07 - 31),
+        );
+        let names: Vec<&str> = resolved.iter().map(|board| board.board.as_str()).collect();
+        assert_eq!(names, ["TQBR"], "{resolved:?}");
+    }
+
+    /// An auxiliary board is regularly listed as traded with no history at all.
+    /// Without a window it says nothing about the days asked for, and its
+    /// missing bounds would otherwise claim every day there is.
+    #[test]
+    fn a_board_with_no_window_does_not_displace_the_one_that_carried_the_days() {
+        let parsed = boards(
+            r#"{"boards":{"columns":["boardid","engine","market","is_traded",
+                "is_primary","history_from","history_till"],"data":[
+              ["TQBR","stock","shares",1,0,null,null],
+              ["TQTF","stock","shares",0,0,"2022-07-22","2026-06-19"]
+            ]}}"#,
+        );
+        let resolved = resolve_boards(
+            &parsed,
+            "stock",
+            "shares",
+            date!(2022 - 08 - 01),
+            date!(2022 - 08 - 31),
+        );
+        assert_eq!(resolved.len(), 1, "{resolved:?}");
+        assert_eq!(resolved[0].board, "TQTF");
+    }
+
+    /// A delisted security keeps a primary board that no longer trades; an
+    /// auxiliary board that still does is not where its days are.
+    #[test]
+    fn the_primary_board_outranks_another_traded_one() {
+        let parsed = boards(
+            r#"{"boards":{"columns":["boardid","engine","market","is_traded",
+                "is_primary","history_from","history_till"],"data":[
+              ["TQBR","stock","shares",0,1,"2015-01-01","2024-03-01"],
+              ["SMAL","stock","shares",1,0,"2011-03-01","2026-12-04"]
+            ]}}"#,
+        );
+        let resolved = resolve_boards(
+            &parsed,
+            "stock",
+            "shares",
+            date!(2023 - 05 - 01),
+            date!(2023 - 05 - 31),
+        );
+        assert_eq!(resolved.len(), 1, "{resolved:?}");
+        assert_eq!(resolved[0].board, "TQBR", "{resolved:?}");
+    }
+
+    /// `otc/shares` and `offboard/bonds` are well-formed boards of the same
+    /// markets; their observations carry no quotation basis and their bonds no
+    /// schedule, so they are never an answer for the stock engine.
+    #[test]
+    fn a_board_of_another_engine_is_never_chosen() {
+        let parsed = boards(
+            r#"{"boards":{"columns":["boardid","engine","market","is_traded",
+                "is_primary","history_from","history_till"],"data":[
+              ["OTCBR","otc","shares",1,1,"2020-01-01","2026-12-04"],
+              ["EQBR","stock","shares",1,1,"2020-01-01","2026-12-04"]
+            ]}}"#,
+        );
+        let resolved = resolve_boards(
+            &parsed,
+            "stock",
+            "shares",
+            date!(2026 - 11 - 01),
+            date!(2026 - 12 - 05),
+        );
+        assert_eq!(resolved.len(), 1, "{resolved:?}");
+        assert_eq!(resolved[0].engine, "stock");
+        assert_eq!(resolved[0].board, "EQBR");
+    }
+
+    #[test]
+    fn a_row_with_an_empty_name_is_not_a_board() {
+        let parsed = boards(
+            r#"{"boards":{"columns":["boardid","engine","market","is_traded",
+                "is_primary","history_from","history_till"],"data":[
+              ["","stock","shares",1,1,null,null],
+              ["TQBR","","shares",1,1,null,null],
+              ["TQBR","stock","",1,1,null,null]
+            ]}}"#,
+        );
+        assert!(parsed.is_empty(), "{parsed:?}");
     }
 
     #[test]

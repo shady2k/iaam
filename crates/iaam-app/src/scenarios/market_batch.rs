@@ -44,6 +44,11 @@ pub struct PortfolioMarketSyncRequest {
     pub to: Date,
 }
 
+/// The engine MOEX ISS publishes the quotation basis and the bond schedules
+/// under. `shares` and `bonds` exist under other engines too (`otc/shares`,
+/// `offboard/bonds`), and those say nothing this valuation can read.
+const MOEX_STOCK_ENGINE: &str = "stock";
+
 /// One source this run would read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarketTarget {
@@ -54,6 +59,12 @@ pub enum MarketTarget {
         market: String,
         board: String,
         secid: String,
+        /// First day the code names this instrument.
+        ///
+        /// A code can belong to one security and later to another. An interval
+        /// reaching further back would file the earlier security's prices under
+        /// this instrument's identifier, and nothing downstream could tell.
+        secid_from: Date,
     },
     /// The Central Bank's daily rate sheet, for every currency it quotes.
     CbrDaily,
@@ -83,6 +94,26 @@ pub struct MarketTargetOutcome {
     pub reason_code: Option<String>,
 }
 
+impl MarketTargetOutcome {
+    /// The holding is of a kind the exchange does not price, so no series was
+    /// owed for it in the first place.
+    ///
+    /// This is the one absence that does not lower the run's status: a mutual
+    /// fund's unit value, a currency and a loan come from elsewhere, and a
+    /// portfolio of them needs no MOEX answer at all. Every other unresolved
+    /// holding — no code, an ambiguous code, no board, an unread board list —
+    /// was something the run was asked for and did not deliver.
+    fn is_expected_absence(&self) -> bool {
+        matches!(
+            &self.target,
+            MarketTarget::Unresolved {
+                reason: "kind_is_not_traded_on_moex",
+                ..
+            }
+        )
+    }
+}
+
 /// The whole run: one outcome per source it named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortfolioMarketSyncOutcome {
@@ -92,40 +123,51 @@ pub struct PortfolioMarketSyncOutcome {
 impl PortfolioMarketSyncOutcome {
     /// The run's own status, folded from its targets.
     ///
-    /// `succeeded` when every attempted source published, `failed` when none
-    /// did, `partial` otherwise. A run with nothing to do is `succeeded`: the
-    /// caller asked for the prices the portfolio needs and the portfolio needs
-    /// none.
+    /// `succeeded` when every source this run had to read published, `failed`
+    /// when none of them did, `partial` otherwise. A run with nothing to do is
+    /// `succeeded`: the caller asked for the prices the portfolio needs and the
+    /// portfolio needs none.
+    ///
+    /// One class of holding is not a gap: a kind the exchange does not price (a
+    /// mutual fund's unit, a currency, a loan) is valued from a source of its
+    /// own, so a portfolio of funds succeeds without asking MOEX anything. Every
+    /// other answer that is not a publication — a source that failed, one
+    /// another run holds, a board the exchange lists nothing for, a code the
+    /// catalogue cannot name — keeps the run from claiming success: a holding
+    /// that stayed unvalued is the fact the caller needs.
     #[must_use]
     pub fn status(&self) -> &'static str {
-        let attempted: Vec<&MarketTargetOutcome> = self
+        let mut published = 0usize;
+        let mut partial = 0usize;
+        let mut unfulfilled = 0usize;
+        for outcome in self
             .targets
             .iter()
-            .filter(|outcome| !matches!(outcome.status, "skipped"))
-            .collect();
-        if attempted.is_empty() {
-            // Every target was a holding no series could be named for. That is
-            // not a success: something the caller holds has no price and this
-            // run could not fetch one.
-            return if self.targets.is_empty() {
+            .filter(|outcome| !outcome.is_expected_absence())
+        {
+            match outcome.status {
+                "succeeded" => published += 1,
+                "partial" => partial += 1,
+                // `failed`, `skipped` for a source another run holds, and
+                // `skipped` for a holding no series could be named for: none of
+                // them published what this run was asked for.
+                _ => unfulfilled += 1,
+            }
+        }
+        if published == 0 && partial == 0 {
+            // Nothing this run owed the caller was published. A run that owed
+            // nothing (an empty portfolio, or one the exchange does not price)
+            // is the exception: there was nothing to publish.
+            return if unfulfilled == 0 {
                 "succeeded"
             } else {
                 "failed"
             };
         }
-        if attempted
-            .iter()
-            .any(|outcome| outcome.status == "succeeded")
-        {
-            if attempted
-                .iter()
-                .all(|outcome| outcome.status == "succeeded")
-            {
-                return "succeeded";
-            }
+        if unfulfilled > 0 || partial > 0 {
             return "partial";
         }
-        "failed"
+        "succeeded"
     }
 }
 
@@ -246,7 +288,7 @@ fn plan_targets(
             });
             continue;
         }
-        let (secid, _) = codes.into_iter().next().expect("exactly one code");
+        let (secid, secid_from) = codes.into_iter().next().expect("exactly one code");
         // The market is a fact about the kind, and the board itself is read
         // from the source in `run_targets`: this function stays pure so the
         // naming rules are tested without a network.
@@ -256,6 +298,7 @@ fn plan_targets(
             market: market.to_owned(),
             board: String::new(),
             secid,
+            secid_from,
         });
     }
     if currencies
@@ -293,16 +336,7 @@ async fn run_targets(
                 instrument,
                 secid,
                 reason,
-            } => outcomes.push(MarketTargetOutcome {
-                target: MarketTarget::Unresolved {
-                    instrument: *instrument,
-                    secid: secid.clone(),
-                    reason,
-                },
-                status: "skipped",
-                row_count: 0,
-                reason_code: Some((*reason).to_owned()),
-            }),
+            } => outcomes.push(skipped(*instrument, secid.as_deref(), reason)),
             MarketTarget::CbrDaily | MarketTarget::CbrGold => {
                 let source = if matches!(target, MarketTarget::CbrDaily) {
                     MarketSource::CbrDaily
@@ -326,50 +360,107 @@ async fn run_targets(
                 instrument,
                 market,
                 secid,
+                secid_from,
                 ..
-            } => match boards(services, secid, market, request).await {
-                Ok(boards) if boards.is_empty() => {
-                    outcomes.push(unresolved(*instrument, secid, "no_board_in_market"));
-                }
-                Ok(boards) => {
-                    for board in boards {
-                        let target = MarketTarget::Moex {
-                            instrument: *instrument,
-                            engine: board.engine.clone(),
-                            market: board.market.clone(),
-                            board: board.board.clone(),
-                            secid: secid.clone(),
-                        };
-                        let request_for_board = MarketSyncRequest {
-                            source: MarketSource::Moex {
-                                engine: board.engine,
-                                market: board.market,
-                                board: board.board,
-                                secid: secid.clone(),
-                                instrument: *instrument,
-                            },
-                            from: request.from,
-                            to: request.to,
-                        };
-                        outcomes.push(run_one(services, target, request_for_board).await);
+            } => {
+                // The code names this instrument only from `secid_from`: a
+                // request reaching further back would file another security's
+                // prices here.
+                let from = request.from.max(*secid_from);
+                let window = PortfolioMarketSyncRequest {
+                    from,
+                    to: request.to,
+                };
+                match boards(services, secid, MOEX_STOCK_ENGINE, market, window).await {
+                    Ok(boards) if boards.is_empty() => {
+                        outcomes.push(skipped(*instrument, Some(secid), "no_board_in_market"))
                     }
+                    Ok(boards) => {
+                        for board in boards {
+                            let target = MarketTarget::Moex {
+                                instrument: *instrument,
+                                engine: board.engine.clone(),
+                                market: board.market.clone(),
+                                board: board.board.clone(),
+                                secid: secid.clone(),
+                                secid_from: *secid_from,
+                            };
+                            let request_for_board = MarketSyncRequest {
+                                source: MarketSource::Moex {
+                                    engine: board.engine,
+                                    market: board.market,
+                                    board: board.board,
+                                    secid: secid.clone(),
+                                    instrument: *instrument,
+                                },
+                                from,
+                                to: request.to,
+                            };
+                            outcomes.push(run_one(services, target, request_for_board).await);
+                        }
+                    }
+                    // The exchange was asked and did not answer: that is a
+                    // failure of this source, not a holding to leave out.
+                    Err(reason) => outcomes.push(failed(
+                        *instrument,
+                        MOEX_STOCK_ENGINE,
+                        market,
+                        secid,
+                        *secid_from,
+                        reason,
+                    )),
                 }
-                Err(reason) => outcomes.push(unresolved(*instrument, secid, reason)),
-            },
+            }
         }
     }
     Ok(PortfolioMarketSyncOutcome { targets: outcomes })
 }
 
-/// A held instrument no series could be named for.
-fn unresolved(instrument: InstrumentId, secid: &str, reason: &'static str) -> MarketTargetOutcome {
+/// A holding no series could be named for: a rule of ours refused it, and no
+/// source was asked.
+fn skipped(
+    instrument: InstrumentId,
+    secid: Option<&str>,
+    reason: &'static str,
+) -> MarketTargetOutcome {
     MarketTargetOutcome {
         target: MarketTarget::Unresolved {
             instrument,
-            secid: Some(secid.to_owned()),
+            secid: secid.map(str::to_owned),
             reason,
         },
         status: "skipped",
+        row_count: 0,
+        reason_code: Some(reason.to_owned()),
+    }
+}
+
+/// A source that was asked and did not answer.
+///
+/// The exchange being unreachable, or its board list being unreadable, is a
+/// failed read of a source — not a holding this run chose to leave out. Naming
+/// it `skipped` folded it out of the run's status and let a portfolio whose
+/// securities all failed the board lookup answer `succeeded` beside one CBR
+/// sheet.
+fn failed(
+    instrument: InstrumentId,
+    engine: &str,
+    market: &str,
+    secid: &str,
+    secid_from: Date,
+    reason: &'static str,
+) -> MarketTargetOutcome {
+    MarketTargetOutcome {
+        target: MarketTarget::Moex {
+            instrument,
+            engine: engine.to_owned(),
+            market: market.to_owned(),
+            // No board was named: the list naming it is what failed.
+            board: String::new(),
+            secid: secid.to_owned(),
+            secid_from,
+        },
+        status: "failed",
         row_count: 0,
         reason_code: Some(reason.to_owned()),
     }
@@ -387,8 +478,9 @@ fn unresolved(instrument: InstrumentId, secid: &str, reason: &'static str) -> Ma
 async fn boards(
     services: &AppServices,
     secid: &str,
+    engine: &str,
     market: &str,
-    request: PortfolioMarketSyncRequest,
+    window: PortfolioMarketSyncRequest,
 ) -> Result<Vec<MoexBoard>, &'static str> {
     let response = services
         .http
@@ -399,7 +491,13 @@ async fn boards(
         return Err("board_lookup_failed");
     }
     let parsed = parse_boards(&response.body).map_err(|_| "board_lookup_unreadable")?;
-    Ok(resolve_boards(&parsed, market, request.from, request.to))
+    Ok(resolve_boards(
+        &parsed,
+        engine,
+        market,
+        window.from,
+        window.to,
+    ))
 }
 
 /// Run one source and fold its answer, or its refusal, into one outcome.
@@ -543,8 +641,31 @@ mod tests {
                 market: "bonds".to_owned(),
                 board: String::new(),
                 secid: "SU0000TEST01".to_owned(),
+                secid_from: date!(2026 - 01 - 01),
             }]
         );
+    }
+
+    /// A ticker can name another security before the day it became this one's:
+    /// the planned target keeps that day, so the run can start no earlier.
+    #[test]
+    fn the_plan_keeps_the_day_the_code_became_this_instrument_s() {
+        let share = InstrumentId::new_random();
+        let active = BTreeSet::from([share]);
+        let instruments = [instrument(share, "share", "RUB")];
+        let mut later = alias(share, "SBER");
+        later.valid_from = date!(2026 - 08 - 01);
+        let targets = plan_targets(
+            &active,
+            &instruments,
+            &[later],
+            &BTreeSet::from([CurrencyCode::Rub]),
+            request(),
+        );
+        let MarketTarget::Moex { secid_from, .. } = &targets[0] else {
+            panic!("a share with one code is a MOEX target: {targets:?}");
+        };
+        assert_eq!(*secid_from, date!(2026 - 08 - 01));
     }
 
     #[test]
@@ -567,16 +688,18 @@ mod tests {
     }
 
     #[test]
-    fn a_run_reports_success_only_when_everything_it_attempted_published() {
+    fn a_run_reports_success_only_when_everything_it_was_asked_for_published() {
         let succeeded = || outcome("succeeded", MarketTarget::CbrDaily);
         let failed = || outcome("failed", MarketTarget::CbrGold);
-        let skipped = || {
+        let held = || outcome("skipped", MarketTarget::CbrGold);
+        let partial = || outcome("partial", MarketTarget::CbrDaily);
+        let unresolved = |reason| {
             outcome(
                 "skipped",
                 MarketTarget::Unresolved {
                     instrument: InstrumentId::new_random(),
                     secid: None,
-                    reason: "no_moex_secid_alias",
+                    reason,
                 },
             )
         };
@@ -585,11 +708,42 @@ mod tests {
         assert_eq!(fold(vec![succeeded(), succeeded()]), "succeeded");
         assert_eq!(fold(vec![succeeded(), failed()]), "partial");
         assert_eq!(fold(vec![failed(), failed()]), "failed");
+        assert_eq!(fold(vec![partial()]), "partial");
         assert_eq!(
-            fold(vec![skipped()]),
+            fold(vec![unresolved("no_moex_secid_alias")]),
             "failed",
             "nothing the caller holds was priced"
         );
-        assert_eq!(fold(vec![skipped(), succeeded()]), "succeeded");
+        assert_eq!(
+            fold(vec![unresolved("no_moex_secid_alias"), succeeded()]),
+            "partial",
+            "a holding left unvalued keeps the run from claiming success"
+        );
+        assert_eq!(
+            fold(vec![unresolved("no_board_in_market"), succeeded()]),
+            "partial",
+            "the exchange named no board for a held security"
+        );
+        assert_eq!(
+            fold(vec![held(), succeeded()]),
+            "partial",
+            "a source another run holds was not read"
+        );
+        assert_eq!(
+            fold(vec![unresolved("kind_is_not_traded_on_moex")]),
+            "succeeded",
+            "a fund's unit is not the exchange's to price: nothing was owed"
+        );
+        assert_eq!(
+            fold(vec![
+                unresolved("kind_is_not_traded_on_moex"),
+                unresolved("kind_is_not_traded_on_moex")
+            ]),
+            "succeeded"
+        );
+        assert_eq!(
+            fold(vec![unresolved("kind_is_not_traded_on_moex"), succeeded()]),
+            "succeeded"
+        );
     }
 }

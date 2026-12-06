@@ -445,10 +445,14 @@ example `moex:stock:shares`), for **every instrument the journal shows as held
 today that carries a `moex_secid` alias valid today and a kind the exchange
 prices**. An instrument the queue cannot name is skipped and logged with its
 reason — `no_moex_secid_alias`, `ambiguous_moex_secid_alias` (two codes are
-valid today, so the series cannot be told apart), `no_board_metadata`,
-`no_instrument_kind` (without a kind no market can be shown to hold the board)
-and `board_is_not_in_this_market` — no board or code is guessed, so the queue
-follows what the instance actually holds rather than what a ticker looks like.
+valid today, so the series cannot be told apart), `no_board_metadata` (the board
+list could not be read and the catalogue records no board either),
+`no_board_in_market` (the exchange answered and lists no board of that market
+carrying the days the run covers), `no_instrument_kind` (without a kind no
+market can be shown to hold the board) and `board_is_not_in_this_market` — no
+board or code is guessed, so the queue follows what the instance actually holds
+rather than what a ticker looks like. A catalogue board is not required: an
+instrument with a code and a kind is followed on the board the exchange names.
 A share is asked of `shares` and a bond of `bonds` only: the other segment
 answers a well-formed empty block, which would be published as a success with
 no rows.
@@ -458,11 +462,23 @@ The board is read from the exchange, not from the catalogue: `GET
 trades on with each board's history window, and the queue asks the board the
 exchange makes primary for the days the run covers. A security that moved
 boards (`LQDT` left `TQTF` on 2026-06-19 and trades on `TQBR` since 2026-06-22)
-is read on each of them, so the earlier history is not left behind. The board in
-the catalogue metadata is what a broker printed and is only a fallback: when the
-board list cannot be read, the queue logs `board_lookup_failed` or
-`no_board_in_market` and keeps the recorded board, which is the behaviour it had
-before the two were told apart.
+is read on each of them, so the earlier history is not left behind. The engine
+is part of the question as well as the market: `shares` and `bonds` exist outside
+`stock` too, and a board from there carries no quotation basis and no bond
+schedule. The board in the catalogue metadata is what a broker printed and is
+only a fallback: when the board list **cannot be read**, the queue logs
+`board_lookup_failed` or `board_lookup_unreadable` and keeps the recorded board,
+which is the behaviour it had before the two were told apart. When the exchange
+answers that it lists no such board, the queue skips the instrument with
+`no_board_in_market` and does not fall back: the recorded board would answer a
+well-formed empty block, which is published as a success with no rows.
+
+A security that left one board for another keeps being registered on both: the
+queue resolves the board list for the instrument's first dated fact, so a board
+that no longer trades stays in the plan and answers its empty block every
+evening. Re-resolving over the rolling correction window instead would drop it
+but lose the history of a moved security on the run that first reads it; the
+cost is one empty request a day per board a security has left.
 
 A MOEX history read follows the exchange's page cursor: a range is published
 whole, with every page of it, or not at all. The range of a series starts when

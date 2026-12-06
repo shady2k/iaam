@@ -63,18 +63,81 @@ const HISTORY_TQTF: &str = r#"{"history":{
     ["TQTF","2026-06-10","TFUND",1.50,"SUR","RUB",3]
   ]}}"#;
 
-struct Exchange;
+/// The same market listed under another engine: a well-formed answer with no
+/// board the valuation can read.
+const BOARDS_OTC_ONLY: &str = r#"{"boards":{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+  ["TFUND","OTCBR","otc","shares",1,1,"2020-01-01","2026-12-04"]
+]}}"#;
+
+/// What the exchange answers when asked where a security is listed.
+#[derive(Clone, Copy)]
+enum BoardsAnswer {
+    /// A well-formed board list.
+    Listed(&'static str),
+    /// A body that is not the block it claims to be.
+    Unreadable,
+    /// The exchange could not be reached at all.
+    Unreachable,
+    /// The exchange answered with a status that is not a success.
+    ServerError,
+}
+
+impl Default for BoardsAnswer {
+    fn default() -> Self {
+        Self::Listed(BOARDS)
+    }
+}
+
+/// The exchange, answering the board list and the history it is asked for, and
+/// keeping every URL so a test can read what the run actually asked.
+struct Exchange {
+    boards: BoardsAnswer,
+    urls: std::sync::Mutex<Vec<String>>,
+}
+
+impl Exchange {
+    fn new(boards: BoardsAnswer) -> Self {
+        Self {
+            boards,
+            urls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn urls(&self) -> Vec<String> {
+        self.urls.lock().expect("request log").clone()
+    }
+}
 
 #[async_trait]
 impl OutboundHttp for Exchange {
     async fn send(&self, request: HttpRequest) -> Result<OutboundResponse, AppError> {
         let url = request.url();
-        let body = if url.contains("/iss/securities/") {
-            BOARDS
-        } else if url.contains("/history/engines/stock/markets/shares/boards/TQBR/securities/") {
+        self.urls.lock().expect("request log").push(url.clone());
+        if url.contains("/iss/securities/") {
+            let (status, body) = match self.boards {
+                BoardsAnswer::Listed(body) => (200, body.as_bytes().to_vec()),
+                BoardsAnswer::Unreadable => (200, b"{\"boards\": ".to_vec()),
+                BoardsAnswer::ServerError => (503, Vec::new()),
+                BoardsAnswer::Unreachable => {
+                    return Err(AppError::SourceRefused {
+                        origin: "moex-iss".to_owned(),
+                        detail: "connection refused".to_owned(),
+                    });
+                }
+            };
+            return Ok(OutboundResponse {
+                status,
+                raw_hash: format!("{:064x}", body.len()),
+                body,
+            });
+        }
+        let body = if url.contains("/history/engines/stock/markets/shares/boards/TQBR/securities/")
+        {
             HISTORY
         } else if url.contains("/history/engines/stock/markets/shares/boards/TQTF/securities/") {
             HISTORY_TQTF
+        } else if url.contains("/history/engines/otc/markets/shares/boards/OTCBR/securities/") {
+            HISTORY
         } else {
             panic!("the run asked for a source this fixture does not describe: {url}");
         };
@@ -110,6 +173,7 @@ struct Fixture {
     owner: OwnerId,
     services: AppServices,
     path: std::path::PathBuf,
+    exchange: Arc<Exchange>,
 }
 
 impl Drop for Fixture {
@@ -175,7 +239,27 @@ async fn seed_position(
 
 /// One instance: a held fund whose catalogue board is the broker's own name,
 /// the exchange's board list, and the exchange's history.
-async fn fixture(metadata_board: Option<&str>, with_alias: bool) -> Fixture {
+struct Setup {
+    /// The board the catalogue records, if any.
+    recorded_board: Option<&'static str>,
+    /// The day the `moex_secid` alias became this instrument's, `None` for no
+    /// alias at all.
+    alias_from: Option<Date>,
+    /// What the exchange answers when asked where the fund is listed.
+    boards: BoardsAnswer,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            recorded_board: Some(RECORDED_BOARD),
+            alias_from: Some(date!(2026 - 01 - 01)),
+            boards: BoardsAnswer::default(),
+        }
+    }
+}
+
+async fn fixture(setup: Setup) -> Fixture {
     let owner = OwnerId::new_random();
     let account = AccountId::new_random();
     let instrument = InstrumentId::new_random();
@@ -192,7 +276,8 @@ async fn fixture(metadata_board: Option<&str>, with_alias: bool) -> Fixture {
         adapter,
         Arc::new(FixedClock(date!(2026 - 08 - 26))),
     );
-    services.http = Arc::new(Exchange);
+    let exchange = Arc::new(Exchange::new(setup.boards));
+    services.http = exchange.clone();
     services.market_store = Arc::new(tokio::sync::Mutex::new(market_store));
     services
         .directory
@@ -228,14 +313,16 @@ async fn fixture(metadata_board: Option<&str>, with_alias: bool) -> Fixture {
             title: "Test fund".to_owned(),
             currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
             lineage: None,
-            metadata: metadata_board.map(|board| iaam_core::instrument::InstrumentMetadata {
-                board: Some(board.to_owned()),
-                ..Default::default()
-            }),
+            metadata: setup
+                .recorded_board
+                .map(|board| iaam_core::instrument::InstrumentMetadata {
+                    board: Some(board.to_owned()),
+                    ..Default::default()
+                }),
         })
         .await
         .expect("instrument");
-    if with_alias {
+    if let Some(valid_from) = setup.alias_from {
         services
             .directory
             .record_alias(iaam_app::ports::AliasUpsert {
@@ -243,7 +330,7 @@ async fn fixture(metadata_board: Option<&str>, with_alias: bool) -> Fixture {
                 value: SECID.to_owned(),
                 instrument,
                 interval: iaam_core::instrument::AliasInterval {
-                    valid_from: date!(2026 - 01 - 01),
+                    valid_from,
                     valid_to: None,
                 },
                 source: SourceId::new_random(),
@@ -256,12 +343,13 @@ async fn fixture(metadata_board: Option<&str>, with_alias: bool) -> Fixture {
         owner,
         services,
         path,
+        exchange,
     }
 }
 
 #[tokio::test]
 async fn a_portfolio_sync_asks_the_board_the_exchange_names_not_the_recorded_one() {
-    let fixture = fixture(Some(RECORDED_BOARD), true).await;
+    let fixture = fixture(Setup::default()).await;
     let outcome = sync_portfolio_market(
         &fixture.services,
         &principal(fixture.owner),
@@ -291,7 +379,11 @@ async fn a_portfolio_sync_asks_the_board_the_exchange_names_not_the_recorded_one
 
 #[tokio::test]
 async fn a_holding_without_a_moex_code_is_named_rather_than_omitted() {
-    let fixture = fixture(None, false).await;
+    let fixture = fixture(Setup {
+        alias_from: None,
+        ..Setup::default()
+    })
+    .await;
     let outcome = sync_portfolio_market(
         &fixture.services,
         &principal(fixture.owner),
@@ -318,7 +410,7 @@ async fn a_holding_without_a_moex_code_is_named_rather_than_omitted() {
 
 #[tokio::test]
 async fn a_backwards_interval_is_refused_before_any_source_is_read() {
-    let fixture = fixture(Some(RECORDED_BOARD), true).await;
+    let fixture = fixture(Setup::default()).await;
     let error = sync_portfolio_market(
         &fixture.services,
         &principal(fixture.owner),
@@ -340,7 +432,7 @@ async fn a_backwards_interval_is_refused_before_any_source_is_read() {
 /// history behind.
 #[tokio::test]
 async fn an_interval_that_spans_a_board_move_is_read_on_both_boards() {
-    let fixture = fixture(Some(RECORDED_BOARD), true).await;
+    let fixture = fixture(Setup::default()).await;
     let outcome = sync_portfolio_market(
         &fixture.services,
         &principal(fixture.owner),
@@ -368,4 +460,120 @@ async fn an_interval_that_spans_a_board_move_is_read_on_both_boards() {
             .all(|target| target.status == "succeeded")
     );
     assert_eq!(outcome.status(), "succeeded");
+}
+
+/// The exchange was asked where the fund is listed and the answer could not be
+/// read. That is a failed source, not a holding the run chose to leave out: the
+/// caller has to see it, and the run must not answer `succeeded`.
+#[tokio::test]
+async fn a_board_list_that_cannot_be_read_is_a_failure_and_never_a_success() {
+    for (answer, reason) in [
+        (BoardsAnswer::Unreachable, "board_lookup_failed"),
+        (BoardsAnswer::ServerError, "board_lookup_failed"),
+        (BoardsAnswer::Unreadable, "board_lookup_unreadable"),
+    ] {
+        let fixture = fixture(Setup {
+            boards: answer,
+            ..Setup::default()
+        })
+        .await;
+        let outcome = sync_portfolio_market(
+            &fixture.services,
+            &principal(fixture.owner),
+            PortfolioMarketSyncRequest {
+                from: date!(2026 - 08 - 20),
+                to: date!(2026 - 08 - 21),
+            },
+        )
+        .await
+        .expect("portfolio market sync");
+
+        assert_eq!(outcome.targets.len(), 1, "{outcome:?}");
+        let target = &outcome.targets[0];
+        assert_eq!(target.status, "failed", "{target:?}");
+        assert_eq!(target.reason_code.as_deref(), Some(reason), "{target:?}");
+        let MarketTarget::Moex { board, secid, .. } = &target.target else {
+            panic!("the exchange was asked about a MOEX security: {target:?}");
+        };
+        assert_eq!(secid, SECID);
+        assert!(board.is_empty(), "no board was named: {target:?}");
+        assert_eq!(
+            outcome.status(),
+            "failed",
+            "a run that published nothing did not succeed"
+        );
+    }
+}
+
+/// The exchange answered, and it lists no board of this market for the fund:
+/// another engine's board is not the answer, and the run says so instead of
+/// claiming the holding priced.
+#[tokio::test]
+async fn a_market_the_exchange_lists_no_board_for_is_not_a_success() {
+    let fixture = fixture(Setup {
+        boards: BoardsAnswer::Listed(BOARDS_OTC_ONLY),
+        ..Setup::default()
+    })
+    .await;
+    let outcome = sync_portfolio_market(
+        &fixture.services,
+        &principal(fixture.owner),
+        PortfolioMarketSyncRequest {
+            from: date!(2026 - 08 - 20),
+            to: date!(2026 - 08 - 21),
+        },
+    )
+    .await
+    .expect("portfolio market sync");
+
+    assert_eq!(outcome.targets.len(), 1, "{outcome:?}");
+    assert_eq!(
+        outcome.targets[0].status, "skipped",
+        "{:?}",
+        outcome.targets[0]
+    );
+    assert_eq!(
+        outcome.targets[0].reason_code.as_deref(),
+        Some("no_board_in_market")
+    );
+    assert_eq!(outcome.status(), "failed");
+    assert!(
+        fixture.exchange.urls().len() == 1,
+        "no history was asked of a board the exchange never named: {:?}",
+        fixture.exchange.urls()
+    );
+}
+
+/// The alias names this fund only from its own day: a run reaching further back
+/// would file the earlier security's prices under this instrument.
+#[tokio::test]
+async fn a_run_starts_no_earlier_than_the_code_became_this_instrument_s() {
+    let fixture = fixture(Setup {
+        alias_from: Some(date!(2026 - 08 - 21)),
+        ..Setup::default()
+    })
+    .await;
+    let outcome = sync_portfolio_market(
+        &fixture.services,
+        &principal(fixture.owner),
+        PortfolioMarketSyncRequest {
+            from: date!(2026 - 01 - 01),
+            to: date!(2026 - 08 - 21),
+        },
+    )
+    .await
+    .expect("portfolio market sync");
+    assert_eq!(outcome.status(), "succeeded", "{outcome:?}");
+
+    let asked = fixture.exchange.urls();
+    let history: Vec<&String> = asked
+        .iter()
+        .filter(|url| url.contains("/iss/history"))
+        .collect();
+    assert_eq!(history.len(), 1, "{asked:?}");
+    assert!(
+        history[0].contains("from=2026-08-21"),
+        "the run must start at the day the code became this instrument's: {:?}",
+        history[0]
+    );
 }

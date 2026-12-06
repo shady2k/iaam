@@ -2942,7 +2942,11 @@ async fn process_child() {
     let records = records
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    write_marker(&result, &process_record_text(&records, 1), "contender result");
+    write_marker(
+        &result,
+        &process_record_text(&records, 1),
+        "contender result",
+    );
     write_marker(&done, "done", "contender done marker");
 }
 

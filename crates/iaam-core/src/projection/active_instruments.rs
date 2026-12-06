@@ -100,7 +100,12 @@ pub fn active_instruments(
                     instrument,
                     quantity,
                     ..
-                } | CorporateAction::UnitRedemption { instrument, quantity, .. } => vec![(*instrument, negated(quantity.0)?)],
+                }
+                | CorporateAction::UnitRedemption {
+                    instrument,
+                    quantity,
+                    ..
+                } => vec![(*instrument, negated(quantity.0)?)],
                 CorporateAction::Conversion {
                     predecessor,
                     successor,

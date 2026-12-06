@@ -2393,6 +2393,143 @@ async fn the_two_report_routes_publish_one_price_for_one_instrument() {
     let _ = std::fs::remove_file(path);
 }
 
+
+#[tokio::test]
+async fn partial_unit_redemption_is_visible_in_assets_and_returns() {
+    use iaam_core::event::corporate_action::CorporateAction;
+    use iaam_core::event::leg::Leg;
+    use iaam_core::numeric::decimal::Dec;
+    use iaam_core::money::{Money, PostedMinor, Quantity, ReturnedPrincipal};
+    let (harness, path) = harness_on_disk().await;
+    seed_instrument_and_custody(&path, &harness).await;
+    seed_share_quote(&harness).await;
+    let (status, contour) = call(&harness.router, post("/v1/contours", &harness.owner_token, &json!({"title":"Portfolio", "accounts":[harness.account.inner()]}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let contour_id = contour["contour"].as_str().unwrap();
+    let (status, response) = call(&harness.router, post("/v1/ingest/operations", &harness.owner_token, &json!({"source_label":"manual entry", "operations":[{"account":harness.account.inner(), "type":"opening_position", "instrument":harness.instrument.inner(), "custody":harness.custody.inner(), "quantity":"10", "cost_basis":"900.00", "currency":"RUB", "dates":{"trade":"2026-08-01"}}]}))).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let day = date!(2026 - 08 - 02);
+    let quantity = Quantity(Dec::new(4.into()));
+    let money = Money::new(PostedMinor::new(40_000), CurrencyCode::Rub);
+    let event = iaam_core::event::Event {
+        id: iaam_core::ids::EventId::new_random(), owner: harness.owner, account: harness.account,
+        kind: EventKind::CorporateAction { action: CorporateAction::UnitRedemption { instrument:harness.instrument, custody:None, quantity, principal_returned_per_unit:ReturnedPrincipal::Posted(money), compensation:money, effective_date:day, record_date:None, grounds:None } },
+        dates: EventDates { settled: Some(iaam_core::dates::SettledDate(day)), ..EventDates::empty() },
+        order: EffectiveOrder::new(day, 1),
+        legs: vec![Leg::principal(harness.account, harness.instrument, money), Leg::security_without_custody(harness.account, harness.instrument, Quantity(Dec::new((-4).into())))],
+        provenance: iaam_core::event::provenance::Provenance::new(SourceId::new_random(), iaam_core::event::provenance::RawHash::parse(&"c".repeat(64)).unwrap(), ParserVersion("contract-test".into())),
+        relation:iaam_core::event::Relation::None, confidence:iaam_core::event::Confidence::Known, idempotency_key:None,
+    };
+    SqliteStore::open(&path).unwrap().append_event(&event, IdentityScope::Source).unwrap();
+    let (status, assets) = call(&harness.router, get(&format!("/v1/reports/assets?contour={contour_id}&as_of=2026-08-03"), Some(&harness.owner_token))).await;
+    assert_eq!(status, StatusCode::OK, "{assets}");
+    assert_eq!(assets["positions"]["holdings"][0]["quantity"], "6", "{assets}");
+    let (status, returns) = call(&harness.router, get(&format!("/v1/reports/returns?contour={contour_id}&currency=RUB&as_of=2026-08-03"), Some(&harness.owner_token))).await;
+    assert_eq!(status, StatusCode::OK, "{returns}");
+    assert_eq!(returns["data_quality"]["position_coverage"]["selected"][0]["quantity"], "6", "{returns}");
+    assert_eq!(returns["income_by_kind"]["value"], json!([]), "{returns}");
+    drop(harness);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn partial_unit_redemption_is_visible_in_assets_and_returns() {
+    use iaam_core::event::corporate_action::CorporateAction;
+    use iaam_core::event::leg::Leg;
+    use iaam_core::money::{Money, PostedMinor, Quantity, ReturnedPrincipal};
+    use iaam_core::numeric::decimal::Dec;
+    let (harness, path) = harness_on_disk().await;
+    seed_instrument_and_custody(&path, &harness).await;
+    seed_share_quote(&harness).await;
+    let (status, contour) = call(
+        &harness.router,
+        post(
+            "/v1/contours",
+            &harness.owner_token,
+            &json!({"title":"Portfolio", "accounts":[harness.account.inner()]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let contour_id = contour["contour"].as_str().unwrap();
+    let (status, response) = call(&harness.router, post("/v1/ingest/operations", &harness.owner_token, &json!({"source_label":"manual entry", "operations":[{"account":harness.account.inner(), "type":"opening_position", "instrument":harness.instrument.inner(), "custody":harness.custody.inner(), "quantity":"10", "cost_basis":"900.00", "currency":"RUB", "dates":{"trade":"2026-08-01"}}]}))).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let day = date!(2026 - 08 - 02);
+    let quantity = Quantity(Dec::new(4.into()));
+    let money = Money::new(PostedMinor::new(40_000), CurrencyCode::Rub);
+    let event = iaam_core::event::Event {
+        id: iaam_core::ids::EventId::new_random(),
+        owner: harness.owner,
+        account: harness.account,
+        kind: EventKind::CorporateAction {
+            action: CorporateAction::UnitRedemption {
+                instrument: harness.instrument,
+                custody: None,
+                quantity,
+                principal_returned_per_unit: ReturnedPrincipal::Posted(money),
+                compensation: money,
+                effective_date: day,
+                record_date: None,
+                grounds: None,
+            },
+        },
+        dates: EventDates {
+            settled: Some(iaam_core::dates::SettledDate(day)),
+            ..EventDates::empty()
+        },
+        order: EffectiveOrder::new(day, 1),
+        legs: vec![
+            Leg::principal(harness.account, harness.instrument, money),
+            Leg::security_without_custody(
+                harness.account,
+                harness.instrument,
+                Quantity(Dec::new((-4).into())),
+            ),
+        ],
+        provenance: iaam_core::event::provenance::Provenance::new(
+            SourceId::new_random(),
+            iaam_core::event::provenance::RawHash::parse(&"c".repeat(64)).unwrap(),
+            ParserVersion("contract-test".into()),
+        ),
+        relation: iaam_core::event::Relation::None,
+        confidence: iaam_core::event::Confidence::Known,
+        idempotency_key: None,
+    };
+    SqliteStore::open(&path)
+        .unwrap()
+        .append_event(&event, IdentityScope::Source)
+        .unwrap();
+    let (status, assets) = call(
+        &harness.router,
+        get(
+            &format!("/v1/reports/assets?contour={contour_id}&as_of=2026-08-03"),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assets}");
+    assert_eq!(
+        assets["positions"]["holdings"][0]["quantity"], "6",
+        "{assets}"
+    );
+    let (status, returns) = call(
+        &harness.router,
+        get(
+            &format!("/v1/reports/returns?contour={contour_id}&currency=RUB&as_of=2026-08-03"),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{returns}");
+    assert_eq!(
+        returns["data_quality"]["position_coverage"]["selected"][0]["quantity"], "6",
+        "{returns}"
+    );
+    assert_eq!(returns["income_by_kind"]["value"], json!([]), "{returns}");
+    drop(harness);
+    let _ = std::fs::remove_file(path);
+}
+
 #[tokio::test]
 async fn returns_report_loads_official_fx_from_market_store() {
     let harness = harness().await;

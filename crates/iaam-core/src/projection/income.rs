@@ -234,7 +234,12 @@ impl IncomeLedger {
                 instrument,
                 compensation,
                 ..
-            } | CorporateAction::UnitRedemption { instrument, compensation, .. } => (*instrument, *compensation),
+            }
+            | CorporateAction::UnitRedemption {
+                instrument,
+                compensation,
+                ..
+            } => (*instrument, *compensation),
             // Replacement exchanges one security for another: there is nothing to confirm with it,
             // and it does not create pairs in the map.
             CorporateAction::Conversion { .. } | CorporateAction::Split { .. } => return,

@@ -2964,8 +2964,10 @@ fn resolve_full_redemption(
                 .is_none_or(|quantity| quantity == iaam_core::money::Quantity::zero()),
         }));
     };
-    let partial = pending.withdrawn_quantity.is_some() && held.is_some_and(|held| quantity.0 < held.0);
-    let action = if partial { CorporateAction::UnitRedemption { instrument: pending.instrument, custody: None, quantity, principal_returned_per_unit: iaam_core::money::ReturnedPrincipal::Posted(pending.compensation), compensation: pending.compensation, effective_date: pending.effective_date, record_date: None, grounds: None } } else { CorporateAction::Redemption {
+    let partial =
+        pending.withdrawn_quantity.is_some() && held.is_some_and(|held| quantity.0 < held.0);
+    let action = if partial {
+        CorporateAction::UnitRedemption {
             instrument: pending.instrument,
             custody: None,
             quantity,
@@ -2976,7 +2978,21 @@ fn resolve_full_redemption(
             effective_date: pending.effective_date,
             record_date: None,
             grounds: None,
-        }};
+        }
+    } else {
+        CorporateAction::Redemption {
+            instrument: pending.instrument,
+            custody: None,
+            quantity,
+            principal_returned_per_unit: iaam_core::money::ReturnedPrincipal::Posted(
+                pending.compensation,
+            ),
+            compensation: pending.compensation,
+            effective_date: pending.effective_date,
+            record_date: None,
+            grounds: None,
+        }
+    };
     Ok(Ok(iaam_ingest::SubmittedJournalEvent {
         account: pending.account,
         fact: iaam_ingest::JournalFact::CorporateAction(action),

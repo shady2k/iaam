@@ -1235,10 +1235,23 @@ impl LotBook {
                     settlement,
                 )
             }
-            CorporateAction::UnitRedemption { instrument, quantity, compensation, .. } => self.dispose(
+            CorporateAction::UnitRedemption {
+                instrument,
+                quantity,
+                compensation,
+                ..
+            } => self.dispose(
                 event,
-                DisposalFacts { key: LotKey { account: event.account, instrument: *instrument }, quantity: *quantity, proceeds: *compensation },
-                rules, settlement,
+                DisposalFacts {
+                    key: LotKey {
+                        account: event.account,
+                        instrument: *instrument,
+                    },
+                    quantity: *quantity,
+                    proceeds: *compensation,
+                },
+                rules,
+                settlement,
             ),
             CorporateAction::Conversion {
                 predecessor,

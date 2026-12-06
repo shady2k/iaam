@@ -882,7 +882,14 @@ impl Event {
                 principal_returned_per_unit,
                 ..
             }
-            | CorporateAction::UnitRedemption { instrument, custody, quantity, compensation, principal_returned_per_unit, .. } => {
+            | CorporateAction::UnitRedemption {
+                instrument,
+                custody,
+                quantity,
+                compensation,
+                principal_returned_per_unit,
+                ..
+            } => {
                 require_positive(name, "compensation", compensation.amount().raw())?;
                 require_positive_quantity(name, "quantity", *quantity)?;
                 principal_returned_per_unit.per_unit_exact(*quantity)?;

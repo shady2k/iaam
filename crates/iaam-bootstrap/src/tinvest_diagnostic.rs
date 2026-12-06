@@ -33,9 +33,11 @@ use std::sync::Arc;
 use iaam_broker::credentials::{BrokerToken, SealedToken, open};
 use iaam_broker::environment::Environment;
 use iaam_broker::tinkoff::dictionary_seed::TINKOFF_OPERATION_KINDS;
-use iaam_broker::tinkoff::{TinkoffClient, TinkoffError};
+use iaam_broker::tinkoff::parse::parse_currency_description;
+use iaam_broker::tinkoff::{InstrumentIdType, TinkoffClient, TinkoffError};
 use iaam_core::ids::AccountId;
 use iaam_core::instrument::InstrumentKind;
+use iaam_core::money::CurrencyCode;
 use iaam_http::{BrokerEgress, Gateway, RequestAllowance};
 use iaam_store::SqliteStore;
 use iaam_store::broker_access::SoleOwner;
@@ -51,11 +53,13 @@ use time::{Date, Duration};
 use crate::config::Places;
 use crate::read_broker_key;
 
-/// The longest window the command accepts.
+/// The longest window the command accepts, in days.
 ///
 /// Two weeks is enough for the single reconciliation interval under
 /// investigation and small enough that the legacy listing stays one bounded
-/// answer; a wider question is a different diagnostic, not a longer one.
+/// answer; a wider question is a different diagnostic, not a longer one. Both
+/// ends are counted, so the greatest accepted distance between them is
+/// `MAX_DAYS - 1`.
 const MAX_DAYS: i64 = 14;
 
 /// Days around the refusal in which a withdrawal of the same instrument is
@@ -110,7 +114,7 @@ pub(super) async fn run(
     let from = parse(&args.from)?;
     let to = parse(&args.to)?;
     let days = (to - from).whole_days();
-    if !(0..=MAX_DAYS).contains(&days) || to.next_day().is_none() {
+    if !(0..MAX_DAYS).contains(&days) || to.next_day().is_none() {
         return Err(DiagnosticError::Range);
     }
 
@@ -212,7 +216,7 @@ async fn collect(
                 "broker".to_owned(),
                 json!({"state": "unbound", "error_kind": Value::Null}),
             );
-            report.insert("cash".to_owned(), cash_comparison(&account.cash, &[]));
+            report.insert("cash".to_owned(), cash_comparison(&account.cash, &[], 0));
             report.insert(
                 "operations".to_owned(),
                 json!({
@@ -235,31 +239,46 @@ async fn collect(
             )
             .await;
 
-        let (broker_cash, portfolio_failure) = match &portfolio {
-            Ok((body, _)) => (broker_cash_rows(body), None),
-            Err(error) => (Vec::new(), Some(error_view(error))),
+        let (broker_cash, unresolved, portfolio_failure) = match &portfolio {
+            Ok((body, _)) => match resolve_cash_currencies(client, body, &allowance).await {
+                Ok((rows, unresolved)) => (rows, unresolved, None),
+                Err(error) => (Vec::new(), 0, Some(error_view(&error))),
+            },
+            Err(error) => (Vec::new(), 0, Some(error_view(error))),
         };
         let (broker_operations, operations_failure) = match &operations {
             Ok(body) => (broker_operation_rows(body), None),
             Err(error) => (Vec::new(), Some(error_view(error))),
         };
+        // Both failures are named: one answered and one did not is a different
+        // state from neither answering, and the reader is the one who must
+        // know which question is unanswered.
+        let state = match (&portfolio_failure, &operations_failure) {
+            (None, None) => "answered",
+            (Some(_), None) | (None, Some(_)) => "partial",
+            (Some(_), Some(_)) => "failed",
+        };
         report.insert(
             "broker".to_owned(),
-            match portfolio_failure
-                .clone()
-                .or_else(|| operations_failure.clone())
-            {
-                Some(error) => json!({"state": "failed", "error": error}),
-                None => json!({"state": "answered", "error": Value::Null}),
-            },
+            json!({
+                "state": state,
+                "errors": {
+                    "portfolio": portfolio_failure.unwrap_or(Value::Null),
+                    "operations": operations_failure.clone().unwrap_or(Value::Null),
+                },
+            }),
         );
         report.insert(
             "cash".to_owned(),
-            cash_comparison(&account.cash, &broker_cash),
+            cash_comparison(&account.cash, &broker_cash, unresolved),
         );
         report.insert(
             "operations".to_owned(),
-            operations_comparison(&account.events, &broker_operations),
+            operations_comparison(
+                &account.events,
+                &broker_operations,
+                operations_failure.is_none(),
+            ),
         );
         reports.push(Value::Object(report));
     }
@@ -280,11 +299,61 @@ async fn collect(
     Ok(Value::Object(report))
 }
 
-/// Requests the broker reads need: portfolio and operations per account, with
-/// a small spare.
+/// Requests the broker reads need: a portfolio and an operations listing per
+/// account, one description per currency a portfolio can hold, and a small
+/// spare.
 fn host_requests(accounts: usize) -> u32 {
-    2u32.saturating_mul(u32::try_from(accounts).unwrap_or(u32::MAX))
+    // The five currencies this system accounts in: a portfolio cannot name
+    // more, so the description reads are bounded by that.
+    const CURRENCY_DESCRIPTIONS: u32 = 5;
+    let per_account = 2u32.saturating_add(CURRENCY_DESCRIPTIONS);
+    per_account
+        .saturating_mul(u32::try_from(accounts).unwrap_or(u32::MAX))
         .saturating_add(2)
+}
+
+/// Cash rows with the currency each position names.
+///
+/// A raw portfolio position names a currency only by its instrument UID: the
+/// code comes from a description call, which the sync itself makes. Without
+/// it a currency position would be dropped and the report would call the
+/// broker's side `absent` while the broker had answered — a false answer. One
+/// description read per currency position (at most the currencies this system
+/// accounts in) is what keeps that answer true, and a position still without a
+/// code after it is counted, never guessed.
+async fn resolve_cash_currencies(
+    client: &TinkoffClient,
+    body: &str,
+    allowance: &RequestAllowance,
+) -> Result<(Vec<BrokerCash>, usize), TinkoffError> {
+    let mut parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    if let Some(positions) = parsed.get_mut("positions").and_then(Value::as_array_mut) {
+        for position in positions.iter_mut() {
+            if position.get("instrumentType").and_then(Value::as_str) != Some("currency") {
+                continue;
+            }
+            if position.get("currency").and_then(Value::as_str).is_some() {
+                continue;
+            }
+            let Some(uid) = position
+                .get("instrumentUid")
+                .and_then(Value::as_str)
+                .filter(|uid| !uid.is_empty())
+            else {
+                continue;
+            };
+            let described = client
+                .get_currency(uid, InstrumentIdType::Uid, None, allowance)
+                .await?;
+            let code = parse_currency_description(&described)
+                .ok()
+                .map(|description| description.nominal.currency().code().to_owned());
+            if let Some(code) = code {
+                position["currency"] = Value::String(code);
+            }
+        }
+    }
+    Ok(broker_cash_rows(&parsed.to_string()))
 }
 
 fn read_copy(
@@ -451,8 +520,14 @@ fn sign(minor: i64) -> &'static str {
     }
 }
 
-/// A decimal `units`/`nano` pair as signed minor units.
-fn amount_minor(value: &Value) -> Option<i64> {
+/// A decimal `units`/`nano` pair as signed minor units of `currency`.
+///
+/// The scale is the currency's own: two decimal places for the fiat codes and
+/// four for a gram of gold, so a gold account is not reported a hundred times
+/// over. A nano is a billionth of the unit, so its divisor is what ten raised
+/// to the remaining places is. Truncation is deliberate: the bucket only needs
+/// the order of magnitude.
+fn amount_minor(currency: CurrencyCode, value: &Value) -> Option<i64> {
     let units = value
         .get("units")
         .and_then(Value::as_str)
@@ -460,22 +535,25 @@ fn amount_minor(value: &Value) -> Option<i64> {
         .parse::<i64>()
         .ok()?;
     let nano = value.get("nano").and_then(Value::as_i64).unwrap_or(0);
-    let whole = units.checked_mul(100)?;
-    // A nano is a billionth; a minor unit is a hundredth, so a nano is ten
-    // million of a minor unit. Truncation is deliberate: the bucket only needs
-    // the order of magnitude.
-    whole.checked_add(nano / 10_000_000)
+    let scale = 10i64.checked_pow(currency.minor_units())?;
+    let divisor = 10i64.checked_pow(9u32.checked_sub(currency.minor_units())?)?;
+    let whole = units.checked_mul(scale)?;
+    whole.checked_add(nano / divisor)
 }
 
 /// A money value as its currency and signed minor units.
-fn money(value: Option<&Value>) -> Option<(String, i64)> {
+///
+/// The currency must be one this system accounts in; anything else is `None`
+/// rather than the broker's own string, which is what keeps an arbitrary code
+/// out of the report.
+fn money(value: Option<&Value>) -> Option<(CurrencyCode, i64)> {
     let value = value?;
-    let currency = value.get("currency")?.as_str()?.to_ascii_uppercase();
-    Some((currency, amount_minor(value)?))
+    let currency = CurrencyCode::from_code(&value.get("currency")?.as_str()?.to_ascii_uppercase())?;
+    Some((currency, amount_minor(currency, value)?))
 }
 
 struct BrokerCash {
-    currency: String,
+    currency: CurrencyCode,
     minor: i64,
 }
 
@@ -489,18 +567,26 @@ struct BrokerAggregate {
 
 struct BrokerOperation {
     kind: &'static str,
-    currency: String,
+    currency: Option<CurrencyCode>,
     payment: Option<i64>,
     operation_id: Option<String>,
 }
 
 /// Cash rows from the portfolio: positions whose instrument type is a
-/// currency, summed per currency.
-fn broker_cash_rows(body: &str) -> Vec<BrokerCash> {
+/// currency, summed per currency, and the positions whose currency the wire
+/// did not carry.
+///
+/// The raw portfolio names a currency position by its instrument UID and
+/// leaves the code to a separate description call, so a row can arrive without
+/// one. Such a row is counted, never dropped in silence: a comparison that
+/// says `absent` while the broker did answer is a false answer, and the count
+/// is what tells the reader which of the two happened.
+fn broker_cash_rows(body: &str) -> (Vec<BrokerCash>, usize) {
     let Ok(body) = serde_json::from_str::<Value>(body) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
-    let mut totals: BTreeMap<String, i64> = BTreeMap::new();
+    let mut totals: BTreeMap<CurrencyCode, i64> = BTreeMap::new();
+    let mut unresolved = 0usize;
     for position in body
         .get("positions")
         .and_then(Value::as_array)
@@ -510,21 +596,32 @@ fn broker_cash_rows(body: &str) -> Vec<BrokerCash> {
         if position.get("instrumentType").and_then(Value::as_str) != Some("currency") {
             continue;
         }
-        // A currency row states its code beside the quantity, not inside it.
-        let Some(currency) = position.get("currency").and_then(Value::as_str) else {
+        // A currency row states its code beside the quantity, not inside it,
+        // and only after the adapter's description call: without one the row
+        // is unresolved, not absent.
+        let Some(currency) = position
+            .get("currency")
+            .and_then(Value::as_str)
+            .and_then(|code| CurrencyCode::from_code(&code.to_ascii_uppercase()))
+        else {
+            unresolved += 1;
             continue;
         };
-        let Some(minor) = position.get("quantity").and_then(amount_minor) else {
+        let Some(minor) = position
+            .get("quantity")
+            .and_then(|quantity| amount_minor(currency, quantity))
+        else {
+            unresolved += 1;
             continue;
         };
-        let currency = currency.to_ascii_uppercase();
         let entry = totals.entry(currency).or_insert(0);
         *entry = entry.saturating_add(minor);
     }
-    totals
+    let rows = totals
         .into_iter()
         .map(|(currency, minor)| BrokerCash { currency, minor })
-        .collect()
+        .collect();
+    (rows, unresolved)
 }
 
 /// Operation rows from the legacy listing, narrowed to what is compared.
@@ -536,10 +633,19 @@ fn broker_operation_rows(body: &str) -> Vec<BrokerOperation> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        // The legacy listing is asked without a state filter and answers
+        // cancelled and in-progress rows too; neither has moved money yet, so
+        // neither belongs in a comparison against journal legs.
+        .filter(|row| {
+            !matches!(
+                row.get("state").and_then(Value::as_str),
+                Some("OPERATION_STATE_CANCELED" | "OPERATION_STATE_PROGRESS")
+            )
+        })
         .map(|row| {
             let (currency, payment) = money(row.get("payment"))
-                .map_or((String::new(), None), |(currency, minor)| {
-                    (currency, Some(minor))
+                .map_or((None, None), |(currency, minor)| {
+                    (Some(currency), Some(minor))
                 });
             BrokerOperation {
                 kind: kind_code(row.get("operationType").and_then(Value::as_str)),
@@ -555,65 +661,89 @@ fn broker_operation_rows(body: &str) -> Vec<BrokerOperation> {
         .collect()
 }
 
-/// The journal's side only, for an account whose broker half was not read.
-fn cash_comparison(journal: &[DiagnosticCashTotal], broker: &[BrokerCash]) -> Value {
-    let mut currencies: BTreeSet<String> = journal
-        .iter()
-        .map(|row| row.currency.to_ascii_uppercase())
-        .collect();
-    currencies.extend(broker.iter().map(|row| row.currency.clone()));
-    let mut journal_totals: BTreeMap<String, i64> = BTreeMap::new();
+/// The journal's side against the broker's portfolio cash, per currency.
+///
+/// Either side may be missing, and the difference is computed only when both
+/// answered: a difference against an unanswered side would be the whole
+/// side's own magnitude wearing the name of a discrepancy.
+fn cash_comparison(
+    journal: &[DiagnosticCashTotal],
+    broker: &[BrokerCash],
+    unresolved: usize,
+) -> Value {
+    let mut journal_totals: BTreeMap<CurrencyCode, i64> = BTreeMap::new();
+    let mut outside = 0usize;
     for row in journal {
-        let entry = journal_totals
-            .entry(row.currency.to_ascii_uppercase())
-            .or_insert(0);
+        match CurrencyCode::from_code(&row.currency.to_ascii_uppercase()) {
+            Some(currency) => {
+                let entry = journal_totals.entry(currency).or_insert(0);
+                *entry = entry.saturating_add(row.minor);
+            }
+            None => outside += 1,
+        }
+    }
+    let mut broker_totals: BTreeMap<CurrencyCode, i64> = BTreeMap::new();
+    for row in broker {
+        let entry = broker_totals.entry(row.currency).or_insert(0);
         *entry = entry.saturating_add(row.minor);
     }
-    let broker_totals: BTreeMap<&str, i64> = broker
-        .iter()
-        .map(|row| (row.currency.as_str(), row.minor))
-        .collect();
+    let mut currencies: BTreeSet<CurrencyCode> = journal_totals.keys().copied().collect();
+    currencies.extend(broker_totals.keys().copied());
     let rows: Vec<Value> = currencies
         .into_iter()
         .map(|currency| {
             let journal_side = journal_totals.get(&currency).copied();
-            let broker_side = broker_totals.get(currency.as_str()).copied();
+            let broker_side = broker_totals.get(&currency).copied();
             let difference = match (journal_side, broker_side) {
                 (Some(journal), Some(broker)) => Some(bucket(journal.saturating_sub(broker))),
                 _ => None,
             };
             json!({
-                "currency": currency,
+                "currency": currency.code(),
                 "broker": broker_side.map_or("absent".to_owned(), bucket),
                 "journal": journal_side.map_or("absent".to_owned(), bucket),
                 "difference": difference.map_or(Value::Null, Value::String),
             })
         })
         .collect();
+    let mut limitations = vec![
+        "journal_side_is_a_plain_leg_sum_not_a_reconciliation_balance",
+        "broker_side_is_the_present_portfolio_of_the_read",
+    ];
+    if unresolved > 0 {
+        limitations.push("broker_cash_rows_without_a_resolved_currency");
+    }
+    if outside > 0 {
+        limitations.push("journal_currency_outside_the_accounting_vocabulary");
+    }
     json!({
         "method": "broker_portfolio_currency_rows_vs_journal_money_legs_through_to",
         "currencies": rows,
-        "limitations": [
-            "journal_side_is_a_plain_leg_sum_not_a_reconciliation_balance",
-            "broker_side_is_the_present_portfolio_of_the_read",
-        ],
+        "broker_unresolved_rows": unresolved,
+        "limitations": limitations,
     })
 }
 
 /// The broker's operation rows against the journal's, per kind and currency.
-fn operations_comparison(events: &[DiagnosticEvent], broker: &[BrokerOperation]) -> Value {
-    let mut journal: BTreeMap<(&'static str, String), i64> = BTreeMap::new();
+fn operations_comparison(
+    events: &[DiagnosticEvent],
+    broker: &[BrokerOperation],
+    broker_answered: bool,
+) -> Value {
+    let mut journal: BTreeMap<(&'static str, CurrencyCode), i64> = BTreeMap::new();
     let mut without_source_kind = 0usize;
+    let mut outside = 0usize;
     for event in events {
         if event.source_kind.is_none() {
             without_source_kind += 1;
         }
         for (currency, minor) in &event.cash {
+            let Some(currency) = CurrencyCode::from_code(&currency.to_ascii_uppercase()) else {
+                outside += 1;
+                continue;
+            };
             let entry = journal
-                .entry((
-                    kind_code(event.source_kind.as_deref()),
-                    currency.to_ascii_uppercase(),
-                ))
+                .entry((kind_code(event.source_kind.as_deref()), currency))
                 .or_insert(0);
             *entry = entry.saturating_add(*minor);
         }
@@ -631,10 +761,11 @@ fn operations_comparison(events: &[DiagnosticEvent], broker: &[BrokerOperation])
         }
         counts
     };
-    let mut broker_rows: BTreeMap<(&'static str, String), BrokerAggregate> = BTreeMap::new();
+    let mut broker_rows: BTreeMap<(&'static str, Option<CurrencyCode>), BrokerAggregate> =
+        BTreeMap::new();
     for operation in broker {
         let entry = broker_rows
-            .entry((operation.kind, operation.currency.clone()))
+            .entry((operation.kind, operation.currency))
             .or_default();
         entry.rows += 1;
         if let Some(payment) = operation.payment {
@@ -651,14 +782,17 @@ fn operations_comparison(events: &[DiagnosticEvent], broker: &[BrokerOperation])
             }
         }
     }
-    let mut keys: BTreeSet<(&'static str, String)> = journal.keys().cloned().collect();
-    keys.extend(broker_rows.keys().cloned());
+    let mut keys: BTreeSet<(&'static str, Option<CurrencyCode>)> = journal
+        .keys()
+        .map(|(kind, currency)| (*kind, Some(*currency)))
+        .collect();
+    keys.extend(broker_rows.keys().copied());
     let types: Vec<Value> = keys
         .into_iter()
         .map(|(kind, currency)| {
-            let journal_side = journal.get(&(kind, currency.clone())).copied();
+            let journal_side = currency.and_then(|currency| journal.get(&(kind, currency)).copied());
             let broker_side = broker_rows
-                .get(&(kind, currency.clone()))
+                .get(&(kind, currency))
                 .copied()
                 .unwrap_or_default();
             let BrokerAggregate {
@@ -667,10 +801,17 @@ fn operations_comparison(events: &[DiagnosticEvent], broker: &[BrokerOperation])
                 unpaired_rows,
                 unpaired_payment,
             } = broker_side;
-            let difference = journal_side.map(|journal| bucket(journal.saturating_sub(broker_payment)));
+            // A difference needs both sides: against an unanswered broker the
+            // journal's own magnitude is not a discrepancy.
+            let difference = match (journal_side, broker_count) {
+                (Some(journal), count) if count > 0 => {
+                    Some(bucket(journal.saturating_sub(broker_payment)))
+                }
+                _ => None,
+            };
             json!({
                 "operation_kind": kind,
-                "currency": currency,
+                "currency": currency.map_or("absent".to_owned(), |currency| currency.code().to_owned()),
                 "broker_rows": broker_count,
                 "broker_payment": if broker_count == 0 { "absent".to_owned() } else { bucket(broker_payment) },
                 "journal": journal_side.map_or("absent".to_owned(), bucket),
@@ -681,11 +822,17 @@ fn operations_comparison(events: &[DiagnosticEvent], broker: &[BrokerOperation])
         })
         .collect();
     let mut limitations = Vec::new();
-    if broker.is_empty() {
+    if !broker_answered {
         limitations.push("broker_operations_unavailable");
+    }
+    if broker.is_empty() && broker_answered {
+        limitations.push("broker_operations_answered_empty");
     }
     if without_source_kind > 0 {
         limitations.push("journal_events_without_source_kind_grouped_as_other");
+    }
+    if outside > 0 {
+        limitations.push("journal_currency_outside_the_accounting_vocabulary");
     }
     json!({
         "types": types,
@@ -758,40 +905,47 @@ fn refusal_view(refusal: &DiagnosticRefusal, account: &CopyRows) -> Value {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let branch = refusal
-        .reason
-        .split_once(':')
-        .map(|(field, _)| field.trim())
-        .map_or("other", |field| match field {
-            "quantity" => "quantity",
-            "payment" => "payment",
-            "price" => "price",
-            "dates" | "date" => "dates",
-            "instrument" | "instrument_uid" | "figi" => "instrument",
-            "amount" | "amount_minor" => "amount",
-            "currency" => "currency",
-            "account" => "account",
-            "to" => "transfer_target",
-            _ => "other",
-        });
 
     let payload: Option<Value> = serde_json::from_str(&refusal.payload).ok();
-    let kind = payload
+    // The sync writes a refusal's payload in one of two shapes: a mapped
+    // `SubmittedOperation` (the `kind` object names the variant) or, for a
+    // quarantine and for a fund or bond redemption set aside, the broker's own
+    // wire row. Both are refusals of the same channel, and the questions are
+    // asked of both.
+    let mapped = payload
         .as_ref()
+        .filter(|payload| payload.get("kind").is_some());
+    let wire = payload
+        .as_ref()
+        .filter(|payload| payload.get("kind").is_none());
+
+    let branch = refusal_branch(&refusal.reason, mapped.is_some());
+
+    let kind = mapped
         .and_then(|payload| payload.get("kind"))
         .and_then(Value::as_object)
         .and_then(|kind| kind.iter().next());
-    let operation_kind = kind.map_or("other", |(name, _)| operation_kind_code(name));
     let body = kind.map(|(_, body)| body);
-    let source_operation_type = payload
-        .as_ref()
+    let source_code = mapped
         .and_then(|payload| payload.get("source_kind"))
         .and_then(Value::as_str)
-        .map_or("absent", |code| kind_code(Some(code)));
+        .or_else(|| wire.and_then(wire_operation_type));
+    let operation_kind = match kind {
+        Some((name, _)) => operation_kind_code(name),
+        // A wire row names its kind by the broker's code and nowhere else.
+        None => kind_code(source_code),
+    };
+    let source_operation_type = source_code.map_or("other", |code| kind_code(Some(code)));
 
-    let instrument = body
-        .and_then(|body| body.get("instrument"))
-        .and_then(Value::as_str)
+    // A wire row names the instrument by its broker UID; the redemption
+    // refusal's own sentence names the catalogue instrument it is about,
+    // which is what the journal's legs are keyed by.
+    let instrument = instrument_in_sentence(&refusal.reason)
+        .or_else(|| {
+            body.and_then(|body| body.get("instrument"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| wire.and_then(wire_instrument_uid))
         .filter(|id| !id.is_empty());
     let instrument_kind = instrument.map_or("absent", |id| {
         account
@@ -802,17 +956,26 @@ fn refusal_view(refusal: &DiagnosticRefusal, account: &CopyRows) -> Value {
             .map_or("unknown", InstrumentKind::code)
     });
 
-    let payment_sign = payment_sign(operation_kind, body);
-    let quantity_sign = match operation_kind {
-        "buy" | "opening_position" => "positive",
-        "sell" | "securities_transfer_out" => "negative",
-        _ => "none",
+    let payment_sign = match (kind, wire) {
+        (Some(_), _) => payment_sign(operation_kind, body),
+        // The refused wire row states a signed payment itself.
+        (None, Some(wire)) => wire_sign(wire.get("payment")),
+        (None, None) => "unknown",
+    };
+    let quantity_sign = match (kind, wire) {
+        (Some(_), _) => match operation_kind {
+            "buy" | "opening_position" => "positive",
+            "sell" | "securities_transfer_out" => "negative",
+            _ => "none",
+        },
+        (None, Some(wire)) => wire_sign(wire.get("quantity")),
+        (None, None) => "none",
     };
 
-    let operation_id = payload
-        .as_ref()
+    let operation_id = mapped
         .and_then(|payload| payload.get("source_operation_id"))
         .and_then(Value::as_str)
+        .or_else(|| wire.and_then(|wire| wire.get("id")).and_then(Value::as_str))
         .filter(|id| !id.is_empty());
     let journal_match = match operation_id {
         None => "unidentified",
@@ -828,6 +991,15 @@ fn refusal_view(refusal: &DiagnosticRefusal, account: &CopyRows) -> Value {
         },
     };
 
+    let day = match (kind, wire) {
+        (Some(_), _) => payload
+            .as_ref()
+            .and_then(|payload| payload.get("dates"))
+            .and_then(operation_day),
+        (None, Some(wire)) => wire_day(wire),
+        (None, None) => None,
+    };
+
     json!({
         "dimensions": dimensions,
         "branch": branch,
@@ -837,8 +1009,115 @@ fn refusal_view(refusal: &DiagnosticRefusal, account: &CopyRows) -> Value {
         "payment_sign": payment_sign,
         "quantity_sign": quantity_sign,
         "journal_match": journal_match,
-        "withdrawal_window": withdrawal_window(instrument, &payload, account),
+        "withdrawal_window": withdrawal_window(instrument, day, account),
     })
+}
+
+/// The refusal's own reading of why the row was set aside, as a closed code.
+///
+/// A mapped row's sentence starts with the field it judged; the sync's own
+/// quarantines and the redemption refusal write plain sentences, and each
+/// prefix is mapped here so no sentence reaches the report.
+fn refusal_branch(reason: &str, mapped: bool) -> &'static str {
+    if mapped {
+        return match reason
+            .split_once(':')
+            .map(|(field, _)| field.trim())
+            .unwrap_or("")
+        {
+            "quantity" => "quantity",
+            "payment" => "payment",
+            "price" => "price",
+            "dates" | "date" => "dates",
+            "instrument" | "instrument_uid" | "figi" => "instrument",
+            "amount" | "amount_minor" => "amount",
+            "currency" => "currency",
+            "account" => "account",
+            "to" => "transfer_target",
+            _ => "other",
+        };
+    }
+    let lower = reason.to_ascii_lowercase();
+    for (prefix, branch) in [
+        ("kind_not_in_dictionary", "kind_not_in_dictionary"),
+        ("fund unit redemption", "fund_redemption"),
+        (
+            "ambiguous fund withdrawal/redemption pair",
+            "ambiguous_redemption_pair",
+        ),
+        ("bond redemption reports zero quantity", "zero_quantity"),
+        ("currency portfolio row refused", "currency_row_refused"),
+        ("quantity:", "quantity"),
+        ("payment:", "payment"),
+        ("price:", "price"),
+        ("instrument", "instrument"),
+    ] {
+        if lower.starts_with(prefix) {
+            return branch;
+        }
+    }
+    "other"
+}
+
+/// The broker's own operation type on a wire refusal row.
+fn wire_operation_type(row: &Value) -> Option<&str> {
+    [
+        "operationType",
+        "operation_type",
+        "transactionType",
+        "transaction_type",
+        "type",
+        "kind",
+    ]
+    .into_iter()
+    .find_map(|field| row.get(field).and_then(Value::as_str))
+}
+
+fn wire_instrument_uid(row: &Value) -> Option<&str> {
+    ["instrumentUid", "instrument_uid", "figi"]
+        .into_iter()
+        .find_map(|field| row.get(field).and_then(Value::as_str))
+}
+
+/// The sign of a signed wire value, whether it states units or a plain number.
+fn wire_sign(value: Option<&Value>) -> &'static str {
+    let Some(value) = value else {
+        return "unknown";
+    };
+    let units = value
+        .get("units")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| value.as_str().map(str::to_owned))
+        .or_else(|| value.as_i64().map(|number| number.to_string()));
+    match units.as_deref().map(str::trim) {
+        Some(units) if units.starts_with('-') => "negative",
+        Some(units) if !units.is_empty() && units != "0" => "positive",
+        Some(_) => "zero",
+        None => "unknown",
+    }
+}
+
+/// The day a wire refusal row states, from its own date field.
+fn wire_day(row: &Value) -> Option<Date> {
+    ["date", "tradeDate", "trade_date", "settlementDate"]
+        .into_iter()
+        .filter_map(|field| row.get(field).and_then(Value::as_str))
+        .find_map(|moment| {
+            Date::parse(moment, &Iso8601::DATE).ok().or_else(|| {
+                time::OffsetDateTime::parse(moment, &Iso8601::DEFAULT)
+                    .ok()
+                    .map(time::OffsetDateTime::date)
+            })
+        })
+}
+
+/// The catalogue instrument a refusal's own sentence names, if it names one.
+fn instrument_in_sentence(reason: &str) -> Option<&str> {
+    reason
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != '-'))
+        .find(|word| word.len() == 36 && word.split('-').map(str::len).eq([8, 4, 4, 4, 12]))
 }
 
 /// The journal operation kind behind a refusal, by its stored variant name.
@@ -895,17 +1174,13 @@ fn payment_sign(operation_kind: &str, body: Option<&Value>) -> &'static str {
 /// withdrawal of the same instrument, as a bucket.
 fn withdrawal_window(
     instrument: Option<&str>,
-    payload: &Option<Value>,
+    day: Option<Date>,
     account: &CopyRows,
 ) -> &'static str {
     let Some(instrument) = instrument else {
         return "instrument_absent";
     };
-    let Some(day) = payload
-        .as_ref()
-        .and_then(|payload| payload.get("dates"))
-        .and_then(operation_day)
-    else {
+    let Some(day) = day else {
         return "date_absent";
     };
     let nearest = account
@@ -963,6 +1238,10 @@ mod tests {
 
     struct Broker {
         reject: bool,
+        /// Answer the portfolio the way the wire does: a currency position
+        /// names its instrument, not its code, and the code is described by a
+        /// separate call.
+        describe_currency: bool,
     }
 
     impl Outbound for Broker {
@@ -975,16 +1254,34 @@ mod tests {
                 let path = request.path();
                 let (status, body) = if path.ends_with("OperationsService/GetPortfolio") {
                     assert!(!request.logged_url().contains(BROKER_ACCOUNT));
+                    let cash = if self.describe_currency {
+                        json!({"instrumentType": "currency",
+                               "instrumentUid": "private-currency-uid",
+                               "quantity": {"units": "2", "nano": 0}})
+                    } else {
+                        json!({"instrumentType": "currency", "currency": "rub",
+                               "quantity": {"units": "6123", "nano": 0}})
+                    };
                     (
                         200,
                         json!({
                             "positions": [
-                                {"instrumentType": "currency", "currency": "rub",
-                                 "quantity": {"units": "6123", "nano": 0}},
+                                cash,
                                 {"instrumentType": "share", "ticker": TICKER,
                                  "quantity": {"units": "3", "nano": 0}},
                             ]
                         }),
+                    )
+                } else if path.ends_with("InstrumentsService/CurrencyBy") {
+                    assert!(!request.logged_url().contains("private-currency-uid"));
+                    (
+                        200,
+                        json!({"instrument": {
+                            "isoCurrencyName": "XAU",
+                            "nominal": {"units": "1", "nano": 0, "currency": "XAU"},
+                            "currency": "rub",
+                            "lot": 1,
+                        }}),
                     )
                 } else if path.ends_with("OperationsService/GetOperations") {
                     assert!(!request.logged_url().contains(BROKER_ACCOUNT));
@@ -1019,9 +1316,16 @@ mod tests {
     }
 
     fn client(reject: bool) -> TinkoffClient {
+        client_with_mock(Broker {
+            reject,
+            describe_currency: false,
+        })
+    }
+
+    fn client_with_mock(broker: Broker) -> TinkoffClient {
         let key = Key::from_bytes([7; 32]);
         let token = open(&key, &seal(&key, TOKEN)).expect("token opens");
-        TinkoffClient::new(Environment::Prod, token, Arc::new(Broker { reject }))
+        TinkoffClient::new(Environment::Prod, token, Arc::new(broker))
     }
 
     fn store() -> SqliteStore {
@@ -1319,16 +1623,33 @@ mod tests {
             "private-redemption-operation",
             "private-refused-operation",
             "private-row-key",
+            TOKEN,
             UNKNOWN_CODE,
             "OPERATION_TYPE_BUY",
+            "OPERATION_TYPE_SERVICE_FEE",
+            "OPERATION_TYPE_INPUT",
+            "OPERATION_TYPE_BOND_REPAYMENT",
+            "invented instrument",
+            "invented-hash",
+            "expected a positive decimal",
+            "received a negative one",
             "2026-01-05",
+            "2026-01-06",
             "2026-01-07",
+            "2026-01-08",
             "6123",
             "7319",
             "154321",
             "731900",
             "431190",
+            "8300",
+            "12342",
             "1.5",
+            "55555555-5555-5555-5555-555555555555",
+            "66666666-6666-6666-6666-666666666666",
+            "77777777-7777-7777-7777-777777777777",
+            "88888888-8888-8888-8888-888888888888",
+            "99999999-9999-9999-9999-999999999999",
         ] {
             assert!(!exported.contains(secret), "leaked: {secret}");
         }
@@ -1346,9 +1667,24 @@ mod tests {
         .await
         .expect("report");
         let account = &report["accounts"][0];
-        assert_eq!(account["broker"]["state"], "failed");
-        assert_eq!(account["broker"]["error"]["error_kind"], "gateway");
-        assert_eq!(account["broker"]["error"]["status_code"], Value::Null);
+        // The portfolio answered and the operations did not: the report says
+        // which of the two questions is unanswered instead of calling both
+        // failed or both answered.
+        assert_eq!(account["broker"]["state"], "partial");
+        assert_eq!(account["broker"]["errors"]["portfolio"], Value::Null);
+        assert_eq!(
+            account["broker"]["errors"]["operations"]["error_kind"],
+            "gateway"
+        );
+        assert_eq!(
+            account["broker"]["errors"]["operations"]["status_code"],
+            Value::Null
+        );
+        // The portfolio answered, so its cash side is read and not absent.
+        assert_eq!(
+            account["cash"]["currencies"][0]["broker"],
+            "positive:100_to_10000"
+        );
         // The copy's own half stays: a broker refusal costs no refusal analysis.
         assert_eq!(account["refusals"]["open"], 1);
     }
@@ -1424,10 +1760,46 @@ mod tests {
         AccountId(uuid::Uuid::from_bytes([byte; 16]))
     }
 
+    fn arguments(from: &str, to: &str) -> Args {
+        Args {
+            database_copy: PathBuf::from("/nonexistent/invented-copy.sqlite"),
+            from: from.to_owned(),
+            to: to.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_window_is_at_most_fourteen_days_and_both_ends_are_counted() {
+        let nowhere = |_: &str| None;
+        for (from, to) in [
+            ("2026-01-01", "2026-01-15"),
+            ("2026-01-05", "2026-01-01"),
+            ("not a date", "2026-01-05"),
+            ("2026-01-01", "not a date"),
+        ] {
+            assert!(
+                matches!(
+                    run(arguments(from, to), &nowhere).await,
+                    Err(DiagnosticError::Range)
+                ),
+                "{from}..{to} must be refused as a range"
+            );
+        }
+        // Fourteen days inclusive is accepted as a range: it fails later, on a
+        // copy that is not there, never with the range's own refusal.
+        for (from, to) in [("2026-01-01", "2026-01-14"), ("2026-01-05", "2026-01-05")] {
+            let refusal = run(arguments(from, to), &nowhere).await;
+            assert!(
+                !matches!(refusal, Err(DiagnosticError::Range)),
+                "{from}..{to} is within the window"
+            );
+        }
+    }
+
     #[test]
     fn host_requests_counts_two_calls_per_account_plus_the_two_documents() {
         assert_eq!(host_requests(0), 2);
-        assert_eq!(host_requests(3), 8);
+        assert_eq!(host_requests(3), 23);
         // A count that cannot be a request count saturates instead of wrapping.
         assert_eq!(host_requests(usize::MAX), u32::MAX);
     }
@@ -1518,25 +1890,43 @@ mod tests {
     }
 
     #[test]
-    fn an_amount_is_units_and_nanos_in_minor_units() {
+    fn an_amount_is_units_and_nanos_in_the_currency_s_minor_units() {
+        let rub = CurrencyCode::Rub;
         assert_eq!(
-            amount_minor(&json!({"units": "12", "nano": 0})),
+            amount_minor(rub, &json!({"units": "12", "nano": 0})),
             Some(1_200)
         );
-        assert_eq!(amount_minor(&json!({"units": "-3", "nano": 0})), Some(-300));
+        assert_eq!(
+            amount_minor(rub, &json!({"units": "-3", "nano": 0})),
+            Some(-300)
+        );
         // A nano is a billionth and a minor unit a hundredth: it truncates to
         // the hundredth, which is all the bucket needs.
         assert_eq!(
-            amount_minor(&json!({"units": "1", "nano": 990_000_000})),
+            amount_minor(rub, &json!({"units": "1", "nano": 990_000_000})),
             Some(199)
         );
-        assert_eq!(amount_minor(&json!({"nano": 0})), Some(0));
+        // Gold is accounted in ten-thousandths of a gram: the same reading is
+        // a hundred times larger, which is the whole point of the currency's
+        // own scale.
         assert_eq!(
-            amount_minor(&json!({"units": "not a number", "nano": 0})),
+            amount_minor(CurrencyCode::Xau, &json!({"units": "12", "nano": 0})),
+            Some(120_000)
+        );
+        assert_eq!(
+            amount_minor(
+                CurrencyCode::Xau,
+                &json!({"units": "1", "nano": 990_000_000})
+            ),
+            Some(19_900)
+        );
+        assert_eq!(amount_minor(rub, &json!({"nano": 0})), Some(0));
+        assert_eq!(
+            amount_minor(rub, &json!({"units": "not a number", "nano": 0})),
             None
         );
         assert_eq!(
-            amount_minor(&json!({"units": "9223372036854775807", "nano": 0})),
+            amount_minor(rub, &json!({"units": "9223372036854775807", "nano": 0})),
             None,
             "an amount that overflows a minor unit is not guessed"
         );
@@ -1546,11 +1936,23 @@ mod tests {
     fn money_is_a_currency_and_its_minor_amount_or_nothing() {
         assert_eq!(
             money(Some(&json!({"units": "5", "nano": 0, "currency": "rub"}))),
-            Some(("RUB".to_owned(), 500))
+            Some((CurrencyCode::Rub, 500))
+        );
+        assert_eq!(
+            money(Some(&json!({"units": "5", "nano": 0, "currency": "XAU"}))),
+            Some((CurrencyCode::Xau, 50_000))
         );
         assert_eq!(money(Some(&json!({"units": "5", "nano": 0}))), None);
         assert_eq!(
             money(Some(&json!({"units": "5", "nano": 0, "currency": 7}))),
+            None
+        );
+        // A code outside the accounting vocabulary is no currency here: the
+        // broker's own string never reaches the report.
+        assert_eq!(
+            money(Some(
+                &json!({"units": "5", "nano": 0, "currency": "private-currency"})
+            )),
             None
         );
         assert_eq!(money(None), None);
@@ -1566,22 +1968,33 @@ mod tests {
                  "quantity": {"units": "5", "nano": 0}},
                 {"instrumentType": "currency", "currency": "usd",
                  "quantity": {"units": "2", "nano": 0}},
+                {"instrumentType": "currency", "currency": "xau",
+                 "quantity": {"units": "2", "nano": 0}},
                 {"instrumentType": "share", "currency": "rub",
                  "quantity": {"units": "999", "nano": 0}},
+                // A raw portfolio row names no currency until the description
+                // call: it is counted as unresolved, never dropped in silence.
                 {"instrumentType": "currency", "quantity": {"units": "1", "nano": 0}},
                 {"instrumentType": "currency", "currency": "rub"},
+                {"instrumentType": "currency", "currency": "private-currency",
+                 "quantity": {"units": "1", "nano": 0}},
             ]
         })
         .to_string();
-        let rows = broker_cash_rows(&body);
+        let (rows, unresolved) = broker_cash_rows(&body);
         assert_eq!(
             rows.iter()
-                .map(|row| (row.currency.as_str(), row.minor))
+                .map(|row| (row.currency.code(), row.minor))
                 .collect::<Vec<_>>(),
-            vec![("RUB", 1_500), ("USD", 200)]
+            vec![("RUB", 1_500), ("USD", 200), ("XAU", 20_000)]
         );
-        assert!(broker_cash_rows("not json").is_empty());
-        assert!(broker_cash_rows("{}").is_empty());
+        assert_eq!(unresolved, 3, "no quantity, no code and a foreign code");
+        let (rows, unresolved) = broker_cash_rows("not json");
+        assert!(rows.is_empty());
+        assert_eq!(unresolved, 0);
+        let (rows, unresolved) = broker_cash_rows("{}");
+        assert!(rows.is_empty());
+        assert_eq!(unresolved, 0);
     }
 
     #[test]
@@ -1597,7 +2010,7 @@ mod tests {
         let rows = broker_operation_rows(&body);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].kind, "buy");
-        assert_eq!(rows[0].currency, "RUB");
+        assert_eq!(rows[0].currency, Some(CurrencyCode::Rub));
         assert_eq!(rows[0].payment, Some(-700));
         assert_eq!(rows[0].operation_id.as_deref(), Some("private-id"));
         assert_eq!(rows[1].kind, "other");
@@ -1707,30 +2120,24 @@ mod tests {
     #[test]
     fn withdrawal_window_names_the_nearest_withdrawal_of_the_same_instrument() {
         let account = copy_with_withdrawal("2026-01-05", "instrument", "-1");
-        let payload = json!({"dates": {"trade": "2026-01-05"}});
+        let day = Some(date!(2026 - 01 - 05));
         assert_eq!(
-            withdrawal_window(Some("instrument"), &Some(payload.clone()), &account),
+            withdrawal_window(Some("instrument"), day, &account),
             "same_day"
         );
+        assert_eq!(withdrawal_window(None, day, &account), "instrument_absent");
         assert_eq!(
-            withdrawal_window(None, &Some(payload.clone()), &account),
-            "instrument_absent"
-        );
-        assert_eq!(
-            withdrawal_window(Some("instrument"), &Some(json!({})), &account),
+            withdrawal_window(Some("instrument"), None, &account),
             "date_absent"
         );
         assert_eq!(
-            withdrawal_window(Some("other"), &Some(payload.clone()), &account),
+            withdrawal_window(Some("other"), day, &account),
             "none",
             "another instrument's withdrawal is not this one's"
         );
         // A receipt is no withdrawal.
         let receipt = copy_with_withdrawal("2026-01-05", "instrument", "1");
-        assert_eq!(
-            withdrawal_window(Some("instrument"), &Some(payload.clone()), &receipt),
-            "none"
-        );
+        assert_eq!(withdrawal_window(Some("instrument"), day, &receipt), "none");
         for (day, bucket) in [
             ("2026-01-08", "1_to_7_days"),
             ("2026-01-16", "8_to_30_days"),
@@ -1739,10 +2146,147 @@ mod tests {
         ] {
             let account = copy_with_withdrawal(day, "instrument", "-1");
             assert_eq!(
-                withdrawal_window(Some("instrument"), &Some(payload.clone()), &account),
+                withdrawal_window(Some("instrument"), Some(date!(2026 - 01 - 05)), &account),
                 bucket,
                 "{day}"
             );
         }
+    }
+
+    fn wire_refusal(payload: Value, reason: &str) -> DiagnosticRefusal {
+        DiagnosticRefusal {
+            account: invented_account(1),
+            dimensions: "cash|positions".to_owned(),
+            reason: reason.to_owned(),
+            payload: payload.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_wire_refusal_names_its_operation_and_its_instrument_from_its_own_row() {
+        let mut account = copy_with_withdrawal("2026-01-05", INSTRUMENT, "-1");
+        account.instrument_kinds.insert(
+            INSTRUMENT.to_owned(),
+            Some(InstrumentKind::MutualFund.code().to_owned()),
+        );
+        let refusal = wire_refusal(
+            json!({
+                "id": "private-wire-operation",
+                "type": "OPERATION_TYPE_SELL",
+                "instrumentUid": INSTRUMENT,
+                "date": "2026-01-05T10:00:00Z",
+                "quantity": "-1.5",
+                "payment": {"units": "500", "nano": 0, "currency": "rub"},
+            }),
+            "fund unit redemption of instrument this-is-not-a-uuid: 1.5 units withdrawn;              the instrument is not a fund unit",
+        );
+        let view = refusal_view(&refusal, &account);
+        // The sentence names no catalogue instrument here, so the kind is the
+        // wire row's own and the branch is the redemption's.
+        assert_eq!(view["branch"], "fund_redemption");
+        assert_eq!(view["operation_kind"], "sell");
+        assert_eq!(view["source_operation_type"], "sell");
+        assert_eq!(view["quantity_sign"], "negative");
+        assert_eq!(view["payment_sign"], "positive");
+        assert_eq!(view["journal_match"], "absent");
+        assert_eq!(view["withdrawal_window"], "same_day");
+        for secret in [
+            "private-wire-operation",
+            "private-broker-instrument",
+            INSTRUMENT,
+        ] {
+            assert!(!view.to_string().contains(secret), "leaked: {secret}");
+        }
+    }
+
+    #[test]
+    fn a_redemption_sentence_names_the_instrument_the_journal_keys_by() {
+        let mut account = copy_with_withdrawal("2026-01-05", INSTRUMENT, "-1");
+        account.instrument_kinds.insert(
+            INSTRUMENT.to_owned(),
+            Some(InstrumentKind::MutualFund.code().to_owned()),
+        );
+        let refusal = wire_refusal(
+            json!({"id": "private-wire-operation", "type": "OPERATION_TYPE_SELL",
+                   "date": "2026-01-05T10:00:00Z"}),
+            &format!(
+                "fund unit redemption of instrument {INSTRUMENT}: 1.5 units withdrawn; \
+                 redemption is partial"
+            ),
+        );
+        let view = refusal_view(&refusal, &account);
+        assert_eq!(view["instrument_kind"], "mutual_fund");
+        assert_eq!(view["withdrawal_window"], "same_day");
+        assert!(!view.to_string().contains(INSTRUMENT));
+    }
+
+    #[test]
+    fn every_sync_sentence_has_a_closed_branch() {
+        for (reason, branch) in [
+            (
+                "fund unit redemption of instrument x: 1 units withdrawn; r",
+                "fund_redemption",
+            ),
+            (
+                "bond redemption reports zero quantity and the journal holds no positive position",
+                "zero_quantity",
+            ),
+            (
+                "kind_not_in_dictionary: OPERATION_TYPE_PRIVATE",
+                "kind_not_in_dictionary",
+            ),
+            (
+                "ambiguous fund withdrawal/redemption pair: two withdrawals",
+                "ambiguous_redemption_pair",
+            ),
+            (
+                "currency portfolio row refused: no description",
+                "currency_row_refused",
+            ),
+            ("quantity: expected a positive decimal", "quantity"),
+            ("an invented sentence", "other"),
+        ] {
+            assert_eq!(refusal_branch(reason, false), branch, "{reason}");
+        }
+        // A mapped row reads its field before the colon.
+        assert_eq!(
+            refusal_branch("quantity: expected a positive decimal", true),
+            "quantity"
+        );
+        assert_eq!(refusal_branch("invented", true), "other");
+    }
+
+    #[tokio::test]
+    async fn a_currency_position_is_described_rather_than_dropped() {
+        let store = store();
+        let report = collect(
+            &store,
+            &client_with_mock(Broker {
+                reject: false,
+                describe_currency: true,
+            }),
+            date!(2026 - 01 - 05),
+            date!(2026 - 01 - 07),
+        )
+        .await
+        .expect("report");
+        let cash = &report["accounts"][0]["cash"];
+        let gold = cash["currencies"]
+            .as_array()
+            .expect("currency rows")
+            .iter()
+            .find(|row| row["currency"] == "XAU")
+            .expect("the described currency's row");
+        // Two grams of gold are 20 000 ten-thousandths, not 200 hundredths:
+        // the position is read in its own currency's scale.
+        assert_eq!(gold["broker"], "positive:100_to_10000");
+        assert_eq!(cash["broker_unresolved_rows"], 0);
+        assert!(
+            !cash["limitations"]
+                .to_string()
+                .contains("without_a_resolved_currency")
+        );
+        // The description request carries the instrument, never the account.
+        assert!(!report.to_string().contains("private-currency-uid"));
     }
 }

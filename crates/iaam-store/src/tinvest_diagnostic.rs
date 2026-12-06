@@ -183,10 +183,17 @@ impl SqliteStore {
              LEFT JOIN event_legs legs
                ON legs.event = events.id
               AND legs.kind IN ('cash', 'fee', 'tax', 'principal')
+              AND legs.account = events.account
              WHERE events.owner = ?1
                AND events.effective_date >= ?2
                AND events.effective_date <= ?3
                AND access.broker = 'tinkoff'
+               AND NOT EXISTS (
+                   SELECT 1 FROM events correction
+                   WHERE correction.owner = events.owner
+                     AND correction.relation_target = events.id
+                     AND correction.relation_kind IN ('reversal', 'replacement')
+               )
              GROUP BY events.id, legs.currency
              ORDER BY events.id, legs.currency",
         )?;
@@ -244,6 +251,13 @@ impl SqliteStore {
              WHERE events.owner = ?1
                AND events.effective_date >= ?2
                AND events.effective_date <= ?3
+               AND legs.account = events.account
+               AND NOT EXISTS (
+                   SELECT 1 FROM events correction
+                   WHERE correction.owner = events.owner
+                     AND correction.relation_target = events.id
+                     AND correction.relation_kind IN ('reversal', 'replacement')
+               )
                AND legs.kind = 'security_quantity'
                AND legs.instrument IS NOT NULL
                AND legs.quantity IS NOT NULL
@@ -281,15 +295,21 @@ impl SqliteStore {
         through: &str,
     ) -> Result<Vec<DiagnosticCashTotal>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT events.account, legs.currency, SUM(legs.amount)
+            "SELECT legs.account, legs.currency, SUM(legs.amount)
              FROM events
              JOIN event_legs legs ON legs.event = events.id
              WHERE events.owner = ?1
                AND events.effective_date <= ?2
                AND legs.kind IN ('cash', 'fee', 'tax', 'principal')
                AND legs.currency IS NOT NULL
-             GROUP BY events.account, legs.currency
-             ORDER BY events.account, legs.currency",
+               AND NOT EXISTS (
+                   SELECT 1 FROM events correction
+                   WHERE correction.owner = events.owner
+                     AND correction.relation_target = events.id
+                     AND correction.relation_kind IN ('reversal', 'replacement')
+               )
+             GROUP BY legs.account, legs.currency
+             ORDER BY legs.account, legs.currency",
         )?;
         let rows = statement.query_map(params![owner.inner().to_string(), through], |row| {
             Ok((

@@ -12,6 +12,10 @@ use crate::ports::{
     Store, StoreTx, SyncRefusalFilter, TxResult,
 };
 use crate::scenarios::coverage_gap;
+use crate::scenarios::schedule::{
+    ParsedSchedule, ParsedTerms, SOURCE_ID as SCHEDULE_SOURCE_ID, ScheduleDictionaries,
+    read_schedule, read_terms, schedule_rows, terms_row,
+};
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
 use iaam_core::event::correction::{Supersession, resolve_supersession};
 use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
@@ -3288,7 +3292,11 @@ const PARTIAL_SHEET_ABSENT: &str = "source_sheet_absent";
 /// One source read, before any of it is published.
 enum Read {
     /// What the source said, and the range it proves.
-    Fetched(Fetched),
+    ///
+    /// Boxed: a bond read carries the parsed schedule and issue terms beside
+    /// the price rows, and the enum is otherwise sized by the widest variant
+    /// for every source, including the ones that carry a single page.
+    Fetched(Box<Fetched>),
     /// The read stopped early: nothing is published, and the code says why.
     Refused { code: &'static str, detail: String },
 }
@@ -3297,6 +3305,23 @@ struct Fetched {
     publication: Publication,
     coverage: Coverage,
     raw_hash: String,
+    /// The catalogue identity the rows name, for a MOEX series.
+    instrument: Option<InstrumentId>,
+    /// The schedule and issue terms a bond's price is quoted against.
+    ///
+    /// Present only for a bond series; the price publication does not need
+    /// them, and a reader of the quotation does.
+    bond: Option<BondEvidence>,
+}
+
+/// What a bond series' run read beside its prices.
+///
+/// Both halves are optional: a source that fails one of them provides no
+/// evidence for it, and the issue stays unvalued rather than valued against a
+/// guessed principal.
+struct BondEvidence {
+    schedule: Option<ParsedSchedule>,
+    terms: Option<ParsedTerms>,
 }
 
 impl Read {
@@ -3366,25 +3391,18 @@ pub async fn sync_market(
         }
     };
     let fetched = match read {
-        Read::Fetched(fetched) => fetched,
+        Read::Fetched(fetched) => *fetched,
         Read::Refused { code, detail } => return partial(store, &handle, code, detail).await,
     };
-    let rows = match publish(
-        store,
-        &handle,
-        fetched.raw_hash,
-        fetched.publication,
-        fetched.coverage,
-    )
-    .await
-    {
+    let covered = fetched.coverage;
+    let rows = match publish(store, &handle, fetched).await {
         Ok(rows) => rows,
         Err(error) => return Err(fail_run(store, &handle, error).await),
     };
     Ok(MarketSyncResult {
         outcome: RunOutcome::Succeeded,
         rows,
-        covered: Some(fetched.coverage),
+        covered: Some(covered),
         reason_code: None,
     })
 }
@@ -3398,7 +3416,7 @@ async fn read_source(
     transport: &dyn crate::ports::OutboundHttp,
     request: &MarketSyncRequest,
 ) -> Result<Read, AppError> {
-    match &request.source {
+    let read = match &request.source {
         MarketSource::Moex { .. } => read_moex(transport, request).await,
         // The daily sheet answers one date, so reaching a range means asking
         // for every business day of it: the sheet of a day the instance
@@ -3407,7 +3425,64 @@ async fn read_source(
         MarketSource::CbrDynamic { .. } | MarketSource::CbrGold | MarketSource::CbrKeyRate => {
             read_one(transport, request).await
         }
+    }?;
+    match read {
+        Read::Refused { code, detail } => Ok(Read::Refused { code, detail }),
+        Read::Fetched(mut fetched) => {
+            // A bond is quoted as a percentage of a principal that only the
+            // schedule and the issue terms name. They are read beside the
+            // prices, before the one publication transaction, as ADR 0042
+            // requires of every network call.
+            if let MarketSource::Moex {
+                engine,
+                market,
+                secid,
+                instrument,
+                ..
+            } = &request.source
+                && engine == "stock"
+                && market == "bonds"
+            {
+                fetched.bond = Some(read_bond_evidence(transport, *instrument, secid).await);
+            }
+            Ok(Read::Fetched(fetched))
+        }
     }
+}
+
+/// What a bond series' schedule and issue terms say, or why neither is known.
+async fn read_bond_evidence(
+    transport: &dyn crate::ports::OutboundHttp,
+    instrument: InstrumentId,
+    secid: &str,
+) -> BondEvidence {
+    let schedule = match read_schedule(transport, secid).await {
+        Ok(parsed) => Some(parsed),
+        // The run publishes prices, and its range is what it was asked for.
+        // A schedule the source did not answer for is absent evidence, not a
+        // reason to withhold prices the source did answer for: a guessed
+        // principal would be worse than an unvalued holding.
+        Err(error) => {
+            tracing::warn!(
+                secid,
+                error = %error,
+                "bond schedule not read; the prices are published without it"
+            );
+            None
+        }
+    };
+    let terms = match read_terms(transport, instrument, secid).await {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            tracing::warn!(
+                secid,
+                error = %error,
+                "bond issue terms not read; the prices are published without them"
+            );
+            None
+        }
+    };
+    BondEvidence { schedule, terms }
 }
 
 /// One response, one publication: a source that answers a whole range at once.
@@ -3449,11 +3524,13 @@ async fn read_one(
             accrued: accrued.iter().map(accrued_interest_row).collect(),
         },
     };
-    Ok(Read::Fetched(Fetched {
+    Ok(Read::Fetched(Box::new(Fetched {
         publication,
         coverage,
         raw_hash: response.raw_hash,
-    }))
+        instrument: instrument_of(&request.source),
+        bond: None,
+    })))
 }
 
 /// A history read, page after page.
@@ -3557,14 +3634,16 @@ async fn read_moex(
             _ => break,
         }
     }
-    Ok(Read::Fetched(Fetched {
+    Ok(Read::Fetched(Box::new(Fetched {
         publication: Publication::Prices { prices, accrued },
         coverage: Coverage {
             from: request.from,
             to: request.to,
         },
         raw_hash: page_provenance(hashes),
-    }))
+        instrument: instrument_of(&request.source),
+        bond: None,
+    })))
 }
 
 /// The CBR's daily sheet, one business day at a time.
@@ -3647,14 +3726,16 @@ async fn read_cbr_daily(
         last_own_sheet.map_or(through_latest, |own| own.max(through_latest))
     });
     match (latest_sheet, settled_to) {
-        (Some(_), Some(settled)) if settled >= end => Ok(Read::Fetched(Fetched {
+        (Some(_), Some(settled)) if settled >= end => Ok(Read::Fetched(Box::new(Fetched {
             publication: Publication::Fx(rows),
             coverage: Coverage {
                 from: request.from,
                 to: end,
             },
             raw_hash: page_provenance(hashes),
-        })),
+            instrument: instrument_of(&request.source),
+            bond: None,
+        }))),
         (Some(latest), settled) => {
             let asked = settled.map_or(request.from, |settled| settled + time::Duration::days(1));
             Ok(Read::refused(
@@ -3666,6 +3747,14 @@ async fn read_cbr_daily(
             PARTIAL_MALFORMED,
             "no business day in the requested range".to_owned(),
         )),
+    }
+}
+
+/// The catalogue identity a read names, for a MOEX series.
+fn instrument_of(source: &MarketSource) -> Option<InstrumentId> {
+    match source {
+        MarketSource::Moex { instrument, .. } => Some(*instrument),
+        MarketSource::CbrDaily | MarketSource::CbrDynamic { .. } | MarketSource::CbrKeyRate => None,
     }
 }
 
@@ -3743,12 +3832,25 @@ fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Cov
 async fn publish(
     store: &dyn Store,
     handle: &RunHandle,
-    raw_hash: String,
-    publication: Publication,
-    coverage: Coverage,
+    fetched: Fetched,
 ) -> Result<usize, AppError> {
+    let Fetched {
+        publication,
+        coverage,
+        raw_hash,
+        instrument,
+        bond,
+    } = fetched;
     let run = handle.clone();
     let work = move |tx: &mut dyn StoreTx| -> Result<TxResult, AppError> {
+        if let Some(id) = instrument
+            && tx.instrument(id)?.is_none()
+        {
+            return Err(AppError::NotFound {
+                what: "instrument",
+                id: id.inner().to_string(),
+            });
+        }
         let written = match publication {
             Publication::Prices { prices, accrued } => {
                 tx.record_prices(&run, &raw_hash, &prices)?
@@ -3757,6 +3859,75 @@ async fn publish(
             Publication::Fx(rows) => tx.record_fx(&run, &raw_hash, &rows)?,
             Publication::KeyRates(rows) => tx.record_key_rate(&run, &raw_hash, &rows)?,
         };
+        // The schedule and the terms are what a later valuation reads for the
+        // principal and the accrued coupon. They enter the same transaction as
+        // the prices: a kill leaves the observation and what it is quoted
+        // against together, or leaves neither (ADR 0042 point 1). An
+        // incomplete schedule is still written as evidence; its verdict, not
+        // its absence, keeps it out of the calculation.
+        //
+        // A source code this build's dictionary does not know is the one
+        // failure that does not sink the publication: the exchange changes
+        // offer wording, and a corporate issue may state its face in a
+        // currency the dictionary has no row for. `Invalid` therefore skips
+        // that part only — the unknown code is never written to the database —
+        // while a store failure still rolls the whole transaction back. The
+        // standalone `sync_schedule` and `sync_issue_terms` keep refusing
+        // outright: a caller that asked for the schedule alone gets its
+        // answer.
+        if let Some(bond) = bond {
+            let instrument = instrument.ok_or_else(|| {
+                AppError::Store(
+                    "a bond schedule was read for a source with no instrument".to_owned(),
+                )
+            })?;
+            let currencies = tx.market_source_codes(SCHEDULE_SOURCE_ID, "currency")?;
+            if let Some(schedule) = &bond.schedule {
+                let dictionaries = ScheduleDictionaries {
+                    repayment_kinds: tx
+                        .market_source_codes(SCHEDULE_SOURCE_ID, "principal_repayment_kind")?,
+                    offer_kinds: tx.market_source_codes(SCHEDULE_SOURCE_ID, "offer_kind")?,
+                    currencies: currencies.clone(),
+                };
+                match schedule_rows(schedule, instrument, &dictionaries) {
+                    Ok(rows) => {
+                        let outcome = tx.record_schedule_snapshot(
+                            &rows.header,
+                            &rows.coupons,
+                            &rows.repayments,
+                            &rows.windows,
+                        )?;
+                        tx.record_schedule_completeness(
+                            &outcome.snapshot_id,
+                            true,
+                            rows.validated,
+                            rows.reason.as_deref(),
+                            &rows.pages_seen,
+                        )?;
+                    }
+                    // The translation refused a source code: keep the prices
+                    // and the run, and leave the issue unvalued rather than
+                    // valued against a schedule the dictionary cannot read.
+                    Err(error @ AppError::Invalid { .. }) => tracing::warn!(
+                        instrument = %instrument.inner(),
+                        error = %error,
+                        "bond schedule not recorded; its prices are published without it"
+                    ),
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(terms) = &bond.terms {
+                match terms_row(terms, instrument, &currencies) {
+                    Ok(row) => tx.record_issue_terms(&row)?,
+                    Err(error @ AppError::Invalid { .. }) => tracing::warn!(
+                        instrument = %instrument.inner(),
+                        error = %error,
+                        "bond issue terms not recorded; their prices are published without them"
+                    ),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         tx.finish_run(&run, RunOutcome::Succeeded, Some(coverage))?;
         Ok(Box::new(written) as TxResult)
     };
@@ -3775,10 +3946,18 @@ pub async fn sync_market_with_services(
     services: &AppServices,
     request: MarketSyncRequest,
 ) -> Result<MarketSyncResult, AppError> {
+    // Reject an unknown catalogue identity before acquiring a lease or calling
+    // the source. Broker snapshots do not themselves register instruments.
+    if let MarketSource::Moex { instrument, .. } = &request.source
+        && services.directory.instrument(*instrument).await?.is_none()
+    {
+        return Err(AppError::NotFound {
+            what: "instrument",
+            id: instrument.inner().to_string(),
+        });
+    }
     // The main connection, not the market one: publication is one transaction
-    // with everything else a request writes (ADR 0042 point 1). The market
-    // handle keeps the reads that consult the series, which this scenario does
-    // not perform.
+    // with everything else a request writes (ADR 0042 point 1).
     sync_market(services.store.as_ref(), services.http.as_ref(), request).await
 }
 
@@ -5555,8 +5734,8 @@ mod market_tests {
     #[tokio::test]
     async fn a_refused_publication_closes_the_run_and_the_lease_is_free_again() {
         let disk = Disk::new();
-        // The request names an instrument the store does not know, so the
-        // price row fails its foreign key inside the publication transaction.
+        // The low-level entry point rechecks the catalogue in the publication
+        // transaction, even if the identity disappeared during the read.
         let instrument = InstrumentId::new_random();
         let transport = FixtureTransport {
             body: include_bytes!("../../../../tests/fixtures/market/moex-iss-history-sber.json")
@@ -5578,14 +5757,20 @@ mod market_tests {
             .await
             .expect_err("the store refuses a price naming an unknown instrument");
         assert!(
-            matches!(&error, AppError::Store(reason) if reason.contains("FOREIGN KEY")),
-            "the failure is the store's own: {error:?}"
+            matches!(
+                &error,
+                AppError::NotFound {
+                    what: "instrument",
+                    ..
+                }
+            ),
+            "the missing instrument is identified: {error:?}"
         );
 
         let (status, errors) = latest_run(&disk);
         assert_eq!(status, "failed", "the run is closed as failed");
         assert!(
-            errors.contains("FOREIGN KEY"),
+            errors.contains("not found: instrument"),
             "the run records why it failed: {errors}"
         );
         let prices: i64 = disk

@@ -1235,6 +1235,24 @@ impl LotBook {
                     settlement,
                 )
             }
+            CorporateAction::UnitRedemption {
+                instrument,
+                quantity,
+                compensation,
+                ..
+            } => self.dispose(
+                event,
+                DisposalFacts {
+                    key: LotKey {
+                        account: event.account,
+                        instrument: *instrument,
+                    },
+                    quantity: *quantity,
+                    proceeds: *compensation,
+                },
+                rules,
+                settlement,
+            ),
             CorporateAction::Conversion {
                 predecessor,
                 successor,
@@ -2169,6 +2187,88 @@ mod tests {
         assert_eq!(entry.quantity().unwrap(), qty(0));
         assert_eq!(entry.released_basis(), Some(rub(800_000)));
         assert_eq!(entry.realized(), Some(rub(0)));
+    }
+
+    #[test]
+    fn a_unit_redemption_retires_only_the_units_it_names() {
+        let bond = Bond::new();
+        let rules = RuleRegistry::with_defaults();
+        let mut book = book_with_lots(&bond, vec![bond_lot(&bond, 10, 1_000_000)]);
+        let redemption = event_with(
+            bond.account,
+            date!(2026 - 12 - 15),
+            6,
+            EventKind::CorporateAction {
+                action: CorporateAction::UnitRedemption {
+                    instrument: bond.instrument,
+                    custody: Some(bond.custody),
+                    quantity: qty(4),
+                    principal_returned_per_unit: crate::money::ReturnedPrincipal::PerUnit(
+                        per_unit("100000"),
+                    ),
+                    compensation: rub(400_000),
+                    effective_date: date!(2026 - 12 - 15),
+                    record_date: None,
+                    grounds: None,
+                },
+            },
+            vec![
+                Leg::principal(bond.account, bond.instrument, rub(400_000)),
+                Leg::security(bond.account, bond.custody, bond.instrument, qty(-4)),
+            ],
+        );
+
+        book.apply(&redemption, &rules).unwrap();
+
+        let entry = book.entry(&bond.key()).unwrap();
+        assert_eq!(
+            entry.quantity().unwrap(),
+            qty(6),
+            "a partial redemption leaves the remaining units held"
+        );
+        // Four units of ten released 400 000 of a 1 000 000 basis.
+        assert_eq!(entry.released_basis(), Some(rub(400_000)));
+        assert_eq!(entry.realized(), Some(rub(0)));
+    }
+
+    #[test]
+    fn a_unit_redemption_cannot_retire_more_than_the_position_holds() {
+        let bond = Bond::new();
+        let rules = RuleRegistry::with_defaults();
+        let mut book = book_with_lots(&bond, vec![bond_lot(&bond, 10, 1_000_000)]);
+        let too_many = event_with(
+            bond.account,
+            date!(2026 - 12 - 15),
+            6,
+            EventKind::CorporateAction {
+                action: CorporateAction::UnitRedemption {
+                    instrument: bond.instrument,
+                    custody: Some(bond.custody),
+                    quantity: qty(11),
+                    principal_returned_per_unit: crate::money::ReturnedPrincipal::PerUnit(
+                        per_unit("100000"),
+                    ),
+                    compensation: rub(1_100_000),
+                    effective_date: date!(2026 - 12 - 15),
+                    record_date: None,
+                    grounds: None,
+                },
+            },
+            vec![
+                Leg::principal(bond.account, bond.instrument, rub(1_100_000)),
+                Leg::security(bond.account, bond.custody, bond.instrument, qty(-11)),
+            ],
+        );
+
+        assert!(matches!(
+            book.apply(&too_many, &rules),
+            Err(LotError::InsufficientQuantity { .. })
+        ));
+        assert_eq!(
+            book.entry(&bond.key()).unwrap().quantity().unwrap(),
+            qty(10),
+            "a refused disposal leaves the position as it was"
+        );
     }
 
     #[test]

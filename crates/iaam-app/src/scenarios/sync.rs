@@ -2915,13 +2915,11 @@ fn resolve_full_redemption(
     )?;
     if let Some(withdrawn) = pending.withdrawn_quantity {
         let held = held.unwrap_or_else(iaam_core::money::Quantity::zero);
-        if held != withdrawn {
+        if !held.0.is_positive() || held.0 < withdrawn.0 {
             let reason = if !held.0.is_positive() {
                 "units never arrived in the operations stream"
-            } else if held.0 < withdrawn.0 {
-                "withdrawn units exceed the holding recorded in the operations stream"
             } else {
-                "full redemption withdrawal does not retire the entire recorded holding"
+                "withdrawn units exceed the holding recorded in the operations stream"
             };
             tracing::debug!(
                 phase = "map",
@@ -2966,9 +2964,10 @@ fn resolve_full_redemption(
                 .is_none_or(|quantity| quantity == iaam_core::money::Quantity::zero()),
         }));
     };
-    Ok(Ok(iaam_ingest::SubmittedJournalEvent {
-        account: pending.account,
-        fact: iaam_ingest::JournalFact::CorporateAction(CorporateAction::Redemption {
+    let partial =
+        pending.withdrawn_quantity.is_some() && held.is_some_and(|held| quantity.0 < held.0);
+    let action = if partial {
+        CorporateAction::UnitRedemption {
             instrument: pending.instrument,
             custody: None,
             quantity,
@@ -2979,7 +2978,24 @@ fn resolve_full_redemption(
             effective_date: pending.effective_date,
             record_date: None,
             grounds: None,
-        }),
+        }
+    } else {
+        CorporateAction::Redemption {
+            instrument: pending.instrument,
+            custody: None,
+            quantity,
+            principal_returned_per_unit: iaam_core::money::ReturnedPrincipal::Posted(
+                pending.compensation,
+            ),
+            compensation: pending.compensation,
+            effective_date: pending.effective_date,
+            record_date: None,
+            grounds: None,
+        }
+    };
+    Ok(Ok(iaam_ingest::SubmittedJournalEvent {
+        account: pending.account,
+        fact: iaam_ingest::JournalFact::CorporateAction(action),
         idempotency_key: Some(pending.idempotency_key.clone()),
         source_operation_id: Some(pending.source_operation_id.clone()),
     }))

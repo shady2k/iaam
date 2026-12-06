@@ -257,7 +257,8 @@ impl OutboundHttp for QueueSource {
                 .and_then(|rest| rest.split('.').next())
                 .expect("a security code in the path");
             let body = format!(
-                r#"{{"boards":{{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+                r#"{{"description":{{"columns":["name","value"],"data":[["ISIN","RU0009029540"]]}},
+                  "boards":{{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
                   ["{secid}","TQTF","stock","shares",0,0,"2022-07-22","2026-06-19"],
                   ["{secid}","TQBR","stock","shares",1,1,"2026-06-22","2026-12-04"]
                 ]}}}}"#
@@ -752,6 +753,65 @@ async fn the_central_bank_runs_before_any_position_exists() {
         date!(2026 - 08 - 26),
         "the last sheet is the day the queue runs on"
     );
+}
+
+/// A broker import records the ticker and the ISIN and no MOEX code. The
+/// exchange states the same ISIN for that ticker, so the queue follows it.
+#[tokio::test]
+async fn a_ticker_confirmed_by_the_exchange_s_isin_is_followed() {
+    let instrument = InstrumentId::new_random();
+    let (services, source) =
+        instance(QueueSource::new(), Some((instrument, Some("SPBRU"), None))).await;
+    services
+        .directory
+        .record_alias(AliasUpsert {
+            namespace: AliasNamespace::Isin,
+            value: "RU0009029540".to_owned(),
+            instrument,
+            interval: AliasInterval {
+                valid_from: date!(2020 - 01 - 01),
+                valid_to: None,
+            },
+            source: SourceId::new_random(),
+        })
+        .await
+        .expect("isin alias");
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(shares()));
+
+    let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].as_ref().expect("a run").status(), "succeeded");
+    assert_eq!(source.count("/iss/history"), 1);
+}
+
+/// The same ticker, but the exchange's ISIN is another security's: nothing of
+/// it is published under this instrument, and no history is read.
+#[tokio::test]
+async fn a_ticker_the_exchange_names_for_another_security_is_not_followed() {
+    let instrument = InstrumentId::new_random();
+    let (services, source) =
+        instance(QueueSource::new(), Some((instrument, Some("SPBRU"), None))).await;
+    services
+        .directory
+        .record_alias(AliasUpsert {
+            namespace: AliasNamespace::Isin,
+            value: "RU000OTHER001".to_owned(),
+            instrument,
+            interval: AliasInterval {
+                valid_from: date!(2020 - 01 - 01),
+                valid_to: None,
+            },
+            source: SourceId::new_random(),
+        })
+        .await
+        .expect("isin alias");
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(shares()));
+
+    let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
+    assert!(results.is_empty(), "no series was followed: {results:?}");
+    assert_eq!(source.count("/iss/history"), 0);
 }
 
 /// A sheet the instance missed while it was down is fetched by the run that

@@ -499,6 +499,12 @@ pub struct MoexSeries {
     /// states through the broker's ticker alone: nothing recorded its start, so
     /// the instrument's first dated fact is the interval's own beginning.
     pub secid_from: Option<Date>,
+    /// The instrument's ISIN, when the code is the broker's ticker and must be
+    /// confirmed against the exchange's own ISIN before anything is published.
+    ///
+    /// `T` names one company on the NYSE and another on MOEX; a ticker is a
+    /// candidate, and the ISIN is the fact that settles it.
+    pub expected_isin: Option<String>,
 }
 
 impl MoexSeries {
@@ -524,6 +530,9 @@ pub enum MoexSkip {
     NoBoard,
     /// The exchange answered, and no board of this market carried the days.
     NoBoardInMarket,
+    /// The code is the broker's ticker and the catalogue records no ISIN for the
+    /// instrument, so the exchange's answer cannot confirm it.
+    NoIsinAlias,
     /// The kind is unset, so no MOEX market can be shown to hold the board.
     NoKind,
     /// The instrument's kind is not traded in the configured MOEX market.
@@ -538,6 +547,7 @@ impl MoexSkip {
             Self::AmbiguousSecid => "ambiguous_moex_secid_alias",
             Self::NoBoard => "no_board_metadata",
             Self::NoBoardInMarket => "no_board_in_market",
+            Self::NoIsinAlias => "no_isin_alias",
             Self::NoKind => "no_instrument_kind",
             Self::WrongMarket => "board_is_not_in_this_market",
         }
@@ -596,6 +606,14 @@ pub fn moex_series(
             .or_default()
             .insert((alias.value.clone(), alias.valid_from));
     }
+    // The ISIN the catalogue records for each instrument on the day: the fact
+    // that confirms a ticker the catalogue states as the code.
+    let isins: BTreeMap<InstrumentId, String> = aliases
+        .iter()
+        .filter(|alias| alias.namespace == "isin")
+        .filter(|alias| alias.valid_from <= today && alias.valid_to.is_none_or(|end| today < end))
+        .map(|alias| (alias.instrument, alias.value.clone()))
+        .collect();
     let boards: BTreeMap<InstrumentId, String> = instruments
         .iter()
         .filter_map(|instrument| {
@@ -629,22 +647,29 @@ pub fn moex_series(
             }
             Some(codes) => {
                 let (secid, secid_from) = codes.iter().next().expect("exactly one active code");
-                (secid.clone(), Some(*secid_from))
+                (secid.clone(), Some(*secid_from), None)
             }
-            // No alias at all: the catalogue may still name the code through
-            // the ticker the broker recorded beside a venue (see `moex_code`).
+            // No alias at all: the catalogue may still state the code through
+            // the broker's ticker (see `moex_code`), confirmed by the ISIN the
+            // exchange publishes for it.
             None if !recorded.contains(target) => {
                 let stated = instruments
                     .iter()
                     .find(|instrument| instrument.id == *target)
-                    .and_then(crate::moex_code::stated_secid);
+                    .and_then(crate::moex_code::ticker_candidate);
                 let Some(stated) = stated else {
                     skipped.insert((*target, MoexSkip::NoSecid));
                     continue;
                 };
+                let Some(isin) = isins.get(target).cloned() else {
+                    // Without the instrument's own ISIN the ticker cannot be
+                    // confirmed, and an unconfirmed code names nobody.
+                    skipped.insert((*target, MoexSkip::NoIsinAlias));
+                    continue;
+                };
                 // Nothing recorded when the code began naming this instrument:
                 // the first dated fact of the journal is the interval's start.
-                (stated.to_owned(), None)
+                (stated.to_owned(), None, Some(isin))
             }
             // A recorded code that does not name this instrument today: the
             // ticker is not a substitute for it.
@@ -653,7 +678,7 @@ pub fn moex_series(
                 continue;
             }
         };
-        let (secid, secid_from) = code;
+        let (secid, secid_from, expected_isin) = code;
         // No recorded board is not a reason to refuse the instrument: the
         // exchange's own board list is what names the series, and the catalogue's
         // board is only the fallback for a list that cannot be read.
@@ -676,6 +701,7 @@ pub fn moex_series(
                     board: board.clone(),
                     secid: secid.clone(),
                     secid_from,
+                    expected_isin: expected_isin.clone(),
                 });
             }
         }
@@ -1564,6 +1590,7 @@ impl MarketScheduler {
                                 board: board.board,
                                 secid: entry.secid.clone(),
                                 secid_from: entry.secid_from,
+                                expected_isin: entry.expected_isin.clone(),
                             }),
                             day,
                         ));
@@ -1585,7 +1612,18 @@ impl MarketScheduler {
                     skipped.insert((entry.instrument, MoexSkip::NoBoardInMarket));
                 }
                 // The board list could not be read at all: the recorded board
-                // is the stand-in, as the queue has always had one.
+                // is the stand-in, as the queue has always had one — but only
+                // for a code the catalogue recorded. An unconfirmed ticker is
+                // never published on a broker's own board name.
+                Err(_) if entry.expected_isin.is_some() => {
+                    tracing::warn!(
+                        instrument = %entry.instrument.inner(),
+                        secid = %entry.secid,
+                        reason = "board_lookup_failed",
+                        "market queue: the exchange's board list was not read, and an unconfirmed ticker names no series"
+                    );
+                    skipped.insert((entry.instrument, MoexSkip::NoBoard));
+                }
                 Err(reason) => match entry.recorded_board().map(str::to_owned) {
                     Some(board) => {
                         tracing::warn!(
@@ -1640,6 +1678,18 @@ impl MarketScheduler {
         }
         let listing = iaam_market::moex::boards::parse_boards(&response.body)
             .map_err(|_| "board_lookup_unreadable")?;
+        if let Some(expected) = entry.expected_isin.as_deref() {
+            // A ticker is confirmed by the ISIN in the same answer: the code
+            // the exchange lists is this instrument's, or it is another
+            // security's and nothing of it may be published here.
+            let stated = iaam_market::moex::boards::parse_isin(&response.body)
+                .map_err(|_| "board_lookup_unreadable")?;
+            match stated {
+                Some(stated) if stated.eq_ignore_ascii_case(expected) => {}
+                Some(_) => return Err("isin_mismatch"),
+                None => return Err("isin_unconfirmed"),
+            }
+        }
         let boards = iaam_market::moex::boards::resolve_boards(
             &listing,
             &entry.engine,
@@ -2378,7 +2428,10 @@ mod tests {
                 catalogue_instrument(coded, None),
                 catalogue_instrument(uncoded, Some("TQBR")),
             ],
-            &[moex_alias(coded, "SBER", None)],
+            &[
+                moex_alias(coded, "SBER", None),
+                isin_alias(uncoded, "RU0009029540"),
+            ],
             &shares(),
             date!(2026 - 12 - 03),
         );
@@ -2402,14 +2455,27 @@ mod tests {
         let stated = by_instrument(uncoded);
         assert_eq!(stated.secid, "SBER", "the ticker the broker recorded");
         assert_eq!(stated.board, "TQBR");
-        // Nothing recorded when the code began naming this instrument.
+        // Nothing recorded when the code began naming this instrument; the
+        // exchange's ISIN for the code confirms it instead.
         assert_eq!(stated.secid_from, None);
+        assert_eq!(stated.expected_isin.as_deref(), Some("RU0009029540"));
         assert!(skipped.is_empty(), "{skipped:?}");
     }
 
+    fn isin_alias(instrument: InstrumentId, value: &str) -> crate::ports::AliasView {
+        crate::ports::AliasView {
+            namespace: "isin".to_owned(),
+            value: value.to_owned(),
+            instrument,
+            valid_from: date!(2020 - 01 - 01),
+            valid_to: None,
+        }
+    }
+
     /// The live defect behind the `v0.1.13` acceptance: a catalogue filled by
-    /// broker imports carries a ticker and a venue and no `moex_secid` alias, so
-    /// every position was skipped and the exchange was never asked.
+    /// broker imports carries a ticker and an ISIN and no `moex_secid` alias, so
+    /// every position was skipped and the exchange was never asked. The ticker
+    /// is a candidate, and the ISIN is what the exchange's answer confirms.
     #[test]
     fn a_broker_imported_instrument_is_followed_by_its_recorded_ticker() {
         let fund = InstrumentId::new_random();
@@ -2417,19 +2483,25 @@ mod tests {
         active.insert(fund);
         let mut view = catalogue_of_kind(fund, Some("SPBRU"), "etf");
         view.symbol = "LQDT".to_owned();
-        let (series, skipped) =
-            moex_series(&active, &[view], &[], &shares(), date!(2026 - 12 - 03));
+        let (series, skipped) = moex_series(
+            &active,
+            &[view],
+            &[isin_alias(fund, "RU000A0JZ0Q9")],
+            &shares(),
+            date!(2026 - 12 - 03),
+        );
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(series.len(), 1, "{series:?}");
         assert_eq!(series[0].secid, "LQDT");
         assert_eq!(series[0].market, "shares");
         assert_eq!(series[0].secid_from, None);
+        assert_eq!(series[0].expected_isin.as_deref(), Some("RU000A0JZ0Q9"));
     }
 
-    /// An instrument the broker placed at no venue is not known to be listed at
-    /// all, so its symbol is not taken for an exchange code.
+    /// A ticker with no ISIN recorded for the instrument cannot be confirmed by
+    /// the exchange, so no series is named from it.
     #[test]
-    fn an_instrument_with_no_venue_and_no_alias_is_skipped() {
+    fn a_ticker_with_no_isin_alias_is_skipped() {
         let unknown = InstrumentId::new_random();
         let mut active = BTreeSet::new();
         active.insert(unknown);
@@ -2441,13 +2513,14 @@ mod tests {
             date!(2026 - 12 - 03),
         );
         assert!(series.is_empty(), "{series:?}");
-        assert_eq!(skipped, BTreeSet::from([(unknown, MoexSkip::NoSecid)]));
+        assert_eq!(skipped, BTreeSet::from([(unknown, MoexSkip::NoIsinAlias)]));
     }
 
     #[test]
     fn a_skip_code_names_the_fact_that_kept_the_instrument_out() {
         assert_eq!(MoexSkip::NoBoard.code(), "no_board_metadata");
         assert_eq!(MoexSkip::NoBoardInMarket.code(), "no_board_in_market");
+        assert_eq!(MoexSkip::NoIsinAlias.code(), "no_isin_alias");
     }
 
     #[test]

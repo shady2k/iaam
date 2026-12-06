@@ -6,6 +6,7 @@
 mod bundle;
 mod config;
 mod connect;
+mod finam_diagnostic;
 mod instance;
 mod provision;
 mod tinvest_diagnostic;
@@ -100,6 +101,8 @@ enum BundleCommand {
 
 #[derive(Debug, Subcommand)]
 enum BrokerCommand {
+    /// Summarize Finam portfolio and trade contracts from a read-only database copy.
+    DiagnoseFinam(finam_diagnostic::Args),
     /// Answer the open T-Invest refusals and cash differences from a read-only
     /// database copy, printing only allowlisted codes and magnitudes.
     DiagnoseTinvest(tinvest_diagnostic::Args),
@@ -247,6 +250,14 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     reject_legacy_environment()?;
     let cli = Cli::parse();
+    if matches!(
+        &cli.command,
+        Command::Broker {
+            command: BrokerCommand::DiagnoseFinam(_)
+        }
+    ) {
+        finam_diagnostic::quiet_process()?;
+    }
     execute(cli.command, |name| std::env::var_os(name)).await
 }
 
@@ -269,6 +280,13 @@ where
     F: Fn(&str) -> Option<std::ffi::OsString>,
 {
     match command {
+        Command::Broker {
+            command: BrokerCommand::DiagnoseFinam(args),
+        } => {
+            let report = finam_diagnostic::run(args, &get).await?;
+            println!("{report}");
+            Ok(())
+        }
         Command::Broker {
             command: BrokerCommand::DiagnoseTinvest(args),
         } => {
@@ -304,6 +322,10 @@ where
             ensure_private_directory(&database.path, "the instance's database")?;
             let mut store = SqliteStore::open(&database.path)?;
             iaam_app::adapters::sqlite::refresh_broker_operation_dictionaries(&mut store)?;
+            // The claim is the one command that creates a database; the
+            // dictionary it is read with is seeded here, before the first
+            // `serve` opens it, so no file exists without it.
+            iaam_app::adapters::sqlite::refresh_market_source_codes(&mut store)?;
             let admin = SqliteAdapter::new(store);
             let token = claim_owner(&admin, label).await?;
             println!("{token}");

@@ -3392,6 +3392,156 @@ mod tests {
         );
     }
 
+    /// A bond quoted at a percentage of its remaining face, with the accrued
+    /// coupon kept out of `terminal_value`.
+    ///
+    /// The report values the holding on the principal that is still
+    /// outstanding, and XIRR has both a contribution and a terminal value to
+    /// solve over. The accrued coupon is a separate realizable field: adding
+    /// it to the terminal value would count it twice, once in the position
+    /// value and once in the coupon's own pay-out.
+    #[test]
+    fn an_amortised_bond_reports_xirr_on_its_remaining_face_without_counting_accrued_twice() {
+        use crate::bond::{AccrualPeriod, PrincipalReturn, offer::ScheduleCompleteness};
+
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let rules = RuleRegistry::with_defaults();
+        let context = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let state = project(
+            &[
+                cash_in(account, date!(2026 - 01 - 10)),
+                bond_purchase(
+                    account,
+                    instrument,
+                    date!(2026 - 01 - 15),
+                    Some(date!(2026 - 01 - 15)),
+                ),
+            ],
+            &context,
+        )
+        .expect("the journal projects")
+        .snapshot()
+        .state()
+        .clone();
+
+        let coupon = |start: Date, end: Date| AccrualPeriod {
+            period_start: start,
+            accrual_end: end,
+            payment_date: end,
+            record_date: None,
+            coupon_per_unit: Some(PerUnitAmount::new(dec("35"), CurrencyCode::Rub)),
+        };
+        let schedule = BondSchedule {
+            periods: vec![
+                coupon(date!(2026 - 02 - 15), date!(2026 - 08 - 15)),
+                coupon(date!(2026 - 08 - 15), date!(2027 - 02 - 15)),
+            ],
+            principal_returns: vec![
+                PrincipalReturn {
+                    repayment_date: date!(2026 - 08 - 15),
+                    share_percent: dec("50"),
+                },
+                PrincipalReturn {
+                    repayment_date: date!(2027 - 02 - 15),
+                    share_percent: dec("50"),
+                },
+            ],
+            initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Rub)),
+            completeness: ScheduleCompleteness::Validated,
+            ..Default::default()
+        };
+        let candidate = PriceCandidate {
+            instrument,
+            price: dec("53.199"),
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::PercentOfRemainingFace,
+            basis_evidence: "iss:engines/stock/markets/bonds".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: date!(2026 - 08 - 26),
+            observed_at: Some(datetime!(2026 - 08 - 26 09:00:00 UTC)),
+            origin: PriceOrigin::Market {
+                venue: crate::valuation::Venue {
+                    board: "TQOB".to_owned(),
+                    session: 3,
+                },
+                kind: CorePriceKind::Close,
+            },
+            executability: SourceExecutability::Executable,
+        };
+        let bond_schedules = BTreeMap::from([(instrument, schedule)]);
+        // The exchange's own accrued-interest statement for the selected
+        // price: the realizable field is built from it, never from the
+        // schedule used for the position value.
+        let accrued_observations = BTreeMap::from([(
+            (
+                instrument,
+                Venue {
+                    board: "TQOB".to_owned(),
+                    session: 3,
+                },
+                date!(2026 - 08 - 26),
+            ),
+            PerUnitAmount::new(dec("2.09"), CurrencyCode::Rub),
+        )]);
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let request = ReturnsRequest {
+            contour: &contour,
+            as_of: date!(2026 - 08 - 26),
+            report_currency: CurrencyCode::Rub,
+            fx: &fx,
+            solver_policy: SolverPolicy::returns_default(),
+            coordinate: KnowledgeCoordinate {
+                knowledge_as_of: datetime!(2026 - 08 - 26 12:00:00 UTC),
+                source_priority_version: 1,
+                valuation_policy_version: 1,
+            },
+            ledger: &ledger,
+            perimeter: &perimeter,
+            market_prices: std::slice::from_ref(&candidate),
+            bond_schedules: &bond_schedules,
+            accrued_observations: &accrued_observations,
+        };
+        let report = returns_report(&state, &request);
+
+        assert_eq!(
+            report.data_quality.position_coverage.evaluated_positions, 1,
+            "the bond is valued: {:?}",
+            report.data_quality.position_coverage
+        );
+        // 53.199% of the remaining 500, ten bonds: 2659.95. The cash left
+        // after the purchase is 9000, so the terminal value is 11659.95. A
+        // terminal value that also carried the accrued coupon (2.09 per bond)
+        // would read 11880.85 — the double count this pins down.
+        assert_eq!(
+            report.terminal_value.value(),
+            Some(&dec("11659.95")),
+            "terminal value is cash plus the clean position value: {:?}",
+            report.terminal_value
+        );
+        assert_eq!(
+            report
+                .liquidation_value_before_exit_costs_and_tax
+                .accrued_interest_payable_on_termination
+                .value(),
+            Some(&dec("20.90")),
+            "the accrued coupon stays a separate, realizable field: {:?}",
+            report.liquidation_value_before_exit_costs_and_tax
+        );
+        assert!(
+            report.xirr.value().is_some(),
+            "XIRR is solved over the contribution and the terminal value: {:?}",
+            report.xirr
+        );
+    }
+
     #[test]
     fn a_bond_without_a_known_face_is_not_computable_with_its_own_reason() {
         let account = AccountId::new_random();

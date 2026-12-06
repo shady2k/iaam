@@ -524,6 +524,24 @@ and the lock is taken before any network call. The scheduled pass presents no
 token; the facts it writes therefore name no `declared_by`, while a manual call
 still names the caller's credential.
 
+Finam's executions are read from `GET /v1/accounts/{number}/trades`: the
+transactions endpoint carries no trade at all — its published category enum has
+no trade kind, and a live read-only capture saw only `COMMISSION`, `DEPOSIT`
+and `INCOME`. A trade states no money, so the gross is `price × size` in the
+trade's own currency. The live contract settles the two bond questions: a
+bond's `price` on this endpoint is money per unit, while the portfolio quotes
+the same paper as a percentage of face, and `accrued_interest` is the whole
+trade's interest, posted once and never multiplied by the size. A commission
+arrives as its own `COMMISSION` row and is never copied into the trade. Finam
+does not print `trade_id` on every execution; a row without one is still a
+fact, and its identity is a deterministic digest of the stable fields it does
+carry (the moment, symbol, side, size, price, accrued interest and currency),
+with an occurrence suffix for rows that repeat every field — a re-read repeats
+the same keys instead of doubling the trade. A
+holding Finam splits between venues (`SYMBOL@MISX` and `SYMBOL@RUSX`) is one
+position: the venue rows are summed into one claim, while two rows on the same
+venue stay refused as an unresolvable duplicate.
+
 Each broker target logs the pass time, the configured range, the outcome
 (`success`, `partial`, `failure` or `skipped`) and a stable reason or limit code
 — for example `out_of_interval_trade`, `source_refused` or
@@ -1266,6 +1284,69 @@ the fresh zero pair, and afterwards from whatever the pair beside the
 database holds. Deleting or emptying that pair after the first enabling
 spends the day (§2.1); the command then refuses with the ceiling it finds,
 and nothing restores the allowance.
+
+#### Inspect the Finam portfolio and history contracts
+
+Use `iaam broker diagnose-finam --database-copy <backup> --from <YYYY-MM-DD>
+--to <YYYY-MM-DD>` on the instance host. Leave `IAAM_DATABASE` pointing at
+the configured instance so the command shares its existing outbound quota
+tally. Use the instance's existing `IAAM_BROKER_KEY_FILE`. Make a consistent
+private snapshot with SQLite's `.backup`, then put the backup in
+`journal_mode=DELETE` before running the command. The command opens only
+the separate backup for SQL and uses it to read the stored credential and
+egress switch. It respects `IAAM_BROKER_EGRESS`.
+
+For the duration of the capture, stop `iaam serve` or any other process
+holding the instance's `finam.owner` endpoint lock. Use the same instance
+configuration and quota tally for the capture, and restart the stopped
+process when the command exits.
+
+Choose up to 14 inclusive UTC dates with known activity in stocks and
+bonds. The session exchange and session details use Finam's auth endpoints.
+The portfolio, transactions and trades use GET. The command spends the
+instance's normal request allowance and updates only the gateway's quota
+tally. It does not read or write the broker response cache.
+
+Each anonymous account summary shows the observed allowlisted JSON field
+names (first the present fields, then the non-null fields), venue-pair
+comparisons, overlaps by ID, timestamp or UTC day, and a `basis` block with
+three fixed labels. `trade_vs_portfolio_magnitude` is `same_magnitude` when a
+trade price and the portfolio price of the same instrument agree within half
+an order of magnitude, `differs_by_100x` when the ratio is within half an
+order of magnitude of 100 either way, and `current_price_absent` when no
+trade matched a published portfolio price. `price_basis` is `percent_of_par`,
+`money_per_unit` or `ambiguous`: the portfolio denominator is read from
+published equity against available cash plus quantity × quoted price (a
+percent price understates the position by the nominal factor), and the trade
+denominator from the commission transactions that name the traded instrument
+against `price × size` — a commission below two percent of the product makes
+the product the money turnover, one at or above five percent means the
+product is the nominal-factor shortfall. Both readings must agree, and the
+trade price must be comparable with the portfolio price; otherwise the label
+stays `ambiguous` rather than guessing, and the command reads no nominal and
+no instrument catalogue. `accrued_interest_basis` is `absent`, `per_unit`,
+`per_trade` or `ambiguous`: an accrual above a unit's price is a trade total,
+and where the sample carries different sizes for one instrument, a stable
+accrual-to-price ratio naming one unit over a moving product (or the reverse)
+is the reading. A single size leaves `ambiguous`. The block carries no price,
+quantity, commission or identifier — only those labels.
+
+The `trade_id_vs_transaction_id` result reports exact string overlap in the
+sample. Finam documents these as distinct fields and gives no rule that
+equates them, so even a one-to-one overlap is only an observation.
+An empty overlap with missing keys means the sample lacked the evidence.
+Published numeric `transaction_category` codes are decoded, including
+`COMMISSION = 7`. Unknown categories can leave commission evidence
+incomplete. An overlap by UTC day alone can point to daily aggregation and
+does not prove a fee match. The optional equity check compares available cash plus
+quantity × quoted price for a single unambiguous venue pair in a RUB sample.
+Exact matches are evidence about that arithmetic hypothesis only. Price
+basis, accrual, rounding and other portfolio rules can make it inconclusive.
+Use a narrower sample if the command refuses a history request at its limit.
+An undocumented lower server-side page cap could still truncate a sample.
+
+See [Finam's API contract](https://github.com/FinamWeb/finam-trade-api/blob/main/proto/grpc/tradeapi/v1/accounts/accounts_service.proto)
+for the authenticated read endpoints and field definitions.
 
 #### List the accounts a connected access sees
 

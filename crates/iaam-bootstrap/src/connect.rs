@@ -317,6 +317,7 @@ fn failure_from_finam(error: iaam_broker::finam::FinamError) -> CheckFailure {
         )),
         Error::EgressRefused { reason, .. } => CheckFailure::Ceiling(reason),
         Error::Gateway { reason } => CheckFailure::Other(reason),
+        error @ Error::EndpointOwned { .. } => CheckFailure::Ceiling(error.to_string()),
         Error::UnexpectedStatus { status, .. } => unexpected_status(status),
         Error::MalformedResponse => CheckFailure::Other(
             "the session answer was not the shape a connection check reads; \
@@ -329,11 +330,12 @@ fn failure_from_finam(error: iaam_broker::finam::FinamError) -> CheckFailure {
         Error::RequestCeiling { ceiling } => CheckFailure::Other(format!(
             "the connection check spent its ceiling of {ceiling} attempts"
         )),
-        Error::InvalidAccountId | Error::InvalidSymbol | Error::PartialResponse => {
-            CheckFailure::Other(
-                "the check could not be sent as built; this is a fault of this build".to_owned(),
-            )
-        }
+        Error::InvalidAccountId
+        | Error::InvalidSymbol
+        | Error::PartialResponse
+        | Error::PartialTradesResponse => CheckFailure::Other(
+            "the check could not be sent as built; this is a fault of this build".to_owned(),
+        ),
     }
 }
 

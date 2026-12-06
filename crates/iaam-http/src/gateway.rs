@@ -1537,17 +1537,8 @@ impl Gateway<HttpClient> {
         Self::production_uncached(broker_egress, database)?.with_response_cache_beside(database)
     }
 
-    /// The production transport and the instance's outbound tally, without
-    /// the response cache beside the database.
-    ///
-    /// A read-only diagnostic shares the instance's quota — the tally is the
-    /// account of what was sent — but must not leave raw broker answers on
-    /// disk, so it builds the gateway by this constructor: the cache is the
-    /// one piece a diagnostic does not take.
-    ///
-    /// # Errors
-    /// As [`Self::production`], except `GatewayError::CacheUnavailable`,
-    /// which this constructor cannot reach because it places no cache.
+    /// Builds the production transport and shares the instance's outbound
+    /// tally, without reading or persisting raw broker responses in the cache.
     pub fn production_uncached(
         broker_egress: BrokerEgress,
         database: &Path,

@@ -647,6 +647,7 @@ type Registered = Vec<(TargetKey, Arc<MarketSyncJob>)>;
 enum TargetKey {
     Moex(MoexSeries),
     CbrDaily,
+    CbrGold,
     CbrKeyRate,
 }
 
@@ -661,6 +662,7 @@ impl TargetKey {
                 instrument: series.instrument,
             },
             Self::CbrDaily => MarketSource::CbrDaily,
+            Self::CbrGold => MarketSource::CbrGold,
             Self::CbrKeyRate => MarketSource::CbrKeyRate,
         }
     }
@@ -710,6 +712,7 @@ impl MarketSyncJob {
                 ..
             } => format!("moex:{engine}:{market}:{board}:{secid}"),
             MarketSource::CbrDaily => "cbr_daily".to_owned(),
+            MarketSource::CbrGold => "cbr_gold".to_owned(),
             MarketSource::CbrDynamic {
                 cbr_currency_id, ..
             } => format!("cbr_dynamic:{cbr_currency_id}"),
@@ -1213,6 +1216,7 @@ impl MarketScheduler {
                 // instance that holds nothing yet still needs the day's rates.
                 MarketSeries::CbrDaily => {
                     desired.insert(TargetKey::CbrDaily, slot);
+                    desired.insert(TargetKey::CbrGold, slot);
                 }
                 MarketSeries::CbrKeyRate => {
                     desired.insert(TargetKey::CbrKeyRate, general.unwrap_or(slot));

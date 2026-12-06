@@ -53,6 +53,7 @@ pub enum InstanceError {
 pub fn open_database(place: &Place) -> Result<SqliteStore, InstanceError> {
     let opened = SqliteStore::open_existing(&place.path).and_then(|mut store| {
         iaam_app::adapters::sqlite::refresh_broker_operation_dictionaries(&mut store)?;
+        iaam_app::adapters::sqlite::refresh_market_source_codes(&mut store)?;
         Ok(store)
     });
     opened.map_err(|source| match source {
@@ -175,6 +176,74 @@ mod tests {
         assert_eq!(
             owner,
             ("owner".to_owned(), None, "2026-01-01T00:00:00Z".to_owned())
+        );
+        drop(conn);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn opening_a_database_seeds_the_moex_dictionary_and_keeps_owner_decisions() {
+        use iaam_store::market_source_codes::SourceCodeEntry;
+
+        let base = std::env::temp_dir().join(format!(
+            "iaam-bootstrap-market-dictionary-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("iaam.db");
+        {
+            // A decision the owner made before this build added the seed: the
+            // seed must not overwrite it.
+            let mut store = iaam_store::SqliteStore::open(&path).unwrap();
+            store
+                .set_market_source_code(
+                    "moex-iss",
+                    &SourceCodeEntry {
+                        domain: "offer_kind".to_owned(),
+                        source_code: "Досрочное погашение".to_owned(),
+                        meaning: "put_option".to_owned(),
+                    },
+                )
+                .unwrap();
+        }
+        let place = Place {
+            path: path.clone(),
+            source: PlaceSource::Default,
+        };
+        for _ in 0..2 {
+            let store = open_database(&place).expect("opens and seeds the dictionary");
+            let currencies = store.market_source_codes("moex-iss", "currency").unwrap();
+            assert_eq!(
+                currencies.get("SUR").map(String::as_str),
+                Some("RUB"),
+                "the source's rouble is read as money: {currencies:?}"
+            );
+            let offers = store.market_source_codes("moex-iss", "offer_kind").unwrap();
+            assert_eq!(
+                offers.get("Оферта").map(String::as_str),
+                Some("put_option"),
+                "the build's own wording is seeded: {offers:?}"
+            );
+            assert_eq!(
+                offers.get("Досрочное погашение").map(String::as_str),
+                Some("put_option"),
+                "the owner's decision stands over the seed"
+            );
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let owner: (String, Option<String>) = conn
+            .query_row(
+                "SELECT origin, dictionary FROM market_source_codes
+                 WHERE source_id = 'moex-iss' AND domain = 'offer_kind'
+                   AND source_code = 'Досрочное погашение'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            owner,
+            ("owner".to_owned(), None),
+            "the owner's row keeps its origin and no embedded dictionary name"
         );
         drop(conn);
         std::fs::remove_dir_all(base).unwrap();

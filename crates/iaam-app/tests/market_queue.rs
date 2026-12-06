@@ -66,14 +66,34 @@ impl Clock for FixedClock {
 /// target shows what happens to the rest; `refuse_daily` makes one date of the
 /// Central Bank's sheet answer nothing, and `sheet_dated` makes it answer a
 /// different sheet — the way the source answers a date it holds no sheet for.
+/// A test hook run with every request's URL, for tests that stop or observe
+/// the queue at a point in the pass.
+/// What the exchange answers when the queue asks where a security is listed.
+#[derive(Clone, Copy, Default)]
+enum BoardsAnswer {
+    /// The verified shape: the board the broker recorded and the one the fund
+    /// trades on now.
+    #[default]
+    Listed,
+    /// The exchange answered, and it lists no board of the configured market.
+    NoBoardInMarket,
+    /// The answer cannot be read as a boards block.
+    Unreadable,
+    /// The exchange could not be reached.
+    Unreachable,
+}
+
+type RequestHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct QueueSource {
     sent: Mutex<BTreeMap<String, usize>>,
     urls: Mutex<Vec<String>>,
     refuse_moex: bool,
+    boards: BoardsAnswer,
     refuse_daily: Mutex<BTreeMap<Date, u16>>,
     sheet_dated: Mutex<BTreeMap<Date, Date>>,
     /// Runs before each answer, so a test can stop the queue mid-pass.
-    on_request: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    on_request: Mutex<Option<RequestHook>>,
 }
 
 impl QueueSource {
@@ -82,9 +102,17 @@ impl QueueSource {
             sent: Mutex::new(BTreeMap::new()),
             urls: Mutex::new(Vec::new()),
             refuse_moex: false,
+            boards: BoardsAnswer::Listed,
             refuse_daily: Mutex::new(BTreeMap::new()),
             sheet_dated: Mutex::new(BTreeMap::new()),
             on_request: Mutex::new(None),
+        }
+    }
+
+    fn answering_boards(boards: BoardsAnswer) -> Self {
+        Self {
+            boards,
+            ..Self::new()
         }
     }
 
@@ -118,7 +146,7 @@ impl QueueSource {
             .insert(day, sheet);
     }
 
-    fn on_request(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+    fn on_request(&self, hook: RequestHook) {
         *self.on_request.lock().expect("hook") = Some(hook);
     }
 
@@ -191,7 +219,54 @@ impl OutboundHttp for QueueSource {
             .or_insert(0) += 1;
         self.urls.lock().expect("request log").push(url.clone());
         if let Some(hook) = self.on_request.lock().expect("hook").as_ref() {
-            hook();
+            hook(&url);
+        }
+        if url.contains("/iss/securities/") {
+            // Where the exchange lists the security: the board the broker
+            // recorded is one of these, and the queue is expected to ask the
+            // one the exchange makes primary rather than trusting the record.
+            match self.boards {
+                BoardsAnswer::Unreadable => {
+                    return Ok(OutboundResponse {
+                        status: 200,
+                        body: b"{\"boards\": ".to_vec(),
+                        raw_hash: RAW_HASH.to_owned(),
+                    });
+                }
+                BoardsAnswer::Unreachable => {
+                    return Err(AppError::SourceRefused {
+                        origin: "moex-iss".to_owned(),
+                        detail: "connection refused".to_owned(),
+                    });
+                }
+                BoardsAnswer::NoBoardInMarket => {
+                    return Ok(OutboundResponse {
+                        status: 200,
+                        body: br#"{"boards":{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+                  ["SBER","TQTF","stock","bonds",0,0,"2022-07-22","2026-06-19"]
+                ]}}"#
+                            .to_vec(),
+                        raw_hash: RAW_HASH.to_owned(),
+                    });
+                }
+                BoardsAnswer::Listed => {}
+            }
+            let secid = url
+                .split("/iss/securities/")
+                .nth(1)
+                .and_then(|rest| rest.split('.').next())
+                .expect("a security code in the path");
+            let body = format!(
+                r#"{{"boards":{{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+                  ["{secid}","TQTF","stock","shares",0,0,"2022-07-22","2026-06-19"],
+                  ["{secid}","TQBR","stock","shares",1,1,"2026-06-22","2026-12-04"]
+                ]}}}}"#
+            );
+            return Ok(OutboundResponse {
+                status: 200,
+                body: body.into_bytes(),
+                raw_hash: RAW_HASH.to_owned(),
+            });
         }
         if url.contains("/iss/history") {
             if self.refuse_moex {
@@ -212,6 +287,9 @@ impl OutboundHttp for QueueSource {
                 body: KEY_RATE_BODY.as_bytes().to_vec(),
                 raw_hash: RAW_HASH.to_owned(),
             });
+        }
+        if url.contains("/scripts/xml_metall.asp") {
+            return Ok(OutboundResponse { status: 200, body: b"<Metall><Record Date=\"26.08.2026\" Code=\"1\"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record></Metall>".to_vec(), raw_hash: RAW_HASH.to_owned() });
         }
         if url.contains("/scripts/XML_daily.asp") {
             let day = requested_day(&url);
@@ -487,10 +565,11 @@ async fn a_refusing_source_does_not_stop_the_rest_of_the_pass() {
     );
 }
 
+/// The catalogue records no board for the instrument and the exchange names
+/// one: the board list is what decides, so the instrument is followed rather
+/// than dropped for the metadata a broker did not print.
 #[tokio::test]
-async fn an_instrument_the_catalogue_cannot_name_is_not_synchronised() {
-    // The alias is there, the board is not: the queue must not invent a board,
-    // because the series it named would be somebody else's security.
+async fn an_instrument_without_a_recorded_board_is_followed_on_the_exchange_s() {
     let instrument = InstrumentId::new_random();
     let (services, source) =
         instance(QueueSource::new(), Some((instrument, None, Some("SBER")))).await;
@@ -499,8 +578,95 @@ async fn an_instrument_the_catalogue_cannot_name_is_not_synchronised() {
 
     let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
 
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(results[0].is_ok(), "{results:?}");
+    let asked = source.urls();
+    assert!(
+        asked.iter().any(|url| url.contains("/iss/securities/")),
+        "the queue asks the exchange where the security is listed: {asked:?}"
+    );
+    assert_eq!(
+        source.count("/boards/TQBR/"),
+        1,
+        "the board is the exchange's, not one invented from the ticker: {asked:?}"
+    );
+}
+
+/// The board list could not be read: the recorded board is the stand-in, which
+/// is the behaviour the queue had before the exchange was asked.
+#[tokio::test]
+async fn a_board_list_that_cannot_be_read_falls_back_to_the_recorded_board() {
+    for answer in [BoardsAnswer::Unreachable, BoardsAnswer::Unreadable] {
+        let instrument = InstrumentId::new_random();
+        let (services, source) = instance(
+            QueueSource::answering_boards(answer),
+            Some((instrument, Some("TQTF"), Some("SBER"))),
+        )
+        .await;
+        let scheduler = MarketScheduler::new(services);
+        scheduler.set_plan(plan(shares()));
+
+        let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
+
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_ok(), "{results:?}");
+        assert_eq!(
+            source.count("/boards/TQTF/"),
+            1,
+            "the recorded board is what is asked when the list cannot be read: {:?}",
+            source.urls()
+        );
+    }
+}
+
+/// The board list could not be read and the catalogue records no board either:
+/// no series can be named, and the queue says which of the two facts left it
+/// without one.
+#[tokio::test]
+async fn an_unread_board_list_with_no_recorded_board_names_both_facts() {
+    let instrument = InstrumentId::new_random();
+    let (services, source) = instance(
+        QueueSource::answering_boards(BoardsAnswer::Unreadable),
+        Some((instrument, None, Some("SBER"))),
+    )
+    .await;
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(shares()));
+
+    let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
+
     assert!(results.is_empty(), "{results:?}");
-    assert_eq!(source.total(), 0);
+    assert_eq!(
+        source.count("/iss/history"),
+        0,
+        "no board was named and none is invented: {:?}",
+        source.urls()
+    );
+}
+
+/// The exchange answered, and it lists no board of the configured market: that
+/// is not a reason to ask the recorded board, which is a broker's own name and
+/// answers a well-formed empty block published as a success with no rows.
+#[tokio::test]
+async fn a_market_the_exchange_lists_no_board_for_is_skipped_without_a_fallback() {
+    let instrument = InstrumentId::new_random();
+    let (services, source) = instance(
+        QueueSource::answering_boards(BoardsAnswer::NoBoardInMarket),
+        Some((instrument, Some("TQTF"), Some("SBER"))),
+    )
+    .await;
+    let scheduler = MarketScheduler::new(services);
+    scheduler.set_plan(plan(shares()));
+
+    let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
+
+    assert!(results.is_empty(), "{results:?}");
+    assert_eq!(
+        source.count("/iss/history"),
+        0,
+        "the recorded board is not a substitute for an exchange that listed none: {:?}",
+        source.urls()
+    );
 }
 
 /// A process that starts before the evening still owes the slot that came
@@ -566,16 +732,23 @@ async fn the_central_bank_runs_before_any_position_exists() {
 
     let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
 
-    assert_eq!(results.len(), 1, "{results:?}");
-    assert_eq!(
-        results[0].as_ref().expect("the sheet").status(),
-        "succeeded"
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(
+        results
+            .iter()
+            .all(|result| result.as_ref().is_ok_and(|run| run.status() == "succeeded"))
     );
     // The first run fetches the padding before its own day, so an instance
     // that starts after an outage holds recent rates rather than one date.
-    assert_eq!(source.count("/scripts/XML_daily.asp"), 6);
+    assert_eq!(source.count("/scripts/XML_daily.asp"), 8);
     assert_eq!(
-        requested_day(source.urls().last().expect("the last sheet")),
+        requested_day(
+            source
+                .urls()
+                .iter()
+                .rfind(|url| url.contains("/scripts/XML_daily.asp"))
+                .expect("the last sheet")
+        ),
         date!(2026 - 08 - 26),
         "the last sheet is the day the queue runs on"
     );
@@ -599,23 +772,23 @@ async fn a_missed_sheet_is_fetched_by_the_next_day() {
 
     source.refuse_daily(date!(2026 - 08 - 27), 500);
     let missed = scheduler.tick(slot(date!(2026 - 08 - 27))).await;
-    assert_eq!(missed.len(), 1, "{missed:?}");
+    assert_eq!(missed.len(), 2, "{missed:?}");
     let missed = missed[0].as_ref().expect("a refusal is an answer").status();
     assert_eq!(missed, "partial");
 
     source.allow_daily(date!(2026 - 08 - 27));
     let next = scheduler.tick(slot(date!(2026 - 08 - 28))).await;
-    assert_eq!(next.len(), 1, "{next:?}");
+    assert_eq!(next.len(), 2, "{next:?}");
     assert_eq!(next[0].as_ref().expect("the sheet").status(), "succeeded");
     let asked: Vec<Date> = source
         .urls()
         .iter()
-        .skip(source.urls().len() - 2)
+        .filter(|url| url.contains("/scripts/XML_daily.asp"))
         .map(|url| requested_day(url))
         .collect();
     assert_eq!(
-        asked,
-        vec![date!(2026 - 08 - 27), date!(2026 - 08 - 28)],
+        &asked[asked.len() - 2..],
+        &[date!(2026 - 08 - 27), date!(2026 - 08 - 28)],
         "the day that answered nothing is asked for again, then the current one"
     );
 }
@@ -638,25 +811,25 @@ async fn a_holiday_settles_when_a_later_sheet_exists() {
     let holiday = holiday[0].as_ref().expect("an answer");
     assert_eq!(
         holiday.status(),
-        "partial",
-        "a day nobody answered for is not covered"
+        "succeeded",
+        "the source answered Thursday with the sheet it holds in effect"
     );
     assert_eq!(holiday.rows, 0, "the earlier sheet is not published again");
 
     // Friday's own sheet settles Thursday, so the queue covers through Friday
     // and does not stall on the day that had no sheet.
     let next = scheduler.tick(slot(date!(2026 - 08 - 28))).await;
-    assert_eq!(next.len(), 1, "{next:?}");
+    assert_eq!(next.len(), 2, "{next:?}");
     assert_eq!(next[0].as_ref().expect("the sheet").status(), "succeeded");
     let asked: Vec<Date> = source
         .urls()
         .iter()
-        .skip(source.urls().len() - 2)
+        .filter(|url| url.contains("/scripts/XML_daily.asp"))
         .map(|url| requested_day(url))
         .collect();
     assert_eq!(
-        asked,
-        vec![date!(2026 - 08 - 27), date!(2026 - 08 - 28)],
+        &asked[asked.len() - 2..],
+        &[date!(2026 - 08 - 27), date!(2026 - 08 - 28)],
         "the day that had no sheet is asked again, then the current one"
     );
 }
@@ -676,7 +849,14 @@ async fn a_shutdown_stops_the_queue_before_the_next_target() {
     series.push(MarketSeries::CbrKeyRate);
     scheduler.set_plan(plan(series));
     let stopping = scheduler.clone();
-    source.on_request(Arc::new(move || stopping.stop()));
+    // The pass is stopped while its first target is being read: the exchange's
+    // board list is part of preparing that target, so the hook waits for the
+    // history request that belongs to the run itself.
+    source.on_request(Arc::new(move |url: &str| {
+        if url.contains("/iss/history") {
+            stopping.stop();
+        }
+    }));
 
     let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
 
@@ -695,5 +875,6 @@ async fn a_shutdown_stops_the_queue_before_the_next_target() {
     // Once stopped, no further pass is taken at all.
     let after = scheduler.tick(slot(date!(2026 - 08 - 27))).await;
     assert!(after.is_empty(), "{after:?}");
-    assert_eq!(source.total(), 1);
+    // The board list and the history read of the one target that got to run.
+    assert_eq!(source.total(), 2);
 }

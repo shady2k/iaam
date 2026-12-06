@@ -291,7 +291,8 @@ impl Event {
                 CorporateAction::Conversion { custody, .. } => found.push(*custody),
                 CorporateAction::Split { .. } => {}
                 CorporateAction::PartialRedemption { custody, .. }
-                | CorporateAction::Redemption { custody, .. } => found.extend(*custody),
+                | CorporateAction::Redemption { custody, .. }
+                | CorporateAction::UnitRedemption { custody, .. } => found.extend(*custody),
             },
             EventKind::OfferExercise { action } => match action {
                 OfferExerciseAction::Settled { custody, .. } => found.push(*custody),
@@ -874,6 +875,14 @@ impl Event {
             // Zeroing the balance while retaining the quantity would create a position
             // in redeemed securities, which does not exist.
             CorporateAction::Redemption {
+                instrument,
+                custody,
+                quantity,
+                compensation,
+                principal_returned_per_unit,
+                ..
+            }
+            | CorporateAction::UnitRedemption {
                 instrument,
                 custody,
                 quantity,

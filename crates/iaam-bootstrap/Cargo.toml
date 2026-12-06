@@ -35,6 +35,10 @@ rustix = { version = "1", features = ["termios", "stdio"] }
 
 [dev-dependencies]
 rusqlite = { version = "0.42", features = ["bundled"] }
+# The diagnostic's tests build an in-memory copy and read it through the same
+# read-only queries the command uses; `test-support` unlocks the raw
+# connection the fixture is written with.
+iaam-store = { path = "../iaam-store", version = "0.1.0", features = ["test-support"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31", features = ["signal"] }

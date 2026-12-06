@@ -71,6 +71,7 @@ fn a_market_write_outside_a_transaction_is_refused_by_name() {
         AccruedInterestRow, Coverage, FxRow, KeyRateRow, PriceRow, RunOutcome, SeriesKey,
     };
     use iaam_store::reference::InstrumentRecord;
+    use iaam_store::schedule::{IssueTermsRow, ScheduleSnapshotRow};
     use time::macros::date;
 
     let mut store = SqliteStore::open_in_memory().expect("in-memory database");
@@ -184,6 +185,43 @@ fn a_market_write_outside_a_transaction_is_refused_by_name() {
                     to: date!(2026 - 08 - 03),
                 }),
             ),
+        ),
+        (
+            "record_schedule_snapshot_within",
+            store
+                .record_schedule_snapshot_within(
+                    &ScheduleSnapshotRow {
+                        instrument_id: id.clone(),
+                        source_id: "moex-iss".to_owned(),
+                        observed_at: "2026-08-03T09:00:00Z".to_owned(),
+                        content_hash: "hash".to_owned(),
+                    },
+                    &[],
+                    &[],
+                    &[],
+                )
+                .map(|_| ()),
+        ),
+        (
+            "record_schedule_completeness_within",
+            store.record_schedule_completeness_within("snapshot", true, true, None, &[0]),
+        ),
+        (
+            "record_issue_terms_within",
+            store.record_issue_terms_within(&IssueTermsRow {
+                instrument_id: id.clone(),
+                source_id: "moex-iss".to_owned(),
+                observed_at: "2026-08-03T09:00:00Z".to_owned(),
+                effective_from: None,
+                maturity_date: None,
+                initial_face_value: None,
+                face_currency_code: None,
+                coupon_periods_per_year: None,
+                day_count: None,
+                calendar: None,
+                default_declared: false,
+                default_technical: false,
+            }),
         ),
     ];
     for (method, outcome) in refusals {

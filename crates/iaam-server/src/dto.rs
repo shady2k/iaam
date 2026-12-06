@@ -2922,6 +2922,14 @@ fn issue(value: &MaterialIssue) -> String {
             instrument.inner(),
             account.inner()
         ),
+        MaterialIssue::CrossCurrencyProceeds {
+            account,
+            instrument,
+        } => format!(
+            "instrument {} in account {} was paid out in a currency other than the cost basis: the realised result is not computed, the quantity and the cash are",
+            instrument.inner(),
+            account.inner()
+        ),
         MaterialIssue::NegativeCash { account, currency } => format!(
             "negative balance in account {} in {}",
             account.inner(),
@@ -7505,6 +7513,20 @@ mod tests {
     use iaam_core::numeric::xirr::SolverRefusal;
     use iaam_core::reconciliation::evidence::{Evidence, Ground, SourceChannel};
 
+    #[test]
+    fn a_cross_currency_disposal_says_which_of_the_two_it_is() {
+        // The sentence is the only thing the owner reads about this gap: it
+        // must say that the realised result is missing and that the quantity
+        // and the cash are not.
+        let text = issue(&MaterialIssue::CrossCurrencyProceeds {
+            account: iaam_core::ids::AccountId::new_random(),
+            instrument: iaam_core::ids::InstrumentId::new_random(),
+        });
+        assert!(text.contains("paid out in a currency other than the cost basis"));
+        assert!(text.contains("the realised result is not computed"));
+        assert!(text.contains("the quantity and the cash are"));
+    }
+
     fn amount(value: &str) -> AmountDto {
         AmountDto {
             amount: value.to_owned(),
@@ -10624,6 +10646,10 @@ pub enum MarketSourceDto {
         instrument: Uuid,
     },
     CbrDaily,
+    /// The CBR's accounting prices of gold and the other metals, in rubles per
+    /// gram. A series of its own, apart from the daily currency sheet: it is a
+    /// different file, published on its own days.
+    CbrGold,
     CbrDynamic {
         cbr_currency_id: String,
         to: CurrencyDto,

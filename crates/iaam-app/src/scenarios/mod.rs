@@ -8,6 +8,7 @@ pub mod coverage_gap;
 pub mod import_session;
 pub mod ingest;
 pub mod journal;
+pub mod market_batch;
 pub mod market_reference;
 pub mod reports;
 pub mod retirement;

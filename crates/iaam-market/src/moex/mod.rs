@@ -4,6 +4,7 @@
 //! (`/candles.json`) exists but does not replace the official history:
 //! it is another source, and the two cannot be mixed in one series.
 
+pub mod boards;
 pub mod bondization;
 pub mod description;
 pub mod dictionary_seed;

@@ -5,7 +5,7 @@
 use std::error::Error;
 
 use iaam_broker::finam::{
-    FINAM_PARSER_VERSION, ParseError, parse_asset, parse_operations, parse_portfolio,
+    FINAM_PARSER_VERSION, ParseError, parse_asset, parse_operations, parse_portfolio, parse_trades,
 };
 use iaam_core::event::provenance::ParserVersion;
 use iaam_core::money::{CurrencyCode, PostedMinor};
@@ -184,6 +184,95 @@ fn a_position_without_a_readable_quantity_is_set_aside_with_the_field_named() {
         &parsed.refused[0].reason,
         ParseError::MissingField { field: "quantity" }
     ));
+}
+
+/// A trade row carries no category and no money: the side, the symbol, the
+/// size, the price, the currency and the accrued interest are the whole
+/// contract, and the side arrives both as the enum name and as its number.
+#[test]
+fn parses_synthetic_trades_and_keeps_rejected_rows() -> Result<(), Box<dyn Error>> {
+    let body = r#"{
+        "trades": [
+            {
+                "tradeId": "FINAM-TRADE-001",
+                "orderId": "FINAM-ORDER-001",
+                "timestamp": "2025-06-12T10:00:00Z",
+                "symbol": "FIXT@MISX",
+                "side": "SIDE_BUY",
+                "size": {"value": "10"},
+                "price": {"value": "100.50"},
+                "accruedInterest": {"value": "12.34"},
+                "currency": "rub"
+            },
+            {
+                "trade_id": "FINAM-TRADE-002",
+                "timestamp": "2025-06-13T10:00:00Z",
+                "symbol": "FIXT@MISX",
+                "side": 2,
+                "size": {"value": "2"},
+                "price": {"value": "101"},
+                "currency": "RUB"
+            },
+            {
+                "trade_id": "FINAM-TRADE-003",
+                "side": "SIDE_UNSPECIFIED"
+            }
+        ]
+    }"#;
+    let trades = parse_trades(body)?;
+    assert_eq!(trades.len(), 3);
+
+    assert_eq!(trades[0].operation_id, "FINAM-TRADE-001");
+    assert_eq!(trades[0].source_kind, "BUY");
+    assert_eq!(trades[0].symbol.as_deref(), Some("FIXT@MISX"));
+    assert_eq!(trades[0].quantity_as_decimal(), Some("10".to_owned()));
+    assert_eq!(
+        trades[0].price.map(|price| price.inner().to_string()),
+        Some("100.50".to_owned())
+    );
+    // The whole trade's interest, as the endpoint printed it.
+    assert_eq!(
+        trades[0]
+            .accrued_interest
+            .map(|accrued| accrued.inner().to_string()),
+        Some("12.34".to_owned())
+    );
+    assert_eq!(trades[0].currency, Some(CurrencyCode::Rub));
+    assert_eq!(trades[0].change_original, None, "a trade states no money");
+    assert_eq!(trades[0].payment, None);
+    assert_eq!(
+        trades[0].parser_version,
+        ParserVersion(FINAM_PARSER_VERSION.to_owned())
+    );
+
+    assert_eq!(trades[1].source_kind, "SELL", "the numeric enum reads too");
+    assert_eq!(trades[1].accrued_interest, None);
+
+    assert!(matches!(
+        trades[2].rejection.as_ref(),
+        Some(ParseError::InvalidField { field: "side", .. })
+    ));
+    Ok(())
+}
+
+/// Finam does not always print `trade_id`: the live acceptance found rows
+/// carrying only the stable fields. Such a row is not a refusal — the adapter
+/// derives a deterministic identity for it — so the parser leaves the id
+/// empty and the row intact.
+#[test]
+fn a_trade_without_an_identifier_keeps_its_facts_for_the_adapter() -> Result<(), Box<dyn Error>> {
+    let trades = parse_trades(
+        r#"{"trades": [
+            {"timestamp": "2025-06-12T10:00:00Z", "side": "BUY", "symbol": "FIXT@MISX",
+             "size": {"value": "1"}, "price": {"value": "100"}, "currency": "rub"}
+        ]}"#,
+    )?;
+    assert_eq!(trades.len(), 1);
+    assert!(trades[0].rejection.is_none(), "{:?}", trades[0].rejection);
+    assert_eq!(trades[0].operation_id, "");
+    assert_eq!(trades[0].deduplication_key, "");
+    assert_eq!(trades[0].symbol.as_deref(), Some("FIXT@MISX"));
+    Ok(())
 }
 
 /// The published response is a bare repeated list: no continuation fields

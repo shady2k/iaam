@@ -53,6 +53,7 @@ use crate::reconciliation::OpeningIncorporation;
 use crate::returns::KnowledgeCoordinate;
 use crate::rules::quotation::{QuotationRule, QuotationV1};
 use crate::rules::valuation::SourcePriorityVersion;
+use crate::rules::{AccruedInterestRule, AccruedInterestV1};
 use crate::valuation::{
     PriceBoard, PriceCandidate, PriceDecision, PriceInputs, PriceQuery, QuotationBasis,
     decide_price_in_units,
@@ -662,13 +663,13 @@ fn quoted(decision: &PriceDecision) -> Option<(Dec, CurrencyCode, QuotationBasis
 
 /// Money per security, from a quote whose unit may not be money.
 ///
-/// The conversion is [`QuotationV1`], the rule the returns report uses, so a
-/// bond quoted at a percentage of its remaining face value is worth the same in
-/// both reports. A failure is `None` and not an error: the holding is left out
-/// of the total with its caveat, which is this report's answer to «I do not
-/// know» everywhere else.
+/// The clean conversion uses [`QuotationV1`], as returns does. Assets also
+/// includes accrued coupon income for a proven clean MOEX bond quote; returns
+/// retains its separate accrued-interest field. A failure leaves the holding
+/// out of the total instead of inventing a figure.
 fn money_per_unit(
     quote: (Dec, CurrencyCode, QuotationBasis, Date),
+    decision: &PriceDecision,
     schedules: &BTreeMap<InstrumentId, BondSchedule>,
     instrument: InstrumentId,
     as_of: Date,
@@ -680,9 +681,25 @@ fn money_per_unit(
         }
         QuotationBasis::MoneyPerUnit | QuotationBasis::Unknown => None,
     };
-    QuotationV1
+    let (clean, currency) = QuotationV1
         .money_per_unit(basis, price, currency, remaining_face)
-        .ok()
+        .ok()?;
+    if basis != QuotationBasis::PercentOfRemainingFace {
+        return Some((clean, currency));
+    }
+    let PriceDecision::Selected(selected) = decision else {
+        return None;
+    };
+    if selected.candidate.basis_evidence != "iss:engines/stock/markets/bonds" {
+        return None;
+    }
+    let accrued = AccruedInterestV1
+        .accrued_per_unit(&schedules.get(&instrument)?.periods, as_of)
+        .ok()?;
+    if accrued.currency() != currency {
+        return None;
+    }
+    Some((clean.checked_add(accrued.value()).ok()?, currency))
 }
 
 /// The market-dependent half, at the prices the policy selected.
@@ -737,7 +754,7 @@ fn fold_positions(
         );
         let quote = quoted(&price);
         let value = match quote
-            .and_then(|quote| money_per_unit(quote, prices.schedules, instrument, as_of))
+            .and_then(|quote| money_per_unit(quote, &price, prices.schedules, instrument, as_of))
         {
             Some((per_unit, currency)) => {
                 let value = CalcMoney::new(per_unit, currency).checked_mul(quantity.0)?;
@@ -910,6 +927,74 @@ mod tests {
 
     fn instrument(index: u128) -> InstrumentId {
         InstrumentId(Uuid::from_u128(index + 500))
+    }
+
+    #[test]
+    fn clean_bond_price_uses_as_of_principal_and_accrued_coupon() {
+        use crate::bond::{AccrualPeriod, PrincipalReturn, offer::ScheduleCompleteness};
+        use rust_decimal::Decimal;
+        let number = |n: i64| Dec::new(Decimal::from(n));
+        let id = instrument(1);
+        let candidate = PriceCandidate {
+            instrument: id,
+            price: number(90),
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::PercentOfRemainingFace,
+            basis_evidence: "iss:engines/stock/markets/bonds".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: date!(2026 - 01 - 10),
+            observed_at: None,
+            origin: PriceOrigin::Market {
+                venue: Venue {
+                    board: "TQOB".to_owned(),
+                    session: 1,
+                },
+                kind: PriceKind::Close,
+            },
+            executability: SourceExecutability::Executable,
+        };
+        let board = PriceBoard::new();
+        let market = [candidate];
+        let decision = crate::valuation::decide_price(
+            PriceInputs {
+                board: &board,
+                market: &market,
+                source_priority: SourcePriorityVersion(1),
+            },
+            &PriceQuery {
+                instrument: id,
+                as_of: date!(2026 - 01 - 20),
+                knowledge_as_of: datetime!(2026-02-01 0:00 UTC),
+            },
+        );
+        let mut schedule = BondSchedule {
+            initial_principal: Some(PerUnitAmount::new(number(1000), CurrencyCode::Rub)),
+            principal_returns: vec![PrincipalReturn {
+                repayment_date: date!(2026 - 01 - 15),
+                share_percent: number(20),
+            }],
+            periods: vec![AccrualPeriod {
+                period_start: date!(2026 - 01 - 10),
+                accrual_end: date!(2026 - 01 - 30),
+                payment_date: date!(2026 - 01 - 30),
+                record_date: None,
+                coupon_per_unit: Some(PerUnitAmount::new(number(40), CurrencyCode::Rub)),
+            }],
+            completeness: ScheduleCompleteness::Validated,
+            ..Default::default()
+        };
+        let quote = quoted(&decision).expect("selected price");
+        let mut schedules = BTreeMap::from([(id, schedule.clone())]);
+        assert_eq!(
+            money_per_unit(quote, &decision, &schedules, id, date!(2026 - 01 - 20)),
+            Some((number(740), CurrencyCode::Rub))
+        );
+        schedule.periods[0].coupon_per_unit = None;
+        schedules.insert(id, schedule);
+        assert_eq!(
+            money_per_unit(quote, &decision, &schedules, id, date!(2026 - 01 - 20)),
+            None
+        );
     }
 
     #[test]

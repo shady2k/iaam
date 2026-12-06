@@ -6959,6 +6959,12 @@ fn finam_transactions_page() -> String {
     .to_string()
 }
 
+/// The trades endpoint's answer: the sync reads it beside the transactions
+/// page and it carries no execution in this sample.
+fn finam_trades_page() -> String {
+    json!({ "trades": [] }).to_string()
+}
+
 fn finam_portfolio() -> String {
     json!({
         "accountId": "d0c7aa0f-6f2e-4a5b-8c3d-9e0f1a2b3c4d",
@@ -6986,10 +6992,10 @@ fn finam_sessions_details() -> String {
 
 /// `POST /v1/brokers/finam/sync` reaches the registry's Finam channel: the
 /// invented page comes back as recorded operations, and the broker token
-/// stays off the response. The script answers four requests: the session
+/// stays off the response. The script answers five requests: the session
 /// exchange, the accounts listing (no binding stands, the access sees
-/// exactly one account, and the sync takes it), the transactions page, then
-/// the portfolio.
+/// exactly one account, and the sync takes it), the transactions page, the
+/// trades page, then the portfolio.
 #[tokio::test]
 async fn the_finam_sync_route_records_operations_from_the_finam_channel() {
     // One asset read for the one distinct symbol of the sync: the trade
@@ -6998,6 +7004,7 @@ async fn the_finam_sync_route_records_operations_from_the_finam_channel() {
         finam_session_token(),
         finam_sessions_details(),
         finam_transactions_page(),
+        finam_trades_page(),
         json!({
             "isin": FINAM_ISIN,
             "ticker": "IZPA",

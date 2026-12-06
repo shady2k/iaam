@@ -331,6 +331,23 @@ impl SqliteStore {
     /// command-facing refusal lives with the commands, which know the
     /// command that creates.
     pub fn open_existing(path: &Path) -> Result<Self, StoreError> {
+        let conn = Self::connect_existing(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        Self::prepare(conn)
+    }
+
+    /// Opens a database snapshot for inspection without preparing or migrating it.
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        let conn = Self::connect_existing(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        Ok(Self {
+            conn,
+            append_history: None,
+            append_aliases: std::cell::RefCell::new(None),
+        })
+    }
+
+    fn connect_existing(path: &Path, flags: OpenFlags) -> Result<Connection, StoreError> {
         // `metadata`, not `is_file`: `is_file` answers `false` for a
         // permission error too, and an existing portfolio behind one must
         // not be reported as absent.
@@ -353,12 +370,8 @@ impl SqliteStore {
                 });
             }
         }
-        // One flag, not the default set: `READ_WRITE` without `CREATE` is
-        // the whole contract. The `URI` flag of a default open would parse
-        // `?` in an ordinary filename, and the store owns its connection
-        // exclusively, so the extra mutex mode buys nothing here.
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        Self::prepare(conn)
+        // Use only the requested access mode, without CREATE or URI parsing.
+        Ok(Connection::open_with_flags(path, flags)?)
     }
     /// In-memory database. Needed by tests: a file-based database leaves
     /// residue in the test and makes tests dependent on one another.
@@ -682,5 +695,40 @@ mod tests {
         SqliteStore::open_existing(&path).expect("existing database opens");
 
         std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn read_only_open_does_not_prepare_the_database_and_refuses_writes() {
+        let path =
+            std::env::temp_dir().join(format!("iaam-read-only-{}.sqlite", uuid::Uuid::new_v4()));
+        let fixture = Connection::open(&path).unwrap();
+        fixture
+            .execute_batch("CREATE TABLE fixture(value); INSERT INTO fixture VALUES (42);")
+            .unwrap();
+        drop(fixture);
+        let before = std::fs::read(&path).unwrap();
+
+        let store = SqliteStore::open_read_only(&path).unwrap();
+        let conn = store.connection();
+        let query_only: bool = conn
+            .pragma_query_value(None, "query_only", |row| row.get(0))
+            .unwrap();
+        assert!(query_only);
+        let value: i64 = conn
+            .query_row("SELECT value FROM fixture", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, 42);
+        assert!(conn.execute("DELETE FROM fixture", []).is_err());
+        // Prove the open flag independently of the connection pragma.
+        conn.pragma_update(None, "query_only", "OFF").unwrap();
+        assert!(conn.execute("DELETE FROM fixture", []).is_err());
+        drop(store);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            SqliteStore::open_read_only(&path),
+            Err(StoreError::DatabaseMissing { .. })
+        ));
+        assert!(!path.exists());
     }
 }

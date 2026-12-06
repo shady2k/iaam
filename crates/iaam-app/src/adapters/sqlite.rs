@@ -3743,7 +3743,16 @@ mod tests {
         // becomes a session token before the transactions page is asked
         // for, so the double answers that exchange too.
         let exchange = Answer::status(200, r#"{"token":"invented-finam-session-token"}"#);
-        let (gateway, log, _time) = fake::gateway(vec![exchange, Answer::status(200, &page)], None);
+        // The operations path reads the trades endpoint beside the
+        // transactions page; the invented answer carries no execution.
+        let (gateway, log, _time) = fake::gateway(
+            vec![
+                exchange,
+                Answer::status(200, &page),
+                Answer::status(200, r#"{"trades":[]}"#),
+            ],
+            None,
+        );
         let adapter = SqliteAdapter::with_broker_key(
             SqliteStore::open_in_memory().expect("memory store"),
             Some(Key::from_bytes([7; 32])),
@@ -3782,8 +3791,8 @@ mod tests {
         );
         assert_eq!(
             log.lock().expect("log").len(),
-            2,
-            "the exchange and the page: two requests answered"
+            3,
+            "the exchange, the transactions page and the trades page: three requests answered"
         );
     }
 

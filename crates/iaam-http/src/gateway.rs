@@ -1534,13 +1534,22 @@ impl Gateway<HttpClient> {
     /// and `GatewayError::CacheUnavailable` when the cache cannot be placed
     /// or created beside the database.
     pub fn production(broker_egress: BrokerEgress, database: &Path) -> Result<Self, GatewayError> {
+        Self::production_uncached(broker_egress, database)?.with_response_cache_beside(database)
+    }
+
+    /// Builds the production transport and shares the instance's outbound
+    /// tally, without reading or persisting raw broker responses in the cache.
+    pub fn production_uncached(
+        broker_egress: BrokerEgress,
+        database: &Path,
+    ) -> Result<Self, GatewayError> {
         // Claimed before building: two threads racing here must not both
         // see the flag clear. A table that fails its checks fails the same
         // way on a second call, so nothing is lost by not releasing it.
         if PRODUCTION_BUILT.swap(true, Ordering::SeqCst) {
             return Err(GatewayError::SecondGateway);
         }
-        Self::with_parts_for_database_with_response_cache(
+        Self::with_parts_for_database(
             HttpClient::new(),
             BUDGETS,
             Arc::new(SystemClock),

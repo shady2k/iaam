@@ -305,7 +305,8 @@ fn event_instruments(kind: &EventKind) -> Vec<InstrumentId> {
         EventKind::CorporateAction { action } => match action {
             CorporateAction::Split { instrument, .. }
             | CorporateAction::PartialRedemption { instrument, .. }
-            | CorporateAction::Redemption { instrument, .. } => vec![*instrument],
+            | CorporateAction::Redemption { instrument, .. }
+            | CorporateAction::UnitRedemption { instrument, .. } => vec![*instrument],
             CorporateAction::Conversion {
                 predecessor,
                 successor,
@@ -647,6 +648,7 @@ type Registered = Vec<(TargetKey, Arc<MarketSyncJob>)>;
 enum TargetKey {
     Moex(MoexSeries),
     CbrDaily,
+    CbrGold,
     CbrKeyRate,
 }
 
@@ -661,6 +663,7 @@ impl TargetKey {
                 instrument: series.instrument,
             },
             Self::CbrDaily => MarketSource::CbrDaily,
+            Self::CbrGold => MarketSource::CbrGold,
             Self::CbrKeyRate => MarketSource::CbrKeyRate,
         }
     }
@@ -710,6 +713,7 @@ impl MarketSyncJob {
                 ..
             } => format!("moex:{engine}:{market}:{board}:{secid}"),
             MarketSource::CbrDaily => "cbr_daily".to_owned(),
+            MarketSource::CbrGold => "cbr_gold".to_owned(),
             MarketSource::CbrDynamic {
                 cbr_currency_id, ..
             } => format!("cbr_dynamic:{cbr_currency_id}"),
@@ -776,7 +780,7 @@ impl MarketSyncJob {
             return Ok(None);
         };
         let result = self.run(from, to).await;
-        let published = matches!(&result, Ok(outcome) if outcome.published());
+        let published = matches!(&result, Ok(outcome) if self.advanced(outcome, to));
         // A series another run holds is not the slot's answer: its lease is
         // an availability limit, and the next tick after it expires is when
         // this run is worth making (§ADR 0042).
@@ -792,6 +796,16 @@ impl MarketSyncJob {
     /// Whether the source answers one sheet per day rather than one range.
     fn is_daily_sheet(&self) -> bool {
         matches!(self.source, MarketSource::CbrDaily)
+    }
+
+    /// Whether this run moved the series' boundary past `to`.
+    ///
+    /// A sheet series moves only on a sheet of its own: a window that ends on a
+    /// day the source answered with an earlier sheet is settled for the report
+    /// but has not published that day, and the next run must ask for it again.
+    fn advanced(&self, result: &MarketSyncResult, to: Date) -> bool {
+        result.published()
+            && (!self.is_daily_sheet() || result.own_through.is_some_and(|own| own >= to))
     }
 
     /// Run the series manually regardless of the time of day.
@@ -812,7 +826,7 @@ impl MarketSyncJob {
             return Ok(None);
         };
         let result = self.run(from, to).await;
-        let published = matches!(&result, Ok(outcome) if outcome.published());
+        let published = matches!(&result, Ok(outcome) if self.advanced(outcome, to));
         if result.is_ok() {
             self.state
                 .lock()
@@ -1213,6 +1227,7 @@ impl MarketScheduler {
                 // instance that holds nothing yet still needs the day's rates.
                 MarketSeries::CbrDaily => {
                     desired.insert(TargetKey::CbrDaily, slot);
+                    desired.insert(TargetKey::CbrGold, slot);
                 }
                 MarketSeries::CbrKeyRate => {
                     desired.insert(TargetKey::CbrKeyRate, general.unwrap_or(slot));
@@ -1482,12 +1497,74 @@ impl MarketScheduler {
         for entry in series {
             // The code names this instrument only from `secid_from`: a request
             // reaching further back would file another security's rows here.
-            if let Some(mut day) = first.get(&entry.instrument).copied() {
-                day = day.max(entry.secid_from);
-                targets.push((TargetKey::Moex(entry), day));
+            let Some(mut day) = first.get(&entry.instrument).copied() else {
+                continue;
+            };
+            day = day.max(entry.secid_from);
+            // The catalogue's board is a hint, not the answer: a broker prints
+            // its own board name (`SPBRU`) and a fund moves between boards
+            // (`iaam-84p7w`). The exchange's own board list decides, and the
+            // recorded board is used only when that list cannot be read — the
+            // behaviour this queue had before the two were told apart.
+            match self.resolved_boards(&entry, day, today).await {
+                Ok(boards) => {
+                    for board in boards {
+                        targets.push((
+                            TargetKey::Moex(MoexSeries {
+                                instrument: entry.instrument,
+                                engine: board.engine,
+                                market: board.market,
+                                board: board.board,
+                                secid: entry.secid.clone(),
+                                secid_from: entry.secid_from,
+                            }),
+                            day,
+                        ));
+                    }
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        instrument = %entry.instrument.inner(),
+                        secid = %entry.secid,
+                        board = %entry.board,
+                        reason,
+                        "market queue: the exchange's board list was not read, using the recorded board"
+                    );
+                    targets.push((TargetKey::Moex(entry), day));
+                }
             }
         }
         Ok(targets)
+    }
+
+    /// The boards of the exchange that carry this series' security over the
+    /// window the queue would ask for.
+    ///
+    /// Empty is a refusal: the exchange lists no board of this market carrying
+    /// any of those days, so no series can be named for it. An unread answer is
+    /// the other refusal, and the caller falls back to the recorded board.
+    async fn resolved_boards(
+        &self,
+        entry: &MoexSeries,
+        from: Date,
+        to: Date,
+    ) -> Result<Vec<iaam_market::moex::boards::MoexBoard>, &'static str> {
+        let response = self
+            .services
+            .http
+            .send(iaam_market::moex::boards::boards_request(&entry.secid))
+            .await
+            .map_err(|_| "board_lookup_failed")?;
+        if !(200..300).contains(&response.status) {
+            return Err("board_lookup_failed");
+        }
+        let listing = iaam_market::moex::boards::parse_boards(&response.body)
+            .map_err(|_| "board_lookup_unreadable")?;
+        let boards = iaam_market::moex::boards::resolve_boards(&listing, &entry.market, from, to);
+        if boards.is_empty() {
+            return Err("no_board_in_market");
+        }
+        Ok(boards)
     }
 
     /// Bring the registered targets in line with this slot and return them

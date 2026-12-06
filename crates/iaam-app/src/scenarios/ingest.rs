@@ -38,11 +38,15 @@ pub(crate) async fn journal_enrichment(
                 let offer_kinds = store
                     .market_source_codes(MOEX_ISS_SOURCE_ID, "offer_kind")
                     .map_err(|error| AppError::Store(error.to_string()))?;
+                let currencies = store
+                    .market_source_codes(MOEX_ISS_SOURCE_ID, "currency")
+                    .map_err(|error| AppError::Store(error.to_string()))?;
                 crate::market_candidate::schedule_from_store(
                     &store,
                     *instrument,
                     &knowledge_as_of_wire,
                     &offer_kinds,
+                    &currencies,
                     None,
                 )?
             };

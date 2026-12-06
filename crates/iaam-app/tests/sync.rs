@@ -2957,6 +2957,8 @@ impl Transport for LendingIncomeFinam {
     async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
         let body = if request.path().ends_with("/v1/sessions") {
             r#"{"token":"invented-finam-session"}"#
+        } else if request.path().contains("/trades") {
+            r#"{"trades":[]}"#
         } else if request.path().contains("/transactions") {
             r#"{"transactions":[{"id":"invented-lending-income",
                 "timestamp":"2026-03-15T10:00:00Z", "category":"INCOME",
@@ -3103,6 +3105,13 @@ impl Transport for QuotingFinam {
                 ..Default::default()
             });
         }
+        if request.path().contains("/trades") {
+            return Ok(HttpResponse {
+                status: 200,
+                body: br#"{"trades":[]}"#.to_vec(),
+                ..Default::default()
+            });
+        }
         if request.path().contains("/transactions") {
             return Ok(HttpResponse {
                 status: 200,
@@ -3245,6 +3254,8 @@ impl Transport for CatalogueFinam {
     async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
         let body = if request.path().ends_with("/v1/sessions") {
             r#"{"token":"invented-finam-session"}"#
+        } else if request.path().contains("/trades") {
+            r#"{"trades":[]}"#
         } else if request.path().contains("/transactions") {
             r#"{"transactions":[{"id":"cccccccc-0000-0000-0000-000000000001",
                 "timestamp":"2026-03-15T10:00:00Z", "category":"DIVIDEND",
@@ -7322,7 +7333,7 @@ async fn missing_fund_units_diagnostics_only_cover_missing_paired_redemptions() 
         )
         .await
         .expect("invented diagnostic sync");
-        assert_eq!(outcome.set_aside, 2);
+        assert_eq!(outcome.set_aside, if held == 3 && paired { 1 } else { 2 });
         let calls = broker.calls.lock().unwrap();
         assert_eq!(calls.len(), expected_calls, "held={held}, paired={paired}");
         if expected_calls > 0 {
@@ -7946,6 +7957,144 @@ async fn paired_fund_redemption_retires_exact_units_and_never_invents_a_twin_arr
             EventKind::CorporateAction {
                 action:
                     CorporateAction::Redemption {
+                        instrument,
+                        quantity,
+                        ..
+                    },
+            } => Some((instrument, quantity)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(redeemed, vec![(instrument, quantity)]);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::SecuritiesTransferOut { .. }))
+    );
+    // Two and a half units were bought and one and a quarter retired: the
+    // position keeps the rest, and the money arrives once.
+    let after = load_all(&services, owner).await;
+    let position = after
+        .iter()
+        .fold(rust_decimal::Decimal::ZERO, |sum, event| {
+            let delta = match &event.kind {
+                EventKind::Trade {
+                    side: iaam_core::event::kind::TradeSide::Buy,
+                    quantity,
+                    ..
+                } => quantity.0.inner(),
+                EventKind::CorporateAction {
+                    action: CorporateAction::UnitRedemption { quantity, .. },
+                } => -quantity.0.inner(),
+                _ => rust_decimal::Decimal::ZERO,
+            };
+            sum + delta
+        });
+    assert_eq!(
+        position,
+        rust_decimal::Decimal::new(12_345, 4),
+        "one and a quarter units retired out of two and a half"
+    );
+    let principal_legs = after
+        .iter()
+        .flat_map(|event| event.legs.iter())
+        .filter(|leg| leg.kind == iaam_core::event::leg::LegKind::Principal)
+        .count();
+    assert_eq!(principal_legs, 1, "the compensation lands exactly once");
+
+    let again = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .expect("repeat paired redemption sync");
+    assert_eq!(again.set_aside, 1);
+    assert!(again.duplicates >= 2);
+    assert_eq!(
+        load_all(&services, owner).await.len(),
+        after.len(),
+        "a replay writes no second event"
+    );
+}
+
+#[tokio::test]
+async fn paired_partial_fund_redemption_disposes_only_withdrawn_units_and_replays() {
+    use iaam_app::ports::PendingFullRedemption;
+    use iaam_core::event::corporate_action::CorporateAction;
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let twin = InstrumentId::new_random();
+    let services = services_with(date!(2026 - 03 - 31), |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "INVENTEDFUND");
+        seed_instrument(store, twin, "INVENTEDTWIN");
+    });
+    let quantity = iaam_core::money::Quantity(Dec::new(
+        "1.2345"
+            .parse::<rust_decimal::Decimal>()
+            .expect("invented fractional units"),
+    ));
+    let mut purchase = trade_without_custody(account, instrument);
+    if let OperationKind::Buy {
+        quantity: bought, ..
+    } = &mut purchase.kind
+    {
+        *bought = Dec::new("2.4690".parse().unwrap());
+    }
+    purchase.dates = OperationDates {
+        trade: Some(date!(2026 - 03 - 01)),
+        settled: None,
+        cash_posted: None,
+        paid: None,
+    };
+    let mut broker = api_with_claims(SourceId::new_random(), purchase, vec![]);
+    let pending = |instrument, id: &str| PendingFullRedemption {
+        blocked_tca_flag: false,
+        withdrawn_quantity: Some(quantity),
+        withdrawal_operation_id: Some(format!("withdrawal-{id}")),
+        withdrawal_date: Some(date!(2026 - 03 - 10)),
+        account,
+        instrument,
+        compensation: iaam_core::money::Money::new(
+            iaam_core::money::PostedMinor::new(20_000),
+            CurrencyCode::Rub,
+        ),
+        effective_date: date!(2026 - 03 - 15),
+        idempotency_key: id.to_owned(),
+        source_operation_id: id.to_owned(),
+        raw: "{}".to_owned(),
+    };
+    broker.operations.as_mut().unwrap().pending_redemptions = vec![
+        pending(instrument, "invented-fund-redemption"),
+        pending(twin, "invented-twin-redemption"),
+    ];
+    let first = sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        account,
+        date!(2026 - 03 - 01),
+        date!(2026 - 03 - 31),
+    )
+    .await
+    .expect("paired redemption sync");
+    assert_eq!(first.set_aside, 1, "{:?}", first.recorded);
+    assert!(first.recorded.iter().any(|verdict| matches!(verdict,
+        Verdict::Quarantined { reason } if reason.contains("units never arrived in the operations stream")
+            && reason.contains(&twin.inner().to_string()) && reason.contains("1.2345")
+    )));
+    let events = load_all(&services, owner).await;
+    let redeemed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event.kind {
+            EventKind::CorporateAction {
+                action:
+                    CorporateAction::UnitRedemption {
                         instrument,
                         quantity,
                         ..
@@ -10756,6 +10905,8 @@ impl Transport for MidnightFinam {
     async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
         let body = if request.path().ends_with("/v1/sessions") {
             r#"{"token":"invented-finam-session"}"#
+        } else if request.path().contains("/trades") {
+            r#"{"trades":[]}"#
         } else if request.path().contains("/transactions") {
             r#"{"transactions":[]}"#
         } else if request.path().contains("/v1/accounts/") {

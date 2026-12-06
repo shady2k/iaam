@@ -6959,6 +6959,12 @@ fn finam_transactions_page() -> String {
     .to_string()
 }
 
+/// The trades endpoint's answer: the sync reads it beside the transactions
+/// page and it carries no execution in this sample.
+fn finam_trades_page() -> String {
+    json!({ "trades": [] }).to_string()
+}
+
 fn finam_portfolio() -> String {
     json!({
         "accountId": "d0c7aa0f-6f2e-4a5b-8c3d-9e0f1a2b3c4d",
@@ -6986,10 +6992,10 @@ fn finam_sessions_details() -> String {
 
 /// `POST /v1/brokers/finam/sync` reaches the registry's Finam channel: the
 /// invented page comes back as recorded operations, and the broker token
-/// stays off the response. The script answers four requests: the session
+/// stays off the response. The script answers five requests: the session
 /// exchange, the accounts listing (no binding stands, the access sees
-/// exactly one account, and the sync takes it), the transactions page, then
-/// the portfolio.
+/// exactly one account, and the sync takes it), the transactions page, the
+/// trades page, then the portfolio.
 #[tokio::test]
 async fn the_finam_sync_route_records_operations_from_the_finam_channel() {
     // One asset read for the one distinct symbol of the sync: the trade
@@ -6998,6 +7004,7 @@ async fn the_finam_sync_route_records_operations_from_the_finam_channel() {
         finam_session_token(),
         finam_sessions_details(),
         finam_transactions_page(),
+        finam_trades_page(),
         json!({
             "isin": FINAM_ISIN,
             "ticker": "IZPA",
@@ -36262,6 +36269,153 @@ async fn moex_price_harness(http: MoexHistoryFixture) -> (tempfile::TempDir, Har
     (directory, harness)
 }
 
+/// The exchange's board list and the history of the board it names.
+///
+/// A broker printed `SPBRU` as this security's board and the catalogue kept it;
+/// the exchange answers that the security trades on `TQBR`, and only that path
+/// carries rows.
+struct PortfolioBoards;
+
+#[async_trait::async_trait]
+impl OutboundHttp for PortfolioBoards {
+    async fn send(&self, request: iaam_http::HttpRequest) -> Result<OutboundResponse, AppError> {
+        let url = request.url();
+        let body = if url.contains("/iss/securities/SHR.json") {
+            r#"{"boards":{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+              ["SHR","TQTF","stock","shares",0,0,"2022-07-22","2026-06-19"],
+              ["SHR","TQBR","stock","shares",1,1,"2026-06-22","2026-12-04"]
+            ]}}"#
+        } else if url.contains("/middle-of-nowhere/") {
+            panic!("the run asked for a board the exchange did not name: {url}");
+        } else if url.contains("/boards/TQBR/securities/SHR.json") {
+            r#"{"history":{"columns":["BOARDID","TRADEDATE","SECID","CLOSE","CURRENCYID","FACEUNIT","TRADINGSESSION"],"data":[
+              ["TQBR","2026-08-20","SHR",1.55,"SUR","RUB",3],
+              ["TQBR","2026-08-21","SHR",1.56,"SUR","RUB",3]
+            ]}}"#
+        } else {
+            panic!("unexpected request: {url}");
+        };
+        Ok(OutboundResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            raw_hash: "a".repeat(64),
+        })
+    }
+}
+
+/// One call synchronises every open position on the board the exchange names.
+///
+/// The catalogue carries the broker's own board name for the instrument, which
+/// the exchange publishes no history under. The route must read the exchange's
+/// board list and publish the rows of the board it names, or the holding stays
+/// unvalued while the answer reports success (`iaam-84p7w`).
+#[tokio::test]
+async fn a_portfolio_sync_publishes_the_board_the_exchange_names() {
+    let path = std::env::temp_dir().join(format!("iaam-contract-{}.db", Uuid::new_v4()));
+    let store = SqliteStore::open(&path).expect("file-backed database");
+    let market_store = SqliteStore::open_existing(&path).expect("market reader");
+    let harness = harness_with_market_store(
+        store,
+        market_store,
+        HarnessSetup {
+            channel_factory: None,
+            provisioned: true,
+            with_account: true,
+            with_broker_access: false,
+            broker_access_broker: None,
+            rate_limit: GENEROUS_RATE_LIMIT,
+            http: Arc::new(PortfolioBoards),
+            broker_gateway: None,
+        },
+    )
+    .await;
+    {
+        // The catalogue's own board is the broker's name for it, which the
+        // exchange publishes no history under.
+        let market = harness.market_store.lock().await;
+        market
+            .upsert_instrument(&InstrumentRecord {
+                id: harness.instrument,
+                kind: Some(InstrumentKind::Share),
+                symbol: "SHR".into(),
+                title: "Invented share".into(),
+                currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                lineage: None,
+                metadata: Some(iaam_core::instrument::InstrumentMetadata {
+                    board: Some("SPBRU".to_owned()),
+                    ..Default::default()
+                }),
+                blocked_tca_flag: false,
+            })
+            .expect("market instrument");
+    }
+    SqliteStore::open(&path)
+        .expect("second connection")
+        .record_alias(&AliasRecord {
+            namespace: iaam_core::instrument::AliasNamespace::MoexSecid,
+            value: "SHR".to_owned(),
+            instrument: harness.instrument,
+            interval: iaam_core::instrument::AliasInterval {
+                valid_from: date!(2020 - 01 - 01),
+                valid_to: None,
+            },
+            source: SourceId::new_random(),
+        })
+        .expect("moex code");
+    seed_custody(&path, &harness).await;
+    let position = json!({
+        "source_label": "manual entry",
+        "operations": [{
+            "account": harness.account.inner(),
+            "type": "opening_position",
+            "instrument": harness.instrument.inner(),
+            "custody": harness.custody.inner(),
+            "quantity": "10",
+            "cost_basis": "1000.00",
+            "currency": "RUB",
+            "dates": { "trade": "2026-08-01" }
+        }]
+    });
+    let (status, ingested) = call(
+        &harness.router,
+        post("/v1/ingest/operations", &harness.owner_token, &position),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ingested}");
+
+    let (status, sync) = call(
+        &harness.router,
+        post(
+            "/v1/market/sync/portfolio",
+            &harness.owner_token,
+            &json!({ "from": "2026-08-20", "to": "2026-08-21" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sync}");
+    assert_eq!(sync["status"], "succeeded", "{sync}");
+    let targets = sync["targets"].as_array().expect("targets");
+    assert_eq!(targets.len(), 1, "{sync}");
+    assert_eq!(targets[0]["source"], "moex", "{sync}");
+    assert_eq!(targets[0]["board"], "TQBR", "{sync}");
+    assert_eq!(
+        targets[0]["instrument"],
+        harness.instrument.inner().to_string()
+    );
+    assert_eq!(targets[0]["status"], "succeeded", "{sync}");
+    assert_eq!(targets[0]["row_count"], 2, "{sync}");
+
+    let series = get_moex_prices(&harness, 3, "2026-08-20", "2026-08-21").await;
+    assert_eq!(series["rows"].as_array().map(Vec::len), Some(2), "{series}");
+
+    drop(harness);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.clone().into_os_string();
+        file.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(file));
+    }
+}
+
 async fn post_moex_prices(harness: &Harness, from: &str, to: &str) -> Value {
     let instrument = harness.instrument.inner();
     let request = json!({
@@ -36460,6 +36614,146 @@ async fn a_market_sync_through_the_route_records_the_quote_it_fetched() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The CBR's metals file, handed to one sync: the route parses and records
+/// what a real source would have answered, without leaving the process.
+struct CbrGoldFixture;
+
+#[async_trait::async_trait]
+impl OutboundHttp for CbrGoldFixture {
+    async fn send(&self, _request: iaam_http::HttpRequest) -> Result<OutboundResponse, AppError> {
+        Ok(OutboundResponse {
+            status: 200,
+            body: br#"<Metall><Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record></Metall>"#
+                .to_vec(),
+            raw_hash: "b".repeat(64),
+        })
+    }
+}
+
+/// The gold series is a source of the manual sync like the daily sheet is: a
+/// request through the route fetches it and writes it under its own series.
+///
+/// The source variant is the whole point of this test. The run, the parser and
+/// the series existed before it did, and the route refused the name `cbr_gold`
+/// with a 422 while everything behind it worked: the gap was in the API layer,
+/// and nothing but a request through the route can see it. The rows are read
+/// back from the database the route wrote to — the harness keeps its reference
+/// read on a separate in-memory market store, so `/v1/market/fx` is exercised
+/// by `market_reference_routes_require_auth_and_preserve_provenance` instead.
+#[tokio::test]
+async fn a_cbr_gold_sync_through_the_route_publishes_rubles_per_gram() {
+    let (harness, path) = harness_on_disk_with_http(Arc::new(CbrGoldFixture)).await;
+    let body = json!({
+        "source": { "source": "cbr_gold" },
+        "from": "2026-12-05",
+        "to": "2026-12-05"
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/market/sync", &harness.owner_token, &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "succeeded", "{response}");
+    assert_eq!(response["row_count"], 1, "{response}");
+
+    let reader = SqliteStore::open(&path).expect("second connection");
+    let stored = reader
+        .fx_between(
+            "cbr",
+            "fx",
+            "XAU",
+            "RUB",
+            iaam_store::market::MarketWindow {
+                from: "2026-12-05",
+                to: "2026-12-05",
+                knowledge_as_of: "2099-01-01T00:00:00Z",
+            },
+        )
+        .expect("stored rates");
+    assert_eq!(stored.len(), 1, "one accounting price");
+    assert_eq!(stored[0].trade_date, "2026-12-05");
+    assert_eq!(stored[0].unit_rate, "5000.00", "rubles per gram");
+    assert_eq!(stored[0].nominal, 1);
+    let series: String = reader
+        .connection()
+        .query_row(
+            "SELECT r.series_key FROM sync_runs r JOIN fx_observations f ON f.sync_run_id = r.id
+             WHERE f.from_code = 'XAU' AND f.to_code = 'RUB'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the series it was published under");
+    assert_eq!(
+        series, "XAU:RUB",
+        "gold is published under its own series, not the currency sheet's"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Counts source calls and never answers with anything useful: a test that
+/// expects no outbound request must fail if one happens.
+struct CountingMarketSource {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl OutboundHttp for CountingMarketSource {
+    async fn send(&self, request: iaam_http::HttpRequest) -> Result<OutboundResponse, AppError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("the source was called for a request refused before it: {request:?}");
+    }
+}
+
+/// A bond whose catalogue identity the store does not hold is refused by name
+/// before the source is called and before a run is written.
+///
+/// The complaint this pins down was a 500 `store_unavailable` wrapping a
+/// foreign-key failure: the cause lived in the store and the caller learned
+/// nothing. The refusal is the catalogue's answer, and it is cheap: no lease,
+/// no outbound request, no run row to explain later.
+#[tokio::test]
+async fn a_market_sync_for_an_unknown_instrument_answers_not_found_before_the_source() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (harness, path) = harness_on_disk_with_http(Arc::new(CountingMarketSource {
+        calls: calls.clone(),
+    }))
+    .await;
+    let body = json!({
+        "source": {
+            "source": "moex",
+            "instrument": Uuid::new_v4(),
+            "engine": "stock",
+            "market": "bonds",
+            "board": "TQOB",
+            "secid": "SU26212RMFS9"
+        },
+        "from": "2026-08-20",
+        "to": "2026-08-26"
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/market/sync", &harness.owner_token, &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    assert_eq!(response["code"], "not_found", "{response}");
+    let message = response["message"].as_str().unwrap_or_default();
+    assert!(message.contains("instrument"), "{message}");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the source is not called for an identity the catalogue refuses"
+    );
+    let runs: i64 = SqliteStore::open(&path)
+        .expect("second connection")
+        .connection()
+        .query_row("SELECT COUNT(*) FROM sync_runs", [], |row| row.get(0))
+        .expect("run rows");
+    assert_eq!(runs, 0, "a refused request writes no run");
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Sync the CBR key rate through a market source that fails with `error`.
 async fn market_sync_through_failing_source(error: AppError) -> (StatusCode, HeaderMap, Value) {
     let harness = harness_with_http(Arc::new(FailingMarket { error })).await;
@@ -36584,18 +36878,22 @@ async fn a_second_sync_of_one_series_answers_409_naming_when_the_lease_ends() {
     );
 }
 
-/// The rows a CBR sync writes: a run named after the daily file, and rows named by
-/// their pair. The sync side of the chain is proven through the doubles in
-/// `iaam-app`; this harness's market store is a separate database from the journal's,
-/// so the sync is not run twice here — what the read must resolve is seeded as the
-/// sync leaves it.
+/// The rows a CBR sync writes: a run named after the revised daily series —
+/// the file's own name, not the pair's — and rows named by their pair. The sync
+/// side of the chain is proven through the doubles in `iaam-app`; this harness's
+/// market store is a separate database from the journal's, so the sync is not run
+/// twice here — what the read must resolve is seeded as the sync leaves it.
+///
+/// The name matters: a run of the series the synced parser publishes is the one
+/// whose coverage evidences a carried rate, while the older `daily` series is
+/// read for its rows and never for its coverage.
 async fn seed_daily_cbr_rate(harness: &Harness) {
     let mut store = harness.market_store.lock().await;
     let lease_expires_at = OffsetDateTime::now_utc() + TimeDuration::days(1);
     let file = SeriesKey {
         source_id: "cbr".into(),
         dataset: "fx".into(),
-        series_key: "daily".into(),
+        series_key: "daily-verified-v2".into(),
     };
     let run = store
         .begin_run(
@@ -36656,6 +36954,70 @@ async fn a_daily_cbr_rate_is_read_back_through_the_fx_route() {
     assert_eq!(rows[0]["value"], "84.4635");
     assert_eq!(rows[0]["date"], "2026-08-26");
     assert_eq!(rows[0]["source"], "cbr");
+}
+
+/// The metals series is read the same way the currencies are, in roubles per
+/// gram, and the boundary it answers with is the span its run settled rather
+/// than its last rate date. Gold is its own series, so a client asks for it by
+/// its own pair and is never handed a currency's rate.
+#[tokio::test]
+async fn a_gold_series_is_read_back_per_gram_through_the_fx_route() {
+    let harness = harness().await;
+    {
+        let mut store = harness.market_store.lock().await;
+        let lease_expires_at = OffsetDateTime::now_utc() + TimeDuration::days(1);
+        let run = store
+            .begin_run(
+                SeriesKey {
+                    source_id: "cbr".into(),
+                    dataset: "fx".into(),
+                    series_key: "XAU:RUB".into(),
+                },
+                date!(2026 - 12 - 04),
+                date!(2026 - 12 - 07),
+                lease_expires_at,
+            )
+            .expect("metals run");
+        store
+            .record_fx(
+                &run,
+                &"e".repeat(64),
+                &[FxRow {
+                    from_code: "XAU".into(),
+                    to_code: "RUB".into(),
+                    trade_date: "2026-12-04".into(),
+                    observed_at: "2026-12-07T12:00:00Z".into(),
+                    nominal: 1,
+                    value: "12450.50".into(),
+                    unit_rate: "12450.50".into(),
+                }],
+            )
+            .expect("gram price");
+        store
+            .finish_run(
+                &run,
+                RunOutcome::Succeeded,
+                Some(Coverage {
+                    from: date!(2026 - 12 - 04),
+                    to: date!(2026 - 12 - 07),
+                }),
+            )
+            .expect("metals publication");
+    }
+
+    let path = "/v1/market/fx?base=XAU&quote=RUB&from=2026-12-04&to=2026-12-07&knowledge_as_of=2099-01-01T00:00:00Z";
+    let (status, series) = call(&harness.router, get(path, Some(&harness.owner_token))).await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    let rows = series["rows"].as_array().expect("rate rows");
+    assert_eq!(rows.len(), 1, "{series}");
+    assert_eq!(rows[0]["base"], "XAU");
+    assert_eq!(rows[0]["quote"], "RUB");
+    assert_eq!(rows[0]["nominal"], 1, "one gram, not a kilogram");
+    assert_eq!(rows[0]["value"], "12450.50");
+    assert_eq!(
+        series["complete_through"], "2026-12-07",
+        "the run's own span, not its last rate date: {series}"
+    );
 }
 
 /// A daily observation and a dynamic observation carrying the same value only

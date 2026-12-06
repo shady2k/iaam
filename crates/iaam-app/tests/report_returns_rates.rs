@@ -354,7 +354,7 @@ struct Fixture {
     /// sequence test drives real runs and then reads the report from it.
     adapter: Arc<SqliteAdapter>,
     /// Keeps the database file alive for the test's duration.
-    scratch: Scratch,
+    _scratch: Scratch,
 }
 
 async fn fixture() -> Fixture {
@@ -396,7 +396,7 @@ async fn fixture() -> Fixture {
         contour,
         services,
         adapter,
-        scratch,
+        _scratch: scratch,
     }
 }
 

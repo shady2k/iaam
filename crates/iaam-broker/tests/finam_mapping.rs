@@ -255,20 +255,23 @@ fn parses_synthetic_trades_and_keeps_rejected_rows() -> Result<(), Box<dyn Error
     Ok(())
 }
 
-/// A row without the identifier the journal deduplicates on is refused with
-/// the field named, never numbered by position.
+/// Finam does not always print `trade_id`: the live acceptance found rows
+/// carrying only the stable fields. Such a row is not a refusal — the adapter
+/// derives a deterministic identity for it — so the parser leaves the id
+/// empty and the row intact.
 #[test]
-fn a_trade_without_an_identifier_is_set_aside_not_defaulted() -> Result<(), Box<dyn Error>> {
+fn a_trade_without_an_identifier_keeps_its_facts_for_the_adapter() -> Result<(), Box<dyn Error>> {
     let trades = parse_trades(
         r#"{"trades": [
-            {"timestamp": "2025-06-12T10:00:00Z", "side": "BUY", "size": {"value": "1"}}
+            {"timestamp": "2025-06-12T10:00:00Z", "side": "BUY", "symbol": "FIXT@MISX",
+             "size": {"value": "1"}, "price": {"value": "100"}, "currency": "rub"}
         ]}"#,
     )?;
     assert_eq!(trades.len(), 1);
-    assert!(matches!(
-        trades[0].rejection.as_ref(),
-        Some(ParseError::MissingField { field: "trade_id" })
-    ));
+    assert!(trades[0].rejection.is_none(), "{:?}", trades[0].rejection);
+    assert_eq!(trades[0].operation_id, "");
+    assert_eq!(trades[0].deduplication_key, "");
+    assert_eq!(trades[0].symbol.as_deref(), Some("FIXT@MISX"));
     Ok(())
 }
 

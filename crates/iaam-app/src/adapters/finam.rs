@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 
 use iaam_broker::finam::{
     ChannelMoney, ChannelOperation, ChannelOperationKind, FINAM_PARSER_VERSION, FinamClient,
@@ -963,6 +964,52 @@ fn row_unparsable(detail: impl Into<String>) -> RowRefusal {
     }
 }
 
+/// Digest of an execution's stable published fields, for the rows Finam
+/// prints without a `trade_id`.
+///
+/// The digest covers the fields the row always carries — the moment, the
+/// symbol, the side, the size, the price, the accrued interest, the currency
+/// — and the two optional identifying fields when they are present. It never
+/// covers the row's position in the page, so the same window read twice
+/// yields the same key.
+fn fallback_execution_digest(trade: &ChannelOperation) -> String {
+    let optional = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|key| trade.raw.get(*key))
+            .map(serde_json::Value::to_string)
+            .unwrap_or_default()
+    };
+    let canonical = [
+        "finam-trade-fallback/1".to_owned(),
+        optional(&["timestamp"]),
+        trade.symbol.clone().unwrap_or_default(),
+        trade.source_kind.clone(),
+        trade
+            .quantity
+            .map(|quantity| quantity.0.inner().normalize().to_string())
+            .unwrap_or_default(),
+        trade
+            .price
+            .map(|price| price.inner().normalize().to_string())
+            .unwrap_or_default(),
+        trade
+            .accrued_interest
+            .map(|accrued| accrued.inner().normalize().to_string())
+            .unwrap_or_default(),
+        trade
+            .currency
+            .map(|currency| currency.code().to_owned())
+            .unwrap_or_default(),
+        optional(&["order_id", "orderId"]),
+        optional(&["comment"]),
+    ]
+    .join("\u{1f}");
+    Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// Turns the executions read from `GET /v1/accounts/{id}/trades` into facts.
 ///
 /// A trade row states a side, a symbol, a size, a price and the currency, and
@@ -979,7 +1026,22 @@ async fn adapt_trades(
 ) -> Result<(Vec<SubmittedOperation>, Vec<Quarantined>), BrokerError> {
     let mut accepted = Vec::new();
     let mut quarantined = Vec::new();
+    // Finam does not always print `trade_id` on an execution; the live
+    // acceptance found rows carrying only the stable fields. Such a row is
+    // still one fact, so it gets a deterministic identity instead of a
+    // quarantine (ALX-2965 acceptance, iaam-8bgnx). Identical rows are
+    // indistinguishable, so each takes its own occurrence suffix: the set of
+    // keys a window produces does not depend on the order the page lists them.
+    let mut occurrences = std::collections::BTreeMap::<String, usize>::new();
     for mut trade in trades {
+        if trade.rejection.is_none() && trade.operation_id.trim().is_empty() {
+            let digest = fallback_execution_digest(&trade);
+            let seen = occurrences.entry(digest.clone()).or_insert(0);
+            let key = format!("fallback:{digest}#{seen}");
+            *seen += 1;
+            trade.operation_id = key.clone();
+            trade.deduplication_key = key;
+        }
         let raw = std::mem::take(&mut trade.raw);
         let dimensions = cash_positions();
         if let Some(rejection) = trade.rejection.as_ref() {
@@ -2630,6 +2692,100 @@ mod tests {
         assert_eq!(*gross_minor, 20_200);
         assert_eq!(*accrued_interest_minor, None);
         assert_eq!(parsed.accepted[1].source_kind.as_deref(), Some("SELL"));
+    }
+
+    /// Finam omits `trade_id` on some executions. Such a row must still become
+    /// one fact: the adapter derives a deterministic key from the stable
+    /// fields, identical rows take occurrence suffixes, a printed id keeps the
+    /// exact key already stored by the live sync, and reading the same window
+    /// in another order changes no key (ALX-2965 acceptance, iaam-8gnx).
+    #[tokio::test]
+    async fn executions_without_a_trade_id_get_deterministic_keys() {
+        let without_id = |price: &str, comment: &str| {
+            json!({
+                "timestamp": "2025-06-12T10:00:00Z",
+                "symbol": SYMBOL,
+                "side": "SIDE_BUY",
+                "size": { "value": "2" },
+                "price": { "value": price },
+                "accruedInterest": { "value": "0.5" },
+                "currency": "rub",
+                "comment": comment,
+            })
+        };
+        let with_id = json!({
+            "tradeId": BUY_ID,
+            "timestamp": "2025-06-13T10:00:00Z",
+            "symbol": SYMBOL,
+            "side": "SIDE_SELL",
+            "size": { "value": "1" },
+            "price": { "value": "101" },
+            "currency": "rub",
+        });
+        let trades_body = |trades: &[serde_json::Value]| json!({ "trades": trades }).to_string();
+        let first = [
+            with_id.clone(),
+            without_id("100", "first"),
+            without_id("100", "first"),
+        ];
+        let second = [
+            without_id("100", "first"),
+            with_id.clone(),
+            without_id("100", "first"),
+        ];
+
+        let mut keys = Vec::new();
+        for trades in [&first[..], &second[..]] {
+            let channel = channel(
+                fake::gateway(
+                    vec![
+                        session_answer(),
+                        page(r#"{"transactions":[]}"#),
+                        page(&trades_body(trades)),
+                        asset_answer(),
+                    ],
+                    None,
+                )
+                .0,
+                directory(&[ISIN]).await.0,
+            );
+            let parsed = channel
+                .fetch_operations(
+                    account(),
+                    account().inner().to_string().as_str(),
+                    date!(2025 - 06 - 01),
+                    date!(2025 - 06 - 30),
+                    broker_context(None),
+                )
+                .await
+                .expect("the rows are set aside, not fatal");
+            assert!(
+                parsed.quarantined.is_empty(),
+                "a missing broker id is not a refusal: {:?}",
+                parsed.quarantined
+            );
+            assert_eq!(parsed.accepted.len(), 3, "{:?}", parsed.accepted);
+            keys.push(
+                parsed
+                    .accepted
+                    .iter()
+                    .filter_map(|operation| operation.source_operation_id.clone())
+                    .collect::<BTreeSet<_>>(),
+            );
+        }
+        assert_eq!(keys[0], keys[1], "the page order changes no key");
+        assert!(
+            keys[0].contains(&format!("trade:{BUY_ID}")),
+            "a printed id keeps the key the live sync already stored: {:?}",
+            keys[0]
+        );
+        let fallback = keys[0]
+            .iter()
+            .filter(|key| key.starts_with("trade:fallback:"))
+            .collect::<Vec<_>>();
+        assert_eq!(fallback.len(), 2, "identical rows take their own suffixes");
+        assert!(fallback.iter().any(|key| key.ends_with("#0")));
+        assert!(fallback.iter().any(|key| key.ends_with("#1")));
     }
 
     /// A refusal raised after the row was read is still a coverage gap of the

@@ -38,6 +38,7 @@ pub mod schema;
 pub mod snapshots;
 pub mod source_profiles;
 pub mod sync_refusals;
+pub mod tinvest_diagnostic;
 pub mod tokens;
 
 use std::path::Path;

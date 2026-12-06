@@ -9,6 +9,7 @@ mod connect;
 mod finam_diagnostic;
 mod instance;
 mod provision;
+mod tinvest_diagnostic;
 mod token;
 
 use std::sync::Arc;
@@ -102,6 +103,9 @@ enum BundleCommand {
 enum BrokerCommand {
     /// Summarize Finam portfolio and trade contracts from a read-only database copy.
     DiagnoseFinam(finam_diagnostic::Args),
+    /// Answer the open T-Invest refusals and cash differences from a read-only
+    /// database copy, printing only allowlisted codes and magnitudes.
+    DiagnoseTinvest(tinvest_diagnostic::Args),
     /// Connect a broker with one command: key, hidden token, one checking
     /// call, stored credential, and the instance's broker requests on.
     Connect {
@@ -280,6 +284,13 @@ where
             command: BrokerCommand::DiagnoseFinam(args),
         } => {
             let report = finam_diagnostic::run(args, &get).await?;
+            println!("{report}");
+            Ok(())
+        }
+        Command::Broker {
+            command: BrokerCommand::DiagnoseTinvest(args),
+        } => {
+            let report = tinvest_diagnostic::run(args, &get).await?;
             println!("{report}");
             Ok(())
         }

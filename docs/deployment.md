@@ -1348,6 +1348,60 @@ An undocumented lower server-side page cap could still truncate a sample.
 See [Finam's API contract](https://github.com/FinamWeb/finam-trade-api/blob/main/proto/grpc/tradeapi/v1/accounts/accounts_service.proto)
 for the authenticated read endpoints and field definitions.
 
+#### Inspect the T-Invest refusals and the cash difference
+
+Use `iaam broker diagnose-tinvest --database-copy <backup> --from <YYYY-MM-DD>
+--to <YYYY-MM-DD>` on the instance host, with `IAAM_DATABASE` and
+`IAAM_BROKER_KEY_FILE` pointing at the instance as for `serve`. The copy must
+be a consistent snapshot (`sqlite3 <db> ".backup <copy>"`, never `cp`: the
+instance runs in WAL) and must be a different file from the configured
+database: the command refuses a copy that is the same file, by device and
+inode. The copy is opened read-only and is never migrated; every read is a
+`SELECT`. Leaving `IAAM_DATABASE` at the instance makes the command spend the
+instance's outbound allowance and record it in the same tally.
+
+The command asks two questions of every T-Invest account bound to an iaam
+account, and prints neither an identifier, nor an amount, nor a date:
+
+- **What stands behind each open refusal.** For each unsettled row of the
+  T-Invest channel's `sync_refusals`: the reconciliation dimensions it
+  withheld, the journal's own kind for the operation, the signs of its
+  quantity and payment, whether a journal event carries the same broker
+  operation identifier (and whether that match is ambiguous), and how far the
+  nearest withdrawal of the same instrument is. Both payload shapes the sync
+  writes are read: the mapped `SubmittedOperation` and the broker's own wire
+  row that a quarantine and a fund or bond redemption set aside. A redemption
+  sentence that names the catalogue instrument is used, because that is the
+  identity the journal's legs are keyed by; a wire UID is only a fallback.
+- **Where the broker's own money movements and the journal's monetary legs
+  differ**, per operation kind and currency, with the count of broker rows that
+  found no journal event. Cancelled and in-progress broker rows are not
+  compared: they have not moved money. The difference is printed only when
+  both sides answered.
+
+A currency position in the raw portfolio names its instrument and not its
+code, so each such position costs one `InstrumentsService/CurrencyBy` read —
+at most one per currency this system accounts in. A position still without a
+code is counted (`broker_unresolved_rows`) and named in `limitations`, never
+dropped: `absent` in the report means the broker did not answer, and an
+unanswered currency must not wear that word. Gold is read in its own scale
+(four decimal places per gram), so an `XAU` account is not reported a hundred
+times over.
+
+Both broker reads and the descriptions spend the instance's normal allowance
+through the one gateway; the command places no response cache, so no raw
+broker answer is left on disk. Stop `iaam serve` for the capture when it holds
+the T-Invest endpoint lock, and restart it afterwards.
+
+Each account summary carries the refusals, the cash comparison, the operation
+comparison and the pairing counts. `journal_side_is_a_plain_leg_sum_not_a_
+reconciliation_balance` says what the journal's number is: a sum of `cash`,
+`fee`, `tax` and `principal` legs for the account, without perimeters or
+claims, so a zero difference would not by itself prove the reconciliation
+sound. `withdrawal_window_is_a_day_distance_not_a_linked_operation` says the
+same of the nearest withdrawal. Journal events superseded by a reversal or a
+replacement are not counted, and a leg is summed on the account it names.
+
 #### List the accounts a connected access sees
 
 `GET /v1/brokers/{broker}/accounts` returns `broker` and `accounts`, including

@@ -8659,6 +8659,122 @@ async fn a_redemption_is_recorded_through_the_journal_route() {
     let _ = std::fs::remove_file(path);
 }
 
+/// The live acceptance failure, end to end: a position bought for dollars and
+/// redeemed for roubles used to abort the projection, so every report route —
+/// on every contour — answered `500`. The routes must answer, and the returns
+/// report must name the one figure it cannot compute.
+#[tokio::test]
+async fn a_redemption_paid_in_another_currency_keeps_every_report_answering() {
+    let (harness, path) = harness_on_disk().await;
+    seed_instrument_and_custody(&path, &harness).await;
+
+    let (status, contour_response) = call(
+        &harness.router,
+        post(
+            "/v1/contours",
+            &harness.owner_token,
+            &json!({ "title": "Brokerage", "accounts": [harness.account.inner()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{contour_response}");
+    let contour_id = contour_response["contour"]
+        .as_str()
+        .expect("scope")
+        .to_owned();
+
+    // The purchase is recorded in dollars.
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source_label": "manual entry",
+                "operations": [{
+                    "account": harness.account.inner(),
+                    "type": "buy",
+                    "instrument": harness.instrument.inner(),
+                    "custody": harness.custody.inner(),
+                    "quantity": "2",
+                    "amount": "200.00",
+                    "currency": "USD",
+                    "dates": { "trade": "2026-03-01", "cash_posted": "2026-03-01" }
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+
+    // The redemption pays roubles.
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/journal-events",
+            &harness.owner_token,
+            &json!({
+                "source_label": "manual entry",
+                "events": [{
+                    "account": harness.account.inner(),
+                    "type": "corporate_action",
+                    "action": {
+                        "type": "redemption",
+                        "instrument": harness.instrument.inner(),
+                        "custody": harness.custody.inner(),
+                        "quantity": "2",
+                        "principal_returned_per_unit": { "amount": "100.00", "currency": "RUB" },
+                        "compensation": { "amount": "200.00", "currency": "RUB" },
+                        "effective_date": "2026-03-15"
+                    }
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+
+    let returns_path =
+        format!("/v1/reports/returns?contour={contour_id}&currency=RUB&as_of=2026-03-20");
+    for route in [
+        returns_path.clone(),
+        format!("/v1/reports/assets?contour={contour_id}&as_of=2026-03-20"),
+        format!("/v1/reports/balances?contour={contour_id}&as_of=2026-03-20"),
+    ] {
+        let (status, body) = call(&harness.router, get(&route, Some(&harness.owner_token))).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+    }
+
+    let (status, report) = call(
+        &harness.router,
+        get(&returns_path, Some(&harness.owner_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert!(
+        report["data_quality"]["material_issues"]
+            .to_string()
+            .contains("paid out in a currency other than the cost basis"),
+        "the report names the figure it cannot compute: {report}"
+    );
+
+    let (status, reconciliation) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/reconciliation?account={}&from=2026-03-01&to=2026-03-20",
+                harness.account.inner()
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reconciliation}");
+
+    drop(harness);
+    let _ = std::fs::remove_file(path);
+}
+
 #[tokio::test]
 async fn a_posted_redemption_preserves_exact_cash_through_the_journal_route() {
     let (harness, path) = harness_on_disk().await;

@@ -1750,8 +1750,7 @@ impl LotBook {
                 // facts, so both stand; only the realised result needs an
                 // exchange rate this system does not hold, and mixing the two
                 // currencies here would be a lie dressed as arithmetic.
-                entry.realized = None;
-                entry.gap = Some(BasisGap::CrossCurrencyProceeds);
+                entry.mark_basis_gap(BasisGap::CrossCurrencyProceeds);
             }
         }
         entry.ownership.observe(delta, settlement);

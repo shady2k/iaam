@@ -2276,6 +2276,11 @@ fn data_quality(
         issues.push(MaterialIssue::RestoredWithoutBasis { account: *account });
     }
     for (key, lots) in state.book().iter() {
+        // A gap belongs to the contour that holds the account: an independent
+        // contour must not inherit another one's uncomputable figure.
+        if !request.contour.contains(key.account) {
+            continue;
+        }
         match lots.gap() {
             Some(BasisGap::AmortisationAllocationUnknown) => {
                 issues.push(MaterialIssue::AmortisationAllocationUnknown {
@@ -2627,6 +2632,109 @@ mod tests {
                 .iter()
                 .any(|issue| matches!(issue, MaterialIssue::CrossCurrencyProceeds { .. })),
             "the report names the uncomputable realised result: {:?}",
+            report.data_quality.material_issues
+        );
+    }
+
+    #[test]
+    fn another_contour_does_not_inherit_a_cross_currency_gap() {
+        // The live instance runs four contours. A gap on the account of one
+        // must not make an independent contour uncomputable: the status of a
+        // report is a statement about the contour it was asked for.
+        use crate::event::corporate_action::CorporateAction;
+        use crate::money::ReturnedPrincipal;
+        let held = AccountId::new_random();
+        let other = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let bought = date!(2026 - 03 - 01);
+        let redeemed = date!(2026 - 03 - 15);
+        let units = Quantity(dec("2"));
+        let usd = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Usd);
+        let rub = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Rub);
+        let events = [
+            event_with(
+                held,
+                bought,
+                1,
+                EventKind::Trade {
+                    side: crate::event::kind::TradeSide::Buy,
+                    instrument,
+                    quantity: units,
+                    gross: usd(20_000),
+                    fee: None,
+                    accrued_interest: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                },
+                vec![
+                    Leg::cash(held, usd(-20_000)),
+                    Leg::security(held, custody, instrument, units),
+                ],
+            ),
+            event_with(
+                held,
+                redeemed,
+                2,
+                EventKind::CorporateAction {
+                    action: CorporateAction::UnitRedemption {
+                        instrument,
+                        custody: Some(custody),
+                        quantity: units,
+                        principal_returned_per_unit: ReturnedPrincipal::Posted(rub(20_000)),
+                        compensation: rub(20_000),
+                        effective_date: redeemed,
+                        record_date: None,
+                        grounds: None,
+                    },
+                },
+                vec![
+                    Leg::principal(held, instrument, rub(20_000)),
+                    Leg::security(held, custody, instrument, Quantity(dec("-2"))),
+                ],
+            ),
+            event_with(
+                other,
+                bought,
+                3,
+                EventKind::CashIn {
+                    amount: rub(100_000),
+                },
+                vec![Leg::cash(other, rub(100_000))],
+            ),
+        ];
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [other]);
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let request = ReturnsRequest {
+            contour: &contour,
+            as_of: redeemed,
+            report_currency: CurrencyCode::Rub,
+            fx: &fx,
+            solver_policy: SolverPolicy::returns_default(),
+            coordinate: KnowledgeCoordinate::default(),
+            ledger: &ledger,
+            perimeter: &perimeter,
+            market_prices: &[],
+            bond_schedules: &EMPTY_BOND_SCHEDULES,
+            accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+        };
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let state = project(&events, &ctx).expect("both accounts project");
+        let report = returns_report(state.state(), &request);
+        assert!(
+            !report
+                .data_quality
+                .material_issues
+                .iter()
+                .any(|issue| matches!(issue, MaterialIssue::CrossCurrencyProceeds { .. })),
+            "the gap belongs to another contour: {:?}",
             report.data_quality.material_issues
         );
     }

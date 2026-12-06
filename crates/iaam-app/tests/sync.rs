@@ -70,10 +70,18 @@ struct FakeBroker {
     requested_numbers: Mutex<Vec<String>>,
     /// How many times the access was asked what it sees.
     accounts_requests: AtomicUsize,
+    /// Whether this double speaks for a channel whose operation stream needs
+    /// MOEX's exchange-day quantity processing — the T-Invest channel does, and
+    /// that is the path a repeat sync projects through.
+    moex_splits: bool,
 }
 
 #[async_trait]
 impl BrokerChannel for FakeBroker {
+    fn uses_moex_splits(&self) -> bool {
+        self.moex_splits
+    }
+
     async fn fetch_accounts(
         &self,
         _context: BrokerRequestContext<'_>,
@@ -590,6 +598,7 @@ fn api_with_claims(
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
         source: SourceChannel {
             source,
             parser_version: ParserVersion("finam-api/1".to_owned()),
@@ -710,6 +719,7 @@ async fn a_position_with_no_trade_in_the_interval_registers_no_custody() {
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
         source: SourceChannel {
             source: SourceId::new_random(),
             parser_version: ParserVersion("finam-api/1".to_owned()),
@@ -780,6 +790,7 @@ async fn account_scope_sync_records_same_source_identifier_for_two_accounts() {
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
         source: SourceChannel {
             source,
             parser_version: ParserVersion("account-scoped/1".to_owned()),
@@ -4646,6 +4657,7 @@ async fn one_broker_failure_does_not_poison_another_sync() {
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
         source: SourceChannel {
             source: SourceId::new_random(),
             parser_version: ParserVersion("finam-api/1".to_owned()),
@@ -5238,6 +5250,7 @@ async fn a_failed_sync_releases_its_account() {
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
         source: held_channel(),
         identity_scope: IdentityScope::Account,
         operations: Err(BrokerError::Unreachable {
@@ -5679,6 +5692,7 @@ fn failing_broker(error: BrokerError) -> FakeBroker {
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
         source: held_channel(),
         identity_scope: IdentityScope::Account,
         operations: Err(error),
@@ -5891,6 +5905,7 @@ fn quiet_broker(accounts: Vec<String>) -> FakeBroker {
         accounts,
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
     }
 }
 
@@ -8161,6 +8176,9 @@ async fn a_fund_bought_in_dollars_and_redeemed_in_roubles_does_not_break_the_ins
         paid: None,
     };
     let mut broker = api_with_claims(SourceId::new_random(), purchase, vec![]);
+    // The T-Invest channel processes exchange-day quantities; the repeat sync
+    // then projects through the lot book, which is the path that failed.
+    broker.moex_splits = true;
     broker.operations.as_mut().unwrap().pending_redemptions = vec![PendingFullRedemption {
         blocked_tca_flag: false,
         withdrawn_quantity: Some(withdrawn),
@@ -10601,6 +10619,7 @@ async fn a_keyless_journal_row_matching_a_recorded_fact_is_set_aside_not_written
         accounts: vec!["invented-one".to_owned()],
         requested_numbers: Mutex::new(Vec::new()),
         accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
         source: SourceChannel {
             source,
             parser_version: ParserVersion("keyless-journal/1".to_owned()),

@@ -3754,7 +3754,11 @@ async fn read_cbr_daily(
 fn instrument_of(source: &MarketSource) -> Option<InstrumentId> {
     match source {
         MarketSource::Moex { instrument, .. } => Some(*instrument),
-        MarketSource::CbrDaily | MarketSource::CbrDynamic { .. } | MarketSource::CbrKeyRate => None,
+        // Gold names a currency pair series, not a catalogue instrument.
+        MarketSource::CbrDaily
+        | MarketSource::CbrDynamic { .. }
+        | MarketSource::CbrGold
+        | MarketSource::CbrKeyRate => None,
     }
 }
 

@@ -8,6 +8,7 @@ mod config;
 mod connect;
 mod instance;
 mod provision;
+mod tinvest_diagnostic;
 mod token;
 
 use std::sync::Arc;
@@ -99,6 +100,9 @@ enum BundleCommand {
 
 #[derive(Debug, Subcommand)]
 enum BrokerCommand {
+    /// Answer the open T-Invest refusals and cash differences from a read-only
+    /// database copy, printing only allowlisted codes and magnitudes.
+    DiagnoseTinvest(tinvest_diagnostic::Args),
     /// Connect a broker with one command: key, hidden token, one checking
     /// call, stored credential, and the instance's broker requests on.
     Connect {
@@ -265,6 +269,13 @@ where
     F: Fn(&str) -> Option<std::ffi::OsString>,
 {
     match command {
+        Command::Broker {
+            command: BrokerCommand::DiagnoseTinvest(args),
+        } => {
+            let report = tinvest_diagnostic::run(args, &get).await?;
+            println!("{report}");
+            Ok(())
+        }
         Command::Serve => serve(Config::from_lookup(&get)?).await,
         Command::Status => {
             let places = Places::from_lookup(&get)?;

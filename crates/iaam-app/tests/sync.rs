@@ -8079,7 +8079,7 @@ async fn paired_partial_fund_redemption_disposes_only_withdrawn_units_and_replay
     income.apply(redemption).unwrap();
     let key = LotKey { account, instrument };
     assert!(income.postings(&key).is_empty());
-    assert!(income.gap(&key).is_some());
+    assert_eq!(income.gap(&key), Some(iaam_core::projection::income::IncomeGap::PaymentDateUnknown));
     let mut book = LotBook::new(iaam_core::rules::LotRuleVersion(1));
     let rules = iaam_core::rules::RuleRegistry::with_defaults();
     let mut ordered: Vec<_> = events.iter().collect();
@@ -8122,6 +8122,11 @@ async fn paired_partial_fund_redemption_disposes_only_withdrawn_units_and_replay
     let final_events = load_all(&services, owner).await;
     assert!(final_events.iter().any(|event| matches!(event.kind, EventKind::CorporateAction { action: CorporateAction::Redemption { instrument: actual, quantity: actual_quantity, .. } } if actual == instrument && actual_quantity == quantity)));
     assert!(!iaam_core::projection::active_instruments::active_instruments(&final_events).unwrap().contains(&instrument));
+    let full = final_events.iter().find(|event| matches!(event.kind, EventKind::CorporateAction { action: CorporateAction::Redemption { instrument: actual, .. } } if actual == instrument)).unwrap();
+    let mut full_income = iaam_core::projection::income::IncomeLedger::default();
+    full_income.apply(full).unwrap();
+    assert_eq!(full_income.postings(&key), income.postings(&key));
+    assert_eq!(full_income.gap(&key), income.gap(&key));
 
 
 

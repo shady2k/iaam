@@ -96,7 +96,10 @@ use crate::dto::{
 // reason.
 use crate::dto::{ContourListDto, DeclareReportDefaultContourRequest};
 use crate::error::ApiError;
-use crate::routes::MarketSyncOutcomeDto;
+use crate::routes::{
+    MarketSyncOutcomeDto, MarketTargetOutcomeDto, PortfolioMarketSyncOutcomeDto,
+    PortfolioMarketSyncRequestDto,
+};
 use crate::vocabulary::{
     DataQualityStatusDto, NegativeCashClassificationDto, NotComputableCodeDto, ProvidedByDto,
     VerdictCodeDto,
@@ -580,6 +583,9 @@ fn frequency_refusal(particular: Option<&str>) -> Response {
         MarketPriceSeriesDto,
         MarketSourceDto,
         MarketSyncOutcomeDto,
+        PortfolioMarketSyncOutcomeDto,
+        PortfolioMarketSyncRequestDto,
+        MarketTargetOutcomeDto,
         OfferChoiceDto,
         MarketSyncRequest,
         OperationDatesDto,

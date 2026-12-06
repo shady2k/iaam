@@ -66,6 +66,10 @@ impl Clock for FixedClock {
 /// target shows what happens to the rest; `refuse_daily` makes one date of the
 /// Central Bank's sheet answer nothing, and `sheet_dated` makes it answer a
 /// different sheet — the way the source answers a date it holds no sheet for.
+/// A test hook run with every request's URL, for tests that stop or observe
+/// the queue at a point in the pass.
+type RequestHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct QueueSource {
     sent: Mutex<BTreeMap<String, usize>>,
     urls: Mutex<Vec<String>>,
@@ -73,7 +77,7 @@ struct QueueSource {
     refuse_daily: Mutex<BTreeMap<Date, u16>>,
     sheet_dated: Mutex<BTreeMap<Date, Date>>,
     /// Runs before each answer, so a test can stop the queue mid-pass.
-    on_request: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    on_request: Mutex<Option<RequestHook>>,
 }
 
 impl QueueSource {
@@ -118,7 +122,7 @@ impl QueueSource {
             .insert(day, sheet);
     }
 
-    fn on_request(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+    fn on_request(&self, hook: RequestHook) {
         *self.on_request.lock().expect("hook") = Some(hook);
     }
 
@@ -191,7 +195,28 @@ impl OutboundHttp for QueueSource {
             .or_insert(0) += 1;
         self.urls.lock().expect("request log").push(url.clone());
         if let Some(hook) = self.on_request.lock().expect("hook").as_ref() {
-            hook();
+            hook(&url);
+        }
+        if url.contains("/iss/securities/") {
+            // Where the exchange lists the security: the board the broker
+            // recorded is one of these, and the queue is expected to ask the
+            // one the exchange makes primary rather than trusting the record.
+            let secid = url
+                .split("/iss/securities/")
+                .nth(1)
+                .and_then(|rest| rest.split('.').next())
+                .expect("a security code in the path");
+            let body = format!(
+                r#"{{"boards":{{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+                  ["{secid}","TQTF","stock","shares",0,0,"2022-07-22","2026-06-19"],
+                  ["{secid}","TQBR","stock","shares",1,1,"2026-06-22","2026-12-04"]
+                ]}}}}"#
+            );
+            return Ok(OutboundResponse {
+                status: 200,
+                body: body.into_bytes(),
+                raw_hash: RAW_HASH.to_owned(),
+            });
         }
         if url.contains("/iss/history") {
             if self.refuse_moex {
@@ -686,7 +711,14 @@ async fn a_shutdown_stops_the_queue_before_the_next_target() {
     series.push(MarketSeries::CbrKeyRate);
     scheduler.set_plan(plan(series));
     let stopping = scheduler.clone();
-    source.on_request(Arc::new(move || stopping.stop()));
+    // The pass is stopped while its first target is being read: the exchange's
+    // board list is part of preparing that target, so the hook waits for the
+    // history request that belongs to the run itself.
+    source.on_request(Arc::new(move |url: &str| {
+        if url.contains("/iss/history") {
+            stopping.stop();
+        }
+    }));
 
     let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
 
@@ -705,5 +737,6 @@ async fn a_shutdown_stops_the_queue_before_the_next_target() {
     // Once stopped, no further pass is taken at all.
     let after = scheduler.tick(slot(date!(2026 - 08 - 27))).await;
     assert!(after.is_empty(), "{after:?}");
-    assert_eq!(source.total(), 1);
+    // The board list and the history read of the one target that got to run.
+    assert_eq!(source.total(), 2);
 }

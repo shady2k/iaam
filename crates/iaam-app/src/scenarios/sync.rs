@@ -3294,6 +3294,11 @@ const PARTIAL_STALLED: &str = "source_cursor_stalled";
 /// has published nothing later that would settle it as a non-trading day.
 const PARTIAL_SHEET_ABSENT: &str = "source_sheet_absent";
 
+/// How far before a metals window the file is read to find the price still in
+/// effect at its start: two weeks covers the New Year holidays, when the CBR
+/// publishes nothing for ten days.
+const GOLD_LOOKBACK_DAYS: i64 = 14;
+
 /// One source read, before any of it is published.
 enum Read {
     /// What the source said, and the range it proves.
@@ -3505,8 +3510,16 @@ async fn read_one(
     transport: &dyn crate::ports::OutboundHttp,
     request: &MarketSyncRequest,
 ) -> Result<Read, AppError> {
+    // The metals file answers a range, so the range asked of it reaches back
+    // far enough to hold the price still in effect when the requested window
+    // begins: a window of non-publication days has no price of its own, and the
+    // one it carries is the last the source published before it.
+    let asked_from = match request.source {
+        MarketSource::CbrGold => request.from - time::Duration::days(GOLD_LOOKBACK_DAYS),
+        _ => request.from,
+    };
     let response = transport
-        .send(request_for(&request.source, request.from, request.to))
+        .send(request_for(&request.source, asked_from, request.to))
         .await?;
     if !(200..300).contains(&response.status) {
         return Ok(Read::refused(
@@ -3519,10 +3532,11 @@ async fn read_one(
         Ok(parsed) => parsed,
         Err(error) => return Ok(Read::refused(PARTIAL_MALFORMED, error.to_string())),
     };
-    // An empty metals answer is an answer: the file lists the prices of the
-    // days it published, and a range of non-publication days has none. The
-    // coverage below says how far the source answered, which is what carries
-    // the previous price onto those days.
+    // Gold settles a window of non-publication days only on evidence: the file
+    // must hold a price in effect when the window begins (that is what the
+    // lookback above is for), and a day the file has no price for carries it.
+    // An answer with no price at all — a failed or not-yet-written file — is a
+    // refusal, exactly as it was before, so nothing is covered without it.
     if let MarketSource::CbrGold = request.source {
         let today = OffsetDateTime::now_utc()
             .to_offset(crate::jobs::market_offset())
@@ -3531,6 +3545,16 @@ async fn read_one(
             return Ok(Read::refused(
                 PARTIAL_SHEET_ABSENT,
                 format!("{}: the range starts after today", request.from),
+            ));
+        }
+        let in_effect = matches!(&parsed, ParsedObservations::Fx(rows) if !rows.is_empty());
+        if !in_effect {
+            return Ok(Read::refused(
+                PARTIAL_SHEET_ABSENT,
+                format!(
+                    "{}: no price in effect within {GOLD_LOOKBACK_DAYS} days before it",
+                    request.from
+                ),
             ));
         }
     }
@@ -3864,20 +3888,23 @@ enum Publication {
 /// complete that no rate reached — one published row was enough for the whole
 /// requested boundary.
 fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Coverage {
+    let today = OffsetDateTime::now_utc()
+        .to_offset(crate::jobs::market_offset())
+        .date();
     let published_through = match (&request.source, parsed) {
+        // The answer's own days settle the coverage, and a day that has not
+        // come yet is not answered by a file that holds no rate for it.
         (MarketSource::CbrDynamic { .. }, ParsedObservations::Fx(observations)) => observations
             .iter()
             .map(|observation| observation.trade_date.0)
             .max()
-            .map(|last| last.min(request.to)),
+            .map(|last| last.min(request.to))
+            .or(Some(request.to.min(today))),
         // The metals file answers a range: every day of it is answered, and a
         // day without a price of its own is a day the source published none for
         // — its price is the one the file declares in effect. The answer is
         // capped at today, because a day that has not come has no price yet.
         (MarketSource::CbrGold, _) => {
-            let today = OffsetDateTime::now_utc()
-                .to_offset(crate::jobs::market_offset())
-                .date();
             return Coverage {
                 from: request.from,
                 to: request.to.min(today),
@@ -4516,11 +4543,6 @@ mod market_tests {
         .into_bytes()
     }
 
-    /// The CBR's daily sheet, dated as the request asks.
-    ///
-    /// The fixture is `windows-1251` and carries its own date in the root
-    /// element; the parser reads the date from there, so two sheets of one
-    /// range must differ in it or they collide on the same key.
     /// A CBR date as the source writes it: `DD.MM.YYYY`.
     fn dotted(day: Date) -> String {
         format!(
@@ -4531,6 +4553,11 @@ mod market_tests {
         )
     }
 
+    /// The CBR's daily sheet, dated as the request asks.
+    ///
+    /// The fixture is `windows-1251` and carries its own date in the root
+    /// element; the parser reads the date from there, so two sheets of one
+    /// range must differ in it or they collide on the same key.
     fn daily_sheet_for(day: Date) -> Vec<u8> {
         let mut body =
             include_bytes!("../../../../tests/fixtures/market/cbr-xml-daily.xml").to_vec();
@@ -5199,10 +5226,15 @@ mod market_tests {
         .expect("gold sync");
         assert_eq!(published.status(), "succeeded");
 
-        // The window after it has no price of its own: the file answers with
-        // nothing, and that is the answer.
+        // The window after it has no price of its own. The file is read with a
+        // lookback, so the price in effect at its start is in the answer — and
+        // that is the evidence the window rests on.
         let weekend = FixtureTransport {
-            body: br#"<Metall></Metall>"#.to_vec(),
+            body: format!(
+                r#"<Metall><Record Date="{}" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record></Metall>"#,
+                dotted(price_day)
+            )
+            .into_bytes(),
             status: 200,
         };
         let settled = sync_market(
@@ -5218,8 +5250,21 @@ mod market_tests {
         .expect("gold sync");
         assert_eq!(settled.status(), "succeeded");
         assert_eq!(
-            settled.rows, 0,
-            "no price is published under a day it has none for"
+            settled.rows, 1,
+            "the price in effect is the answer, and it keeps its own date"
+        );
+        let quiet_rows: i64 = disk
+            .reader()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM fx_observations WHERE trade_date > ?1",
+                [price_day.to_string()],
+                |row| row.get(0),
+            )
+            .expect("quiet rows");
+        assert_eq!(
+            quiet_rows, 0,
+            "no price is published under a day the file has none for"
         );
         assert_eq!(
             settled.covered,
@@ -5241,6 +5286,35 @@ mod market_tests {
                 .expect("gold evidence"),
             "the price the file declared in effect is carried onto the days without one"
         );
+    }
+
+    /// A metals answer that holds no price at all covers nothing: the lookback
+    /// is what makes a quiet window meaningful, and without a price in effect
+    /// at its start the source has not answered for those days.
+    #[tokio::test]
+    async fn a_gold_window_without_a_price_in_effect_is_refused() {
+        let disk = Disk::new();
+        let today = OffsetDateTime::now_utc()
+            .to_offset(crate::jobs::market_offset())
+            .date();
+        let empty = FixtureTransport {
+            body: br#"<Metall></Metall>"#.to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &empty,
+            MarketSyncRequest {
+                source: MarketSource::CbrGold,
+                from: today - time::Duration::days(1),
+                to: today,
+            },
+        )
+        .await
+        .expect("a refusal is an answer");
+        assert_eq!(result.status(), "partial", "{result:?}");
+        assert_eq!(result.reason_code, Some(PARTIAL_SHEET_ABSENT));
+        assert_eq!(result.covered, None, "nothing is claimed without a price");
     }
 
     /// History older than the queue's window arrives through a dynamic read,

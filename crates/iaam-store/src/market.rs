@@ -943,9 +943,20 @@ impl SqliteStore {
         Ok(covered_through >= day)
     }
 
-    /// Return the contiguous FX coverage starting at the requested date, as of the time of
-    /// knowledge. Each successful run must have published the pair itself.
-    /// A CBR daily observation proves its own date, even if the run recorded a wider request.
+    /// Return the contiguous FX coverage starting at the requested date, as of
+    /// the time of knowledge.
+    ///
+    /// The span a CBR run answered completes its series, not just the days that
+    /// carried a row: the daily sheet answers for every currency it lists and a
+    /// weekend has no row for any of them. That is why the daily sheet
+    /// completes a pair only where the series holds an observation of it and
+    /// the pair is quoted in rubles; a pair's own series completes only itself
+    /// and only where the run published a row of it. The legacy
+    /// weekend-filtered `daily` series keeps proving its own dates alone, so
+    /// nothing it dropped becomes complete.
+    ///
+    /// `source_id` other than `cbr` has no coverage here: the function reads
+    /// the CBR's series, and an inbound caller of another source gets `None`.
     pub fn fx_complete_through_at_or_before(
         &self,
         source_id: &str,
@@ -965,13 +976,40 @@ impl SqliteStore {
         // although the source had answered through it (iaam-1rr51.6).
         let mut statement = self.conn.prepare(
             "SELECT DISTINCT first_day, last_day FROM (
+                 -- The daily sheet answers for every currency it lists, so its
+                 -- coverage completes a pair only when the pair is quoted in
+                 -- rubles and the series holds an observation of it: the sheet
+                 -- that never mentioned the pair says nothing about it.
                  SELECT r.covered_from AS first_day, r.covered_to AS last_day
                  FROM sync_runs AS r
-                 WHERE r.source_id = ?1 AND r.dataset = ?2 AND r.status = 'succeeded'
+                 WHERE r.source_id = 'cbr' AND r.dataset = ?2 AND r.status = 'succeeded'
                    AND rtrim(r.finished_at, 'Z') <= rtrim(?5, 'Z')
                    AND r.covered_from IS NOT NULL AND r.covered_to IS NOT NULL
-                   AND ?1 = 'cbr'
-                   AND r.series_key IN ('daily-verified-v2', ?3 || ':' || ?4)
+                   AND ?4 = 'RUB'
+                   AND r.series_key = 'daily-verified-v2'
+                   AND EXISTS (SELECT 1 FROM fx_observations AS f
+                               JOIN sync_runs AS fr ON fr.id = f.sync_run_id
+                               WHERE fr.source_id = 'cbr' AND fr.dataset = 'fx'
+                                 AND fr.status = 'succeeded'
+                                 AND fr.series_key IN ('daily', 'daily-verified-v2')
+                                 AND f.from_code = ?3 AND f.to_code = ?4
+                                 AND f.trade_date <= r.covered_to
+                                 AND rtrim(f.observed_at, 'Z') <= rtrim(?5, 'Z'))
+                 UNION
+                 -- A pair's own series answers for that pair alone. A run that
+                 -- answered a range without publishing a row of it proves
+                 -- nothing about the pair, so one row inside the span is
+                 -- required.
+                 SELECT r.covered_from AS first_day, r.covered_to AS last_day
+                 FROM sync_runs AS r
+                 WHERE r.source_id = 'cbr' AND r.dataset = ?2 AND r.status = 'succeeded'
+                   AND rtrim(r.finished_at, 'Z') <= rtrim(?5, 'Z')
+                   AND r.covered_from IS NOT NULL AND r.covered_to IS NOT NULL
+                   AND r.series_key = ?3 || ':' || ?4
+                   AND EXISTS (SELECT 1 FROM fx_observations AS f
+                               WHERE f.sync_run_id = r.id
+                                 AND f.from_code = ?3 AND f.to_code = ?4
+                                 AND f.trade_date BETWEEN r.covered_from AND r.covered_to)
                  UNION
                  SELECT f.trade_date AS first_day, f.trade_date AS last_day
                  FROM fx_observations AS f

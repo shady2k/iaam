@@ -36657,6 +36657,23 @@ async fn a_quiet_cbr_day_moves_both_completeness_boundaries() {
         "the day the source answered is covered: {response}"
     );
 
+    // The currency sheet never carried gold: before the metals run, the metals
+    // pair has no boundary at all.
+    let (status, series) = call(
+        &harness.router,
+        get(
+            &format!("/v1/market/fx?base=XAU&quote=RUB&from={sheet}&to={quiet}&knowledge_as_of=2099-01-01T00:00:00Z"),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(
+        series["complete_through"],
+        serde_json::Value::Null,
+        "the currency sheet completes no metals pair: {series}"
+    );
+
     let gold = json!({
         "source": { "source": "cbr_gold" },
         "from": sheet.to_string(),
@@ -36670,6 +36687,17 @@ async fn a_quiet_cbr_day_moves_both_completeness_boundaries() {
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["status"], "succeeded", "{response}");
 
+    let xau_after = format!(
+        "/v1/market/fx?base=XAU&quote=RUB&from={sheet}&to={quiet}&knowledge_as_of=2099-01-01T00:00:00Z"
+    );
+    let (status, series) = call(&harness.router, get(&xau_after, Some(&harness.owner_token))).await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(
+        series["complete_through"],
+        quiet.to_string(),
+        "the metals series completes the day the file answered: {series}"
+    );
+
     let usd = format!(
         "/v1/market/fx?base=USD&quote=RUB&from={sheet}&to={quiet}&knowledge_as_of=2099-01-01T00:00:00Z"
     );
@@ -36681,16 +36709,6 @@ async fn a_quiet_cbr_day_moves_both_completeness_boundaries() {
         "the daily boundary reaches the day the source answered: {series}"
     );
 
-    let xau = format!(
-        "/v1/market/fx?base=XAU&quote=RUB&from={sheet}&to={quiet}&knowledge_as_of=2099-01-01T00:00:00Z"
-    );
-    let (status, series) = call(&harness.router, get(&xau, Some(&harness.owner_token))).await;
-    assert_eq!(status, StatusCode::OK, "{series}");
-    assert_eq!(
-        series["complete_through"],
-        quiet.to_string(),
-        "the metals boundary reaches the day the file answered: {series}"
-    );
     let _ = std::fs::remove_file(&path);
 }
 

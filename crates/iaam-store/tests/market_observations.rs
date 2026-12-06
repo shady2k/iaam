@@ -2003,6 +2003,22 @@ fn a_run_without_rows_still_moves_the_boundary_through_the_days_it_answered() {
         "the answered weekend is complete, not just the day that published a row"
     );
 
+    // The daily sheet never carried gold, so it completes no metals pair —
+    // even though gold is quoted in rubles like the currencies are.
+    assert_eq!(
+        store
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("XAU", "RUB"),
+                date!(2026 - 08 - 21),
+                knowledge,
+            )
+            .expect("gold boundary"),
+        None,
+        "a currency sheet completes no metals pair"
+    );
+
     // A metals run says nothing about a currency: its series is the pair's own.
     publish(
         &mut store,

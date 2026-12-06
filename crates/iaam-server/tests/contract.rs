@@ -36385,6 +36385,153 @@ async fn moex_price_harness(http: MoexHistoryFixture) -> (tempfile::TempDir, Har
     (directory, harness)
 }
 
+/// The exchange's board list and the history of the board it names.
+///
+/// A broker printed `SPBRU` as this security's board and the catalogue kept it;
+/// the exchange answers that the security trades on `TQBR`, and only that path
+/// carries rows.
+struct PortfolioBoards;
+
+#[async_trait::async_trait]
+impl OutboundHttp for PortfolioBoards {
+    async fn send(&self, request: iaam_http::HttpRequest) -> Result<OutboundResponse, AppError> {
+        let url = request.url();
+        let body = if url.contains("/iss/securities/SHR.json") {
+            r#"{"boards":{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+              ["SHR","TQTF","stock","shares",0,0,"2022-07-22","2026-06-19"],
+              ["SHR","TQBR","stock","shares",1,1,"2026-06-22","2026-12-04"]
+            ]}}"#
+        } else if url.contains("/middle-of-nowhere/") {
+            panic!("the run asked for a board the exchange did not name: {url}");
+        } else if url.contains("/boards/TQBR/securities/SHR.json") {
+            r#"{"history":{"columns":["BOARDID","TRADEDATE","SECID","CLOSE","CURRENCYID","FACEUNIT","TRADINGSESSION"],"data":[
+              ["TQBR","2026-08-20","SHR",1.55,"SUR","RUB",3],
+              ["TQBR","2026-08-21","SHR",1.56,"SUR","RUB",3]
+            ]}}"#
+        } else {
+            panic!("unexpected request: {url}");
+        };
+        Ok(OutboundResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            raw_hash: "a".repeat(64),
+        })
+    }
+}
+
+/// One call synchronises every open position on the board the exchange names.
+///
+/// The catalogue carries the broker's own board name for the instrument, which
+/// the exchange publishes no history under. The route must read the exchange's
+/// board list and publish the rows of the board it names, or the holding stays
+/// unvalued while the answer reports success (`iaam-84p7w`).
+#[tokio::test]
+async fn a_portfolio_sync_publishes_the_board_the_exchange_names() {
+    let path = std::env::temp_dir().join(format!("iaam-contract-{}.db", Uuid::new_v4()));
+    let store = SqliteStore::open(&path).expect("file-backed database");
+    let market_store = SqliteStore::open_existing(&path).expect("market reader");
+    let harness = harness_with_market_store(
+        store,
+        market_store,
+        HarnessSetup {
+            channel_factory: None,
+            provisioned: true,
+            with_account: true,
+            with_broker_access: false,
+            broker_access_broker: None,
+            rate_limit: GENEROUS_RATE_LIMIT,
+            http: Arc::new(PortfolioBoards),
+            broker_gateway: None,
+        },
+    )
+    .await;
+    {
+        // The catalogue's own board is the broker's name for it, which the
+        // exchange publishes no history under.
+        let market = harness.market_store.lock().await;
+        market
+            .upsert_instrument(&InstrumentRecord {
+                id: harness.instrument,
+                kind: Some(InstrumentKind::Share),
+                symbol: "SHR".into(),
+                title: "Invented share".into(),
+                currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                lineage: None,
+                metadata: Some(iaam_core::instrument::InstrumentMetadata {
+                    board: Some("SPBRU".to_owned()),
+                    ..Default::default()
+                }),
+                blocked_tca_flag: false,
+            })
+            .expect("market instrument");
+    }
+    SqliteStore::open(&path)
+        .expect("second connection")
+        .record_alias(&AliasRecord {
+            namespace: iaam_core::instrument::AliasNamespace::MoexSecid,
+            value: "SHR".to_owned(),
+            instrument: harness.instrument,
+            interval: iaam_core::instrument::AliasInterval {
+                valid_from: date!(2020 - 01 - 01),
+                valid_to: None,
+            },
+            source: SourceId::new_random(),
+        })
+        .expect("moex code");
+    seed_custody(&path, &harness).await;
+    let position = json!({
+        "source_label": "manual entry",
+        "operations": [{
+            "account": harness.account.inner(),
+            "type": "opening_position",
+            "instrument": harness.instrument.inner(),
+            "custody": harness.custody.inner(),
+            "quantity": "10",
+            "cost_basis": "1000.00",
+            "currency": "RUB",
+            "dates": { "trade": "2026-08-01" }
+        }]
+    });
+    let (status, ingested) = call(
+        &harness.router,
+        post("/v1/ingest/operations", &harness.owner_token, &position),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ingested}");
+
+    let (status, sync) = call(
+        &harness.router,
+        post(
+            "/v1/market/sync/portfolio",
+            &harness.owner_token,
+            &json!({ "from": "2026-08-20", "to": "2026-08-21" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sync}");
+    assert_eq!(sync["status"], "succeeded", "{sync}");
+    let targets = sync["targets"].as_array().expect("targets");
+    assert_eq!(targets.len(), 1, "{sync}");
+    assert_eq!(targets[0]["source"], "moex", "{sync}");
+    assert_eq!(targets[0]["board"], "TQBR", "{sync}");
+    assert_eq!(
+        targets[0]["instrument"],
+        harness.instrument.inner().to_string()
+    );
+    assert_eq!(targets[0]["status"], "succeeded", "{sync}");
+    assert_eq!(targets[0]["row_count"], 2, "{sync}");
+
+    let series = get_moex_prices(&harness, 3, "2026-08-20", "2026-08-21").await;
+    assert_eq!(series["rows"].as_array().map(Vec::len), Some(2), "{series}");
+
+    drop(harness);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.clone().into_os_string();
+        file.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(file));
+    }
+}
+
 async fn post_moex_prices(harness: &Harness, from: &str, to: &str) -> Value {
     let instrument = harness.instrument.inner();
     let request = json!({

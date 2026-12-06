@@ -45,6 +45,9 @@ use iaam_app::scenarios::journal::{
     DeclaredSource, JournalAggregateGroupBy, JournalAggregateQuery, JournalReadQuery,
     aggregate_journal, list_journal_source_categories, read_journal, read_operation_history,
 };
+use iaam_app::scenarios::market_batch::{
+    MarketTarget, PortfolioMarketSyncRequest, sync_portfolio_market as run_portfolio_market_sync,
+};
 use iaam_app::scenarios::market_reference::{
     MarketFxQuery, MarketKeyRateQuery, MarketPricesQuery, list_market_fx as read_market_fx,
     list_market_key_rate as read_market_key_rate, list_market_prices as read_market_prices,
@@ -79,7 +82,7 @@ use iaam_core::valuation::{FxSource, FxTable};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::{Date, OffsetDateTime};
-use utoipa::IntoParams;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::ServerState;
@@ -2025,6 +2028,166 @@ pub async fn sync_market(
     let request = AppMarketSyncRequest { source, from, to };
     let outcome = run_market_sync(state.services.as_ref(), request).await?;
     Ok(Json(MarketSyncOutcomeDto::from_domain(outcome)))
+}
+
+/// Portfolio-wide market synchronisation parameters.
+///
+/// No instrument, board or source is named: the run reads the owner's open
+/// positions from the journal and asks the exchange where each one is listed.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioMarketSyncRequestDto {
+    /// Inclusive start of the interval, YYYY-MM-DD.
+    pub from: String,
+    /// Inclusive end of the interval, YYYY-MM-DD.
+    pub to: String,
+}
+
+/// What one source of a portfolio-wide run did.
+///
+/// `source` names what was read. `moex` carries the instrument and the resolved
+/// venue, and a `moex` target that failed names the venue it was asked about
+/// with no board: the exchange's board list is what could not be read. `cbr_daily`
+/// and `cbr_gold` carry no instrument, because one answer covers every currency
+/// or the metals sheet. `skipped` is a holding no series could be named for, and
+/// `reason_code` says which rule refused it — a holding left unvalued is the fact
+/// a caller needs, and a run that listed only its successes would look complete.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MarketTargetOutcomeDto {
+    /// `moex`, `cbr_daily`, `cbr_gold` or `skipped`.
+    pub source: String,
+    /// The instrument this source prices, when it prices one.
+    pub instrument: Option<String>,
+    /// Trading engine, for a `moex` source.
+    pub engine: Option<String>,
+    /// Market within the engine, for a `moex` source.
+    pub market: Option<String>,
+    /// Trading board the exchange named, for a `moex` source.
+    pub board: Option<String>,
+    /// Exchange security code, for a `moex` source and for a holding that could
+    /// not be given one.
+    pub secid: Option<String>,
+    /// `succeeded`, `partial`, `failed` or `skipped`.
+    pub status: String,
+    /// Rows this target published, counted as the single-source sync counts
+    /// them.
+    pub row_count: usize,
+    /// Stable code of a partial or failed answer, and the refusal that named no
+    /// series for a skipped one.
+    pub reason_code: Option<String>,
+}
+
+impl MarketTargetOutcomeDto {
+    fn from_domain(outcome: &iaam_app::scenarios::market_batch::MarketTargetOutcome) -> Self {
+        let (source, instrument, engine, market, board, secid) = match &outcome.target {
+            MarketTarget::Moex {
+                instrument,
+                engine,
+                market,
+                board,
+                secid,
+                ..
+            } => (
+                "moex",
+                Some(instrument.inner().to_string()),
+                Some(engine.clone()),
+                Some(market.clone()),
+                // A failed board lookup names no board: the list that names one
+                // is what could not be read.
+                Some(board.clone()).filter(|board| !board.is_empty()),
+                Some(secid.clone()),
+            ),
+            MarketTarget::CbrDaily => ("cbr_daily", None, None, None, None, None),
+            MarketTarget::CbrGold => ("cbr_gold", None, None, None, None, None),
+            MarketTarget::Unresolved {
+                instrument, secid, ..
+            } => (
+                "skipped",
+                Some(instrument.inner().to_string()),
+                None,
+                None,
+                None,
+                secid.clone(),
+            ),
+        };
+        Self {
+            source: source.to_owned(),
+            instrument,
+            engine,
+            market,
+            board,
+            secid,
+            status: outcome.status.to_owned(),
+            row_count: outcome.row_count,
+            reason_code: outcome.reason_code.clone(),
+        }
+    }
+}
+
+/// One market sync covering every open position and the currencies and metals
+/// they are valued with.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PortfolioMarketSyncOutcomeDto {
+    /// `succeeded` when every source the run had to read published, `failed` when
+    /// none did, `partial` otherwise. A holding of a kind the exchange does not
+    /// price does not lower the status: nothing was owed for it.
+    pub status: String,
+    /// One answer per source the run named, in the order it read them.
+    pub targets: Vec<MarketTargetOutcomeDto>,
+}
+
+/// Synchronise the market for every open position of the portfolio.
+///
+/// The run derives the series from the journal and the catalogue and asks MOEX
+/// ISS which board carries each security over the interval, because the board a
+/// broker prints is not necessarily one the exchange publishes history for and
+/// a security can move between boards (`iaam-84p7w`). Currencies and metals are
+/// part of the same answer: a position is only worth roubles with an official
+/// rate.
+///
+/// **One target's failure is its own answer.** A source that is down for one
+/// instrument does not take the ones that answered with it, so the run answers
+/// `200` with one outcome per source and folds them into its own `status`.
+/// Nothing of a failed target is written: each source's rows are published as
+/// the single-source route publishes them.
+#[utoipa::path(
+    post,
+    path = "/v1/market/sync/portfolio",
+    request_body = PortfolioMarketSyncRequestDto,
+    responses(
+        (status = 200, description = "One outcome per source, and the run's own status folded from them", body = PortfolioMarketSyncOutcomeDto),
+        (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 422, description = "Invalid range", body = ApiError),
+        (status = 400, description = "Request body could not be read", body = ApiError),
+        (status = 413, description = "Request body exceeds the limit", body = ApiError),
+        (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn sync_portfolio_market(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiJson(request): ApiJson<PortfolioMarketSyncRequestDto>,
+) -> Result<Json<PortfolioMarketSyncOutcomeDto>, ApiFailure> {
+    if !principal.scope.may_submit() {
+        return Err(ApiFailure::forbidden(principal.scope.code()));
+    }
+    let from = parse_query_date("from", &request.from)?;
+    let to = parse_query_date("to", &request.to)?;
+    let outcome = run_portfolio_market_sync(
+        state.services.as_ref(),
+        &principal,
+        PortfolioMarketSyncRequest { from, to },
+    )
+    .await?;
+    Ok(Json(PortfolioMarketSyncOutcomeDto {
+        status: outcome.status().to_owned(),
+        targets: outcome
+            .targets
+            .iter()
+            .map(MarketTargetOutcomeDto::from_domain)
+            .collect(),
+    }))
 }
 
 /// Price series parameters.
@@ -8141,7 +8304,7 @@ fn require_admin(principal: &Principal) -> Result<(), ApiFailure> {
 /// [`require_admin`] states: the queue and the caveat register are about the
 /// owner's money and these are about the shape of the instance, so there is no
 /// second reader of their authority for a floor to disagree with.
-pub const WRITE_ROUTES_WITHOUT_AN_OPERATION_KEY: [(&str, &str); 33] = [
+pub const WRITE_ROUTES_WITHOUT_AN_OPERATION_KEY: [(&str, &str); 34] = [
     (
         "rename_account",
         "Nothing computes that a name is wrong, so nothing can offer this. A title is the owner's own word for an account, and only he knows that the one he chose says card where the account holds an institution. A key states the floor of a call some item or caveat points at; there is no state from which a rename follows, and inventing one would mean this system deciding what he should call his own money.",
@@ -8169,6 +8332,10 @@ pub const WRITE_ROUTES_WITHOUT_AN_OPERATION_KEY: [(&str, &str); 33] = [
     (
         "sync_market",
         "Not asked for, and the register is where the argument has to start: the caveats for an unpriced position and an unvalued holding close on nothing on purpose, because this API records prices from sources and refuses to accept a value for a holding. Whether fetching a series closes one of them is that decision, not this one.",
+    ),
+    (
+        "sync_portfolio_market",
+        "Not asked for, and for the reason sync_market beside it carries: it is that route repeated over the portfolio, and the same open question — whether fetching a series closes the caveats for an unpriced position or an unvalued holding — decides whether either becomes a target. It publishes no authority of its own: every source it reads is published through the same run, lease and transaction as the single-source route.",
     ),
     (
         "state_import_control_figures",

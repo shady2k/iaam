@@ -481,6 +481,12 @@ pub struct MoexSeries {
     pub instrument: InstrumentId,
     pub engine: String,
     pub market: String,
+    /// The board the catalogue records, empty when it records none.
+    ///
+    /// A broker prints its own board name (`SPBRU`) and a catalogue entry may
+    /// carry none at all, so this is never the answer of its own: the exchange's
+    /// board list decides, and this is the stand-in for a list that cannot be
+    /// read.
     pub board: String,
     pub secid: String,
     /// First day this MOEX code names this instrument.
@@ -490,6 +496,13 @@ pub struct MoexSeries {
     /// rows under this instrument, so the series starts no earlier than the
     /// day the code became this instrument's.
     pub secid_from: Date,
+}
+
+impl MoexSeries {
+    /// The board the catalogue records, when it records one.
+    fn recorded_board(&self) -> Option<&str> {
+        (!self.board.is_empty()).then_some(self.board.as_str())
+    }
 }
 
 /// Why an instrument an operator asked to follow is not followed.
@@ -503,9 +516,11 @@ pub enum MoexSkip {
     NoSecid,
     /// Two MOEX codes are valid today, so the series cannot be named.
     AmbiguousSecid,
-    /// The catalogue holds a MOEX code but no board, so no series can be
-    /// named for it.
+    /// The board list could not be read and the catalogue records no board
+    /// either, so no series can be named.
     NoBoard,
+    /// The exchange answered, and no board of this market carried the days.
+    NoBoardInMarket,
     /// The kind is unset, so no MOEX market can be shown to hold the board.
     NoKind,
     /// The instrument's kind is not traded in the configured MOEX market.
@@ -519,6 +534,7 @@ impl MoexSkip {
             Self::NoSecid => "no_moex_secid_alias",
             Self::AmbiguousSecid => "ambiguous_moex_secid_alias",
             Self::NoBoard => "no_board_metadata",
+            Self::NoBoardInMarket => "no_board_in_market",
             Self::NoKind => "no_instrument_kind",
             Self::WrongMarket => "board_is_not_in_this_market",
         }
@@ -606,10 +622,10 @@ pub fn moex_series(
             continue;
         }
         let (secid, secid_from) = codes.iter().next().expect("exactly one active code");
-        let Some(board) = boards.get(target) else {
-            skipped.insert((*target, MoexSkip::NoBoard));
-            continue;
-        };
+        // No recorded board is not a reason to refuse the instrument: the
+        // exchange's own board list is what names the series, and the catalogue's
+        // board is only the fallback for a list that cannot be read.
+        let board = boards.get(target).cloned().unwrap_or_default();
         let Some(kind) = kinds.get(target) else {
             skipped.insert((*target, MoexSkip::NoKind));
             continue;
@@ -1490,19 +1506,119 @@ impl MarketScheduler {
         let active = active_instruments(events).map_err(AppError::Schedule)?;
         let instruments = self.services.directory.list_instruments().await?;
         let aliases = self.services.directory.list_aliases().await?;
-        let (series, skipped) = moex_series(&active, &instruments, &aliases, venues, today);
-        self.report_skips(&skipped);
+        let (series, mut skipped) = moex_series(&active, &instruments, &aliases, venues, today);
         let first = first_event_by_instrument(events);
         let mut targets = Vec::new();
         for entry in series {
             // The code names this instrument only from `secid_from`: a request
             // reaching further back would file another security's rows here.
-            if let Some(mut day) = first.get(&entry.instrument).copied() {
-                day = day.max(entry.secid_from);
-                targets.push((TargetKey::Moex(entry), day));
+            let Some(mut day) = first.get(&entry.instrument).copied() else {
+                continue;
+            };
+            day = day.max(entry.secid_from);
+            // The catalogue's board is a hint, not the answer: a broker prints
+            // its own board name (`SPBRU`) and a fund moves between boards
+            // (`iaam-84p7w`). The exchange's own board list decides, and the
+            // recorded board is used only when that list cannot be read — the
+            // behaviour this queue had before the two were told apart.
+            match self.resolved_boards(&entry, day, today).await {
+                Ok(boards) => {
+                    for board in boards {
+                        targets.push((
+                            TargetKey::Moex(MoexSeries {
+                                instrument: entry.instrument,
+                                engine: board.engine,
+                                market: board.market,
+                                board: board.board,
+                                secid: entry.secid.clone(),
+                                secid_from: entry.secid_from,
+                            }),
+                            day,
+                        ));
+                    }
+                }
+                // The exchange answered, and it lists no board of this market
+                // carrying these days. The recorded board is not a substitute:
+                // it is one a broker printed, and asking it answers a
+                // well-formed empty block that is published as a success with
+                // no rows. The instrument is skipped, and the reason is logged.
+                Err("no_board_in_market") => {
+                    tracing::warn!(
+                        instrument = %entry.instrument.inner(),
+                        secid = %entry.secid,
+                        market = %entry.market,
+                        reason = "no_board_in_market",
+                        "market queue: the exchange lists no board of this market carrying these days"
+                    );
+                    skipped.insert((entry.instrument, MoexSkip::NoBoardInMarket));
+                }
+                // The board list could not be read at all: the recorded board
+                // is the stand-in, as the queue has always had one.
+                Err(reason) => match entry.recorded_board().map(str::to_owned) {
+                    Some(board) => {
+                        tracing::warn!(
+                            instrument = %entry.instrument.inner(),
+                            secid = %entry.secid,
+                            board = %board,
+                            reason,
+                            "market queue: the exchange's board list was not read, using the recorded board"
+                        );
+                        targets.push((TargetKey::Moex(MoexSeries { board, ..entry }), day));
+                    }
+                    None => {
+                        tracing::warn!(
+                            instrument = %entry.instrument.inner(),
+                            secid = %entry.secid,
+                            reason,
+                            "market queue: the exchange's board list was not read and the catalogue records no board"
+                        );
+                        skipped.insert((entry.instrument, MoexSkip::NoBoard));
+                    }
+                },
             }
         }
+        self.report_skips(&skipped);
         Ok(targets)
+    }
+
+    /// The boards of the exchange that carry this series' security over the
+    /// window the queue would ask for.
+    ///
+    /// The engine is part of the question: `shares` and `bonds` exist outside
+    /// `stock` too, and a board from there carries no quotation basis and no
+    /// bond schedule.
+    ///
+    /// Empty is a refusal: the exchange lists no board of this market carrying
+    /// any of those days, so no series can be named for it. An unread answer is
+    /// the other refusal, and the caller falls back to the recorded board.
+    async fn resolved_boards(
+        &self,
+        entry: &MoexSeries,
+        from: Date,
+        to: Date,
+    ) -> Result<Vec<iaam_market::moex::boards::MoexBoard>, &'static str> {
+        let response = self
+            .services
+            .http
+            .send(iaam_market::moex::boards::boards_request(&entry.secid))
+            .await
+            .map_err(|_| "board_lookup_failed")?;
+        if !(200..300).contains(&response.status) {
+            return Err("board_lookup_failed");
+        }
+        let listing = iaam_market::moex::boards::parse_boards(&response.body)
+            .map_err(|_| "board_lookup_unreadable")?;
+        let boards = iaam_market::moex::boards::resolve_boards(
+            &listing,
+            &entry.engine,
+            &entry.market,
+            from,
+            to,
+        );
+        if boards.is_empty() {
+            return Err("no_board_in_market");
+        }
+        Ok(boards)
     }
 
     /// Bring the registered targets in line with this slot and return them
@@ -2218,7 +2334,7 @@ mod tests {
     }
 
     #[test]
-    fn an_instrument_without_a_moex_code_or_a_board_is_skipped_with_its_reason() {
+    fn an_instrument_without_a_recorded_board_is_still_followed_and_one_without_a_code_is_not() {
         let coded = InstrumentId::new_random();
         let uncoded = InstrumentId::new_random();
         let mut active = BTreeSet::new();
@@ -2234,12 +2350,19 @@ mod tests {
             &shares(),
             date!(2026 - 12 - 03),
         );
-        assert!(series.is_empty(), "{series:?}");
-        assert!(skipped.contains(&(coded, MoexSkip::NoBoard)), "{skipped:?}");
-        assert!(
-            skipped.contains(&(uncoded, MoexSkip::NoSecid)),
-            "{skipped:?}"
-        );
+        // The board the broker printed is not required any more: the exchange's
+        // own list names the series, and the recorded board is only the fallback
+        // for a list that cannot be read.
+        assert_eq!(series.len(), 1, "{series:?}");
+        assert_eq!(series[0].instrument, coded);
+        assert_eq!(series[0].board, "", "the catalogue records no board");
+        assert_eq!(skipped, BTreeSet::from([(uncoded, MoexSkip::NoSecid)]));
+    }
+
+    #[test]
+    fn a_skip_code_names_the_fact_that_kept_the_instrument_out() {
+        assert_eq!(MoexSkip::NoBoard.code(), "no_board_metadata");
+        assert_eq!(MoexSkip::NoBoardInMarket.code(), "no_board_in_market");
     }
 
     #[test]

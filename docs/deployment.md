@@ -443,7 +443,15 @@ The three series shapes are the whole vocabulary:
 - `moex:<engine>:<market>` — MOEX ISS history on one engine and market (for
 example `moex:stock:shares`), for **every instrument the journal shows as held
 today that carries a `moex_secid` alias valid today and a kind the exchange
-prices**. An instrument the queue cannot name is skipped and logged with its
+prices**. A holding with **no recorded MOEX code at all** is named by the ticker
+the broker recorded, provided the catalogue also records the venue it named
+(`metadata.mic` or `metadata.board`) and the symbol can be an ISS code — the
+shape every broker import writes: `symbol` plus the venue, never an alias. That
+series starts at the instrument's first dated fact, because nothing recorded
+the day the code began naming it. An instrument whose recorded code merely
+expired today is **not** named by its ticker: the record says the code changed,
+and the broker's display symbol is not the new one. An instrument the queue
+cannot name is skipped and logged with its
 reason — `no_moex_secid_alias`, `ambiguous_moex_secid_alias` (two codes are
 valid today, so the series cannot be told apart), `no_board_metadata` (the board
 list could not be read and the catalogue records no board either),
@@ -484,12 +492,16 @@ A MOEX history read follows the exchange's page cursor: a range is published
 whole, with every page of it, or not at all. The range of a series starts when
 its `moex_secid` alias became valid, not earlier — the code can name another
 security before that date — and reaches back to the instrument's first dated
-fact, including the conversion that brought it into the book.
+fact, including the conversion that brought it into the book. A code the
+catalogue states through the broker's ticker has no recorded beginning, so its
+series starts at that same first dated fact and no earlier.
 
 **One run instead of one per instrument.** `POST /v1/market/sync/portfolio`
 with `{"from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}` reads every open position the
-journal shows on the interval and synchronises each on the board the exchange
-names, then the currencies and metals those positions are valued with: the
+journal shows on the interval — naming each MOEX code by its recorded alias, or
+by the broker's ticker when no alias was ever recorded — and synchronises each
+on the board the exchange names, then the currencies and metals those positions
+are valued with: the
 CBR daily sheet when any of them is not in roubles, and the metals sheet when a
 metal account is held. It names no instrument and no board. The answer holds one
 outcome per source — `moex` with the resolved board, `cbr_daily`, `cbr_gold`, or

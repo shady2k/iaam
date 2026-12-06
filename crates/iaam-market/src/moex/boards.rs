@@ -50,12 +50,56 @@ use crate::error::MarketError;
 /// `/iss/securities/{secid}.json`, not the history endpoint: the question is
 /// where the exchange lists the security, which the history answer does not
 /// state at all.
+///
+/// The description is asked for beside the boards, in the same request, because
+/// the two answer one question: a code the catalogue states through a broker's
+/// ticker is only this instrument's when the exchange's own ISIN for that code
+/// is the instrument's. Reading them apart would ask twice what one answer
+/// settles, and would leave a window in which a code was checked against one
+/// answer and boards taken from another.
 #[must_use]
 pub fn boards_request(secid: &str) -> HttpRequest {
     let path = format!("/iss/securities/{secid}.json");
     HttpRequest::get(Destination::MoexIss, &path)
         .with_query("iss.meta", "off")
-        .with_query("iss.only", "boards")
+        .with_query("iss.only", "description,boards")
+}
+
+/// The ISIN the exchange states for a security code.
+///
+/// `None` means the answer holds no description block or names no ISIN, which
+/// cannot confirm that a code is this instrument's — a refusal, not agreement.
+pub fn parse_isin(body: &[u8]) -> Result<Option<String>, MarketError> {
+    let root: Value =
+        serde_json::from_slice(body).map_err(|error| MarketError::Malformed(error.to_string()))?;
+    let Some(block) = root.get("description") else {
+        return Ok(None);
+    };
+    let names = column_names(block)?;
+    let name_at = names
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case("name"));
+    let value_at = names
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case("value"));
+    let (Some(name_at), Some(value_at)) = (name_at, value_at) else {
+        return Err(MarketError::Malformed(
+            "description block without name and value".to_owned(),
+        ));
+    };
+    let rows = block
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| MarketError::Malformed("missing data in description".to_owned()))?;
+    for row in rows {
+        let name = row.get(name_at).and_then(Value::as_str);
+        if !name.is_some_and(|name| name.eq_ignore_ascii_case("ISIN")) {
+            continue;
+        }
+        let value = row.get(value_at).and_then(Value::as_str).map(str::trim);
+        return Ok(value.filter(|value| !value.is_empty()).map(str::to_owned));
+    }
+    Ok(None)
 }
 
 /// One board the exchange lists for a security.
@@ -301,8 +345,49 @@ pub fn resolve_boards(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use time::macros::date;
+
+    /// The description block beside the boards, as the exchange publishes it:
+    /// one row per named field.
+    const LQDT_DESCRIPTION: &str = r#"{"description":{
+      "columns":["name","title","value","type"],
+      "data":[
+        ["SECID","Код","LQDT","string"],
+        ["ISIN","ISIN код","RU000A0JZ0Q9","string"],
+        ["NAME","Наименование","ВИМ Ликвидность","string"]
+      ]}}"#;
+
+    fn with_description(boards: &str, description: &str) -> Vec<u8> {
+        let mut root: serde_json::Value = serde_json::from_str(boards).expect("boards json");
+        let extra: serde_json::Value = serde_json::from_str(description).expect("description json");
+        root["description"] = extra["description"].clone();
+        serde_json::to_vec(&root).expect("combined json")
+    }
+
+    #[test]
+    fn the_exchange_s_own_isin_is_read_beside_the_boards() {
+        let body = with_description(LQDT, LQDT_DESCRIPTION);
+        assert_eq!(
+            parse_isin(&body).expect("description read"),
+            Some("RU000A0JZ0Q9".to_owned())
+        );
+        // The boards are still read from the same answer.
+        assert!(!parse_boards(&body).expect("boards read").is_empty());
+    }
+
+    #[test]
+    fn an_answer_without_a_description_confirms_nothing() {
+        assert_eq!(parse_isin(LQDT.as_bytes()).expect("boards only"), None);
+        assert_eq!(
+            parse_isin(
+                br#"{"description":{"columns":["name","value"],"data":[["SECID","LQDT"]]}}"#
+            )
+            .expect("no ISIN row"),
+            None
+        );
+    }
+
+    use super::*;
 
     /// The live shape of the block, taken from `iss/securities/LQDT.json` on
     /// 2026-12-06: a fund that left `TQTF` on 2026-06-19 and trades on `TQBR`

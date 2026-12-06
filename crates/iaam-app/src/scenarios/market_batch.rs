@@ -27,7 +27,7 @@ use iaam_core::instrument::InstrumentKind;
 use iaam_core::money::CurrencyCode;
 use iaam_core::projection::active_instruments;
 use iaam_market::moex::boards::{
-    MoexBoard, boards_request, market_for, parse_boards, resolve_boards,
+    MoexBoard, boards_request, market_for, parse_boards, parse_isin, resolve_boards,
 };
 use time::Date;
 
@@ -59,12 +59,22 @@ pub enum MarketTarget {
         market: String,
         board: String,
         secid: String,
-        /// First day the code names this instrument.
+        /// First day a recorded alias states the code names this instrument.
         ///
         /// A code can belong to one security and later to another. An interval
         /// reaching further back would file the earlier security's prices under
         /// this instrument's identifier, and nothing downstream could tell.
-        secid_from: Date,
+        /// `None` is the code the catalogue states through the broker's ticker:
+        /// it is confirmed by the ISIN below instead of by a recorded interval.
+        secid_from: Option<Date>,
+        /// The instrument's ISIN, when the code must be confirmed against the
+        /// exchange's own answer before any price is filed under it.
+        ///
+        /// A ticker is not a fact: `T` names one company on the NYSE and
+        /// another on MOEX. Every broker import records the ISIN, and the
+        /// exchange states its own ISIN beside the boards, so the candidate is
+        /// settled without a second request.
+        expected_isin: Option<String>,
     },
     /// The Central Bank's daily rate sheet, for every currency it quotes.
     CbrDaily,
@@ -276,19 +286,52 @@ fn plan_targets(
             continue;
         };
         let codes = codes_on(aliases, *instrument, request.to);
-        if codes.len() != 1 {
-            targets.push(MarketTarget::Unresolved {
-                instrument: *instrument,
-                secid: None,
-                reason: if codes.is_empty() {
-                    "no_moex_secid_alias"
-                } else {
-                    "ambiguous_moex_secid_alias"
-                },
-            });
-            continue;
-        }
-        let (secid, secid_from) = codes.into_iter().next().expect("exactly one code");
+        let (secid, secid_from, expected_isin) = match codes.len() {
+            1 => {
+                let (secid, from) = codes.into_iter().next().expect("exactly one code");
+                (secid, Some(from), None)
+            }
+            // Only a record with no MOEX code at all can be named by the ticker
+            // (see `moex_code`): an expired alias says the code changed, and the
+            // broker's display symbol is not the new one.
+            0 if !has_moex_alias(aliases, *instrument) => {
+                let Some(secid) = crate::moex_code::ticker_candidate(view) else {
+                    targets.push(MarketTarget::Unresolved {
+                        instrument: *instrument,
+                        secid: None,
+                        reason: "no_moex_secid_alias",
+                    });
+                    continue;
+                };
+                // The ticker is a candidate: it becomes this instrument's code
+                // only when the exchange's own ISIN for it is the instrument's.
+                let Some(isin) = isin_on(aliases, *instrument, request.to) else {
+                    targets.push(MarketTarget::Unresolved {
+                        instrument: *instrument,
+                        secid: Some(secid.to_owned()),
+                        reason: "no_isin_alias",
+                    });
+                    continue;
+                };
+                (secid.to_owned(), None, Some(isin))
+            }
+            0 => {
+                targets.push(MarketTarget::Unresolved {
+                    instrument: *instrument,
+                    secid: None,
+                    reason: "no_moex_secid_alias",
+                });
+                continue;
+            }
+            _ => {
+                targets.push(MarketTarget::Unresolved {
+                    instrument: *instrument,
+                    secid: None,
+                    reason: "ambiguous_moex_secid_alias",
+                });
+                continue;
+            }
+        };
         // The market is a fact about the kind, and the board itself is read
         // from the source in `run_targets`: this function stays pure so the
         // naming rules are tested without a network.
@@ -299,6 +342,7 @@ fn plan_targets(
             board: String::new(),
             secid,
             secid_from,
+            expected_isin,
         });
     }
     if currencies
@@ -311,6 +355,34 @@ fn plan_targets(
         targets.push(MarketTarget::CbrGold);
     }
     targets
+}
+
+/// Whether any MOEX code was ever recorded for the instrument, valid today or
+/// not.
+///
+/// The ticker stands in for a code the catalogue never recorded. A record whose
+/// code expired says the code changed, so the display symbol is not a
+/// substitute for it.
+fn has_moex_alias(aliases: &[AliasView], instrument: InstrumentId) -> bool {
+    aliases
+        .iter()
+        .any(|alias| alias.instrument == instrument && alias.namespace == "moex_secid")
+}
+
+/// The ISIN the catalogue records for the instrument on `on`.
+///
+/// Every broker import records one, and it is what confirms that a code the
+/// catalogue states through a ticker is this instrument's.
+fn isin_on(aliases: &[AliasView], instrument: InstrumentId, on: Date) -> Option<String> {
+    aliases
+        .iter()
+        .find(|alias| {
+            alias.instrument == instrument
+                && alias.namespace == "isin"
+                && alias.valid_from <= on
+                && alias.valid_to.is_none_or(|end| on < end)
+        })
+        .map(|alias| alias.value.clone())
 }
 
 /// The MOEX codes naming the instrument on `on`.
@@ -361,17 +433,28 @@ async fn run_targets(
                 market,
                 secid,
                 secid_from,
+                expected_isin,
                 ..
             } => {
-                // The code names this instrument only from `secid_from`: a
-                // request reaching further back would file another security's
-                // prices here.
-                let from = request.from.max(*secid_from);
+                // A recorded alias names this instrument only from the day it
+                // says; a request reaching further back would file another
+                // security's prices here. A code confirmed by the exchange's
+                // own ISIN has no recorded beginning and needs no clamp.
+                let from = secid_from.map_or(request.from, |start| request.from.max(start));
                 let window = PortfolioMarketSyncRequest {
                     from,
                     to: request.to,
                 };
-                match boards(services, secid, MOEX_STOCK_ENGINE, market, window).await {
+                match boards(
+                    services,
+                    secid,
+                    MOEX_STOCK_ENGINE,
+                    market,
+                    window,
+                    expected_isin.as_deref(),
+                )
+                .await
+                {
                     Ok(boards) if boards.is_empty() => {
                         outcomes.push(skipped(*instrument, Some(secid), "no_board_in_market"))
                     }
@@ -384,6 +467,7 @@ async fn run_targets(
                                 board: board.board.clone(),
                                 secid: secid.clone(),
                                 secid_from: *secid_from,
+                                expected_isin: expected_isin.clone(),
                             };
                             let request_for_board = MarketSyncRequest {
                                 source: MarketSource::Moex {
@@ -399,16 +483,29 @@ async fn run_targets(
                             outcomes.push(run_one(services, target, request_for_board).await);
                         }
                     }
-                    // The exchange was asked and did not answer: that is a
-                    // failure of this source, not a holding to leave out.
-                    Err(reason) => outcomes.push(failed(
-                        *instrument,
-                        MOEX_STOCK_ENGINE,
-                        market,
-                        secid,
-                        *secid_from,
-                        reason,
-                    )),
+                    // A code the exchange says belongs to another security, or
+                    // one it says nothing about, is a holding this run refuses;
+                    // a source that was asked and did not answer is a failure
+                    // of this source.
+                    Err(Refusal::Identity(reason)) => {
+                        outcomes.push(skipped(*instrument, Some(secid), reason))
+                    }
+                    Err(Refusal::Source(reason)) => outcomes.push(MarketTargetOutcome {
+                        target: MarketTarget::Moex {
+                            instrument: *instrument,
+                            engine: MOEX_STOCK_ENGINE.to_owned(),
+                            market: market.clone(),
+                            // No board was named: the list naming it is what
+                            // could not be read.
+                            board: String::new(),
+                            secid: secid.clone(),
+                            secid_from: *secid_from,
+                            expected_isin: expected_isin.clone(),
+                        },
+                        status: "failed",
+                        row_count: 0,
+                        reason_code: Some(reason.to_owned()),
+                    }),
                 }
             }
         }
@@ -435,37 +532,6 @@ fn skipped(
     }
 }
 
-/// A source that was asked and did not answer.
-///
-/// The exchange being unreachable, or its board list being unreadable, is a
-/// failed read of a source — not a holding this run chose to leave out. Naming
-/// it `skipped` folded it out of the run's status and let a portfolio whose
-/// securities all failed the board lookup answer `succeeded` beside one CBR
-/// sheet.
-fn failed(
-    instrument: InstrumentId,
-    engine: &str,
-    market: &str,
-    secid: &str,
-    secid_from: Date,
-    reason: &'static str,
-) -> MarketTargetOutcome {
-    MarketTargetOutcome {
-        target: MarketTarget::Moex {
-            instrument,
-            engine: engine.to_owned(),
-            market: market.to_owned(),
-            // No board was named: the list naming it is what failed.
-            board: String::new(),
-            secid: secid.to_owned(),
-            secid_from,
-        },
-        status: "failed",
-        row_count: 0,
-        reason_code: Some(reason.to_owned()),
-    }
-}
-
 /// Ask the exchange where the security is listed over the interval.
 ///
 /// The answer is one board in the ordinary case. A security that moved boards
@@ -481,16 +547,30 @@ async fn boards(
     engine: &str,
     market: &str,
     window: PortfolioMarketSyncRequest,
-) -> Result<Vec<MoexBoard>, &'static str> {
+    expected_isin: Option<&str>,
+) -> Result<Vec<MoexBoard>, Refusal> {
     let response = services
         .http
         .send(boards_request(secid))
         .await
-        .map_err(|_| "board_lookup_failed")?;
+        .map_err(|_| Refusal::Source("board_lookup_failed"))?;
     if !(200..300).contains(&response.status) {
-        return Err("board_lookup_failed");
+        return Err(Refusal::Source("board_lookup_failed"));
     }
-    let parsed = parse_boards(&response.body).map_err(|_| "board_lookup_unreadable")?;
+    let parsed =
+        parse_boards(&response.body).map_err(|_| Refusal::Source("board_lookup_unreadable"))?;
+    if let Some(expected) = expected_isin {
+        // The ticker is confirmed by the ISIN in the same answer: the code the
+        // exchange lists is this instrument's, or it is somebody else's and no
+        // price of it may be filed here.
+        let stated =
+            parse_isin(&response.body).map_err(|_| Refusal::Source("board_lookup_unreadable"))?;
+        match stated {
+            Some(stated) if stated.eq_ignore_ascii_case(expected) => {}
+            Some(_) => return Err(Refusal::Identity("isin_mismatch")),
+            None => return Err(Refusal::Identity("isin_unconfirmed")),
+        }
+    }
     Ok(resolve_boards(
         &parsed,
         engine,
@@ -498,6 +578,20 @@ async fn boards(
         window.from,
         window.to,
     ))
+}
+
+/// Why no board was read.
+///
+/// The two are answered differently: a holding whose code belongs to another
+/// security, or about which the exchange says nothing, is one this run refuses
+/// and reports as skipped; a source that could not be read at all is a failure
+/// of the source.
+enum Refusal {
+    /// The code does not name this instrument, or the exchange states nothing
+    /// that would confirm it.
+    Identity(&'static str),
+    /// The exchange was asked and did not answer.
+    Source(&'static str),
 }
 
 /// Run one source and fold its answer, or its refusal, into one outcome.
@@ -560,6 +654,16 @@ mod tests {
             value: code.to_owned(),
             instrument,
             valid_from: date!(2026 - 01 - 01),
+            valid_to: None,
+        }
+    }
+
+    fn isin(instrument: InstrumentId, value: &str) -> AliasView {
+        AliasView {
+            namespace: "isin".to_owned(),
+            value: value.to_owned(),
+            instrument,
+            valid_from: date!(2020 - 01 - 01),
             valid_to: None,
         }
     }
@@ -641,9 +745,107 @@ mod tests {
                 market: "bonds".to_owned(),
                 board: String::new(),
                 secid: "SU0000TEST01".to_owned(),
-                secid_from: date!(2026 - 01 - 01),
+                secid_from: Some(date!(2026 - 01 - 01)),
+                expected_isin: None,
             }]
         );
+    }
+
+    /// The live acceptance of `v0.1.13`: every instrument the broker imports
+    /// carries a ticker and an ISIN and no `moex_secid` alias, and the run
+    /// skipped all 13 of them. The ticker is the candidate; the ISIN the
+    /// exchange states for it settles whether it is this instrument's.
+    #[test]
+    fn a_broker_imported_instrument_is_named_by_its_recorded_ticker() {
+        let fund = InstrumentId::new_random();
+        let active = BTreeSet::from([fund]);
+        let mut view = instrument(fund, "etf", "RUB");
+        view.symbol = "LQDT".to_owned();
+        let targets = plan_targets(
+            &active,
+            &[view],
+            &[isin(fund, "RU000A0JZ0Q9")],
+            &BTreeSet::from([CurrencyCode::Rub]),
+            request(),
+        );
+        assert_eq!(
+            targets,
+            vec![MarketTarget::Moex {
+                instrument: fund,
+                engine: String::new(),
+                market: "shares".to_owned(),
+                board: String::new(),
+                secid: "LQDT".to_owned(),
+                // Nothing recorded when the code began naming the instrument:
+                // the ISIN confirms it instead of an interval.
+                secid_from: None,
+                expected_isin: Some("RU000A0JZ0Q9".to_owned()),
+            }]
+        );
+    }
+
+    /// A ticker without the instrument's ISIN cannot be confirmed, so no code
+    /// is taken from it: the run names the holding instead.
+    #[test]
+    fn a_ticker_with_no_isin_alias_is_named_as_unresolved() {
+        let unknown = InstrumentId::new_random();
+        let active = BTreeSet::from([unknown]);
+        let mut view = instrument(unknown, "share", "RUB");
+        view.metadata = None;
+        let targets = plan_targets(
+            &active,
+            &[view],
+            &[],
+            &BTreeSet::from([CurrencyCode::Rub]),
+            request(),
+        );
+        let MarketTarget::Unresolved { reason, .. } = &targets[0] else {
+            panic!("no code names no series: {targets:?}");
+        };
+        assert_eq!(*reason, "no_isin_alias");
+    }
+
+    #[test]
+    fn a_symbol_that_could_not_be_a_code_names_no_series() {
+        let unknown = InstrumentId::new_random();
+        let active = BTreeSet::from([unknown]);
+        let mut view = instrument(unknown, "share", "RUB");
+        view.symbol = "not a code".to_owned();
+        let targets = plan_targets(
+            &active,
+            &[view],
+            &[isin(unknown, "RU0000000001")],
+            &BTreeSet::from([CurrencyCode::Rub]),
+            request(),
+        );
+        let MarketTarget::Unresolved { reason, .. } = &targets[0] else {
+            panic!("no code names no series: {targets:?}");
+        };
+        assert_eq!(*reason, "no_moex_secid_alias");
+    }
+
+    /// A recorded code that no longer names the instrument today is not
+    /// replaced by its ticker: the record says the code changed.
+    #[test]
+    fn an_expired_recorded_code_is_not_replaced_by_the_ticker() {
+        let share = InstrumentId::new_random();
+        let active = BTreeSet::from([share]);
+        let mut view = instrument(share, "share", "RUB");
+        view.symbol = "SBER".to_owned();
+        let mut expired = alias(share, "OLD");
+        // Ended before the interval the run covers.
+        expired.valid_to = Some(date!(2026 - 08 - 01));
+        let targets = plan_targets(
+            &active,
+            &[view],
+            &[expired, isin(share, "RU0009029540")],
+            &BTreeSet::from([CurrencyCode::Rub]),
+            request(),
+        );
+        let MarketTarget::Unresolved { reason, .. } = &targets[0] else {
+            panic!("no code names no series: {targets:?}");
+        };
+        assert_eq!(*reason, "no_moex_secid_alias");
     }
 
     /// A ticker can name another security before the day it became this one's:
@@ -665,7 +867,7 @@ mod tests {
         let MarketTarget::Moex { secid_from, .. } = &targets[0] else {
             panic!("a share with one code is a MOEX target: {targets:?}");
         };
-        assert_eq!(*secid_from, date!(2026 - 08 - 01));
+        assert_eq!(*secid_from, Some(date!(2026 - 08 - 01)));
     }
 
     #[test]

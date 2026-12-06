@@ -42,11 +42,32 @@ const SECID: &str = "TFUND";
 /// publishes no history under it.
 const RECORDED_BOARD: &str = "SPBRU";
 
-/// Where the exchange says the fund trades, with the board it left behind.
-const BOARDS: &str = r#"{"boards":{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
-  ["TFUND","TQTF","stock","shares",0,0,"2025-01-01","2026-06-19"],
-  ["TFUND","TQBR","stock","shares",1,1,"2026-06-22","2026-12-04"]
-]}}"#;
+/// The fund's ISIN, as the catalogue records it and as the exchange states it.
+const ISIN: &str = "RU000TEST0002";
+
+/// Where the exchange says the fund trades, with the board it left behind, and
+/// the description the same answer carries — the exchange's own ISIN is what
+/// confirms that the code is this instrument's.
+const BOARDS: &str = r#"{
+  "description":{"columns":["name","title","value","type"],"data":[
+    ["SECID","Код","TFUND","string"],
+    ["ISIN","ISIN код","RU000TEST0002","string"]
+  ]},
+  "boards":{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+    ["TFUND","TQTF","stock","shares",0,0,"2025-01-01","2026-06-19"],
+    ["TFUND","TQBR","stock","shares",1,1,"2026-06-22","2026-12-04"]
+  ]}}"#;
+
+/// The exchange lists another security under this code: the ticker `T` on MOEX
+/// is not the ticker `T` a broker recorded from another venue.
+const BOARDS_ANOTHER_SECURITY: &str = r#"{
+  "description":{"columns":["name","title","value","type"],"data":[
+    ["SECID","Код","TFUND","string"],
+    ["ISIN","ISIN код","RU000OTHER001","string"]
+  ]},
+  "boards":{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+    ["TFUND","TQBR","stock","shares",1,1,"2026-06-22","2026-12-04"]
+  ]}}"#;
 
 /// Two trading days, in the shape the exchange publishes them.
 const HISTORY: &str = r#"{"history":{
@@ -65,9 +86,11 @@ const HISTORY_TQTF: &str = r#"{"history":{
 
 /// The same market listed under another engine: a well-formed answer with no
 /// board the valuation can read.
-const BOARDS_OTC_ONLY: &str = r#"{"boards":{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
-  ["TFUND","OTCBR","otc","shares",1,1,"2020-01-01","2026-12-04"]
-]}}"#;
+const BOARDS_OTC_ONLY: &str = r#"{
+  "description":{"columns":["name","value"],"data":[["ISIN","RU000TEST0002"]]},
+  "boards":{"columns":["secid","boardid","engine","market","is_traded","is_primary","history_from","history_till"],"data":[
+    ["TFUND","OTCBR","otc","shares",1,1,"2020-01-01","2026-12-04"]
+  ]}}"#;
 
 /// What the exchange answers when asked where a security is listed.
 #[derive(Clone, Copy)]
@@ -258,6 +281,8 @@ struct Setup {
     /// The day the `moex_secid` alias became this instrument's, `None` for no
     /// alias at all.
     alias_from: Option<Date>,
+    /// The ISIN the catalogue records, `None` for a record that states none.
+    recorded_isin: Option<&'static str>,
     /// What the exchange answers when asked where the fund is listed.
     boards: BoardsAnswer,
     /// A second holding in dollars, so the Central Bank's daily sheet is a
@@ -272,6 +297,7 @@ impl Default for Setup {
         Self {
             recorded_board: Some(RECORDED_BOARD),
             alias_from: Some(date!(2026 - 01 - 01)),
+            recorded_isin: Some(ISIN),
             boards: BoardsAnswer::default(),
             dollar_holding: false,
             refuse_cbr: false,
@@ -342,6 +368,22 @@ async fn fixture(setup: Setup) -> Fixture {
         })
         .await
         .expect("instrument");
+    if let Some(isin) = setup.recorded_isin {
+        services
+            .directory
+            .record_alias(iaam_app::ports::AliasUpsert {
+                namespace: iaam_core::instrument::AliasNamespace::Isin,
+                value: isin.to_owned(),
+                instrument,
+                interval: iaam_core::instrument::AliasInterval {
+                    valid_from: date!(2020 - 01 - 01),
+                    valid_to: None,
+                },
+                source: SourceId::new_random(),
+            })
+            .await
+            .expect("isin alias");
+    }
     if let Some(valid_from) = setup.alias_from {
         services
             .directory
@@ -417,10 +459,84 @@ async fn a_portfolio_sync_asks_the_board_the_exchange_names_not_the_recorded_one
     assert_eq!(moex[0].row_count, 2, "{:?}", moex[0]);
 }
 
+/// The live shape of the catalogue: a broker import records the ticker and the
+/// board it printed and no `moex_secid` alias at all. The run must still price
+/// the holding, which is what the `v0.1.13` acceptance found it did not.
 #[tokio::test]
-async fn a_holding_without_a_moex_code_is_named_rather_than_omitted() {
+async fn a_position_whose_instrument_has_only_the_broker_s_ticker_is_priced() {
     let fixture = fixture(Setup {
         alias_from: None,
+        ..Setup::default()
+    })
+    .await;
+    let outcome = sync_portfolio_market(
+        &fixture.services,
+        &principal(fixture.owner),
+        PortfolioMarketSyncRequest {
+            from: date!(2026 - 08 - 20),
+            to: date!(2026 - 08 - 21),
+        },
+    )
+    .await
+    .expect("portfolio market sync");
+
+    assert_eq!(outcome.status(), "succeeded", "{outcome:?}");
+    let moex = outcome
+        .targets
+        .iter()
+        .find(|target| matches!(target.target, MarketTarget::Moex { .. }))
+        .unwrap_or_else(|| panic!("no MOEX target: {outcome:?}"));
+    let MarketTarget::Moex { board, secid, .. } = &moex.target else {
+        unreachable!("found above")
+    };
+    assert_eq!(secid, SECID, "the ticker the broker recorded");
+    assert_eq!(board, "TQBR");
+    assert_eq!(moex.row_count, 2, "{:?}", moex.row_count);
+}
+
+/// The ticker is not a fact: the exchange states another security's ISIN for
+/// the same code. Nothing of it may be published under this instrument.
+#[tokio::test]
+async fn a_ticker_the_exchange_names_for_another_security_publishes_nothing() {
+    let fixture = fixture(Setup {
+        alias_from: None,
+        boards: BoardsAnswer::Listed(BOARDS_ANOTHER_SECURITY),
+        ..Setup::default()
+    })
+    .await;
+    let outcome = sync_portfolio_market(
+        &fixture.services,
+        &principal(fixture.owner),
+        PortfolioMarketSyncRequest {
+            from: date!(2026 - 08 - 20),
+            to: date!(2026 - 08 - 21),
+        },
+    )
+    .await
+    .expect("portfolio market sync");
+
+    assert_eq!(outcome.targets.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.targets[0].status, "skipped", "{outcome:?}");
+    assert_eq!(
+        outcome.targets[0].reason_code.as_deref(),
+        Some("isin_mismatch")
+    );
+    assert_eq!(outcome.status(), "failed", "nothing was priced");
+    let asked = fixture.exchange.urls();
+    assert!(
+        !asked.iter().any(|url| url.contains("/iss/history/")),
+        "no history was read under a code that names somebody else: {asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_holding_without_a_moex_code_is_named_rather_than_omitted() {
+    // No MOEX alias and no ISIN: the ticker cannot be confirmed against the
+    // exchange, so no code is taken from it.
+    let fixture = fixture(Setup {
+        alias_from: None,
+        recorded_board: None,
+        recorded_isin: None,
         ..Setup::default()
     })
     .await;
@@ -439,7 +555,7 @@ async fn a_holding_without_a_moex_code_is_named_rather_than_omitted() {
     assert_eq!(outcome.targets[0].status, "skipped");
     assert_eq!(
         outcome.targets[0].reason_code.as_deref(),
-        Some("no_moex_secid_alias")
+        Some("no_isin_alias")
     );
     assert_eq!(
         outcome.status(),

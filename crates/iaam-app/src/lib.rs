@@ -16,6 +16,7 @@ pub use iaam_ingest as ingest;
 
 pub mod error;
 pub mod jobs;
+pub mod moex_code;
 pub mod ports;
 pub mod scenarios;
 #[path = "scenarios/sync.rs"]

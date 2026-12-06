@@ -233,6 +233,7 @@ pub fn schedule_from_store(
     instrument: InstrumentId,
     knowledge_as_of: &str,
     offer_kinds: &BTreeMap<String, String>,
+    currencies: &BTreeMap<String, String>,
     currency_roles: Option<iaam_core::instrument::CurrencyRoles>,
 ) -> Result<Option<(iaam_core::bond::BondSchedule, String)>, AppError> {
     let instrument_id = instrument.inner().to_string();
@@ -249,14 +250,13 @@ pub fn schedule_from_store(
         .issue_terms_at_or_before(&instrument_id, MOEX_ISS_SOURCE_ID, knowledge_as_of)
         .map_err(|error| AppError::Store(error.to_string()))?;
     // The source states the face currency in its own codes (`SUR` for the
-    // rouble), and the dictionary is where those codes become money.
-    let currencies = store
-        .market_source_codes(MOEX_ISS_SOURCE_ID, "currency")
-        .map_err(|error| AppError::Store(error.to_string()))?;
+    // rouble), and the dictionary is where those codes become money. The
+    // caller reads it once for every instrument it asks about: the dictionary
+    // does not change between two rows of one report.
     let schedule = iaam_core::bond::BondSchedule {
         periods: accrual_periods_from_snapshot(&snapshot)?,
         principal_returns: principal_returns_from_snapshot(&snapshot)?,
-        initial_principal: initial_principal_from_terms(terms.as_ref(), &currencies),
+        initial_principal: initial_principal_from_terms(terms.as_ref(), currencies),
         offer_windows: offer_windows_from_snapshot(&snapshot, instrument, offer_kinds)?,
         completeness: schedule_completeness_from_row(completeness_row.as_ref()),
         default_flags: default_flags_from_terms(terms.as_ref()),
@@ -581,6 +581,7 @@ mod tests {
             instrument,
             "2026-08-28T00:00:00Z",
             &offer_kinds,
+            &BTreeMap::new(),
             Some(iaam_core::instrument::CurrencyRoles::uniform(
                 CurrencyCode::Rub,
             )),
@@ -592,6 +593,7 @@ mod tests {
             instrument,
             "2026-08-28T00:00:00Z",
             &offer_kinds,
+            &BTreeMap::new(),
             None,
         )
         .expect("acceptance schedule")

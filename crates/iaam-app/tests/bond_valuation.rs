@@ -2,7 +2,7 @@
 //!
 //! The price of a bond is a percentage of a principal that only the payment
 //! schedule and the issue terms name, and its money value includes the coupon
-//! accrued by the report date. This test runs the штатный market sync against
+//! accrued by the report date. This test runs the standard market sync against
 //! a fully synthetic issue and reads both reports back: the assets snapshot
 //! carries the money value, and the returns report values the same holding on
 //! its remaining face without counting the accrued coupon twice.
@@ -32,7 +32,6 @@ use iaam_ingest::dedup::IdentityScope;
 use iaam_ingest::operation::{OperationDates, OperationKind, PARSER_VERSION};
 use iaam_ingest::{SubmittedOperation, normalize};
 use iaam_store::SqliteStore;
-use iaam_store::reference::InstrumentRecord;
 use rust_decimal::Decimal;
 use time::Date;
 use time::macros::date;
@@ -248,7 +247,17 @@ struct Fixture {
     instrument: InstrumentId,
     contour: ContourDefinition,
     services: AppServices,
-    _directory: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = self.path.clone().into_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(file));
+        }
+    }
 }
 
 async fn fixture() -> Fixture {
@@ -303,29 +312,12 @@ async fn fixture() -> Fixture {
         .await
         .expect("instrument");
     seed_position(&services, owner, account, custody, instrument).await;
-    // The market store keeps its own catalogue row: the price row's foreign
-    // key names it, exactly as a catalogue registered by a broker sync would.
-    services
-        .market_store
-        .lock()
-        .await
-        .upsert_instrument(&InstrumentRecord {
-            id: instrument,
-            kind: Some(InstrumentKind::Bond),
-            symbol: SECID.to_owned(),
-            title: "Test bond".to_owned(),
-            currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
-            lineage: None,
-            metadata: None,
-            blocked_tca_flag: false,
-        })
-        .expect("market instrument");
     Fixture {
         owner,
         instrument,
         contour,
         services,
-        _directory: path,
+        path,
     }
 }
 
@@ -548,5 +540,158 @@ async fn an_incomplete_schedule_is_evidence_and_does_not_withhold_the_prices() {
     assert_eq!(
         holding.value, None,
         "no principal is invented for a schedule that does not prove one: {holding:?}"
+    );
+}
+
+/// The same issue, with two codes this build's dictionary has never seen: an
+/// offer wording the exchange may change (the seed itself says so) and a face
+/// currency with no row. Both parse fine; only the translation refuses.
+const UNKNOWN_CODES_BONDIZATION: &str = r#"{
+  "amortizations": {
+    "columns": ["isin", "amortdate", "facevalue", "initialfacevalue", "faceunit",
+                "valueprc", "value", "data_source", "secid", "primary_boardid"],
+    "data": [
+      ["RU000TEST0001", "2026-08-15", 1000, 1000, "RUB", 50, 500, "amortization",
+       "SU0000TEST01", "TQOB"],
+      ["RU000TEST0001", "2027-02-15", 1000, 1000, "RUB", 50, 500, "amortization",
+       "SU0000TEST01", "TQOB"]
+    ]
+  },
+  "coupons": {
+    "columns": ["isin", "coupondate", "recorddate", "startdate", "value",
+                "valueprc", "faceunit", "secid", "primary_boardid"],
+    "data": [
+      ["RU000TEST0001", "2026-08-15", "2026-08-13", "2026-02-15", 35, 7, "RUB",
+       "SU0000TEST01", "TQOB"],
+      ["RU000TEST0001", "2027-02-15", "2027-02-13", "2026-08-15", 35, 7, "RUB",
+       "SU0000TEST01", "TQOB"]
+    ]
+  },
+  "offers": {
+    "columns": ["offerdate", "offertype"],
+    "data": [["2026-12-20", "Досрочное погашение"]]
+  }
+}"#;
+
+/// `CNY` is not in the seeded currency dictionary.
+const UNKNOWN_CURRENCY_DESCRIPTION: &str = r#"{
+  "description": {
+    "columns": ["name", "value", "type"],
+    "data": [
+      ["SECID", "SU0000TEST01", "string"],
+      ["ISIN", "RU000TEST0001", "string"],
+      ["MATDATE", "2027-02-15", "date"],
+      ["INITIALFACEVALUE", "1000", "number"],
+      ["FACEUNIT", "CNY", "string"],
+      ["HASDEFAULT", "0", "boolean"],
+      ["HASTECHNICALDEFAULT", "0", "boolean"]
+    ]
+  }
+}"#;
+
+struct UnknownCodesSource;
+
+#[async_trait]
+impl OutboundHttp for UnknownCodesSource {
+    async fn send(&self, request: HttpRequest) -> Result<OutboundResponse, AppError> {
+        let url = request.url();
+        let body = if url.contains("/bondization.json") {
+            if url.contains("start=0") {
+                UNKNOWN_CODES_BONDIZATION
+            } else {
+                EMPTY_BONDIZATION
+            }
+        } else if url.contains("iss.only=description") {
+            UNKNOWN_CURRENCY_DESCRIPTION
+        } else {
+            HISTORY
+        };
+        Ok(OutboundResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            raw_hash: format!("{:064x}", body.len()),
+        })
+    }
+}
+
+/// A code the dictionary cannot translate unvalues the issue; it never
+/// withholds the prices and never writes the unknown code.
+///
+/// The publication is one transaction, so the failure had to be narrowed
+/// there: an `Invalid` translation skips only its own evidence, while a store
+/// failure still rolls everything back. Before this, a corporate issue whose
+/// offer wording the exchange changed — or one stating its face in a currency
+/// the dictionary lacks — made the whole sync answer `400` and published
+/// nothing.
+#[tokio::test]
+async fn an_unknown_source_code_skips_only_its_own_evidence_and_keeps_the_prices() {
+    let fixture = fixture().await;
+    let result = sync_market(
+        fixture.services.store.as_ref(),
+        &UnknownCodesSource,
+        sync_request(fixture.instrument),
+    )
+    .await
+    .expect("an untranslated code is not a reason to fail the run");
+    assert!(
+        result.published(),
+        "the prices the source answered for are published: {result:?}"
+    );
+
+    let store = fixture.services.market_store.lock().await;
+    let prices: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM price_observations", [], |row| {
+            row.get(0)
+        })
+        .expect("price count");
+    assert!(prices > 0, "the price observations are published");
+    let snapshots: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM schedule_snapshots", [], |row| {
+            row.get(0)
+        })
+        .expect("snapshot count");
+    assert_eq!(
+        snapshots, 0,
+        "a schedule with an untranslated code is not written"
+    );
+    let terms: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM issue_terms", [], |row| row.get(0))
+        .expect("terms count");
+    assert_eq!(
+        terms, 0,
+        "terms with an untranslated currency are not written"
+    );
+    drop(store);
+
+    let assets = asset_snapshot(
+        &fixture.services,
+        &principal(fixture.owner),
+        fixture.contour.id(),
+        Some(fixture.contour.version()),
+        date!(2026 - 08 - 26),
+        &HeldScope::None,
+    )
+    .await
+    .expect("assets")
+    .snapshot;
+    let holding = assets
+        .positions
+        .holdings
+        .iter()
+        .find(|holding| holding.instrument == fixture.instrument)
+        .expect("the bond is in the snapshot");
+    assert!(
+        matches!(
+            holding.price,
+            iaam_core::valuation::PriceDecision::Selected(_)
+        ),
+        "the price is there; what is missing is the principal: {holding:?}"
+    );
+    assert_eq!(
+        holding.value, None,
+        "no principal is invented from a code the dictionary cannot read: {holding:?}"
     );
 }

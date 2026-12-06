@@ -3433,11 +3433,13 @@ async fn read_source(
             // prices, before the one publication transaction, as ADR 0042
             // requires of every network call.
             if let MarketSource::Moex {
+                engine,
                 market,
                 secid,
                 instrument,
                 ..
             } = &request.source
+                && engine == "stock"
                 && market == "bonds"
             {
                 fetched.bond = Some(read_bond_evidence(transport, *instrument, secid).await);
@@ -3865,37 +3867,67 @@ async fn publish(
         // against together, or leaves neither (ADR 0042 point 1). An
         // incomplete schedule is still written as evidence; its verdict, not
         // its absence, keeps it out of the calculation.
+        //
+        // A source code this build's dictionary does not know is the one
+        // failure that does not sink the publication: the exchange changes
+        // offer wording, and a corporate issue may state its face in a
+        // currency the dictionary has no row for. `Invalid` therefore skips
+        // that part only — the unknown code is never written to the database —
+        // while a store failure still rolls the whole transaction back. The
+        // standalone `sync_schedule` and `sync_issue_terms` keep refusing
+        // outright: a caller that asked for the schedule alone gets its
+        // answer.
         if let Some(bond) = bond {
             let instrument = instrument.ok_or_else(|| {
                 AppError::Store(
                     "a bond schedule was read for a source with no instrument".to_owned(),
                 )
             })?;
+            let currencies = tx.market_source_codes(SCHEDULE_SOURCE_ID, "currency")?;
             if let Some(schedule) = &bond.schedule {
                 let dictionaries = ScheduleDictionaries {
                     repayment_kinds: tx
                         .market_source_codes(SCHEDULE_SOURCE_ID, "principal_repayment_kind")?,
                     offer_kinds: tx.market_source_codes(SCHEDULE_SOURCE_ID, "offer_kind")?,
-                    currencies: tx.market_source_codes(SCHEDULE_SOURCE_ID, "currency")?,
+                    currencies: currencies.clone(),
                 };
-                let rows = schedule_rows(schedule, instrument, &dictionaries)?;
-                let outcome = tx.record_schedule_snapshot(
-                    &rows.header,
-                    &rows.coupons,
-                    &rows.repayments,
-                    &rows.windows,
-                )?;
-                tx.record_schedule_completeness(
-                    &outcome.snapshot_id,
-                    true,
-                    rows.validated,
-                    rows.reason.as_deref(),
-                    &rows.pages_seen,
-                )?;
+                match schedule_rows(schedule, instrument, &dictionaries) {
+                    Ok(rows) => {
+                        let outcome = tx.record_schedule_snapshot(
+                            &rows.header,
+                            &rows.coupons,
+                            &rows.repayments,
+                            &rows.windows,
+                        )?;
+                        tx.record_schedule_completeness(
+                            &outcome.snapshot_id,
+                            true,
+                            rows.validated,
+                            rows.reason.as_deref(),
+                            &rows.pages_seen,
+                        )?;
+                    }
+                    // The translation refused a source code: keep the prices
+                    // and the run, and leave the issue unvalued rather than
+                    // valued against a schedule the dictionary cannot read.
+                    Err(error @ AppError::Invalid { .. }) => tracing::warn!(
+                        instrument = %instrument.inner(),
+                        error = %error,
+                        "bond schedule not recorded; its prices are published without it"
+                    ),
+                    Err(error) => return Err(error),
+                }
             }
             if let Some(terms) = &bond.terms {
-                let currencies = tx.market_source_codes(SCHEDULE_SOURCE_ID, "currency")?;
-                tx.record_issue_terms(&terms_row(terms, instrument, &currencies)?)?;
+                match terms_row(terms, instrument, &currencies) {
+                    Ok(row) => tx.record_issue_terms(&row)?,
+                    Err(error @ AppError::Invalid { .. }) => tracing::warn!(
+                        instrument = %instrument.inner(),
+                        error = %error,
+                        "bond issue terms not recorded; their prices are published without them"
+                    ),
+                    Err(error) => return Err(error),
+                }
             }
         }
         tx.finish_run(&run, RunOutcome::Succeeded, Some(coverage))?;

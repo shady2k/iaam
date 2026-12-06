@@ -332,8 +332,9 @@ pub(crate) struct ParsedTerms {
 ///
 /// The conditions have their own endpoint, effective axis (`effective_from`)
 /// and append-only table: they are read beside the schedule, not as a step of
-/// it, so a schedule that did not change does not record a second observation
-/// of terms that did not change either.
+/// it. Every run that reads them records an observation with its own
+/// `observed_at` — what the source said that day — and deduplication is the
+/// schedule snapshot's rule, not theirs.
 pub(crate) async fn read_terms(
     transport: &dyn OutboundHttp,
     instrument: InstrumentId,

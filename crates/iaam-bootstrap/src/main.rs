@@ -293,6 +293,10 @@ where
             ensure_private_directory(&database.path, "the instance's database")?;
             let mut store = SqliteStore::open(&database.path)?;
             iaam_app::adapters::sqlite::refresh_broker_operation_dictionaries(&mut store)?;
+            // The claim is the one command that creates a database; the
+            // dictionary it is read with is seeded here, before the first
+            // `serve` opens it, so no file exists without it.
+            iaam_app::adapters::sqlite::refresh_market_source_codes(&mut store)?;
             let admin = SqliteAdapter::new(store);
             let token = claim_owner(&admin, label).await?;
             println!("{token}");

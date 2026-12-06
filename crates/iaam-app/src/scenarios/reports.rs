@@ -1404,11 +1404,17 @@ async fn market_price_candidates(
         currency_roles.insert(*instrument, roles);
     }
 
-    let offer_kinds = {
+    // Both dictionaries are read once for the whole report: neither changes
+    // between two instruments, and asking per row would be the same reading N
+    // times.
+    let (offer_kinds, currencies) = {
         let store = services.market_store.lock().await;
-        store
-            .market_source_codes(MOEX_ISS_SOURCE_ID, "offer_kind")
-            .map_err(|error| AppError::Store(error.to_string()))?
+        let read = |domain: &str| {
+            store
+                .market_source_codes(MOEX_ISS_SOURCE_ID, domain)
+                .map_err(|error| AppError::Store(error.to_string()))
+        };
+        (read("offer_kind")?, read("currency")?)
     };
 
     let store = services.market_store.lock().await;
@@ -1445,6 +1451,7 @@ async fn market_price_candidates(
             instrument,
             &knowledge_as_of,
             &offer_kinds,
+            &currencies,
             currency_roles.get(&instrument).copied().flatten(),
         )? {
             schedules.insert(instrument, schedule);

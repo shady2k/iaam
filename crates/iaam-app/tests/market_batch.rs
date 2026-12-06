@@ -92,13 +92,17 @@ impl Default for BoardsAnswer {
 /// keeping every URL so a test can read what the run actually asked.
 struct Exchange {
     boards: BoardsAnswer,
+    /// The Central Bank's daily sheet answers a refusal: a second source fails
+    /// beside one that published.
+    refuse_cbr: bool,
     urls: std::sync::Mutex<Vec<String>>,
 }
 
 impl Exchange {
-    fn new(boards: BoardsAnswer) -> Self {
+    fn new(boards: BoardsAnswer, refuse_cbr: bool) -> Self {
         Self {
             boards,
+            refuse_cbr,
             urls: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -138,6 +142,15 @@ impl OutboundHttp for Exchange {
             HISTORY_TQTF
         } else if url.contains("/history/engines/otc/markets/shares/boards/OTCBR/securities/") {
             HISTORY
+        } else if url.contains("/scripts/XML_daily.asp") {
+            if self.refuse_cbr {
+                return Ok(OutboundResponse {
+                    status: 503,
+                    body: Vec::new(),
+                    raw_hash: format!("{:064x}", 0),
+                });
+            }
+            panic!("the daily sheet is asked only where a test makes it fail");
         } else {
             panic!("the run asked for a source this fixture does not describe: {url}");
         };
@@ -247,6 +260,11 @@ struct Setup {
     alias_from: Option<Date>,
     /// What the exchange answers when asked where the fund is listed.
     boards: BoardsAnswer,
+    /// A second holding in dollars, so the Central Bank's daily sheet is a
+    /// source of this run as well.
+    dollar_holding: bool,
+    /// The daily sheet answers a refusal.
+    refuse_cbr: bool,
 }
 
 impl Default for Setup {
@@ -255,6 +273,8 @@ impl Default for Setup {
             recorded_board: Some(RECORDED_BOARD),
             alias_from: Some(date!(2026 - 01 - 01)),
             boards: BoardsAnswer::default(),
+            dollar_holding: false,
+            refuse_cbr: false,
         }
     }
 }
@@ -276,7 +296,7 @@ async fn fixture(setup: Setup) -> Fixture {
         adapter,
         Arc::new(FixedClock(date!(2026 - 08 - 26))),
     );
-    let exchange = Arc::new(Exchange::new(setup.boards));
+    let exchange = Arc::new(Exchange::new(setup.boards, setup.refuse_cbr));
     services.http = exchange.clone();
     services.market_store = Arc::new(tokio::sync::Mutex::new(market_store));
     services
@@ -339,6 +359,26 @@ async fn fixture(setup: Setup) -> Fixture {
             .expect("alias");
     }
     seed_position(&services, owner, account, custody, instrument).await;
+    if setup.dollar_holding {
+        // A currency is not the exchange's to price, but a position in one is
+        // only worth roubles at the Central Bank's official rate: the daily
+        // sheet is a source of the run beside the fund's board.
+        let dollar = InstrumentId::new_random();
+        services
+            .directory
+            .record_instrument(InstrumentUpsert {
+                id: dollar,
+                kind: Some(InstrumentKind::Currency),
+                symbol: "USD".to_owned(),
+                title: "Dollars".to_owned(),
+                currencies: CurrencyRoles::uniform(CurrencyCode::Usd),
+                lineage: None,
+                metadata: None,
+            })
+            .await
+            .expect("dollar instrument");
+        seed_position(&services, owner, account, custody, dollar).await;
+    }
     Fixture {
         owner,
         services,
@@ -576,4 +616,49 @@ async fn a_run_starts_no_earlier_than_the_code_became_this_instrument_s() {
         "the run must start at the day the code became this instrument's: {:?}",
         history[0]
     );
+}
+
+/// One source failed while another published: the run is `partial`, and the
+/// failure is its own answer rather than a holding silently left out.
+#[tokio::test]
+async fn a_source_that_failed_beside_one_that_published_is_a_partial_run() {
+    let fixture = fixture(Setup {
+        dollar_holding: true,
+        refuse_cbr: true,
+        ..Setup::default()
+    })
+    .await;
+    let outcome = sync_portfolio_market(
+        &fixture.services,
+        &principal(fixture.owner),
+        PortfolioMarketSyncRequest {
+            from: date!(2026 - 08 - 20),
+            to: date!(2026 - 08 - 21),
+        },
+    )
+    .await
+    .expect("portfolio market sync");
+
+    assert_eq!(outcome.status(), "partial", "{outcome:?}");
+    let moex = outcome
+        .targets
+        .iter()
+        .find(|target| matches!(target.target, MarketTarget::Moex { .. }))
+        .expect("the fund is read on the exchange's board");
+    assert_eq!(moex.status, "succeeded", "{moex:?}");
+    let daily = outcome
+        .targets
+        .iter()
+        .find(|target| matches!(target.target, MarketTarget::CbrDaily))
+        .expect("a dollar position needs the official rate");
+    assert_ne!(
+        daily.status, "succeeded",
+        "the sheet answered a refusal: {daily:?}"
+    );
+    assert_eq!(
+        daily.reason_code.as_deref(),
+        Some("source_http_status"),
+        "the refusal is named: {daily:?}"
+    );
+    assert_eq!(daily.row_count, 0, "{daily:?}");
 }

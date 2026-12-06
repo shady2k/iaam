@@ -888,11 +888,11 @@ async fn the_queue_sequence_carries_the_weekend_rate_into_the_report() {
         vec![
             (date!(2026 - 08 - 21), "succeeded"),
             (date!(2026 - 08 - 22), "succeeded"),
-            (date!(2026 - 08 - 23), "partial"),
-            (date!(2026 - 08 - 24), "partial"),
+            (date!(2026 - 08 - 23), "succeeded"),
+            (date!(2026 - 08 - 24), "succeeded"),
             (date!(2026 - 08 - 25), "succeeded"),
         ],
-        "the weekend slots published nothing and Tuesday settled them"
+        "each slot is settled by the sheet the source answers it with"
     );
 
     // Sunday: Saturday's rate is carried, and the report answers.

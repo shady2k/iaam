@@ -90,6 +90,55 @@ fn rewind_later_migrations(conn: &rusqlite::Connection) {
 }
 
 #[test]
+fn version_twenty_five_preserves_redemption_and_accepts_unit_redemption() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for (version, sql) in iaam_store::schema::MIGRATIONS {
+        if version <= 25 {
+            conn.execute_batch(sql).unwrap();
+        }
+    }
+    conn.execute_batch(
+        "INSERT INTO accounts (id, owner, title, created_at) VALUES ('a', 'o', 'Account', '2026-01-01T00:00:00Z');
+         INSERT INTO instruments (id, kind, symbol, title, denomination_currency, settlement_currency, quote_currency, created_at) VALUES ('i', 'bond', 'BOND', 'Bond', 'RUB', 'RUB', 'RUB', '2026-01-01T00:00:00Z');
+         INSERT INTO events (id, owner, account, kind, effective_date, sequence, confidence, relation_kind, recorded_at, source, raw_hash, parser_version)
+         VALUES ('old', 'o', 'a', 'corporate_action', '2026-01-02', 1, 'known', 'none', '2026-01-02T00:00:00Z', 'file', 'hash', 'v1'),
+                ('new', 'o', 'a', 'corporate_action', '2026-01-02', 2, 'known', 'none', '2026-01-02T00:00:00Z', 'file', 'hash2', 'v1');
+         INSERT INTO event_corporate_action (event, action_kind, instrument, quantity, principal_returned_per_unit_value, principal_returned_per_unit_currency, effective_date)
+         VALUES ('old', 'redemption', 'i', '10', '100', 'RUB', '2026-01-02');
+         PRAGMA user_version = 25;",
+    ).unwrap();
+    migrate(&conn).unwrap();
+    let old: String = conn
+        .query_row(
+            "SELECT action_kind FROM event_corporate_action WHERE event = 'old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old, "redemption");
+    conn.execute_batch(
+        "INSERT INTO event_corporate_action (event, action_kind, instrument, quantity, posted_principal_minor, posted_principal_currency, effective_date)
+         VALUES ('new', 'unit_redemption', 'i', '3', 100, 'RUB', '2026-01-02');",
+    ).unwrap();
+    let new: String = conn
+        .query_row(
+            "SELECT action_kind FROM event_corporate_action WHERE event = 'new'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(new, "unit_redemption");
+    assert!(
+        conn.execute(
+            "UPDATE event_corporate_action SET instrument = NULL WHERE event = 'new'",
+            []
+        )
+        .is_err()
+    );
+    assert!(conn.execute("UPDATE event_corporate_action SET posted_principal_minor = NULL, posted_principal_currency = NULL WHERE event = 'new'", []).is_err());
+}
+
+#[test]
 fn version_nineteen_gains_the_broker_portfolio_snapshot_tables() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     for (version, sql) in iaam_store::schema::MIGRATIONS {

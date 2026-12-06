@@ -226,7 +226,7 @@ fn corporate_action_legs(
             quantity,
             compensation,
             ..
-        } => Ok(vec![
+        } | CorporateAction::UnitRedemption { instrument, custody, quantity, compensation, .. } => Ok(vec![
             Leg::principal(account, *instrument, *compensation),
             match custody {
                 Some(custody) => Leg::security(account, *custody, *instrument, retired(*quantity)?),

@@ -192,6 +192,17 @@ pub enum CorporateAction {
         record_date: Option<Date>,
         grounds: Option<String>,
     },
+    /// Redemption of some units while the remaining position is retained.
+    UnitRedemption {
+        instrument: InstrumentId,
+        custody: Option<CustodyId>,
+        quantity: Quantity,
+        principal_returned_per_unit: ReturnedPrincipal,
+        compensation: Money,
+        effective_date: Date,
+        record_date: Option<Date>,
+        grounds: Option<String>,
+    },
     /// Replacement: a predecessor security is exchanged for a successor security.
     ///
     /// The fields are chosen so E5 can calculate the carryover of tax basis
@@ -226,6 +237,7 @@ impl CorporateAction {
         match self {
             Self::PartialRedemption { .. } => "partial_redemption",
             Self::Redemption { .. } => "redemption",
+            Self::UnitRedemption { .. } => "unit_redemption",
             Self::Conversion { .. } => "conversion",
             Self::Split { .. } => "split",
         }
@@ -238,6 +250,7 @@ impl CorporateAction {
         match self {
             Self::PartialRedemption { effective_date, .. }
             | Self::Redemption { effective_date, .. }
+            | Self::UnitRedemption { effective_date, .. }
             | Self::Split { effective_date, .. }
             | Self::Conversion { effective_date, .. } => *effective_date,
         }
@@ -251,6 +264,7 @@ impl CorporateAction {
         match self {
             Self::PartialRedemption { record_date, .. }
             | Self::Redemption { record_date, .. }
+            | Self::UnitRedemption { record_date, .. }
             | Self::Conversion { record_date, .. } => *record_date,
             Self::Split { .. } => None,
         }

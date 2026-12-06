@@ -596,6 +596,37 @@ fn corporate_action_to_row(
                 ..base
             })
         }
+        CorporateAction::UnitRedemption {
+            instrument,
+            custody,
+            quantity,
+            principal_returned_per_unit,
+            compensation: _,
+            effective_date,
+            record_date,
+            grounds,
+        } => {
+            let (per_unit, posted) = match principal_returned_per_unit {
+                ReturnedPrincipal::PerUnit(amount) => (Some(*amount), None),
+                ReturnedPrincipal::Posted(amount) => (None, Some(*amount)),
+            };
+            Ok(CorporateActionRow {
+                action_kind: "unit_redemption".to_owned(),
+                instrument: Some(instrument.inner().to_string()),
+                custody: custody.map(|id| id.inner().to_string()),
+                quantity: Some(dec_to_text(quantity.0)),
+                principal_returned_per_unit_value: per_unit
+                    .map(|amount| dec_to_text(amount.value())),
+                principal_returned_per_unit_currency: per_unit
+                    .map(|amount| amount.currency().code().to_owned()),
+                posted_principal_minor: posted.map(|amount| amount.amount().raw()),
+                posted_principal_currency: posted.map(|amount| amount.currency().code().to_owned()),
+                effective_date: date_to_text(*effective_date),
+                record_date: record_date.map(date_to_text),
+                grounds: grounds.clone(),
+                ..base
+            })
+        }
         CorporateAction::Conversion {
             predecessor,
             successor,
@@ -1255,6 +1286,44 @@ fn corporate_action_from_row(
                     });
                 }
             },
+        },
+        "unit_redemption" => CorporateAction::UnitRedemption {
+            instrument: InstrumentId(parse_uuid(
+                field,
+                &require_str(field, row.instrument.as_deref())?,
+            )?),
+            custody,
+            quantity: Quantity(dec_from_text(
+                field,
+                &require_str(field, row.quantity.as_deref())?,
+            )?),
+            principal_returned_per_unit: match (
+                row.principal_returned_per_unit_value.as_deref(),
+                row.posted_principal_minor,
+            ) {
+                (Some(value), None) => ReturnedPrincipal::PerUnit(PerUnitAmount::new(
+                    dec_from_text(field, value)?,
+                    parse_currency(
+                        field,
+                        &require_str(field, row.principal_returned_per_unit_currency.as_deref())?,
+                    )?,
+                )),
+                (None, Some(minor)) => ReturnedPrincipal::Posted(require_money(
+                    field,
+                    Some(minor),
+                    row.posted_principal_currency.as_deref(),
+                )?),
+                _ => {
+                    return Err(StoreError::InvalidValue {
+                        field,
+                        value: "expected exactly one principal representation".to_owned(),
+                    });
+                }
+            },
+            compensation: single_leg_money(legs, LegKind::Principal)?,
+            effective_date,
+            record_date,
+            grounds: row.grounds,
         },
         "conversion" => CorporateAction::Conversion {
             predecessor: InstrumentId(parse_uuid(

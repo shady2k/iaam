@@ -561,7 +561,13 @@ pub fn parse_trades(body: &str) -> Result<Vec<ChannelOperation>, ParseError> {
 
 fn parse_account_trade(item: RawAccountTrade, raw: Value) -> ChannelOperation {
     let mut rejection = None;
-    let operation_id = required_or_reject(item.trade_id, "trade_id", &mut rejection);
+    // Finam does not guarantee `trade_id` on every execution: the live
+    // capture found rows where only `account_id`, `timestamp`, `symbol`,
+    // `side`, `size`, `price`, `accrued_interest` and `currency` are present
+    // (ALX-2965 acceptance, iaam-8bgnx). Such a row is not refused here: the
+    // identity it gets is a deterministic fallback the adapter derives from
+    // the same stable fields, so a missing broker id loses no fact.
+    let operation_id = nonempty(item.trade_id).unwrap_or_default();
     let timestamp = date_or_reject(item.timestamp, "timestamp", &mut rejection);
     let source_kind = side_or_reject(item.side, &mut rejection);
     let quantity = keep_or_reject(

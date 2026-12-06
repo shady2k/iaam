@@ -532,7 +532,12 @@ trade's own currency. The live contract settles the two bond questions: a
 bond's `price` on this endpoint is money per unit, while the portfolio quotes
 the same paper as a percentage of face, and `accrued_interest` is the whole
 trade's interest, posted once and never multiplied by the size. A commission
-arrives as its own `COMMISSION` row and is never copied into the trade. A
+arrives as its own `COMMISSION` row and is never copied into the trade. Finam
+does not print `trade_id` on every execution; a row without one is still a
+fact, and its identity is a deterministic digest of the stable fields it does
+carry (the moment, symbol, side, size, price, accrued interest and currency),
+with an occurrence suffix for rows that repeat every field — a re-read repeats
+the same keys instead of doubling the trade. A
 holding Finam splits between venues (`SYMBOL@MISX` and `SYMBOL@RUSX`) is one
 position: the venue rows are summed into one claim, while two rows on the same
 venue stay refused as an unresolvable duplicate.

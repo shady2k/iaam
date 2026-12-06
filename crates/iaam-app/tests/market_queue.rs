@@ -213,6 +213,9 @@ impl OutboundHttp for QueueSource {
                 raw_hash: RAW_HASH.to_owned(),
             });
         }
+        if url.contains("/scripts/xml_metall.asp") {
+            return Ok(OutboundResponse { status: 200, body: b"<Metall><Record Date=\"26.08.2026\" Code=\"1\"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record></Metall>".to_vec(), raw_hash: RAW_HASH.to_owned() });
+        }
         if url.contains("/scripts/XML_daily.asp") {
             let day = requested_day(&url);
             if let Some(status) = self
@@ -566,16 +569,23 @@ async fn the_central_bank_runs_before_any_position_exists() {
 
     let results = scheduler.tick(slot(date!(2026 - 08 - 26))).await;
 
-    assert_eq!(results.len(), 1, "{results:?}");
-    assert_eq!(
-        results[0].as_ref().expect("the sheet").status(),
-        "succeeded"
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(
+        results
+            .iter()
+            .all(|result| result.as_ref().is_ok_and(|run| run.status() == "succeeded"))
     );
     // The first run fetches the padding before its own day, so an instance
     // that starts after an outage holds recent rates rather than one date.
-    assert_eq!(source.count("/scripts/XML_daily.asp"), 6);
+    assert_eq!(source.count("/scripts/XML_daily.asp"), 8);
     assert_eq!(
-        requested_day(source.urls().last().expect("the last sheet")),
+        requested_day(
+            source
+                .urls()
+                .iter()
+                .rfind(|url| url.contains("/scripts/XML_daily.asp"))
+                .expect("the last sheet")
+        ),
         date!(2026 - 08 - 26),
         "the last sheet is the day the queue runs on"
     );
@@ -599,23 +609,23 @@ async fn a_missed_sheet_is_fetched_by_the_next_day() {
 
     source.refuse_daily(date!(2026 - 08 - 27), 500);
     let missed = scheduler.tick(slot(date!(2026 - 08 - 27))).await;
-    assert_eq!(missed.len(), 1, "{missed:?}");
+    assert_eq!(missed.len(), 2, "{missed:?}");
     let missed = missed[0].as_ref().expect("a refusal is an answer").status();
     assert_eq!(missed, "partial");
 
     source.allow_daily(date!(2026 - 08 - 27));
     let next = scheduler.tick(slot(date!(2026 - 08 - 28))).await;
-    assert_eq!(next.len(), 1, "{next:?}");
+    assert_eq!(next.len(), 2, "{next:?}");
     assert_eq!(next[0].as_ref().expect("the sheet").status(), "succeeded");
     let asked: Vec<Date> = source
         .urls()
         .iter()
-        .skip(source.urls().len() - 2)
+        .filter(|url| url.contains("/scripts/XML_daily.asp"))
         .map(|url| requested_day(url))
         .collect();
     assert_eq!(
-        asked,
-        vec![date!(2026 - 08 - 27), date!(2026 - 08 - 28)],
+        &asked[asked.len() - 2..],
+        &[date!(2026 - 08 - 27), date!(2026 - 08 - 28)],
         "the day that answered nothing is asked for again, then the current one"
     );
 }
@@ -646,17 +656,17 @@ async fn a_holiday_settles_when_a_later_sheet_exists() {
     // Friday's own sheet settles Thursday, so the queue covers through Friday
     // and does not stall on the day that had no sheet.
     let next = scheduler.tick(slot(date!(2026 - 08 - 28))).await;
-    assert_eq!(next.len(), 1, "{next:?}");
+    assert_eq!(next.len(), 2, "{next:?}");
     assert_eq!(next[0].as_ref().expect("the sheet").status(), "succeeded");
     let asked: Vec<Date> = source
         .urls()
         .iter()
-        .skip(source.urls().len() - 2)
+        .filter(|url| url.contains("/scripts/XML_daily.asp"))
         .map(|url| requested_day(url))
         .collect();
     assert_eq!(
-        asked,
-        vec![date!(2026 - 08 - 27), date!(2026 - 08 - 28)],
+        &asked[asked.len() - 2..],
+        &[date!(2026 - 08 - 27), date!(2026 - 08 - 28)],
         "the day that had no sheet is asked again, then the current one"
     );
 }

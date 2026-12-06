@@ -4,7 +4,7 @@
 //! and leave as strings. Domain type conversion happens at the application
 //! boundary, as with market observations.
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::{SqliteStore, StoreError, now};
@@ -113,11 +113,35 @@ impl SqliteStore {
         principal_repayments: &[PrincipalRepaymentRow],
         offer_windows: &[OfferWindowRow],
     ) -> Result<SnapshotOutcome, StoreError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_immediate_transaction(std::convert::identity, |store| {
+            store.record_schedule_snapshot_within(
+                header,
+                coupon_periods,
+                principal_repayments,
+                offer_windows,
+            )
+        })
+    }
 
-        let latest: Option<(String, String)> = transaction
+    /// Write the complete payout schedule snapshot inside the caller's
+    /// transaction.
+    ///
+    /// ADR 0042 point 1: a market publication — prices, the schedule they are
+    /// quoted against, the issue terms and the run's completion — is one
+    /// transaction. There is deliberately no self-committing variant on the
+    /// publication path: a schedule committed away from the prices it belongs
+    /// to would leave a state no run names. Called with no transaction open it
+    /// refuses, naming itself (`StoreError::NoTransaction`).
+    pub fn record_schedule_snapshot_within(
+        &mut self,
+        header: &ScheduleSnapshotRow,
+        coupon_periods: &[CouponPeriodRow],
+        principal_repayments: &[PrincipalRepaymentRow],
+        offer_windows: &[OfferWindowRow],
+    ) -> Result<SnapshotOutcome, StoreError> {
+        self.require_transaction("record_schedule_snapshot_within")?;
+        let latest: Option<(String, String)> = self
+            .conn
             .query_row(
                 "SELECT id, content_hash FROM schedule_snapshots
                  WHERE instrument_id = ?1 AND source_id = ?2
@@ -130,7 +154,6 @@ impl SqliteStore {
         if let Some((id, hash)) = latest
             && hash == header.content_hash
         {
-            transaction.commit()?;
             return Ok(SnapshotOutcome {
                 snapshot_id: id,
                 written: false,
@@ -138,7 +161,7 @@ impl SqliteStore {
         }
 
         let id = Uuid::new_v4().to_string();
-        transaction.execute(
+        self.conn.execute(
             "INSERT INTO schedule_snapshots
                  (id, instrument_id, source_id, observed_at, content_hash, recorded_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -152,7 +175,7 @@ impl SqliteStore {
             ],
         )?;
         for row in coupon_periods {
-            transaction.execute(
+            self.conn.execute(
                 "INSERT INTO schedule_coupon_periods
                      (snapshot_id, period_start, accrual_end, payment_date, record_date,
                       amount_status, amount_per_unit, amount_currency, rate_percent,
@@ -173,7 +196,7 @@ impl SqliteStore {
             )?;
         }
         for row in principal_repayments {
-            transaction.execute(
+            self.conn.execute(
                 "INSERT INTO schedule_principal_repayments
                      (snapshot_id, repayment_date, share_percent, source_kind, source_entry_id)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -187,7 +210,7 @@ impl SqliteStore {
             )?;
         }
         for row in offer_windows {
-            transaction.execute(
+            self.conn.execute(
                 "INSERT INTO schedule_offer_windows
                      (snapshot_id, execution_date, submission_start, submission_end,
                       price_percent, agent, source_kind, source_entry_id)
@@ -204,7 +227,6 @@ impl SqliteStore {
                 ],
             )?;
         }
-        transaction.commit()?;
         Ok(SnapshotOutcome {
             snapshot_id: id,
             written: true,
@@ -338,6 +360,28 @@ impl SqliteStore {
         incomplete_reason: Option<&str>,
         pages_seen: &[u32],
     ) -> Result<(), StoreError> {
+        self.with_immediate_transaction(std::convert::identity, |store| {
+            store.record_schedule_completeness_within(
+                snapshot_id,
+                fetch_exhausted,
+                structurally_validated,
+                incomplete_reason,
+                pages_seen,
+            )
+        })
+    }
+
+    /// Record the three assertions about snapshot completeness inside the
+    /// caller's transaction.
+    pub fn record_schedule_completeness_within(
+        &mut self,
+        snapshot_id: &str,
+        fetch_exhausted: bool,
+        structurally_validated: bool,
+        incomplete_reason: Option<&str>,
+        pages_seen: &[u32],
+    ) -> Result<(), StoreError> {
+        self.require_transaction("record_schedule_completeness_within")?;
         let pages = pages_seen
             .iter()
             .map(u32::to_string)
@@ -372,6 +416,15 @@ impl SqliteStore {
     /// recording the same `observed_at` again is the same observation,
     /// not a correction. A correction arrives with a new `observed_at`.
     pub fn record_issue_terms(&mut self, row: &IssueTermsRow) -> Result<(), StoreError> {
+        self.with_immediate_transaction(std::convert::identity, |store| {
+            store.record_issue_terms_within(row)
+        })
+    }
+
+    /// Record an observation of the issuance conditions inside the caller's
+    /// transaction.
+    pub fn record_issue_terms_within(&mut self, row: &IssueTermsRow) -> Result<(), StoreError> {
+        self.require_transaction("record_issue_terms_within")?;
         self.conn.execute(
             "INSERT OR IGNORE INTO issue_terms
                  (instrument_id, source_id, observed_at, effective_from, maturity_date,

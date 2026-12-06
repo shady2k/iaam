@@ -12,6 +12,10 @@ use crate::ports::{
     Store, StoreTx, SyncRefusalFilter, TxResult,
 };
 use crate::scenarios::coverage_gap;
+use crate::scenarios::schedule::{
+    ParsedSchedule, ParsedTerms, SOURCE_ID as SCHEDULE_SOURCE_ID, ScheduleDictionaries,
+    read_schedule, read_terms, schedule_rows, terms_row,
+};
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
 use iaam_core::event::correction::{Supersession, resolve_supersession};
 use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
@@ -3219,6 +3223,7 @@ pub enum MarketSource {
         instrument: InstrumentId,
     },
     CbrDaily,
+    CbrGold,
     CbrDynamic {
         cbr_currency_id: String,
         to: iaam_core::money::CurrencyCode,
@@ -3287,7 +3292,11 @@ const PARTIAL_SHEET_ABSENT: &str = "source_sheet_absent";
 /// One source read, before any of it is published.
 enum Read {
     /// What the source said, and the range it proves.
-    Fetched(Fetched),
+    ///
+    /// Boxed: a bond read carries the parsed schedule and issue terms beside
+    /// the price rows, and the enum is otherwise sized by the widest variant
+    /// for every source, including the ones that carry a single page.
+    Fetched(Box<Fetched>),
     /// The read stopped early: nothing is published, and the code says why.
     Refused { code: &'static str, detail: String },
 }
@@ -3296,6 +3305,23 @@ struct Fetched {
     publication: Publication,
     coverage: Coverage,
     raw_hash: String,
+    /// The catalogue identity the rows name, for a MOEX series.
+    instrument: Option<InstrumentId>,
+    /// The schedule and issue terms a bond's price is quoted against.
+    ///
+    /// Present only for a bond series; the price publication does not need
+    /// them, and a reader of the quotation does.
+    bond: Option<BondEvidence>,
+}
+
+/// What a bond series' run read beside its prices.
+///
+/// Both halves are optional: a source that fails one of them provides no
+/// evidence for it, and the issue stays unvalued rather than valued against a
+/// guessed principal.
+struct BondEvidence {
+    schedule: Option<ParsedSchedule>,
+    terms: Option<ParsedTerms>,
 }
 
 impl Read {
@@ -3365,25 +3391,18 @@ pub async fn sync_market(
         }
     };
     let fetched = match read {
-        Read::Fetched(fetched) => fetched,
+        Read::Fetched(fetched) => *fetched,
         Read::Refused { code, detail } => return partial(store, &handle, code, detail).await,
     };
-    let rows = match publish(
-        store,
-        &handle,
-        fetched.raw_hash,
-        fetched.publication,
-        fetched.coverage,
-    )
-    .await
-    {
+    let covered = fetched.coverage;
+    let rows = match publish(store, &handle, fetched).await {
         Ok(rows) => rows,
         Err(error) => return Err(fail_run(store, &handle, error).await),
     };
     Ok(MarketSyncResult {
         outcome: RunOutcome::Succeeded,
         rows,
-        covered: Some(fetched.coverage),
+        covered: Some(covered),
         reason_code: None,
     })
 }
@@ -3397,16 +3416,73 @@ async fn read_source(
     transport: &dyn crate::ports::OutboundHttp,
     request: &MarketSyncRequest,
 ) -> Result<Read, AppError> {
-    match &request.source {
+    let read = match &request.source {
         MarketSource::Moex { .. } => read_moex(transport, request).await,
         // The daily sheet answers one date, so reaching a range means asking
         // for every business day of it: the sheet of a day the instance
         // missed while it was down is fetched by the run that follows.
         MarketSource::CbrDaily => read_cbr_daily(transport, request).await,
-        MarketSource::CbrDynamic { .. } | MarketSource::CbrKeyRate => {
+        MarketSource::CbrDynamic { .. } | MarketSource::CbrGold | MarketSource::CbrKeyRate => {
             read_one(transport, request).await
         }
+    }?;
+    match read {
+        Read::Refused { code, detail } => Ok(Read::Refused { code, detail }),
+        Read::Fetched(mut fetched) => {
+            // A bond is quoted as a percentage of a principal that only the
+            // schedule and the issue terms name. They are read beside the
+            // prices, before the one publication transaction, as ADR 0042
+            // requires of every network call.
+            if let MarketSource::Moex {
+                engine,
+                market,
+                secid,
+                instrument,
+                ..
+            } = &request.source
+                && engine == "stock"
+                && market == "bonds"
+            {
+                fetched.bond = Some(read_bond_evidence(transport, *instrument, secid).await);
+            }
+            Ok(Read::Fetched(fetched))
+        }
     }
+}
+
+/// What a bond series' schedule and issue terms say, or why neither is known.
+async fn read_bond_evidence(
+    transport: &dyn crate::ports::OutboundHttp,
+    instrument: InstrumentId,
+    secid: &str,
+) -> BondEvidence {
+    let schedule = match read_schedule(transport, secid).await {
+        Ok(parsed) => Some(parsed),
+        // The run publishes prices, and its range is what it was asked for.
+        // A schedule the source did not answer for is absent evidence, not a
+        // reason to withhold prices the source did answer for: a guessed
+        // principal would be worse than an unvalued holding.
+        Err(error) => {
+            tracing::warn!(
+                secid,
+                error = %error,
+                "bond schedule not read; the prices are published without it"
+            );
+            None
+        }
+    };
+    let terms = match read_terms(transport, instrument, secid).await {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            tracing::warn!(
+                secid,
+                error = %error,
+                "bond issue terms not read; the prices are published without them"
+            );
+            None
+        }
+    };
+    BondEvidence { schedule, terms }
 }
 
 /// One response, one publication: a source that answers a whole range at once.
@@ -3428,6 +3504,13 @@ async fn read_one(
         Ok(parsed) => parsed,
         Err(error) => return Ok(Read::refused(PARTIAL_MALFORMED, error.to_string())),
     };
+    if matches!((&request.source, &parsed), (MarketSource::CbrGold, ParsedObservations::Fx(rows)) if rows.is_empty())
+    {
+        return Ok(Read::refused(
+            PARTIAL_SHEET_ABSENT,
+            "no gold prices in response",
+        ));
+    }
     // The answer's own days settle the coverage: the requested span is an ask,
     // not a fact about the days a CBR answer published (iaam-gteu6).
     let coverage = coverage_for(request, &parsed);
@@ -3441,11 +3524,13 @@ async fn read_one(
             accrued: accrued.iter().map(accrued_interest_row).collect(),
         },
     };
-    Ok(Read::Fetched(Fetched {
+    Ok(Read::Fetched(Box::new(Fetched {
         publication,
         coverage,
         raw_hash: response.raw_hash,
-    }))
+        instrument: instrument_of(&request.source),
+        bond: None,
+    })))
 }
 
 /// A history read, page after page.
@@ -3549,14 +3634,16 @@ async fn read_moex(
             _ => break,
         }
     }
-    Ok(Read::Fetched(Fetched {
+    Ok(Read::Fetched(Box::new(Fetched {
         publication: Publication::Prices { prices, accrued },
         coverage: Coverage {
             from: request.from,
             to: request.to,
         },
         raw_hash: page_provenance(hashes),
-    }))
+        instrument: instrument_of(&request.source),
+        bond: None,
+    })))
 }
 
 /// The CBR's daily sheet, one business day at a time.
@@ -3588,13 +3675,6 @@ async fn read_cbr_daily(
     let observed_at = iaam_market::ObservedAt(OffsetDateTime::now_utc());
     let mut day = request.from;
     while day <= request.to {
-        if matches!(
-            day.weekday(),
-            time::Weekday::Saturday | time::Weekday::Sunday
-        ) {
-            day += time::Duration::days(1);
-            continue;
-        }
         let response = transport.send(daily_request(day)).await?;
         // The same answer as another date's sheet: the source holds no sheet
         // for this day. It is neither a claim about the day nor a failure of
@@ -3638,17 +3718,7 @@ async fn read_cbr_daily(
         day += time::Duration::days(1);
     }
 
-    // The sheet's requests stop at the last business day: a weekend carries no
-    // sheet of its own, and the range it ends cannot ask one, so the boundary
-    // ends there rather than waiting for a day the source never answers.
-    let mut end = request.to;
-    while matches!(
-        end.weekday(),
-        time::Weekday::Saturday | time::Weekday::Sunday
-    ) && end > request.from
-    {
-        end -= time::Duration::days(1);
-    }
+    let end = request.to;
     // Every day below the latest sheet is settled: the archive holds everything
     // up to that date. The latest day itself is settled only by its own sheet.
     let settled_to = latest_sheet.map(|latest| {
@@ -3656,14 +3726,16 @@ async fn read_cbr_daily(
         last_own_sheet.map_or(through_latest, |own| own.max(through_latest))
     });
     match (latest_sheet, settled_to) {
-        (Some(_), Some(settled)) if settled >= end => Ok(Read::Fetched(Fetched {
+        (Some(_), Some(settled)) if settled >= end => Ok(Read::Fetched(Box::new(Fetched {
             publication: Publication::Fx(rows),
             coverage: Coverage {
                 from: request.from,
                 to: end,
             },
             raw_hash: page_provenance(hashes),
-        })),
+            instrument: instrument_of(&request.source),
+            bond: None,
+        }))),
         (Some(latest), settled) => {
             let asked = settled.map_or(request.from, |settled| settled + time::Duration::days(1));
             Ok(Read::refused(
@@ -3675,6 +3747,18 @@ async fn read_cbr_daily(
             PARTIAL_MALFORMED,
             "no business day in the requested range".to_owned(),
         )),
+    }
+}
+
+/// The catalogue identity a read names, for a MOEX series.
+fn instrument_of(source: &MarketSource) -> Option<InstrumentId> {
+    match source {
+        MarketSource::Moex { instrument, .. } => Some(*instrument),
+        // Gold names a currency pair series, not a catalogue instrument.
+        MarketSource::CbrDaily
+        | MarketSource::CbrDynamic { .. }
+        | MarketSource::CbrGold
+        | MarketSource::CbrKeyRate => None,
     }
 }
 
@@ -3722,7 +3806,10 @@ enum Publication {
 /// requested boundary.
 fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Coverage {
     let published_through = match (&request.source, parsed) {
-        (MarketSource::CbrDynamic { .. }, ParsedObservations::Fx(observations)) => observations
+        (
+            MarketSource::CbrDynamic { .. } | MarketSource::CbrGold,
+            ParsedObservations::Fx(observations),
+        ) => observations
             .iter()
             .map(|observation| observation.trade_date.0)
             .max()
@@ -3731,6 +3818,10 @@ fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Cov
     };
     let to = published_through.unwrap_or(request.to);
     Coverage {
+        // Only the daily sheet files one day at a time; a range source covers
+        // the span it asked for as far as it published, so a metals run that
+        // answers Thursday through Monday covers Thursday through Monday and
+        // not just its last rate date.
         from: if matches!(request.source, MarketSource::CbrDaily) {
             to
         } else {
@@ -3745,12 +3836,25 @@ fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Cov
 async fn publish(
     store: &dyn Store,
     handle: &RunHandle,
-    raw_hash: String,
-    publication: Publication,
-    coverage: Coverage,
+    fetched: Fetched,
 ) -> Result<usize, AppError> {
+    let Fetched {
+        publication,
+        coverage,
+        raw_hash,
+        instrument,
+        bond,
+    } = fetched;
     let run = handle.clone();
     let work = move |tx: &mut dyn StoreTx| -> Result<TxResult, AppError> {
+        if let Some(id) = instrument
+            && tx.instrument(id)?.is_none()
+        {
+            return Err(AppError::NotFound {
+                what: "instrument",
+                id: id.inner().to_string(),
+            });
+        }
         let written = match publication {
             Publication::Prices { prices, accrued } => {
                 tx.record_prices(&run, &raw_hash, &prices)?
@@ -3759,6 +3863,75 @@ async fn publish(
             Publication::Fx(rows) => tx.record_fx(&run, &raw_hash, &rows)?,
             Publication::KeyRates(rows) => tx.record_key_rate(&run, &raw_hash, &rows)?,
         };
+        // The schedule and the terms are what a later valuation reads for the
+        // principal and the accrued coupon. They enter the same transaction as
+        // the prices: a kill leaves the observation and what it is quoted
+        // against together, or leaves neither (ADR 0042 point 1). An
+        // incomplete schedule is still written as evidence; its verdict, not
+        // its absence, keeps it out of the calculation.
+        //
+        // A source code this build's dictionary does not know is the one
+        // failure that does not sink the publication: the exchange changes
+        // offer wording, and a corporate issue may state its face in a
+        // currency the dictionary has no row for. `Invalid` therefore skips
+        // that part only — the unknown code is never written to the database —
+        // while a store failure still rolls the whole transaction back. The
+        // standalone `sync_schedule` and `sync_issue_terms` keep refusing
+        // outright: a caller that asked for the schedule alone gets its
+        // answer.
+        if let Some(bond) = bond {
+            let instrument = instrument.ok_or_else(|| {
+                AppError::Store(
+                    "a bond schedule was read for a source with no instrument".to_owned(),
+                )
+            })?;
+            let currencies = tx.market_source_codes(SCHEDULE_SOURCE_ID, "currency")?;
+            if let Some(schedule) = &bond.schedule {
+                let dictionaries = ScheduleDictionaries {
+                    repayment_kinds: tx
+                        .market_source_codes(SCHEDULE_SOURCE_ID, "principal_repayment_kind")?,
+                    offer_kinds: tx.market_source_codes(SCHEDULE_SOURCE_ID, "offer_kind")?,
+                    currencies: currencies.clone(),
+                };
+                match schedule_rows(schedule, instrument, &dictionaries) {
+                    Ok(rows) => {
+                        let outcome = tx.record_schedule_snapshot(
+                            &rows.header,
+                            &rows.coupons,
+                            &rows.repayments,
+                            &rows.windows,
+                        )?;
+                        tx.record_schedule_completeness(
+                            &outcome.snapshot_id,
+                            true,
+                            rows.validated,
+                            rows.reason.as_deref(),
+                            &rows.pages_seen,
+                        )?;
+                    }
+                    // The translation refused a source code: keep the prices
+                    // and the run, and leave the issue unvalued rather than
+                    // valued against a schedule the dictionary cannot read.
+                    Err(error @ AppError::Invalid { .. }) => tracing::warn!(
+                        instrument = %instrument.inner(),
+                        error = %error,
+                        "bond schedule not recorded; its prices are published without it"
+                    ),
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(terms) = &bond.terms {
+                match terms_row(terms, instrument, &currencies) {
+                    Ok(row) => tx.record_issue_terms(&row)?,
+                    Err(error @ AppError::Invalid { .. }) => tracing::warn!(
+                        instrument = %instrument.inner(),
+                        error = %error,
+                        "bond issue terms not recorded; their prices are published without them"
+                    ),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         tx.finish_run(&run, RunOutcome::Succeeded, Some(coverage))?;
         Ok(Box::new(written) as TxResult)
     };
@@ -3777,10 +3950,18 @@ pub async fn sync_market_with_services(
     services: &AppServices,
     request: MarketSyncRequest,
 ) -> Result<MarketSyncResult, AppError> {
+    // Reject an unknown catalogue identity before acquiring a lease or calling
+    // the source. Broker snapshots do not themselves register instruments.
+    if let MarketSource::Moex { instrument, .. } = &request.source
+        && services.directory.instrument(*instrument).await?.is_none()
+    {
+        return Err(AppError::NotFound {
+            what: "instrument",
+            id: instrument.inner().to_string(),
+        });
+    }
     // The main connection, not the market one: publication is one transaction
-    // with everything else a request writes (ADR 0042 point 1). The market
-    // handle keeps the reads that consult the series, which this scenario does
-    // not perform.
+    // with everything else a request writes (ADR 0042 point 1).
     sync_market(services.store.as_ref(), services.http.as_ref(), request).await
 }
 
@@ -3802,6 +3983,7 @@ fn request_for(source: &MarketSource, from: Date, to: Date) -> HttpRequest {
             start: 0,
         }),
         MarketSource::CbrDaily => daily_request(to),
+        MarketSource::CbrGold => iaam_market::cbr::metals_request(from, to),
         MarketSource::CbrDynamic {
             cbr_currency_id, ..
         } => dynamic_request(from, to, cbr_currency_id),
@@ -3852,6 +4034,12 @@ fn parse_response(
                 .map(ParsedObservations::Fx)
                 .map_err(|error| AppError::Store(error.to_string()))
         }
+        MarketSource::CbrGold => {
+            let body = iaam_market::cbr::fx::decode_cp1251(body);
+            iaam_market::cbr::fx::parse_gold(&body, observed_at)
+                .map(ParsedObservations::Fx)
+                .map_err(|error| AppError::Store(error.to_string()))
+        }
         MarketSource::CbrDynamic {
             cbr_currency_id, ..
         } => {
@@ -3880,6 +4068,11 @@ fn series_for(source: &MarketSource) -> SeriesKey {
             source_id: "cbr".to_owned(),
             dataset: "fx".to_owned(),
             series_key: iaam_market::cbr::fx::CBR_DAILY_SERIES.to_owned(),
+        },
+        MarketSource::CbrGold => SeriesKey {
+            source_id: "cbr".to_owned(),
+            dataset: "fx".to_owned(),
+            series_key: "XAU:RUB".to_owned(),
         },
         MarketSource::CbrDynamic {
             cbr_currency_id,
@@ -4299,8 +4492,294 @@ mod market_tests {
         SeriesKey {
             source_id: "cbr".to_owned(),
             dataset: "fx".to_owned(),
-            series_key: "daily".to_owned(),
+            series_key: iaam_market::cbr::fx::CBR_DAILY_SERIES.to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn revised_daily_run_proves_only_its_pair_and_interval() {
+        let disk = Disk::new();
+        let transport = ScriptedTransport::new(|request: &HttpRequest| {
+            let day = requested_day(&request.url());
+            let sheet = if day == date!(2026 - 08 - 23) {
+                date!(2026 - 08 - 22)
+            } else {
+                day
+            };
+            (200, daily_sheet_for(sheet))
+        });
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDaily,
+                from: date!(2026 - 08 - 22),
+                to: date!(2026 - 08 - 24),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "succeeded");
+        let reader = disk.reader();
+        let knowledge = "9999-12-31T23:59:59Z";
+        assert!(
+            reader
+                .cbr_carry_evidenced(
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 22),
+                    date!(2026 - 08 - 23),
+                    knowledge
+                )
+                .unwrap()
+        );
+        assert!(
+            !reader
+                .cbr_carry_evidenced(
+                    ("XAU", "RUB"),
+                    date!(2026 - 08 - 22),
+                    date!(2026 - 08 - 23),
+                    knowledge
+                )
+                .unwrap()
+        );
+        assert!(
+            !reader
+                .cbr_carry_evidenced(
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 22),
+                    date!(2026 - 08 - 25),
+                    knowledge
+                )
+                .unwrap()
+        );
+    }
+
+    /// The shape of the evidence the weekend carry rests on: a run asked for
+    /// Thursday through Monday answers a sheet of its own for the working days
+    /// and the latest sheet for the weekend, and its coverage names the whole
+    /// span it settled.
+    #[tokio::test]
+    async fn a_thursday_to_monday_run_covers_the_weekend_from_the_friday_sheet() {
+        let disk = Disk::new();
+        let transport = ScriptedTransport::new(|request: &HttpRequest| {
+            let day = requested_day(&request.url());
+            // Saturday and Sunday have no sheet of their own: the source answers
+            // the one it holds last, Friday's.
+            let sheet = if day == date!(2026 - 08 - 22) || day == date!(2026 - 08 - 23) {
+                date!(2026 - 08 - 21)
+            } else {
+                day
+            };
+            (200, daily_sheet_for(sheet))
+        });
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDaily,
+                from: date!(2026 - 08 - 20),
+                to: date!(2026 - 08 - 24),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "succeeded", "{result:?}");
+        assert_eq!(
+            result.covered,
+            Some(Coverage {
+                from: date!(2026 - 08 - 20),
+                to: date!(2026 - 08 - 24),
+            }),
+            "the coverage names every day the run settled"
+        );
+        assert_eq!(
+            transport.asked().len(),
+            5,
+            "one request per calendar day of the range"
+        );
+        let reader = disk.reader();
+        let knowledge = "9999-12-31T23:59:59Z";
+        for weekend in [date!(2026 - 08 - 22), date!(2026 - 08 - 23)] {
+            assert!(
+                reader
+                    .cbr_carry_evidenced(("USD", "RUB"), date!(2026 - 08 - 21), weekend, knowledge)
+                    .expect("weekend evidence"),
+                "Friday's rate is carried over {weekend}, evidenced by the run's coverage"
+            );
+            assert!(
+                !reader
+                    .cbr_carry_evidenced(("XAU", "RUB"), date!(2026 - 08 - 21), weekend, knowledge)
+                    .expect("gold evidence"),
+                "a currency's weekend evidence says nothing about gold"
+            );
+        }
+    }
+
+    /// A range of weekend days alone cannot settle: the source answers the
+    /// sheet it holds last, which is dated before the range, and no later sheet
+    /// exists to prove those days had none. The run says so instead of
+    /// publishing the earlier sheet under the weekend's dates.
+    #[tokio::test]
+    async fn a_weekend_only_range_is_refused_without_a_sheet_of_its_own() {
+        let disk = Disk::new();
+        let transport =
+            ScriptedTransport::new(|_: &HttpRequest| (200, daily_sheet_for(date!(2026 - 08 - 21))));
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDaily,
+                from: date!(2026 - 08 - 22),
+                to: date!(2026 - 08 - 23),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "partial", "{result:?}");
+        assert_eq!(
+            result.reason_code,
+            Some("source_sheet_absent"),
+            "{result:?}"
+        );
+        assert_eq!(result.rows, 0);
+        assert_eq!(result.covered, None, "no day of the range was settled");
+        assert!(
+            !disk
+                .reader()
+                .cbr_carry_evidenced(
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 21),
+                    date!(2026 - 08 - 22),
+                    "9999-12-31T23:59:59Z"
+                )
+                .expect("weekend evidence"),
+            "a refused run is not evidence of anything"
+        );
+    }
+
+    #[tokio::test]
+    async fn gold_sync_publishes_per_gram_and_refuses_ambiguous_quotes() {
+        let disk = Disk::new();
+        let valid = br#"<Metall><Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record></Metall>"#;
+        let request = || MarketSyncRequest {
+            source: MarketSource::CbrGold,
+            from: date!(2026 - 12 - 05),
+            to: date!(2026 - 12 - 05),
+        };
+        let transport = FixtureTransport {
+            body: valid.to_vec(),
+            status: 200,
+        };
+        assert_eq!(
+            sync_market(&disk.adapter, &transport, request())
+                .await
+                .expect("sync")
+                .status(),
+            "succeeded"
+        );
+        let reader = disk.reader();
+        let rows = reader
+            .fx_between(
+                "cbr",
+                "fx",
+                "XAU",
+                "RUB",
+                iaam_store::market::MarketWindow {
+                    from: "2026-12-05",
+                    to: "2026-12-05",
+                    knowledge_as_of: "9999-12-31T23:59:59Z",
+                },
+            )
+            .expect("read");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].nominal, 1);
+        assert_eq!(rows[0].unit_rate, "5000.00");
+        let bad = FixtureTransport {
+            body: String::from_utf8(valid.to_vec())
+                .unwrap()
+                .replace("<Sell>5000,00", "<Sell>5001,00")
+                .into_bytes(),
+            status: 200,
+        };
+        let refused = sync_market(&disk.adapter, &bad, request())
+            .await
+            .expect("refusal");
+        assert_eq!(refused.status(), "partial");
+        assert_eq!(refused.reason_code, Some("malformed_response"));
+
+        // One divergent date costs that date alone: the source's other days
+        // are exact and are published.
+        let mixed = br#"<Metall>
+            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="05.12.2026" Code="1"><Buy>5002,00</Buy><Sell>5001,00</Sell></Record>
+        </Metall>"#;
+        let transport = FixtureTransport {
+            body: mixed.to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrGold,
+                from: date!(2026 - 12 - 04),
+                to: date!(2026 - 12 - 05),
+            },
+        )
+        .await
+        .expect("the unambiguous date");
+        assert_eq!(result.status(), "succeeded");
+        assert_eq!(result.rows, 1, "only the date that names one price");
+    }
+
+    /// A metals answer is a range: it names every date it published, so its
+    /// coverage runs from the requested start to the last published date — a
+    /// run that covered only its own last date would leave every earlier day
+    /// looking unpublished.
+    #[tokio::test]
+    async fn a_gold_range_run_covers_from_the_requested_start() {
+        let disk = Disk::new();
+        let body = br#"<Metall>
+            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="05.12.2026" Code="1"><Buy>5001,00</Buy><Sell>5001,00</Sell></Record>
+            <Record Date="07.12.2026" Code="1"><Buy>5002,00</Buy><Sell>5002,00</Sell></Record>
+        </Metall>"#;
+        let transport = FixtureTransport {
+            body: body.to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrGold,
+                from: date!(2026 - 12 - 04),
+                to: date!(2026 - 12 - 07),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "succeeded");
+        assert_eq!(result.rows, 3);
+        assert_eq!(
+            result.covered,
+            Some(Coverage {
+                from: date!(2026 - 12 - 04),
+                to: date!(2026 - 12 - 07),
+            }),
+            "the span the answer settled, not its last date twice"
+        );
+        let complete = disk
+            .reader()
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("XAU", "RUB"),
+                date!(2026 - 12 - 04),
+                "9999-12-31T23:59:59Z",
+            )
+            .expect("boundary");
+        assert_eq!(complete, Some(date!(2026 - 12 - 07)));
     }
 
     #[tokio::test]
@@ -4743,6 +5222,8 @@ mod market_tests {
             vec![
                 date!(2026 - 08 - 20),
                 date!(2026 - 08 - 21),
+                date!(2026 - 08 - 22),
+                date!(2026 - 08 - 23),
                 date!(2026 - 08 - 24)
             ],
             "the missed Friday is fetched again, and the range continues from it"
@@ -4865,7 +5346,12 @@ mod market_tests {
             .collect();
         assert_eq!(
             days,
-            vec!["2026-02-20".to_owned(), "2026-02-24".to_owned()],
+            vec![
+                "2026-02-20".to_owned(),
+                "2026-02-21".to_owned(),
+                "2026-02-22".to_owned(),
+                "2026-02-24".to_owned()
+            ],
             "the holiday's answer carries no rates of its own day"
         );
         assert_eq!(
@@ -4928,13 +5414,15 @@ mod market_tests {
         let asked: Vec<Date> = transport
             .asked()
             .iter()
-            .skip(2)
+            .skip(4)
             .map(|url| requested_day(url))
             .collect();
         assert_eq!(
             asked,
             vec![
                 date!(2026 - 02 - 20),
+                date!(2026 - 02 - 21),
+                date!(2026 - 02 - 22),
                 date!(2026 - 02 - 23),
                 date!(2026 - 02 - 24)
             ],
@@ -4990,16 +5478,13 @@ mod market_tests {
         );
     }
 
-    /// A weekend carries no sheet of its own, and the source is not asked for
-    /// one: the range ends at the last business day it covers.
+    /// Weekend sheets are requested and retained by their effective date.
     #[tokio::test]
-    async fn a_weekend_tail_ends_the_range_at_the_last_business_day() {
+    async fn a_weekend_tail_requests_each_effective_date() {
         let disk = Disk::new();
         let transport = ScriptedTransport::new(|request: &HttpRequest| {
             (200, daily_sheet_for(requested_day(&request.url())))
         });
-        // Friday is the last business day of the range; Saturday and Sunday are
-        // the queue's own days, not sheets.
         let result = sync_market(
             &disk.adapter,
             &transport,
@@ -5017,14 +5502,10 @@ mod market_tests {
             result.covered,
             Some(Coverage {
                 from: date!(2026 - 08 - 24),
-                to: date!(2026 - 08 - 28),
+                to: date!(2026 - 08 - 30),
             })
         );
-        assert_eq!(
-            transport.asked().len(),
-            5,
-            "one request per business day, none for the weekend"
-        );
+        assert_eq!(transport.asked().len(), 7, "one request per calendar day");
     }
 
     /// The first page of a long history is a full page: taking it for the
@@ -5257,8 +5738,8 @@ mod market_tests {
     #[tokio::test]
     async fn a_refused_publication_closes_the_run_and_the_lease_is_free_again() {
         let disk = Disk::new();
-        // The request names an instrument the store does not know, so the
-        // price row fails its foreign key inside the publication transaction.
+        // The low-level entry point rechecks the catalogue in the publication
+        // transaction, even if the identity disappeared during the read.
         let instrument = InstrumentId::new_random();
         let transport = FixtureTransport {
             body: include_bytes!("../../../../tests/fixtures/market/moex-iss-history-sber.json")
@@ -5280,14 +5761,20 @@ mod market_tests {
             .await
             .expect_err("the store refuses a price naming an unknown instrument");
         assert!(
-            matches!(&error, AppError::Store(reason) if reason.contains("FOREIGN KEY")),
-            "the failure is the store's own: {error:?}"
+            matches!(
+                &error,
+                AppError::NotFound {
+                    what: "instrument",
+                    ..
+                }
+            ),
+            "the missing instrument is identified: {error:?}"
         );
 
         let (status, errors) = latest_run(&disk);
         assert_eq!(status, "failed", "the run is closed as failed");
         assert!(
-            errors.contains("FOREIGN KEY"),
+            errors.contains("not found: instrument"),
             "the run records why it failed: {errors}"
         );
         let prices: i64 = disk

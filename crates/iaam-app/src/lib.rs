@@ -73,16 +73,17 @@ pub struct AppServices {
     /// Blocking operations are not performed directly in the async handler.
     ///
     /// **Not where a fetched series is published.** Market sync takes its lease
-    /// and then publishes prices, accrued interest and the run's completion
-    /// through [`Store::transact`] on the main connection, so a kill inside the
-    /// publication leaves nothing and a reader never sees half of a response
-    /// (ADR 0042 point 1). A page written through this handle would have to be
-    /// committed on its own — the partial publication the decision removed — and
-    /// the store refuses that: its `*_within` page and run writes run only inside
-    /// a caller's transaction and answer `StoreError::NoTransaction` outside one.
-    /// What still writes here is the schedule sync, whose snapshot methods carry
-    /// their own transactions; moving it onto the main connection is work of its
-    /// own.
+    /// and then publishes prices, accrued interest, the payment schedule, the
+    /// issue terms and the run's completion through [`Store::transact`] on the
+    /// main connection, so a kill inside the publication leaves nothing and a
+    /// reader never sees half of a response (ADR 0042 point 1). A page written
+    /// through this handle would have to be committed on its own — the partial
+    /// publication the decision removed — and the store refuses that: its
+    /// `*_within` page, run and schedule writes run only inside a caller's
+    /// transaction and answer `StoreError::NoTransaction` outside one.
+    /// What still writes here is the standalone schedule scenario
+    /// (`scenarios::schedule::sync_schedule` and `sync_issue_terms`), whose
+    /// snapshot methods carry their own transactions.
     pub market_store: Arc<tokio::sync::Mutex<MarketStore>>,
     /// The source profiles this deployment reads institutions' exports with.
     ///

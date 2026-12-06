@@ -57,6 +57,11 @@ pub enum FinamError {
     /// no row for Finam, which is a fault of this build, not of the request.
     #[error("the outbound gateway refused the Finam call: {reason}")]
     Gateway { reason: String },
+    /// Another iaam process holds the endpoint's lifetime lock.
+    #[error(
+        "broker endpoint {endpoint} is owned by another iaam process; use that process or stop it before retrying"
+    )]
+    EndpointOwned { endpoint: &'static str },
     /// The process-level egress switch or the instance's tally refused before
     /// the transport. This is operational configuration, not an adapter bug.
     #[error("the Finam request cannot leave this machine: {reason}")]
@@ -87,6 +92,9 @@ pub enum FinamError {
         "Finam transactions answer for a single day reached the request limit; the interval cannot be proven complete"
     )]
     PartialResponse,
+    /// The requested trade window reached the page limit.
+    #[error("Finam trade history reached the request limit; narrow the diagnostic date range")]
+    PartialTradesResponse,
     #[error("successful response does not match the JSON schema")]
     MalformedResponse,
 }
@@ -201,6 +209,107 @@ impl FinamClient {
         Ok(serde_json::json!({ "transactions": transactions }).to_string())
     }
 
+    /// Read one short, inclusive UTC date range of trade history for contract inspection.
+    /// A full page cannot establish coverage, so the caller must narrow the range.
+    pub async fn get_trades(
+        &self,
+        account_id: &str,
+        from: Date,
+        to: Date,
+        allowance: &RequestAllowance,
+    ) -> Result<String, FinamError> {
+        validate_account_id(account_id)?;
+        if from > to {
+            return Ok(serde_json::json!({ "trades": [] }).to_string());
+        }
+        let query = self.history_query(from, to)?;
+        let (body, _) = self
+            .get_account(account_id, "/trades", &query, allowance)
+            .await?;
+        let value: Value =
+            serde_json::from_str(&body).map_err(|_| FinamError::MalformedResponse)?;
+        let trades = value
+            .get("trades")
+            .and_then(Value::as_array)
+            .ok_or(FinamError::MalformedResponse)?;
+        if trades.len() >= usize::try_from(self.transactions_limit).unwrap_or(usize::MAX) {
+            return Err(FinamError::PartialTradesResponse);
+        }
+        Ok(body)
+    }
+
+    /// The trades of one date interval, whole, as one JSON body with the
+    /// endpoint's own `trades` list. The endpoint publishes the same limit
+    /// and no continuation as the transactions endpoint, so the interval
+    /// splits in halves exactly as [`Self::transactions_interval`] does and
+    /// only a single day that still reaches the limit is refused.
+    pub async fn get_trades_interval(
+        &self,
+        account_id: &str,
+        from: Date,
+        to: Date,
+        allowance: &RequestAllowance,
+    ) -> Result<String, FinamError> {
+        validate_account_id(account_id)?;
+        let trades = self
+            .trades_interval(account_id, from, to, allowance)
+            .await?;
+        Ok(serde_json::json!({ "trades": trades }).to_string())
+    }
+
+    fn trades_interval<'a>(
+        &'a self,
+        account_id: &'a str,
+        from: Date,
+        to: Date,
+        allowance: &'a RequestAllowance,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, FinamError>> + Send + 'a>> {
+        Box::pin(async move {
+            if from > to {
+                return Ok(Vec::new());
+            }
+            let trades = self.trades_page(account_id, from, to, allowance).await?;
+            let limit = usize::try_from(self.transactions_limit).unwrap_or(usize::MAX);
+            if trades.len() < limit {
+                return Ok(trades);
+            }
+            let whole_days = (to - from).whole_days();
+            if whole_days == 0 {
+                return Err(FinamError::PartialTradesResponse);
+            }
+            let middle = from + time::Duration::days(whole_days / 2);
+            let mut merged = self
+                .trades_interval(account_id, from, middle, allowance)
+                .await?;
+            let after_middle = middle.next_day().ok_or(FinamError::PartialTradesResponse)?;
+            let rest = self
+                .trades_interval(account_id, after_middle, to, allowance)
+                .await?;
+            merged.extend(rest);
+            Ok(merged)
+        })
+    }
+
+    async fn trades_page(
+        &self,
+        account_id: &str,
+        from: Date,
+        to: Date,
+        allowance: &RequestAllowance,
+    ) -> Result<Vec<Value>, FinamError> {
+        let query = self.history_query(from, to)?;
+        let (body, _) = self
+            .get_account(account_id, "/trades", &query, allowance)
+            .await?;
+        let value: Value =
+            serde_json::from_str(&body).map_err(|_| FinamError::MalformedResponse)?;
+        let trades = value
+            .get("trades")
+            .and_then(Value::as_array)
+            .ok_or(FinamError::MalformedResponse)?;
+        Ok(trades.clone())
+    }
+
     /// Return the raw body of the asset's description (`GET
     /// /v1/assets/{symbol}`): the instrument as Finam itself names it, the
     /// ISIN among the fields. The symbol is sent exactly one path segment,
@@ -295,14 +404,7 @@ impl FinamClient {
         to: Date,
         allowance: &RequestAllowance,
     ) -> Result<Vec<Value>, FinamError> {
-        // An unrepresentable day after `to` has no whole instant range to
-        // name; the interval cannot be proven complete, and is refused.
-        let end = to.next_day().ok_or(FinamError::PartialResponse)?;
-        let query = [
-            ("interval.start_time", rfc3339_midnight(from)),
-            ("interval.end_time", rfc3339_midnight(end)),
-            ("limit", self.transactions_limit.to_string()),
-        ];
+        let query = self.history_query(from, to)?;
         let (body, _) = self
             .get_account(account_id, "/transactions", &query, allowance)
             .await?;
@@ -313,6 +415,19 @@ impl FinamClient {
             .and_then(Value::as_array)
             .ok_or(FinamError::MalformedResponse)?;
         Ok(transactions.clone())
+    }
+
+    fn history_query(
+        &self,
+        from: Date,
+        to: Date,
+    ) -> Result<[(&'static str, String); 3], FinamError> {
+        let end = to.next_day().ok_or(FinamError::PartialResponse)?;
+        Ok([
+            ("interval.start_time", rfc3339_midnight(from)),
+            ("interval.end_time", rfc3339_midnight(end)),
+            ("limit", self.transactions_limit.to_string()),
+        ])
     }
 
     /// The account ids the access sees, from `POST /v1/sessions/details`.
@@ -645,6 +760,9 @@ fn lifetime_of(value: &Value) -> Option<Duration> {
 /// usually cut it already), then the owner's secret, which no layer before
 /// this one knows to look for.
 fn classify_refusal(error: GatewayError, secret: &str, token: Option<&str>) -> FinamError {
+    if let GatewayError::BrokerEndpointOwned { endpoint, .. } = error {
+        return FinamError::EndpointOwned { endpoint };
+    }
     if error.is_broker_egress_refusal() {
         return FinamError::EgressRefused {
             reason: error.to_string(),
@@ -1087,6 +1205,132 @@ mod tests {
             transactions.path(),
             "/v1/accounts/invented-account/transactions",
             "the policy check still sees the real path"
+        );
+    }
+
+    #[tokio::test]
+    async fn trade_history_refuses_a_full_page_instead_of_claiming_coverage() {
+        let page = serde_json::json!({"trades": vec![serde_json::json!({}); 1_000]}).to_string();
+        let endpoint = Arc::new(
+            Scripted::answering(200)
+                .then(200, &session_answer(JWT_ONE))
+                .then(200, &page),
+        );
+        let (client, _time) = client_over(BUDGETS, &endpoint);
+        assert_eq!(
+            client
+                .get_trades(
+                    "invented-account",
+                    date!(2026 - 03 - 01),
+                    date!(2026 - 03 - 01),
+                    &RequestAllowance::new(10),
+                )
+                .await,
+            Err(FinamError::PartialTradesResponse)
+        );
+    }
+
+    /// A trades endpoint whose multi-day answers fill the page and whose
+    /// single-day answers do not: the interval must split down to days and
+    /// merge every day exactly once.
+    struct SplitTrades;
+
+    impl Transport for SplitTrades {
+        async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            if request.url() == "https://api.finam.ru/v1/sessions" {
+                return Ok(response(200, &session_answer(JWT_ONE)));
+            }
+            let (start, end) = asked_interval(&request.url());
+            let trades = if (end - start).whole_days() == 1 {
+                serde_json::json!({
+                    "trades": [{ "trade_id": format!("day-{}", start.date()) }]
+                })
+            } else {
+                serde_json::json!({
+                    "trades": [
+                        { "trade_id": "page-left" },
+                        { "trade_id": "page-right" },
+                    ]
+                })
+            };
+            Ok(response(200, &trades.to_string()))
+        }
+    }
+
+    /// A trades answer that always fills the page, whatever the interval.
+    struct FullTrades;
+
+    impl Transport for FullTrades {
+        async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            if request.url() == "https://api.finam.ru/v1/sessions" {
+                return Ok(response(200, &session_answer(JWT_ONE)));
+            }
+            let trades = serde_json::json!({
+                "trades": [
+                    { "trade_id": "page-left" },
+                    { "trade_id": "page-right" },
+                ]
+            });
+            Ok(response(200, &trades.to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn trade_history_splits_a_full_page_and_keeps_every_day_once() {
+        let time = FakeTime::new();
+        let client = client_with_transport(BUDGETS, SplitTrades, &time, 2);
+        let body = client
+            .get_trades_interval(
+                "Main",
+                date!(2024 - 01 - 01),
+                date!(2024 - 01 - 03),
+                &iaam_http::RequestAllowance::new(20),
+            )
+            .await
+            .expect("the interval splits down to days");
+
+        let merged: serde_json::Value = serde_json::from_str(&body).expect("merged body");
+        let ids: Vec<&str> = merged["trades"]
+            .as_array()
+            .expect("merged trades")
+            .iter()
+            .map(|trade| trade["trade_id"].as_str().expect("trade id"))
+            .collect();
+        assert_eq!(
+            ids,
+            ["day-2024-01-01", "day-2024-01-02", "day-2024-01-03"],
+            "each day appears once, in order, and none is lost"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_single_day_trades_page_is_refused_instead_of_truncated() {
+        let time = FakeTime::new();
+        let client = client_with_transport(BUDGETS, FullTrades, &time, 2);
+        let allowance = iaam_http::RequestAllowance::new(20);
+
+        assert_eq!(
+            client
+                .get_trades_interval(
+                    "Main",
+                    date!(2024 - 01 - 01),
+                    date!(2024 - 01 - 01),
+                    &allowance,
+                )
+                .await,
+            Err(FinamError::PartialTradesResponse)
+        );
+        assert_eq!(
+            client
+                .get_trades_interval(
+                    "Main",
+                    date!(2024 - 01 - 05),
+                    date!(2024 - 01 - 01),
+                    &allowance,
+                )
+                .await
+                .expect("an empty range asks nothing"),
+            r#"{"trades":[]}"#
         );
     }
 

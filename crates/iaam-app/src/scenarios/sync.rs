@@ -3219,6 +3219,7 @@ pub enum MarketSource {
         instrument: InstrumentId,
     },
     CbrDaily,
+    CbrGold,
     CbrDynamic {
         cbr_currency_id: String,
         to: iaam_core::money::CurrencyCode,
@@ -3403,7 +3404,7 @@ async fn read_source(
         // for every business day of it: the sheet of a day the instance
         // missed while it was down is fetched by the run that follows.
         MarketSource::CbrDaily => read_cbr_daily(transport, request).await,
-        MarketSource::CbrDynamic { .. } | MarketSource::CbrKeyRate => {
+        MarketSource::CbrDynamic { .. } | MarketSource::CbrGold | MarketSource::CbrKeyRate => {
             read_one(transport, request).await
         }
     }
@@ -3428,6 +3429,13 @@ async fn read_one(
         Ok(parsed) => parsed,
         Err(error) => return Ok(Read::refused(PARTIAL_MALFORMED, error.to_string())),
     };
+    if matches!((&request.source, &parsed), (MarketSource::CbrGold, ParsedObservations::Fx(rows)) if rows.is_empty())
+    {
+        return Ok(Read::refused(
+            PARTIAL_SHEET_ABSENT,
+            "no gold prices in response",
+        ));
+    }
     // The answer's own days settle the coverage: the requested span is an ask,
     // not a fact about the days a CBR answer published (iaam-gteu6).
     let coverage = coverage_for(request, &parsed);
@@ -3588,13 +3596,6 @@ async fn read_cbr_daily(
     let observed_at = iaam_market::ObservedAt(OffsetDateTime::now_utc());
     let mut day = request.from;
     while day <= request.to {
-        if matches!(
-            day.weekday(),
-            time::Weekday::Saturday | time::Weekday::Sunday
-        ) {
-            day += time::Duration::days(1);
-            continue;
-        }
         let response = transport.send(daily_request(day)).await?;
         // The same answer as another date's sheet: the source holds no sheet
         // for this day. It is neither a claim about the day nor a failure of
@@ -3638,17 +3639,7 @@ async fn read_cbr_daily(
         day += time::Duration::days(1);
     }
 
-    // The sheet's requests stop at the last business day: a weekend carries no
-    // sheet of its own, and the range it ends cannot ask one, so the boundary
-    // ends there rather than waiting for a day the source never answers.
-    let mut end = request.to;
-    while matches!(
-        end.weekday(),
-        time::Weekday::Saturday | time::Weekday::Sunday
-    ) && end > request.from
-    {
-        end -= time::Duration::days(1);
-    }
+    let end = request.to;
     // Every day below the latest sheet is settled: the archive holds everything
     // up to that date. The latest day itself is settled only by its own sheet.
     let settled_to = latest_sheet.map(|latest| {
@@ -3722,7 +3713,10 @@ enum Publication {
 /// requested boundary.
 fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Coverage {
     let published_through = match (&request.source, parsed) {
-        (MarketSource::CbrDynamic { .. }, ParsedObservations::Fx(observations)) => observations
+        (
+            MarketSource::CbrDynamic { .. } | MarketSource::CbrGold,
+            ParsedObservations::Fx(observations),
+        ) => observations
             .iter()
             .map(|observation| observation.trade_date.0)
             .max()
@@ -3731,6 +3725,10 @@ fn coverage_for(request: &MarketSyncRequest, parsed: &ParsedObservations) -> Cov
     };
     let to = published_through.unwrap_or(request.to);
     Coverage {
+        // Only the daily sheet files one day at a time; a range source covers
+        // the span it asked for as far as it published, so a metals run that
+        // answers Thursday through Monday covers Thursday through Monday and
+        // not just its last rate date.
         from: if matches!(request.source, MarketSource::CbrDaily) {
             to
         } else {
@@ -3802,6 +3800,7 @@ fn request_for(source: &MarketSource, from: Date, to: Date) -> HttpRequest {
             start: 0,
         }),
         MarketSource::CbrDaily => daily_request(to),
+        MarketSource::CbrGold => iaam_market::cbr::metals_request(from, to),
         MarketSource::CbrDynamic {
             cbr_currency_id, ..
         } => dynamic_request(from, to, cbr_currency_id),
@@ -3852,6 +3851,12 @@ fn parse_response(
                 .map(ParsedObservations::Fx)
                 .map_err(|error| AppError::Store(error.to_string()))
         }
+        MarketSource::CbrGold => {
+            let body = iaam_market::cbr::fx::decode_cp1251(body);
+            iaam_market::cbr::fx::parse_gold(&body, observed_at)
+                .map(ParsedObservations::Fx)
+                .map_err(|error| AppError::Store(error.to_string()))
+        }
         MarketSource::CbrDynamic {
             cbr_currency_id, ..
         } => {
@@ -3880,6 +3885,11 @@ fn series_for(source: &MarketSource) -> SeriesKey {
             source_id: "cbr".to_owned(),
             dataset: "fx".to_owned(),
             series_key: iaam_market::cbr::fx::CBR_DAILY_SERIES.to_owned(),
+        },
+        MarketSource::CbrGold => SeriesKey {
+            source_id: "cbr".to_owned(),
+            dataset: "fx".to_owned(),
+            series_key: "XAU:RUB".to_owned(),
         },
         MarketSource::CbrDynamic {
             cbr_currency_id,
@@ -4299,8 +4309,294 @@ mod market_tests {
         SeriesKey {
             source_id: "cbr".to_owned(),
             dataset: "fx".to_owned(),
-            series_key: "daily".to_owned(),
+            series_key: iaam_market::cbr::fx::CBR_DAILY_SERIES.to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn revised_daily_run_proves_only_its_pair_and_interval() {
+        let disk = Disk::new();
+        let transport = ScriptedTransport::new(|request: &HttpRequest| {
+            let day = requested_day(&request.url());
+            let sheet = if day == date!(2026 - 08 - 23) {
+                date!(2026 - 08 - 22)
+            } else {
+                day
+            };
+            (200, daily_sheet_for(sheet))
+        });
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDaily,
+                from: date!(2026 - 08 - 22),
+                to: date!(2026 - 08 - 24),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "succeeded");
+        let reader = disk.reader();
+        let knowledge = "9999-12-31T23:59:59Z";
+        assert!(
+            reader
+                .cbr_carry_evidenced(
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 22),
+                    date!(2026 - 08 - 23),
+                    knowledge
+                )
+                .unwrap()
+        );
+        assert!(
+            !reader
+                .cbr_carry_evidenced(
+                    ("XAU", "RUB"),
+                    date!(2026 - 08 - 22),
+                    date!(2026 - 08 - 23),
+                    knowledge
+                )
+                .unwrap()
+        );
+        assert!(
+            !reader
+                .cbr_carry_evidenced(
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 22),
+                    date!(2026 - 08 - 25),
+                    knowledge
+                )
+                .unwrap()
+        );
+    }
+
+    /// The shape of the evidence the weekend carry rests on: a run asked for
+    /// Thursday through Monday answers a sheet of its own for the working days
+    /// and the latest sheet for the weekend, and its coverage names the whole
+    /// span it settled.
+    #[tokio::test]
+    async fn a_thursday_to_monday_run_covers_the_weekend_from_the_friday_sheet() {
+        let disk = Disk::new();
+        let transport = ScriptedTransport::new(|request: &HttpRequest| {
+            let day = requested_day(&request.url());
+            // Saturday and Sunday have no sheet of their own: the source answers
+            // the one it holds last, Friday's.
+            let sheet = if day == date!(2026 - 08 - 22) || day == date!(2026 - 08 - 23) {
+                date!(2026 - 08 - 21)
+            } else {
+                day
+            };
+            (200, daily_sheet_for(sheet))
+        });
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDaily,
+                from: date!(2026 - 08 - 20),
+                to: date!(2026 - 08 - 24),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "succeeded", "{result:?}");
+        assert_eq!(
+            result.covered,
+            Some(Coverage {
+                from: date!(2026 - 08 - 20),
+                to: date!(2026 - 08 - 24),
+            }),
+            "the coverage names every day the run settled"
+        );
+        assert_eq!(
+            transport.asked().len(),
+            5,
+            "one request per calendar day of the range"
+        );
+        let reader = disk.reader();
+        let knowledge = "9999-12-31T23:59:59Z";
+        for weekend in [date!(2026 - 08 - 22), date!(2026 - 08 - 23)] {
+            assert!(
+                reader
+                    .cbr_carry_evidenced(("USD", "RUB"), date!(2026 - 08 - 21), weekend, knowledge)
+                    .expect("weekend evidence"),
+                "Friday's rate is carried over {weekend}, evidenced by the run's coverage"
+            );
+            assert!(
+                !reader
+                    .cbr_carry_evidenced(("XAU", "RUB"), date!(2026 - 08 - 21), weekend, knowledge)
+                    .expect("gold evidence"),
+                "a currency's weekend evidence says nothing about gold"
+            );
+        }
+    }
+
+    /// A range of weekend days alone cannot settle: the source answers the
+    /// sheet it holds last, which is dated before the range, and no later sheet
+    /// exists to prove those days had none. The run says so instead of
+    /// publishing the earlier sheet under the weekend's dates.
+    #[tokio::test]
+    async fn a_weekend_only_range_is_refused_without_a_sheet_of_its_own() {
+        let disk = Disk::new();
+        let transport =
+            ScriptedTransport::new(|_: &HttpRequest| (200, daily_sheet_for(date!(2026 - 08 - 21))));
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrDaily,
+                from: date!(2026 - 08 - 22),
+                to: date!(2026 - 08 - 23),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "partial", "{result:?}");
+        assert_eq!(
+            result.reason_code,
+            Some("source_sheet_absent"),
+            "{result:?}"
+        );
+        assert_eq!(result.rows, 0);
+        assert_eq!(result.covered, None, "no day of the range was settled");
+        assert!(
+            !disk
+                .reader()
+                .cbr_carry_evidenced(
+                    ("USD", "RUB"),
+                    date!(2026 - 08 - 21),
+                    date!(2026 - 08 - 22),
+                    "9999-12-31T23:59:59Z"
+                )
+                .expect("weekend evidence"),
+            "a refused run is not evidence of anything"
+        );
+    }
+
+    #[tokio::test]
+    async fn gold_sync_publishes_per_gram_and_refuses_ambiguous_quotes() {
+        let disk = Disk::new();
+        let valid = br#"<Metall><Record Date="05.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record></Metall>"#;
+        let request = || MarketSyncRequest {
+            source: MarketSource::CbrGold,
+            from: date!(2026 - 12 - 05),
+            to: date!(2026 - 12 - 05),
+        };
+        let transport = FixtureTransport {
+            body: valid.to_vec(),
+            status: 200,
+        };
+        assert_eq!(
+            sync_market(&disk.adapter, &transport, request())
+                .await
+                .expect("sync")
+                .status(),
+            "succeeded"
+        );
+        let reader = disk.reader();
+        let rows = reader
+            .fx_between(
+                "cbr",
+                "fx",
+                "XAU",
+                "RUB",
+                iaam_store::market::MarketWindow {
+                    from: "2026-12-05",
+                    to: "2026-12-05",
+                    knowledge_as_of: "9999-12-31T23:59:59Z",
+                },
+            )
+            .expect("read");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].nominal, 1);
+        assert_eq!(rows[0].unit_rate, "5000.00");
+        let bad = FixtureTransport {
+            body: String::from_utf8(valid.to_vec())
+                .unwrap()
+                .replace("<Sell>5000,00", "<Sell>5001,00")
+                .into_bytes(),
+            status: 200,
+        };
+        let refused = sync_market(&disk.adapter, &bad, request())
+            .await
+            .expect("refusal");
+        assert_eq!(refused.status(), "partial");
+        assert_eq!(refused.reason_code, Some("malformed_response"));
+
+        // One divergent date costs that date alone: the source's other days
+        // are exact and are published.
+        let mixed = br#"<Metall>
+            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="05.12.2026" Code="1"><Buy>5002,00</Buy><Sell>5001,00</Sell></Record>
+        </Metall>"#;
+        let transport = FixtureTransport {
+            body: mixed.to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrGold,
+                from: date!(2026 - 12 - 04),
+                to: date!(2026 - 12 - 05),
+            },
+        )
+        .await
+        .expect("the unambiguous date");
+        assert_eq!(result.status(), "succeeded");
+        assert_eq!(result.rows, 1, "only the date that names one price");
+    }
+
+    /// A metals answer is a range: it names every date it published, so its
+    /// coverage runs from the requested start to the last published date — a
+    /// run that covered only its own last date would leave every earlier day
+    /// looking unpublished.
+    #[tokio::test]
+    async fn a_gold_range_run_covers_from_the_requested_start() {
+        let disk = Disk::new();
+        let body = br#"<Metall>
+            <Record Date="04.12.2026" Code="1"><Buy>5000,00</Buy><Sell>5000,00</Sell></Record>
+            <Record Date="05.12.2026" Code="1"><Buy>5001,00</Buy><Sell>5001,00</Sell></Record>
+            <Record Date="07.12.2026" Code="1"><Buy>5002,00</Buy><Sell>5002,00</Sell></Record>
+        </Metall>"#;
+        let transport = FixtureTransport {
+            body: body.to_vec(),
+            status: 200,
+        };
+        let result = sync_market(
+            &disk.adapter,
+            &transport,
+            MarketSyncRequest {
+                source: MarketSource::CbrGold,
+                from: date!(2026 - 12 - 04),
+                to: date!(2026 - 12 - 07),
+            },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(result.status(), "succeeded");
+        assert_eq!(result.rows, 3);
+        assert_eq!(
+            result.covered,
+            Some(Coverage {
+                from: date!(2026 - 12 - 04),
+                to: date!(2026 - 12 - 07),
+            }),
+            "the span the answer settled, not its last date twice"
+        );
+        let complete = disk
+            .reader()
+            .fx_complete_through_at_or_before(
+                "cbr",
+                "fx",
+                ("XAU", "RUB"),
+                date!(2026 - 12 - 04),
+                "9999-12-31T23:59:59Z",
+            )
+            .expect("boundary");
+        assert_eq!(complete, Some(date!(2026 - 12 - 07)));
     }
 
     #[tokio::test]
@@ -4743,6 +5039,8 @@ mod market_tests {
             vec![
                 date!(2026 - 08 - 20),
                 date!(2026 - 08 - 21),
+                date!(2026 - 08 - 22),
+                date!(2026 - 08 - 23),
                 date!(2026 - 08 - 24)
             ],
             "the missed Friday is fetched again, and the range continues from it"
@@ -4865,7 +5163,12 @@ mod market_tests {
             .collect();
         assert_eq!(
             days,
-            vec!["2026-02-20".to_owned(), "2026-02-24".to_owned()],
+            vec![
+                "2026-02-20".to_owned(),
+                "2026-02-21".to_owned(),
+                "2026-02-22".to_owned(),
+                "2026-02-24".to_owned()
+            ],
             "the holiday's answer carries no rates of its own day"
         );
         assert_eq!(
@@ -4928,13 +5231,15 @@ mod market_tests {
         let asked: Vec<Date> = transport
             .asked()
             .iter()
-            .skip(2)
+            .skip(4)
             .map(|url| requested_day(url))
             .collect();
         assert_eq!(
             asked,
             vec![
                 date!(2026 - 02 - 20),
+                date!(2026 - 02 - 21),
+                date!(2026 - 02 - 22),
                 date!(2026 - 02 - 23),
                 date!(2026 - 02 - 24)
             ],
@@ -4990,16 +5295,13 @@ mod market_tests {
         );
     }
 
-    /// A weekend carries no sheet of its own, and the source is not asked for
-    /// one: the range ends at the last business day it covers.
+    /// Weekend sheets are requested and retained by their effective date.
     #[tokio::test]
-    async fn a_weekend_tail_ends_the_range_at_the_last_business_day() {
+    async fn a_weekend_tail_requests_each_effective_date() {
         let disk = Disk::new();
         let transport = ScriptedTransport::new(|request: &HttpRequest| {
             (200, daily_sheet_for(requested_day(&request.url())))
         });
-        // Friday is the last business day of the range; Saturday and Sunday are
-        // the queue's own days, not sheets.
         let result = sync_market(
             &disk.adapter,
             &transport,
@@ -5017,14 +5319,10 @@ mod market_tests {
             result.covered,
             Some(Coverage {
                 from: date!(2026 - 08 - 24),
-                to: date!(2026 - 08 - 28),
+                to: date!(2026 - 08 - 30),
             })
         );
-        assert_eq!(
-            transport.asked().len(),
-            5,
-            "one request per business day, none for the weekend"
-        );
+        assert_eq!(transport.asked().len(), 7, "one request per calendar day");
     }
 
     /// The first page of a long history is a full page: taking it for the

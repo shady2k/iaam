@@ -343,6 +343,21 @@ mod tests {
         }
     }
 
+    fn sample_unit_redemption() -> CorporateAction {
+        CorporateAction::UnitRedemption {
+            instrument: InstrumentId::new_random(),
+            custody: Some(CustodyId::new_random()),
+            quantity: Quantity(dec("40")),
+            principal_returned_per_unit: crate::money::ReturnedPrincipal::PerUnit(per_unit(
+                "250.0000",
+            )),
+            compensation: rub(1_000_000),
+            effective_date: date!(2026 - 10 - 01),
+            record_date: None,
+            grounds: None,
+        }
+    }
+
     fn sample_conversion() -> CorporateAction {
         CorporateAction::Conversion {
             predecessor: InstrumentId::new_random(),
@@ -391,6 +406,7 @@ mod tests {
         for action in [
             sample_partial_redemption(),
             sample_redemption(),
+            sample_unit_redemption(),
             sample_conversion(),
         ] {
             let text = serde_json::to_string(&action).unwrap();
@@ -408,6 +424,7 @@ mod tests {
             "partial_redemption"
         );
         assert_eq!(sample_redemption().discriminant(), "redemption");
+        assert_eq!(sample_unit_redemption().discriminant(), "unit_redemption");
         assert_eq!(sample_conversion().discriminant(), "conversion");
     }
 
@@ -421,6 +438,10 @@ mod tests {
             date!(2026 - 06 - 15)
         );
         assert_eq!(sample_redemption().effective_date(), date!(2026 - 12 - 15));
+        assert_eq!(
+            sample_unit_redemption().effective_date(),
+            date!(2026 - 10 - 01)
+        );
         assert_eq!(sample_conversion().effective_date(), date!(2026 - 09 - 01));
     }
 

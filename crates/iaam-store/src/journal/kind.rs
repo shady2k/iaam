@@ -570,63 +570,45 @@ fn corporate_action_to_row(
             custody,
             quantity,
             principal_returned_per_unit,
-            compensation: _,
             effective_date,
             record_date,
             grounds,
-        } => {
-            let (per_unit, posted) = match principal_returned_per_unit {
-                ReturnedPrincipal::PerUnit(amount) => (Some(*amount), None),
-                ReturnedPrincipal::Posted(amount) => (None, Some(*amount)),
-            };
-            Ok(CorporateActionRow {
-                action_kind: "redemption".to_owned(),
-                instrument: Some(instrument.inner().to_string()),
-                custody: custody.map(|id| id.inner().to_string()),
-                quantity: Some(dec_to_text(quantity.0)),
-                principal_returned_per_unit_value: per_unit
-                    .map(|amount| dec_to_text(amount.value())),
-                principal_returned_per_unit_currency: per_unit
-                    .map(|amount| amount.currency().code().to_owned()),
-                posted_principal_minor: posted.map(|amount| amount.amount().raw()),
-                posted_principal_currency: posted.map(|amount| amount.currency().code().to_owned()),
-                effective_date: date_to_text(*effective_date),
-                record_date: record_date.map(date_to_text),
-                grounds: grounds.clone(),
-                ..base
-            })
-        }
+            ..
+        } => redemption_row(
+            "redemption",
+            base,
+            RedemptionColumns {
+                instrument,
+                custody,
+                quantity,
+                principal_returned_per_unit,
+                effective_date: *effective_date,
+                record_date: *record_date,
+                grounds,
+            },
+        ),
         CorporateAction::UnitRedemption {
             instrument,
             custody,
             quantity,
             principal_returned_per_unit,
-            compensation: _,
             effective_date,
             record_date,
             grounds,
-        } => {
-            let (per_unit, posted) = match principal_returned_per_unit {
-                ReturnedPrincipal::PerUnit(amount) => (Some(*amount), None),
-                ReturnedPrincipal::Posted(amount) => (None, Some(*amount)),
-            };
-            Ok(CorporateActionRow {
-                action_kind: "unit_redemption".to_owned(),
-                instrument: Some(instrument.inner().to_string()),
-                custody: custody.map(|id| id.inner().to_string()),
-                quantity: Some(dec_to_text(quantity.0)),
-                principal_returned_per_unit_value: per_unit
-                    .map(|amount| dec_to_text(amount.value())),
-                principal_returned_per_unit_currency: per_unit
-                    .map(|amount| amount.currency().code().to_owned()),
-                posted_principal_minor: posted.map(|amount| amount.amount().raw()),
-                posted_principal_currency: posted.map(|amount| amount.currency().code().to_owned()),
-                effective_date: date_to_text(*effective_date),
-                record_date: record_date.map(date_to_text),
-                grounds: grounds.clone(),
-                ..base
-            })
-        }
+            ..
+        } => redemption_row(
+            "unit_redemption",
+            base,
+            RedemptionColumns {
+                instrument,
+                custody,
+                quantity,
+                principal_returned_per_unit,
+                effective_date: *effective_date,
+                record_date: *record_date,
+                grounds,
+            },
+        ),
         CorporateAction::Conversion {
             predecessor,
             successor,
@@ -1170,6 +1152,47 @@ fn coverage_gap_from_detail(detail: CoverageGapDetail) -> Result<EventKind, Stor
     })
 }
 
+/// The columns a redemption and a unit redemption share.
+///
+/// The two facts differ in what the quantity means — the whole position
+/// against some of it — and in nothing a row stores, so one function writes
+/// both and the `action_kind` is the only thing that tells them apart.
+struct RedemptionColumns<'a> {
+    instrument: &'a InstrumentId,
+    custody: &'a Option<CustodyId>,
+    quantity: &'a Quantity,
+    principal_returned_per_unit: &'a ReturnedPrincipal,
+    effective_date: Date,
+    record_date: Option<Date>,
+    grounds: &'a Option<String>,
+}
+
+fn redemption_row(
+    action_kind: &'static str,
+    base: CorporateActionRow,
+    columns: RedemptionColumns<'_>,
+) -> Result<CorporateActionRow, StoreError> {
+    let (per_unit, posted) = match columns.principal_returned_per_unit {
+        ReturnedPrincipal::PerUnit(amount) => (Some(*amount), None),
+        ReturnedPrincipal::Posted(amount) => (None, Some(*amount)),
+    };
+    Ok(CorporateActionRow {
+        action_kind: action_kind.to_owned(),
+        instrument: Some(columns.instrument.inner().to_string()),
+        custody: columns.custody.map(|id| id.inner().to_string()),
+        quantity: Some(dec_to_text(columns.quantity.0)),
+        principal_returned_per_unit_value: per_unit.map(|amount| dec_to_text(amount.value())),
+        principal_returned_per_unit_currency: per_unit
+            .map(|amount| amount.currency().code().to_owned()),
+        posted_principal_minor: posted.map(|amount| amount.amount().raw()),
+        posted_principal_currency: posted.map(|amount| amount.currency().code().to_owned()),
+        effective_date: date_to_text(columns.effective_date),
+        record_date: columns.record_date.map(date_to_text),
+        grounds: columns.grounds.clone(),
+        ..base
+    })
+}
+
 fn corporate_action_from_row(
     row: CorporateActionRow,
     legs: &[Leg],
@@ -1186,7 +1209,8 @@ fn corporate_action_from_row(
         .as_deref()
         .map(|d| date_from_text(field, d))
         .transpose()?;
-    let action = match row.action_kind.as_str() {
+    let action_kind = row.action_kind.as_str();
+    let action = match action_kind {
         "partial_redemption" => CorporateAction::PartialRedemption {
             instrument: InstrumentId(parse_uuid(
                 field,
@@ -1220,17 +1244,8 @@ fn corporate_action_from_row(
                 row.allocation_algorithm,
             )?,
         },
-        "redemption" => CorporateAction::Redemption {
-            instrument: InstrumentId(parse_uuid(
-                field,
-                &require_str(field, row.instrument.as_deref())?,
-            )?),
-            custody,
-            quantity: Quantity(dec_from_text(
-                field,
-                &require_str(field, row.quantity.as_deref())?,
-            )?),
-            principal_returned_per_unit: match (
+        "redemption" | "unit_redemption" => {
+            let principal_returned_per_unit = match (
                 row.principal_returned_per_unit_value.as_deref(),
                 row.posted_principal_minor,
             ) {
@@ -1252,12 +1267,40 @@ fn corporate_action_from_row(
                         value: "expected exactly one principal representation".to_owned(),
                     });
                 }
-            },
-            compensation: single_leg_money(legs, LegKind::Principal)?,
-            effective_date,
-            record_date,
-            grounds: row.grounds,
-        },
+            };
+            let instrument = InstrumentId(parse_uuid(
+                field,
+                &require_str(field, row.instrument.as_deref())?,
+            )?);
+            let quantity = Quantity(dec_from_text(
+                field,
+                &require_str(field, row.quantity.as_deref())?,
+            )?);
+            let compensation = single_leg_money(legs, LegKind::Principal)?;
+            if action_kind == "unit_redemption" {
+                CorporateAction::UnitRedemption {
+                    instrument,
+                    custody,
+                    quantity,
+                    principal_returned_per_unit,
+                    compensation,
+                    effective_date,
+                    record_date,
+                    grounds: row.grounds,
+                }
+            } else {
+                CorporateAction::Redemption {
+                    instrument,
+                    custody,
+                    quantity,
+                    principal_returned_per_unit,
+                    compensation,
+                    effective_date,
+                    record_date,
+                    grounds: row.grounds,
+                }
+            }
+        }
         "split" => CorporateAction::Split {
             instrument: InstrumentId(parse_uuid(
                 field,
@@ -1286,44 +1329,6 @@ fn corporate_action_from_row(
                     });
                 }
             },
-        },
-        "unit_redemption" => CorporateAction::UnitRedemption {
-            instrument: InstrumentId(parse_uuid(
-                field,
-                &require_str(field, row.instrument.as_deref())?,
-            )?),
-            custody,
-            quantity: Quantity(dec_from_text(
-                field,
-                &require_str(field, row.quantity.as_deref())?,
-            )?),
-            principal_returned_per_unit: match (
-                row.principal_returned_per_unit_value.as_deref(),
-                row.posted_principal_minor,
-            ) {
-                (Some(value), None) => ReturnedPrincipal::PerUnit(PerUnitAmount::new(
-                    dec_from_text(field, value)?,
-                    parse_currency(
-                        field,
-                        &require_str(field, row.principal_returned_per_unit_currency.as_deref())?,
-                    )?,
-                )),
-                (None, Some(minor)) => ReturnedPrincipal::Posted(require_money(
-                    field,
-                    Some(minor),
-                    row.posted_principal_currency.as_deref(),
-                )?),
-                _ => {
-                    return Err(StoreError::InvalidValue {
-                        field,
-                        value: "expected exactly one principal representation".to_owned(),
-                    });
-                }
-            },
-            compensation: single_leg_money(legs, LegKind::Principal)?,
-            effective_date,
-            record_date,
-            grounds: row.grounds,
         },
         "conversion" => CorporateAction::Conversion {
             predecessor: InstrumentId(parse_uuid(
@@ -2811,6 +2816,47 @@ mod tests {
             Leg::security(f.account, f.custody, f.instrument, qty("-3")),
         ];
         events.push(posted);
+
+        // --- CorporateAction: UnitRedemption — some units, the rest retained
+        events.push(f.event(
+            EventKind::CorporateAction {
+                action: CorporateAction::UnitRedemption {
+                    instrument: f.instrument,
+                    custody: Some(f.custody),
+                    quantity: qty("4"),
+                    principal_returned_per_unit: iaam_core::money::ReturnedPrincipal::PerUnit(
+                        per_unit("100000"),
+                    ),
+                    compensation: rub(400_000),
+                    effective_date: date!(2026 - 12 - 15),
+                    record_date: Some(date!(2026 - 12 - 13)),
+                    grounds: Some("fund redemption notice".to_owned()),
+                },
+            },
+            vec![
+                Leg::principal(f.account, f.instrument, rub(400_000)),
+                Leg::security(f.account, f.custody, f.instrument, qty("-4")),
+            ],
+        ));
+
+        let mut posted_unit = events.last().unwrap().clone();
+        if let EventKind::CorporateAction {
+            action:
+                CorporateAction::UnitRedemption {
+                    custody,
+                    principal_returned_per_unit,
+                    ..
+                },
+        } = &mut posted_unit.kind
+        {
+            *custody = None;
+            *principal_returned_per_unit =
+                iaam_core::money::ReturnedPrincipal::Posted(rub(400_000));
+        }
+        for leg in &mut posted_unit.legs {
+            leg.custody = None;
+        }
+        events.push(posted_unit);
 
         // A manually recorded split has no ISS identity and no legs.
         events.push(f.event(

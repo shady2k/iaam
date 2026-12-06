@@ -203,6 +203,76 @@ mod tests {
         ));
     }
 
+    fn unit_redemption_action(instrument: InstrumentId, units: u64) -> CorporateAction {
+        use crate::money::{CurrencyCode, Money, PerUnitAmount, PostedMinor, ReturnedPrincipal};
+        CorporateAction::UnitRedemption {
+            instrument,
+            custody: None,
+            quantity: Quantity(Dec::new(Decimal::from(units))),
+            principal_returned_per_unit: ReturnedPrincipal::PerUnit(PerUnitAmount::new(
+                Dec::new(Decimal::from(1_000)),
+                CurrencyCode::Rub,
+            )),
+            compensation: Money::new(PostedMinor::new(100_000 * units as i64), CurrencyCode::Rub),
+            effective_date: date!(2026 - 02 - 01),
+            record_date: None,
+            grounds: None,
+        }
+    }
+
+    fn redemption_action(instrument: InstrumentId, units: u64) -> CorporateAction {
+        use crate::money::{CurrencyCode, Money, PerUnitAmount, PostedMinor, ReturnedPrincipal};
+        CorporateAction::Redemption {
+            instrument,
+            custody: None,
+            quantity: Quantity(Dec::new(Decimal::from(units))),
+            principal_returned_per_unit: ReturnedPrincipal::PerUnit(PerUnitAmount::new(
+                Dec::new(Decimal::from(1_000)),
+                CurrencyCode::Rub,
+            )),
+            compensation: Money::new(PostedMinor::new(100_000 * units as i64), CurrencyCode::Rub),
+            effective_date: date!(2026 - 03 - 01),
+            record_date: None,
+            grounds: None,
+        }
+    }
+
+    #[test]
+    fn a_partial_unit_redemption_leaves_the_instrument_active_until_nothing_remains() {
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+
+        let mut opening_event = opening(instrument, Dec::new(Decimal::from(10)));
+        opening_event.account = account;
+        opening_event.order = EffectiveOrder::new(date!(2026 - 01 - 01), 0);
+
+        let mut partial = opening_event.clone();
+        partial.id = EventId::new_random();
+        partial.order = EffectiveOrder::new(date!(2026 - 02 - 01), 1);
+        partial.kind = EventKind::CorporateAction {
+            action: unit_redemption_action(instrument, 4),
+        };
+
+        let active = active_instruments(&[opening_event.clone(), partial.clone()]).unwrap();
+        assert!(
+            active.contains(&instrument),
+            "six of ten units remain: the fund is still held"
+        );
+
+        let mut rest = opening_event.clone();
+        rest.id = EventId::new_random();
+        rest.order = EffectiveOrder::new(date!(2026 - 03 - 01), 2);
+        rest.kind = EventKind::CorporateAction {
+            action: redemption_action(instrument, 6),
+        };
+
+        let active = active_instruments(&[opening_event, partial, rest]).unwrap();
+        assert!(
+            !active.contains(&instrument),
+            "nothing remains, so the instrument is inactive"
+        );
+    }
+
     fn opening(instrument: InstrumentId, quantity: Dec) -> Event {
         Event {
             id: EventId::new_random(),

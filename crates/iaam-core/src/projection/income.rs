@@ -851,6 +851,35 @@ mod tests {
         )
     }
 
+    fn unit_redemption(
+        account: AccountId,
+        instrument: InstrumentId,
+        day: Date,
+        minor: i64,
+    ) -> Event {
+        let compensation = rub(minor);
+        event_with(
+            account,
+            day,
+            1,
+            EventKind::CorporateAction {
+                action: CorporateAction::UnitRedemption {
+                    instrument,
+                    custody: Some(CustodyId::new_random()),
+                    quantity: qty(4),
+                    principal_returned_per_unit: crate::money::ReturnedPrincipal::PerUnit(
+                        per_unit("250"),
+                    ),
+                    compensation,
+                    effective_date: day,
+                    record_date: None,
+                    grounds: None,
+                },
+            },
+            vec![Leg::principal(account, instrument, compensation)],
+        )
+    }
+
     fn conversion(account: AccountId, day: Date) -> Event {
         event_with(
             account,
@@ -957,6 +986,35 @@ mod tests {
         assert_eq!(postings[0].kind, PostingKind::PrincipalReturn);
         assert_eq!(postings[0].date, date!(2026 - 09 - 20));
         assert_eq!(postings[0].amount, rub(1000));
+    }
+
+    #[test]
+    fn a_partial_unit_redemption_is_a_principal_return_and_not_income() {
+        // The payment retires some units; it returns principal, so it confirms
+        // against the principal posting exactly as a full redemption does.
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let mut ledger = IncomeLedger::default();
+
+        ledger
+            .apply(&unit_redemption(
+                account,
+                instrument,
+                date!(2026 - 09 - 20),
+                1_000,
+            ))
+            .expect("a partial unit redemption is accepted");
+
+        let key = LotKey {
+            account,
+            instrument,
+        };
+        let postings = ledger.postings(&key);
+        assert_eq!(postings.len(), 1);
+        assert_eq!(postings[0].kind, PostingKind::PrincipalReturn);
+        assert_eq!(postings[0].date, date!(2026 - 09 - 20));
+        assert_eq!(postings[0].amount, rub(1_000));
+        assert_eq!(ledger.gap(&key), None);
     }
 
     #[test]

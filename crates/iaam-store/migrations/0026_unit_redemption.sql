@@ -2,22 +2,22 @@
 CREATE TABLE event_corporate_action_new (
     event         TEXT PRIMARY KEY REFERENCES events (id),
     action_kind   TEXT NOT NULL,
-    -- partial_redemption, redemption.
+    -- partial_redemption, redemption, unit_redemption.
     instrument    TEXT REFERENCES instruments (id),
     -- conversion.
     predecessor   TEXT REFERENCES instruments (id),
     successor     TEXT REFERENCES instruments (id),
     custody       TEXT REFERENCES custody_places (id),
-    -- partial_redemption, redemption.
+    -- partial_redemption, redemption, unit_redemption.
     quantity      TEXT,
     -- conversion.
     quantity_in   TEXT,
     quantity_out  TEXT,
     ratio         TEXT,
-    -- partial_redemption, redemption: PerUnitAmount.
+    -- partial_redemption, redemption, unit_redemption: PerUnitAmount.
     principal_returned_per_unit_value    TEXT,
     principal_returned_per_unit_currency TEXT,
-    -- redemption only: exact source-posted principal.
+    -- redemption, unit_redemption only: exact source-posted principal.
     posted_principal_minor INTEGER,
     posted_principal_currency TEXT,
     -- conversion only.

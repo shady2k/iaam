@@ -2232,6 +2232,46 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_redemption_cannot_retire_more_than_the_position_holds() {
+        let bond = Bond::new();
+        let rules = RuleRegistry::with_defaults();
+        let mut book = book_with_lots(&bond, vec![bond_lot(&bond, 10, 1_000_000)]);
+        let too_many = event_with(
+            bond.account,
+            date!(2026 - 12 - 15),
+            6,
+            EventKind::CorporateAction {
+                action: CorporateAction::UnitRedemption {
+                    instrument: bond.instrument,
+                    custody: Some(bond.custody),
+                    quantity: qty(11),
+                    principal_returned_per_unit: crate::money::ReturnedPrincipal::PerUnit(
+                        per_unit("100000"),
+                    ),
+                    compensation: rub(1_100_000),
+                    effective_date: date!(2026 - 12 - 15),
+                    record_date: None,
+                    grounds: None,
+                },
+            },
+            vec![
+                Leg::principal(bond.account, bond.instrument, rub(1_100_000)),
+                Leg::security(bond.account, bond.custody, bond.instrument, qty(-11)),
+            ],
+        );
+
+        assert!(matches!(
+            book.apply(&too_many, &rules),
+            Err(LotError::InsufficientQuantity { .. })
+        ));
+        assert_eq!(
+            book.entry(&bond.key()).unwrap().quantity().unwrap(),
+            qty(10),
+            "a refused disposal leaves the position as it was"
+        );
+    }
+
+    #[test]
     fn a_submitted_offer_leaves_the_lots_alone() {
         let bond = Bond::new();
         let rules = RuleRegistry::with_defaults();

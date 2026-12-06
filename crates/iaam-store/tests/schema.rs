@@ -264,6 +264,18 @@ fn every_corporate_action() -> Vec<CorporateAction> {
             grounds: None,
             basis_allocation: iaam_core::event::allocation::BasisAllocation::default(),
         },
+        CorporateAction::UnitRedemption {
+            instrument: InstrumentId::new_random(),
+            custody: Some(CustodyId::new_random()),
+            quantity: qty("40"),
+            principal_returned_per_unit: iaam_core::money::ReturnedPrincipal::PerUnit(
+                PerUnitAmount::new(dec("250"), CurrencyCode::Rub),
+            ),
+            compensation: rub(1_000_000),
+            effective_date: date!(2026 - 10 - 01),
+            record_date: None,
+            grounds: None,
+        },
         CorporateAction::Redemption {
             instrument: InstrumentId::new_random(),
             custody: Some(CustodyId::new_random()),

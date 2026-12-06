@@ -7971,6 +7971,37 @@ async fn paired_fund_redemption_retires_exact_units_and_never_invents_a_twin_arr
             .iter()
             .any(|event| matches!(event.kind, EventKind::SecuritiesTransferOut { .. }))
     );
+    // Two and a half units were bought and one and a quarter retired: the
+    // position keeps the rest, and the money arrives once.
+    let after = load_all(&services, owner).await;
+    let position = after
+        .iter()
+        .fold(rust_decimal::Decimal::ZERO, |sum, event| {
+            let delta = match &event.kind {
+                EventKind::Trade {
+                    side: iaam_core::event::kind::TradeSide::Buy,
+                    quantity,
+                    ..
+                } => quantity.0.inner(),
+                EventKind::CorporateAction {
+                    action: CorporateAction::UnitRedemption { quantity, .. },
+                } => -quantity.0.inner(),
+                _ => rust_decimal::Decimal::ZERO,
+            };
+            sum + delta
+        });
+    assert_eq!(
+        position,
+        rust_decimal::Decimal::new(12_345, 4),
+        "one and a quarter units retired out of two and a half"
+    );
+    let principal_legs = after
+        .iter()
+        .flat_map(|event| event.legs.iter())
+        .filter(|leg| leg.kind == iaam_core::event::leg::LegKind::Principal)
+        .count();
+    assert_eq!(principal_legs, 1, "the compensation lands exactly once");
+
     let again = sync_broker(
         &services,
         &principal(owner),
@@ -7983,6 +8014,11 @@ async fn paired_fund_redemption_retires_exact_units_and_never_invents_a_twin_arr
     .expect("repeat paired redemption sync");
     assert_eq!(again.set_aside, 1);
     assert!(again.duplicates >= 2);
+    assert_eq!(
+        load_all(&services, owner).await.len(),
+        after.len(),
+        "a replay writes no second event"
+    );
 }
 
 #[tokio::test]

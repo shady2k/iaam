@@ -96,10 +96,13 @@ pub struct DiagnosticInstrumentKind {
 
 impl SqliteStore {
     /// The owner's accounts in a stable order.
-    pub fn diagnostic_accounts(&self, owner: OwnerId) -> Result<Vec<DiagnosticAccount>, StoreError> {
-        let mut statement = self.conn.prepare(
-            "SELECT id, title FROM accounts WHERE owner = ?1 ORDER BY id",
-        )?;
+    pub fn diagnostic_accounts(
+        &self,
+        owner: OwnerId,
+    ) -> Result<Vec<DiagnosticAccount>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, title FROM accounts WHERE owner = ?1 ORDER BY id")?;
         let rows = statement.query_map([owner.inner().to_string()], |row| {
             let id: String = row.get(0)?;
             Ok((id, row.get::<_, String>(1)?))
@@ -141,17 +144,14 @@ impl SqliteStore {
                AND refusals.range_to >= ?2
              ORDER BY refusals.account, refusals.row_key",
         )?;
-        let rows = statement.query_map(
-            params![owner.inner().to_string(), from, to],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            },
-        )?;
+        let rows = statement.query_map(params![owner.inner().to_string(), from, to], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
         let mut refusals = Vec::new();
         for row in rows {
             let (account, dimensions, reason, payload) = row?;
@@ -338,15 +338,10 @@ impl SqliteStore {
     /// Every instrument's declared kind, or `None` where the directory states
     /// none. Read whole because the refusal payload names instruments by
     /// identifier and the diagnostic may meet any of them.
-    pub fn diagnostic_instrument_kinds(
-        &self,
-    ) -> Result<Vec<DiagnosticInstrumentKind>, StoreError> {
+    pub fn diagnostic_instrument_kinds(&self) -> Result<Vec<DiagnosticInstrumentKind>, StoreError> {
         let mut statement = self.conn.prepare("SELECT id, kind FROM instruments")?;
         let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })?;
         let mut kinds = Vec::new();
         for row in rows {

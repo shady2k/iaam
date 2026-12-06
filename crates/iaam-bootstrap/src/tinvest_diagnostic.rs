@@ -37,16 +37,16 @@ use iaam_broker::tinkoff::{TinkoffClient, TinkoffError};
 use iaam_core::ids::AccountId;
 use iaam_core::instrument::InstrumentKind;
 use iaam_http::{BrokerEgress, Gateway, RequestAllowance};
+use iaam_store::SqliteStore;
 use iaam_store::broker_access::SoleOwner;
 use iaam_store::documents::BrokerCode;
 use iaam_store::tinvest_diagnostic::{
     DiagnosticCashTotal, DiagnosticEvent, DiagnosticInstrumentKind, DiagnosticRefusal,
     DiagnosticSecurityLeg,
 };
-use iaam_store::SqliteStore;
 use serde_json::{Map, Value, json};
-use time::{Date, Duration};
 use time::format_description::well_known::Iso8601;
+use time::{Date, Duration};
 
 use crate::config::Places;
 use crate::read_broker_key;
@@ -122,12 +122,17 @@ pub(super) async fn run(
     }
     let store =
         SqliteStore::open_read_only(&args.database_copy).map_err(|_| DiagnosticError::Database)?;
-    let stored = store.broker_egress().map_err(|_| DiagnosticError::Database)?;
+    let stored = store
+        .broker_egress()
+        .map_err(|_| DiagnosticError::Database)?;
     let egress = BrokerEgress::resolve(get, stored.enabled).map_err(|_| DiagnosticError::Egress)?;
     if egress == BrokerEgress::Off {
         return Err(DiagnosticError::Egress);
     }
-    let key_place = places.broker_key.as_ref().map_err(|_| DiagnosticError::Places)?;
+    let key_place = places
+        .broker_key
+        .as_ref()
+        .map_err(|_| DiagnosticError::Places)?;
     let key = read_broker_key(&key_place.path).map_err(|_| DiagnosticError::Key)?;
     let token = credentials(&store, &key)?;
     let gateway = Gateway::production_uncached(egress, &places.database.path)
@@ -140,7 +145,9 @@ fn credentials(
     store: &SqliteStore,
     key: &iaam_broker::credentials::Key,
 ) -> Result<BrokerToken, DiagnosticError> {
-    let SoleOwner::Single(owner) = store.sole_token_owner().map_err(|_| DiagnosticError::Database)?
+    let SoleOwner::Single(owner) = store
+        .sole_token_owner()
+        .map_err(|_| DiagnosticError::Database)?
     else {
         return Err(DiagnosticError::Access);
     };
@@ -168,7 +175,9 @@ async fn collect(
     from: Date,
     to: Date,
 ) -> Result<Value, DiagnosticError> {
-    let SoleOwner::Single(owner) = store.sole_token_owner().map_err(|_| DiagnosticError::Database)?
+    let SoleOwner::Single(owner) = store
+        .sole_token_owner()
+        .map_err(|_| DiagnosticError::Database)?
     else {
         return Err(DiagnosticError::Access);
     };
@@ -236,12 +245,18 @@ async fn collect(
         };
         report.insert(
             "broker".to_owned(),
-            match portfolio_failure.clone().or_else(|| operations_failure.clone()) {
+            match portfolio_failure
+                .clone()
+                .or_else(|| operations_failure.clone())
+            {
                 Some(error) => json!({"state": "failed", "error": error}),
                 None => json!({"state": "answered", "error": Value::Null}),
             },
         );
-        report.insert("cash".to_owned(), cash_comparison(&account.cash, &broker_cash));
+        report.insert(
+            "cash".to_owned(),
+            cash_comparison(&account.cash, &broker_cash),
+        );
         report.insert(
             "operations".to_owned(),
             operations_comparison(&account.events, &broker_operations),
@@ -268,8 +283,7 @@ async fn collect(
 /// Requests the broker reads need: portfolio and operations per account, with
 /// a small spare.
 fn host_requests(accounts: usize) -> u32 {
-    2u32
-        .saturating_mul(u32::try_from(accounts).unwrap_or(u32::MAX))
+    2u32.saturating_mul(u32::try_from(accounts).unwrap_or(u32::MAX))
         .saturating_add(2)
 }
 
@@ -279,7 +293,9 @@ fn read_copy(
     to: Date,
     bound: &HashMap<AccountId, String>,
 ) -> Result<Vec<CopyRows>, DiagnosticError> {
-    let SoleOwner::Single(owner) = store.sole_token_owner().map_err(|_| DiagnosticError::Database)?
+    let SoleOwner::Single(owner) = store
+        .sole_token_owner()
+        .map_err(|_| DiagnosticError::Database)?
     else {
         return Err(DiagnosticError::Access);
     };
@@ -343,8 +359,7 @@ fn read_copy(
             },
         );
     }
-    for refusal in refusals
-    {
+    for refusal in refusals {
         if let Some(rows) = rows.get_mut(&refusal.account) {
             rows.refusals.push(refusal);
         }
@@ -444,10 +459,7 @@ fn amount_minor(value: &Value) -> Option<i64> {
         .unwrap_or("0")
         .parse::<i64>()
         .ok()?;
-    let nano = value
-        .get("nano")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    let nano = value.get("nano").and_then(Value::as_i64).unwrap_or(0);
     let whole = units.checked_mul(100)?;
     // A nano is a billionth; a minor unit is a hundredth, so a nano is ten
     // million of a minor unit. Truncation is deliberate: the bucket only needs
@@ -598,7 +610,10 @@ fn operations_comparison(events: &[DiagnosticEvent], broker: &[BrokerOperation])
         }
         for (currency, minor) in &event.cash {
             let entry = journal
-                .entry((kind_code(event.source_kind.as_deref()), currency.to_ascii_uppercase()))
+                .entry((
+                    kind_code(event.source_kind.as_deref()),
+                    currency.to_ascii_uppercase(),
+                ))
                 .or_insert(0);
             *entry = entry.saturating_add(*minor);
         }
@@ -606,7 +621,11 @@ fn operations_comparison(events: &[DiagnosticEvent], broker: &[BrokerOperation])
     let journal_ids: HashMap<&str, usize> = {
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for event in events {
-            if let Some(id) = event.source_operation_id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(id) = event
+                .source_operation_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            {
                 *counts.entry(id).or_insert(0) += 1;
             }
         }
@@ -681,7 +700,11 @@ fn pairing(events: &[DiagnosticEvent], broker: &[BrokerOperation]) -> Value {
     let mut journal: HashMap<&str, Vec<&DiagnosticEvent>> = HashMap::new();
     let mut journal_unidentified = 0usize;
     for event in events {
-        match event.source_operation_id.as_deref().filter(|id| !id.is_empty()) {
+        match event
+            .source_operation_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        {
             Some(id) => journal.entry(id).or_default().push(event),
             None => journal_unidentified += 1,
         }
@@ -709,10 +732,7 @@ fn pairing(events: &[DiagnosticEvent], broker: &[BrokerOperation]) -> Value {
             Some(_) => ambiguous += 1,
         }
     }
-    let broker_absent = journal
-        .keys()
-        .filter(|id| !seen.contains(*id))
-        .count();
+    let broker_absent = journal.keys().filter(|id| !seen.contains(*id)).count();
     json!({
         "broker_rows": broker.len(),
         "paired": paired,
@@ -1131,13 +1151,24 @@ mod tests {
                   source_operation_id, source_kind)
              VALUES (?1, ?2, ?3, ?4, ?5, 1, 'known', 'none', '2026-01-08T00:00:00Z',
                      ?6, 'invented-hash', 'invented/1', ?7, ?8)",
-            params![id, OWNER, ACCOUNT, kind, day, SOURCE, operation, source_kind],
+            params![
+                id,
+                OWNER,
+                ACCOUNT,
+                kind,
+                day,
+                SOURCE,
+                operation,
+                source_kind
+            ],
         )
         .expect("event");
         for (ordinal, (leg_kind, amount, currency)) in money_legs.iter().enumerate() {
             // A principal leg names the instrument it returns principal of;
             // the money legs name none.
-            let instrument = (*leg_kind == "principal").then_some(security.map(|(_, it)| it)).flatten();
+            let instrument = (*leg_kind == "principal")
+                .then_some(security.map(|(_, it)| it))
+                .flatten();
             conn.execute(
                 "INSERT INTO event_legs
                      (event, ordinal, kind, account, instrument, amount, currency)
@@ -1174,9 +1205,14 @@ mod tests {
     #[tokio::test]
     async fn invented_copy_yields_allowlisted_codes_and_no_private_value() {
         let store = store();
-        let report = collect(&store, &client(false), date!(2026 - 01 - 05), date!(2026 - 01 - 07))
-            .await
-            .expect("report");
+        let report = collect(
+            &store,
+            &client(false),
+            date!(2026 - 01 - 05),
+            date!(2026 - 01 - 07),
+        )
+        .await
+        .expect("report");
 
         let account = &report["accounts"][0];
         assert_eq!(account["label"], "account-1");
@@ -1202,9 +1238,11 @@ mod tests {
         // The journal's plain legs sum to 12 342.00 RUB, past the 10 000 RUB
         // bucket boundary; only the bucket, never the figure, is printed.
         assert_eq!(cash["journal"], "positive:ge_10000");
-        assert!(account["cash"]["limitations"]
-            .to_string()
-            .contains("plain_leg_sum_not_a_reconciliation_balance"));
+        assert!(
+            account["cash"]["limitations"]
+                .to_string()
+                .contains("plain_leg_sum_not_a_reconciliation_balance")
+        );
 
         // Paired and unpaired operation kinds, by our dictionary's names.
         let types = account["operations"]["types"]
@@ -1227,17 +1265,11 @@ mod tests {
             .find(|row| row["operation_kind"] == "other")
             .expect("other row");
         assert_eq!(other["journal_absent_rows"], 1);
-        assert_eq!(
-            account["operations"]["pairing"]["broker_rows"],
-            json!(3)
-        );
+        assert_eq!(account["operations"]["pairing"]["broker_rows"], json!(3));
         assert_eq!(account["operations"]["pairing"]["paired"], json!(1));
         // Two broker rows have no journal event: the ignored commission and the
         // operation kind the dictionary does not know.
-        assert_eq!(
-            account["operations"]["pairing"]["journal_absent"],
-            json!(2)
-        );
+        assert_eq!(account["operations"]["pairing"]["journal_absent"], json!(2));
         assert_eq!(
             account["operations"]["pairing"]["broker_unidentified"],
             json!(0)
@@ -1278,9 +1310,14 @@ mod tests {
     #[tokio::test]
     async fn a_broker_error_keeps_only_its_kind_and_status() {
         let store = store();
-        let report = collect(&store, &client(true), date!(2026 - 01 - 05), date!(2026 - 01 - 07))
-            .await
-            .expect("report");
+        let report = collect(
+            &store,
+            &client(true),
+            date!(2026 - 01 - 05),
+            date!(2026 - 01 - 07),
+        )
+        .await
+        .expect("report");
         let account = &report["accounts"][0];
         assert_eq!(account["broker"]["state"], "failed");
         assert_eq!(account["broker"]["error"]["error_kind"], "gateway");
@@ -1315,16 +1352,23 @@ mod tests {
             )
             .expect("unbind");
         // A refusal survives the binding: the owner's question is still answered.
-        let report = collect(&store, &client(false), date!(2026 - 01 - 05), date!(2026 - 01 - 07))
-            .await
-            .expect("report");
+        let report = collect(
+            &store,
+            &client(false),
+            date!(2026 - 01 - 05),
+            date!(2026 - 01 - 07),
+        )
+        .await
+        .expect("report");
         let account = &report["accounts"][0];
         assert_eq!(account["broker"]["state"], "unbound");
         assert_eq!(account["refusals"]["open"], 1);
         assert_eq!(account["cash"]["currencies"][0]["broker"], "absent");
-        assert!(account["operations"]["limitations"]
-            .to_string()
-            .contains("broker_rows_unavailable_unbound"));
+        assert!(
+            account["operations"]["limitations"]
+                .to_string()
+                .contains("broker_rows_unavailable_unbound")
+        );
     }
 
     #[test]

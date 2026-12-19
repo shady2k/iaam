@@ -124,11 +124,11 @@ fn position_account_values(
     state: &LedgerState,
     request: &ReturnsRequest,
     positions: &[super::PositionValue],
-    omit_incompatible_units: bool,
+    omit_uncovered: bool,
 ) -> Result<BTreeMap<AccountId, AccountValue>, NotComputable> {
     guard_state_not_newer(state, request.as_of)?;
     if let Some(failure) = super::unprojected_in_contour(state, request.contour)
-        .find(|failure| !omit_incompatible_units || failure.reason.split_boundary().is_none())
+        .find(|failure| !omit_uncovered || failure.reason.split_boundary().is_none())
     {
         return Err(super::position_not_projected(failure.key));
     }
@@ -146,15 +146,7 @@ fn position_account_values(
     for position in positions {
         let value = match &position.value {
             Ok(value) => *value,
-            Err(_)
-                if omit_incompatible_units
-                    && matches!(
-                        position.assessment.kind,
-                        super::PositionAssessmentKind::Uncovered(
-                            super::UncoveredReason::IncompatibleUnits
-                        )
-                    ) =>
-            {
+            Err(_) if omit_uncovered && position.is_uncovered() => {
                 continue;
             }
             Err(reason) => return Err(reason.clone()),
@@ -175,7 +167,7 @@ pub(super) fn terminal_value_from_position_values(
     )?)
 }
 
-/// A subtotal with unit-related gaps explicitly omitted. Never used for IRR.
+/// A subtotal omitting unvalued/uncovered positions and split-unit gaps. Never used for IRR.
 pub(super) fn partial_terminal_value(
     state: &LedgerState,
     request: &ReturnsRequest,

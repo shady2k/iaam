@@ -1190,6 +1190,8 @@ async fn seed_bond_market(harness: &Harness) {
             effective_from: Some("2026-08-01".into()),
             maturity_date: Some("2026-12-02".into()),
             initial_face_value: Some("1000".into()),
+            current_face_value: None,
+            face_value_type: None,
             face_currency_code: Some("RUB".into()),
             coupon_periods_per_year: Some(1),
             day_count: Some("act/365".into()),
@@ -3142,6 +3144,7 @@ async fn the_openapi_document_enumerates_and_explains_every_refusal() {
             "historical_receipts_unknown",
             "cohort_gap",
             "currency_mismatch",
+            "currency_formula_unknown",
             "expense_unknown",
         ]
     );

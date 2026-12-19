@@ -7,6 +7,8 @@
 //! or provenance field — followed by [`super::hydrate`] where the event body
 //! itself is needed.
 
+use std::collections::BTreeMap;
+
 use iaam_core::event::Event;
 use iaam_core::event::kind::{
     CASH_TRANSFER_KIND, CONTROL_ASSERTION_KIND, EventKind, IMPORT_COVERAGE_GAP_KIND,
@@ -64,6 +66,43 @@ impl SqliteStore {
             params![owner.inner().to_string(), through.to_string()],
         )?;
         hydrate(&self.conn, &ids)
+    }
+
+    /// Read the database-local `recorded_at` stamps for the requested events of
+    /// one owner, without re-hydrating event bodies.
+    ///
+    /// Used where write order matters (such as checking whether a control
+    /// assertion was recorded strictly before an import it overlaps). The owner
+    /// clause keeps a foreign event ID indistinguishable from a missing one
+    /// (§14).
+    pub fn event_recorded_at(
+        &self,
+        owner: OwnerId,
+        events: &[EventId],
+    ) -> Result<BTreeMap<EventId, String>, StoreError> {
+        if events.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let ids = serde_json::to_string(
+            &events
+                .iter()
+                .map(|id| id.inner().to_string())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(StoreError::EventEncode)?;
+        let mut statement = self.conn.prepare(
+            "SELECT id, recorded_at FROM events
+             WHERE owner = ?1 AND id IN (SELECT value FROM json_each(?2))",
+        )?;
+        let rows = statement.query_map(params![owner.inner().to_string(), ids], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut stamps = BTreeMap::new();
+        for row in rows {
+            let (id, recorded_at) = row?;
+            stamps.insert(EventId(parse_uuid(&id, "event")?), recorded_at);
+        }
+        Ok(stamps)
     }
 
     /// Read the queued broker keys that could match past the journal prefix.

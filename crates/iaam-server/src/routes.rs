@@ -885,7 +885,9 @@ pub async fn submit_corrections(
                    retract any import. An agent may retract only one it declared \
                    itself, under the label it submitted under, and only while \
                    every row of it is still effective and no control assertion \
-                   covers them; anything else is refused and the refusal says \
+                   outside the target covers a row's effective date on an account \
+                   that row moves unless recorded strictly before that row; \
+                   anything else is refused and the refusal says \
                    which of those it was.",
     request_body = CorrectImportRequest,
     responses(
@@ -6026,6 +6028,14 @@ pub async fn assess_import_session(
 ///
 /// Refused, too, when the caller names a `revision` the session no longer
 /// answers to: what would be written is not what the caller read.
+///
+/// Refused before control reconciliation and before any write when an explicit
+/// `sent_to_own_account` or `received_from_own_account` answer would append a
+/// `CashTransfer` whose target account already holds a matching effective leg
+/// (`CashIn`/`CashOut`, or a matching-sign `OwnAccountMovement`) with the same
+/// currency and amount within 3 calendar days; the session stays open and the
+/// refusal points to `between_own_accounts` (`accept_control_mismatch` does not
+/// bypass this check).
 #[utoipa::path(
     post,
     path = "/v1/import-sessions/{session}/commit",
@@ -6035,7 +6045,7 @@ pub async fn assess_import_session(
         (status = 200, description = "The session, closed, and a verdict per row", body = ImportCommitDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 404, description = "No such open session", body = ApiError),
-        (status = 422, description = "Unanswered questions remain, or the revision no longer describes what would happen", body = ApiError)
+        (status = 422, description = "Unanswered questions remain, the revision no longer describes what would happen, control figures disagree without accept_control_mismatch, or an explicit sent_to_own_account/received_from_own_account answer duplicates a recorded cash leg on the target account (field: answers, pointer: /answers; re-answer with between_own_accounts)", body = ApiError)
     ),
     security(("bearer" = []))
 )]

@@ -289,6 +289,16 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(store_error)
     }
 
+    fn event_recorded_at(
+        &mut self,
+        owner: OwnerId,
+        events: &[iaam_core::ids::EventId],
+    ) -> Result<std::collections::BTreeMap<iaam_core::ids::EventId, String>, AppError> {
+        self.store
+            .event_recorded_at(owner, events)
+            .map_err(store_error)
+    }
+
     fn load_events(&mut self, owner: OwnerId) -> Result<Vec<Event>, AppError> {
         self.store
             .load_events_for_append_within(owner)

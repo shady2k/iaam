@@ -117,6 +117,14 @@ pub trait StoreTx {
         through: Date,
     ) -> Result<Vec<Event>, AppError>;
 
+    /// Database-local `recorded_at` RFC 3339 stamps for the named events of
+    /// `owner`, read on the same transaction without hydrating event bodies.
+    fn event_recorded_at(
+        &mut self,
+        owner: OwnerId,
+        events: &[iaam_core::ids::EventId],
+    ) -> Result<std::collections::BTreeMap<iaam_core::ids::EventId, String>, AppError>;
+
     /// A superset for both accounting dates and exchange quantity dates,
     /// including correction chains.
     fn load_events(&mut self, owner: OwnerId) -> Result<Vec<Event>, AppError>;

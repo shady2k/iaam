@@ -712,10 +712,11 @@ evidence behind it. An agent may retract an import when all four hold:
 3. every row of it is still effective — none reversed, none replaced. One that
    is not is one somebody has already ruled on, and sweeping the remainder would
    finish a judgement the agent did not make;
-4. no control assertion of the owner's covers those rows. An assertion was
-   compared against the projection over an interval; retracting rows inside it
-   changes what the comparison was made against, and a reconciliation status he
-   has already read becomes a statement about a journal that no longer exists.
+4. no effective control assertion outside the target covers the effective date
+   of a target row on an account that row moves, unless the assertion was
+   recorded strictly before that row. If the recorded times are equal or cannot
+   establish that the assertion came first, the retraction is refused. An
+   assertion retracted with the target does not block it.
 
 Three consequences a client should expect. The refusal names which condition
 failed, because "no" without the reason sends an agent to ask the owner for

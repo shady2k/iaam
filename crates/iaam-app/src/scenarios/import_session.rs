@@ -2653,7 +2653,7 @@ fn commit_inside(
     }
     let answer_accounts = account_views(&reads.accounts);
     let questions = reads.questions.clone();
-    let planned = assemble_plan(reads, principal)?;
+    let (planned, journal) = assemble_plan_inner(reads, principal)?;
     if let Some(stated) = revision
         && *stated != planned.plan.revision
     {
@@ -2672,6 +2672,7 @@ fn commit_inside(
             &planned.plan.interpretation.open_questions,
         ));
     }
+    check_duplicate_answered_transfers(&journal, &planned.answered_transfers)?;
 
     if !accept_control_mismatch
         && let Some(refusal) = control_mismatch_refusal(&planned.plan.control_reconciliation)
@@ -3182,6 +3183,18 @@ pub struct PlannedSession {
     /// Read through [`PlannedSession::would_append`], which says what these may
     /// and may not be used for.
     appended: Vec<iaam_core::event::Event>,
+    /// Explicit `sent_to_own_account` / `received_from_own_account` rows that
+    /// this commit would actually append as `CashTransfer`, checked at commit
+    /// against effective journal legs inside the write transaction.
+    answered_transfers: Vec<AnsweredTransferCheck>,
+}
+
+/// One candidate `CashTransfer` produced by an explicit own-account answer.
+#[derive(Debug)]
+struct AnsweredTransferCheck {
+    row: u32,
+    target_account: AccountId,
+    source_leg: CashLeg,
 }
 
 impl PlannedSession {
@@ -4580,6 +4593,15 @@ impl SessionReading {
                 Ok(RowResolution::Fact { basis, .. }) => Some(basis.clone()),
                 Ok(RowResolution::NoFact(_)) | Err(_) => None,
             };
+            let answered_transfer = if matches!(intake, Some(Intake::Observed { .. }))
+                && matches!(
+                    basis,
+                    Some(FactBasis::Answered | FactBasis::AnsweredMintingRule { .. })
+                ) {
+                explicit_transfer_answer(observation)
+            } else {
+                None
+            };
             let operation = match resolution {
                 Ok(RowResolution::Fact { operation, .. }) => Ok(*operation),
                 Ok(RowResolution::NoFact(_)) => Err(Rejection {
@@ -4648,6 +4670,7 @@ impl SessionReading {
                 },
                 settled,
                 basis,
+                answered_transfer,
             });
         }
 
@@ -4770,6 +4793,14 @@ fn assemble_plan(
     reads: ImportPlanReads,
     principal: &Principal,
 ) -> Result<PlannedSession, AppError> {
+    let (planned, _journal) = assemble_plan_inner(reads, principal)?;
+    Ok(planned)
+}
+
+fn assemble_plan_inner(
+    reads: ImportPlanReads,
+    principal: &Principal,
+) -> Result<(PlannedSession, Vec<iaam_core::event::Event>), AppError> {
     let ImportPlanReads {
         session: session_view,
         observations,
@@ -4904,6 +4935,7 @@ fn assemble_plan(
     // beside the journal folds what the commit would write. See
     // [`PlannedSession::would_append`].
     let mut appended: Vec<iaam_core::event::Event> = Vec::new();
+    let mut answered_transfers: Vec<AnsweredTransferCheck> = Vec::new();
     // Rows this commit was handed and will not take, in the shape a coverage
     // gap names them (iaam-bufs). Collected in the same pass as everything
     // else, for the reason the whole planner is one function: a second walk
@@ -4958,6 +4990,37 @@ fn assemble_plan(
                             fact: fact.clone(),
                             resembles: existing,
                         });
+                    }
+                    if let Some((direction, target_account)) = read.answered_transfer
+                        && let EventKind::CashTransfer {
+                            from, to, amount, ..
+                        } = &event.kind
+                        && let Some(amount_minor) =
+                            amount.amount().raw().checked_abs().filter(|it| *it > 0)
+                    {
+                        let (statement_account, matches_direction) = match direction {
+                            Movement::Out => (*from, *to == target_account),
+                            Movement::In => (*to, *from == target_account),
+                        };
+                        if matches_direction {
+                            answered_transfers.push(AnsweredTransferCheck {
+                                row: read.row,
+                                target_account,
+                                source_leg: CashLeg {
+                                    origin: LegOrigin::Observed {
+                                        session: contents.session.id,
+                                        row: read.row,
+                                    },
+                                    account: statement_account,
+                                    direction,
+                                    amount_minor,
+                                    currency: amount.currency(),
+                                    date: transfer_pairing::source_cash_leg_date(event),
+                                    reference: None,
+                                    import: None,
+                                },
+                            });
+                        }
                     }
                     facts.push(fact);
                     // The same event, taken here rather than recovered later by
@@ -5136,24 +5199,83 @@ fn assemble_plan(
         &readiness,
     );
 
-    Ok(PlannedSession {
-        declined,
-        dispositions,
-        appended,
-        plan: ImportPlan {
-            session: contents.session,
-            revision,
-            source_inventory,
-            account_resolution,
-            scope_assessment,
-            interpretation,
-            cross_source_matching,
-            commit_delta,
-            control_reconciliation,
-            readiness,
+    Ok((
+        PlannedSession {
+            declined,
+            dispositions,
+            appended,
+            answered_transfers,
+            plan: ImportPlan {
+                session: contents.session,
+                revision,
+                source_inventory,
+                account_resolution,
+                scope_assessment,
+                interpretation,
+                cross_source_matching,
+                commit_delta,
+                control_reconciliation,
+                readiness,
+            },
+            candidates,
         },
-        candidates,
-    })
+        journal,
+    ))
+}
+
+fn explicit_transfer_answer(observation: &ImportObservationView) -> Option<(Movement, AccountId)> {
+    let answer: Answer = serde_json::from_str(observation.answer.as_deref()?).ok()?;
+    match answer {
+        Answer::SentToOwnAccount { to } => Some((Movement::Out, to)),
+        Answer::ReceivedFromOwnAccount { from } => Some((Movement::In, from)),
+        Answer::Paid
+        | Answer::Received
+        | Answer::Fee { .. }
+        | Answer::Income { .. }
+        | Answer::Refund
+        | Answer::BetweenOwnAccounts => None,
+    }
+}
+
+/// Refuse committing explicit `sent_to_own_account` / `received_from_own_account`
+/// rows when the target account already holds a matching effective leg.
+fn check_duplicate_answered_transfers(
+    journal: &[iaam_core::event::Event],
+    checks: &[AnsweredTransferCheck],
+) -> Result<(), AppError> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let effective = iaam_core::event::correction::resolve(journal).map_err(AppError::Correction)?;
+    let legs: Vec<CashLeg> = effective
+        .into_iter()
+        .filter_map(transfer_pairing::leg_of_event)
+        .collect();
+    let mut ordered: Vec<&AnsweredTransferCheck> = checks.iter().collect();
+    ordered.sort_by_key(|check| check.row);
+    for check in ordered {
+        let matches = legs
+            .iter()
+            .filter(|existing| {
+                existing.account == check.target_account
+                    && transfer_pairing::is_matching_pair(&check.source_leg, existing)
+            })
+            .count();
+        if matches > 0 {
+            let leg_word = if matches == 1 { "leg" } else { "legs" };
+            return Err(AppError::Invalid {
+                field: "answers".to_owned(),
+                expected: "a transfer answer that does not duplicate a recorded leg".to_owned(),
+                actual: format!(
+                    "row {} names account {}, which already has {matches} matching recorded cash {leg_word} within {} days; re-answer that row with between_own_accounts, review the plan, commit the one-sided leg, and confirm the pair through transfer pairings",
+                    check.row,
+                    check.target_account.inner(),
+                    transfer_pairing::MATCH_WINDOW_DAYS,
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// What the owner's journal already holds, in the terms the plan must answer in.
@@ -5307,6 +5429,9 @@ struct ReadRow {
     /// settled without one — because there is no fact for it to be the basis
     /// of. It is not the absence of a basis: a row nobody settled has none.
     basis: Option<FactBasis>,
+    /// Explicit `sent_to_own_account` or `received_from_own_account` answer
+    /// recorded on this observation, when that answer settled the row.
+    answered_transfer: Option<(Movement, AccountId)>,
 }
 
 impl ReadRow {
@@ -11431,6 +11556,7 @@ mod tests {
             candidate: Some(candidate),
             settled: None,
             basis: answer.map(|_| FactBasis::Answered),
+            answered_transfer: None,
         }
     }
 
@@ -12022,6 +12148,7 @@ mod tests {
                     candidate: Some(Ok(event)),
                     settled: None,
                     basis: Some(FactBasis::SourceAsserted),
+                    answered_transfer: None,
                 }
             })
             .collect();
@@ -12962,6 +13089,7 @@ mod tests {
             candidate,
             settled,
             basis,
+            answered_transfer: None,
         }
     }
 
@@ -15078,5 +15206,112 @@ mod recorded_identities {
             identities.resembling(&recorded(source(3), None, Some("three"), 100)),
             Some(journal[0].id)
         );
+    }
+
+    #[test]
+    fn explicit_transfer_answer_selects_only_own_account_transfer_answers() {
+        let target = AccountId::new_random();
+        let obs = |answer: Option<Answer>| ImportObservationView {
+            row: 1,
+            row_key: None,
+            concluded: false,
+            payload: String::new(),
+            answer: answer.map(|value| serde_json::to_string(&value).expect("answer json")),
+            answer_rule: None,
+        };
+        assert_eq!(
+            explicit_transfer_answer(&obs(Some(Answer::SentToOwnAccount { to: target }))),
+            Some((Movement::Out, target))
+        );
+        assert_eq!(
+            explicit_transfer_answer(&obs(Some(Answer::ReceivedFromOwnAccount { from: target }))),
+            Some((Movement::In, target))
+        );
+        assert_eq!(
+            explicit_transfer_answer(&obs(Some(Answer::BetweenOwnAccounts))),
+            None
+        );
+        assert_eq!(explicit_transfer_answer(&obs(Some(Answer::Paid))), None);
+        assert_eq!(explicit_transfer_answer(&obs(None)), None);
+    }
+
+    #[test]
+    fn duplicate_answered_transfer_check_reports_first_conflicting_row_in_session_order() {
+        let bank = AccountId::new_random();
+        let broker = AccountId::new_random();
+        let session = ImportSessionId::new_random();
+        let day = time::macros::date!(2025 - 04 - 10);
+        let mk_leg =
+            |row: u32, account: AccountId, direction: Movement, amount_minor: i64| CashLeg {
+                origin: LegOrigin::Observed { session, row },
+                account,
+                direction,
+                amount_minor,
+                currency: CurrencyCode::Rub,
+                date: day,
+                reference: None,
+                import: None,
+            };
+        let recorded_one = recorded(source(1), None, Some("leg-1"), 50_000);
+        let mut recorded_one = recorded_one;
+        recorded_one.account = broker;
+        recorded_one.kind = EventKind::CashIn {
+            amount: iaam_core::money::Money::new(
+                iaam_core::money::PostedMinor::new(50_000),
+                CurrencyCode::Rub,
+            ),
+        };
+        recorded_one.dates =
+            iaam_core::dates::EventDates::for_cash(iaam_core::dates::CashPostedDate(day));
+        recorded_one.legs = vec![iaam_core::event::leg::Leg::cash(
+            broker,
+            iaam_core::money::Money::new(
+                iaam_core::money::PostedMinor::new(50_000),
+                CurrencyCode::Rub,
+            ),
+        )];
+        let mut recorded_two = recorded_one.clone();
+        recorded_two.id = EventId::new_random();
+        recorded_two.idempotency_key = Some("leg-2".to_owned());
+
+        assert!(check_duplicate_answered_transfers(&[], &[]).is_ok());
+
+        let checks = vec![
+            AnsweredTransferCheck {
+                row: 4,
+                target_account: broker,
+                source_leg: mk_leg(4, bank, Movement::Out, 50_000),
+            },
+            AnsweredTransferCheck {
+                row: 2,
+                target_account: broker,
+                source_leg: mk_leg(2, bank, Movement::Out, 50_000),
+            },
+            AnsweredTransferCheck {
+                row: 1,
+                target_account: broker,
+                source_leg: mk_leg(1, bank, Movement::Out, 99_999),
+            },
+        ];
+        let err = check_duplicate_answered_transfers(&[recorded_one, recorded_two], &checks)
+            .expect_err("two matching legs on broker must refuse");
+        match err {
+            AppError::Invalid {
+                field,
+                expected,
+                actual,
+            } => {
+                assert_eq!(field, "answers");
+                assert_eq!(
+                    expected,
+                    "a transfer answer that does not duplicate a recorded leg"
+                );
+                assert!(actual.contains("row 2"), "{actual}");
+                assert!(actual.contains(&broker.inner().to_string()), "{actual}");
+                assert!(actual.contains("2 matching recorded cash legs"), "{actual}");
+                assert!(actual.contains("between_own_accounts"), "{actual}");
+            }
+            other => panic!("expected AppError::Invalid, got {other:?}"),
+        }
     }
 }

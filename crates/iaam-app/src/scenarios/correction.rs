@@ -31,6 +31,8 @@ use iaam_ingest::observation::{ObservedCounterparty, ObservedDirection, Observed
 use iaam_ingest::operation::{NormalizationContext, OperationDates};
 use iaam_ingest::{SubmittedOperation, Verdict, normalize};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::AppServices;
 use crate::error::AppError;
@@ -703,7 +705,30 @@ pub async fn correct_import(
         acknowledged(acknowledge_retraction)?;
     }
 
-    let events = load_journal(services, principal).await?;
+    // One deliberate retraction is one transaction (ADR 0042 point 1), so the
+    // journal read, the `recorded_at` metadata read and the reversal append all
+    // observe the same snapshot.
+    let principal = principal.clone();
+    let result = services
+        .store
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            let outcome = correct_import_inside(tx, &principal, dry_run, target)?;
+            Ok(Box::new(outcome) as TxResult)
+        }))
+        .await?;
+    result
+        .downcast::<ImportCorrectionOutcome>()
+        .map(|outcome| *outcome)
+        .map_err(|_| AppError::Store("import correction returned an unexpected result".to_owned()))
+}
+
+fn correct_import_inside(
+    tx: &mut dyn StoreTx,
+    principal: &Principal,
+    dry_run: bool,
+    target: ImportTarget,
+) -> Result<ImportCorrectionOutcome, AppError> {
+    let events = tx.load_events_through(principal.owner, time::Date::MAX)?;
 
     let (effective, targets, already_reversed) = {
         let effective = resolve(&events).map_err(AppError::Correction)?;
@@ -715,7 +740,21 @@ pub async fn correct_import(
         // Checked against the journal this correction is computed from, and not
         // in a step before it: see [`undoes_only_its_own_declaration`].
         if !principal.scope.may_administer() {
-            undoes_only_its_own_declaration(principal, target, &events, &effective, &targets)?;
+            let covered: Vec<&Event> = events.iter().filter(|event| target.covers(event)).collect();
+            let ids = overlapping_assertion_ids(&covered, &effective);
+            let recorded_at = if ids.is_empty() {
+                BTreeMap::new()
+            } else {
+                tx.event_recorded_at(principal.owner, &ids)?
+            };
+            undoes_only_its_own_declaration(
+                principal,
+                target,
+                &events,
+                &effective,
+                &targets,
+                &recorded_at,
+            )?;
         }
 
         let by_id: BTreeMap<EventId, &Event> =
@@ -763,8 +802,7 @@ pub async fn correct_import(
         .collect();
     let candidates = checked_against_resolve(events, candidates)?;
     let recorded =
-        crate::scenarios::ingest::append_checked(services, candidates, IdentityScope::Source)
-            .await?;
+        crate::scenarios::ingest::append_checked_within(tx, candidates, IdentityScope::Source)?;
 
     let mut written = 0;
     let mut already_reversed = already_reversed;
@@ -859,30 +897,29 @@ fn may_retract_an_import(principal: &Principal) -> Result<(), AppError> {
 ///    make. It also means a retraction is not idempotent for an agent: the
 ///    second call is refused, and the refusal says the rows are already
 ///    reversed, which is the true answer to "did my first call land".
-/// 4. **Nothing has been reconciled against it.** A control assertion is a
-///    journal fact (§10.3) that was compared with the projection over an
-///    interval; retracting rows inside that interval changes what the comparison
-///    was made against, and the reconciliation status the owner has already read
-///    becomes a statement about a journal that no longer exists. An assertion
-///    the target itself covers does not block: it is being retracted along with
-///    the rows it was about.
+/// 4. **Nothing has been reconciled against it.** No effective control
+///    assertion outside the target covers the effective date of a target row on
+///    an account that row moves, unless the assertion was recorded strictly
+///    before that row. If the recorded times are equal or cannot establish that
+///    the assertion came first (missing, unparseable, or the fallback epoch),
+///    the retraction is refused. An assertion the target itself covers does not
+///    block: it is being retracted along with the rows it was about.
 ///
 /// **Why the check is here and not beside the caller.** Every one of these is a
-/// predicate over the journal, and it is the same journal the reversal is
-/// computed from — `load_journal` has already read it, `resolve` has already
-/// folded it, and the relation scan below already walks it. Cost is therefore
-/// one pass, not one query. The reason it must be here is stronger than cost: a
-/// check made in a step before `correct_import` would run against its own read,
-/// and between that read and the write the owner can record the very assertion
-/// condition 4 exists to protect. The reversal would then be written against a
-/// journal that no longer satisfies the precondition it was checked under. One
-/// read, one decision.
+/// predicate over the journal, and it is the same transaction snapshot the
+/// reversal is computed from — `load_events_through` has already read it,
+/// `event_recorded_at` reads the stamps on the same `StoreTx`, `resolve` has
+/// already folded it, and the relation scan below already walks it. A check
+/// made in a step before `correct_import` would run against its own read, and
+/// between that read and the write the owner can record the very assertion
+/// condition 4 exists to protect. One transaction, one decision.
 fn undoes_only_its_own_declaration(
     principal: &Principal,
     target: ImportTarget,
     journal: &[Event],
     effective: &[&Event],
     effective_covered: &[Event],
+    recorded_at: &BTreeMap<EventId, String>,
 ) -> Result<(), AppError> {
     let Some(import) = target.import() else {
         return Err(AppError::Invalid {
@@ -930,16 +967,23 @@ fn undoes_only_its_own_declaration(
     }
 
     let covered_ids: BTreeSet<EventId> = covered.iter().map(|event| event.id).collect();
-    let accounts: BTreeSet<AccountId> = covered.iter().flat_map(|event| touched(event)).collect();
-    let dates: BTreeSet<time::Date> = covered.iter().map(|event| event.order.date()).collect();
+    let covered_touched: Vec<(&Event, BTreeSet<AccountId>)> = covered
+        .iter()
+        .map(|event| (*event, touched(event)))
+        .collect();
     for event in effective {
         let EventKind::ControlAssertion { period, .. } = &event.kind else {
             continue;
         };
-        if covered_ids.contains(&event.id) || !accounts.contains(&event.account) {
+        if covered_ids.contains(&event.id) {
             continue;
         }
-        if dates.iter().any(|date| period.contains(*date)) {
+        let blocks = covered_touched.iter().any(|(row, accounts)| {
+            accounts.contains(&event.account)
+                && period.contains(row.order.date())
+                && !recorded_strictly_before(recorded_at, event.id, row.id)
+        });
+        if blocks {
             return Err(AppError::Invalid {
                 field: "source".to_owned(),
                 expected: "an import nothing has been reconciled against".to_owned(),
@@ -954,6 +998,57 @@ fn undoes_only_its_own_declaration(
     }
 
     Ok(())
+}
+
+fn overlapping_assertion_ids(covered: &[&Event], effective: &[&Event]) -> Vec<EventId> {
+    let covered_ids: BTreeSet<EventId> = covered.iter().map(|event| event.id).collect();
+    let covered_touched: Vec<(&Event, BTreeSet<AccountId>)> = covered
+        .iter()
+        .map(|event| (*event, touched(event)))
+        .collect();
+    let mut ids: BTreeSet<EventId> = BTreeSet::new();
+    for event in effective {
+        let EventKind::ControlAssertion { period, .. } = &event.kind else {
+            continue;
+        };
+        if covered_ids.contains(&event.id) {
+            continue;
+        }
+        let mut matched_row = false;
+        for (row, accounts) in &covered_touched {
+            if accounts.contains(&event.account) && period.contains(row.order.date()) {
+                ids.insert(row.id);
+                matched_row = true;
+            }
+        }
+        if matched_row {
+            ids.insert(event.id);
+        }
+    }
+    ids.into_iter().collect()
+}
+
+fn usable_recorded_at(
+    recorded_at: &BTreeMap<EventId, String>,
+    id: EventId,
+) -> Option<OffsetDateTime> {
+    let raw = recorded_at.get(&id)?;
+    let parsed = OffsetDateTime::parse(raw, &Rfc3339).ok()?;
+    (parsed != OffsetDateTime::UNIX_EPOCH).then_some(parsed)
+}
+
+fn recorded_strictly_before(
+    recorded_at: &BTreeMap<EventId, String>,
+    assertion: EventId,
+    row: EventId,
+) -> bool {
+    match (
+        usable_recorded_at(recorded_at, assertion),
+        usable_recorded_at(recorded_at, row),
+    ) {
+        (Some(assertion_at), Some(row_at)) => assertion_at < row_at,
+        _ => false,
+    }
 }
 
 /// Every account an event moves, not only the one it is filed under.
@@ -986,16 +1081,6 @@ fn acknowledged(acknowledge_retraction: bool) -> Result<(), AppError> {
             actual: "false".to_owned(),
         })
     }
-}
-
-async fn load_journal(
-    services: &AppServices,
-    principal: &Principal,
-) -> Result<Vec<Event>, AppError> {
-    services
-        .store
-        .load_events_through(principal.owner, time::Date::MAX)
-        .await
 }
 
 /// Ask `resolve` whether the journal survives these candidates, then hand them
@@ -2129,6 +2214,225 @@ mod tests {
                 owner: owner(),
                 scope: Scope::Owner,
             })
+            .is_ok()
+        );
+    }
+
+    fn assertion_event(
+        id: u128,
+        acc: AccountId,
+        from: time::Date,
+        to: time::Date,
+        source: SourceId,
+        declared_by: Option<PrincipalId>,
+    ) -> Event {
+        use iaam_core::reconciliation::claim::{AssertionPeriod, BalancePoint, ControlClaim};
+        let mut provenance = Provenance::new(
+            source,
+            RawHash::parse(&"b".repeat(64)).expect("hash"),
+            ParserVersion("test".to_owned()),
+        );
+        if let Some(principal) = declared_by {
+            provenance = provenance.with_declared_by(principal);
+        }
+        Event {
+            id: EventId(uuid::Uuid::from_u128(id)),
+            owner: owner(),
+            account: acc,
+            kind: EventKind::ControlAssertion {
+                period: AssertionPeriod::between(from, to).expect("period"),
+                claim: ControlClaim::CashBalance {
+                    at: BalancePoint::Closing,
+                    currency: CurrencyCode::Rub,
+                    amount: PostedMinor::new(1_000),
+                },
+            },
+            dates: EventDates::for_cash(CashPostedDate(to)),
+            order: EffectiveOrder::new(to, 1),
+            legs: Vec::new(),
+            provenance,
+            relation: Relation::None,
+            confidence: Confidence::Known,
+            idempotency_key: None,
+        }
+    }
+
+    fn declared_deposit(
+        id: u128,
+        acc: AccountId,
+        day: time::Date,
+        source: SourceId,
+        import: ImportId,
+        declared_by: PrincipalId,
+    ) -> Event {
+        let mut event = deposit(id, source);
+        event.account = acc;
+        event.dates = EventDates::for_cash(CashPostedDate(day));
+        event.order = EffectiveOrder::new(day, 1);
+        event.legs = vec![Leg::cash(
+            acc,
+            Money::new(PostedMinor::new(1_000), CurrencyCode::Rub),
+        )];
+        event.provenance = event
+            .provenance
+            .with_import(import)
+            .with_declared_by(declared_by);
+        event
+    }
+
+    #[test]
+    fn assertion_recorded_order_governs_agent_import_retraction() {
+        use crate::ports::Scope;
+        let token = uuid::Uuid::from_u128(77);
+        let declared_by = PrincipalId(token);
+        let principal = Principal {
+            token_id: token,
+            owner: owner(),
+            scope: Scope::Agent,
+        };
+        let acc = account();
+        let other = AccountId(uuid::Uuid::from_u128(3));
+        let source = SourceId::declared(owner(), acc, "session");
+        let import = ImportId::declared(owner(), acc, "session", "imp-1");
+        let target = ImportTarget::Named { source, import };
+        let row = declared_deposit(10, acc, date!(2026 - 03 - 10), source, import, declared_by);
+        let assertion = assertion_event(
+            20,
+            acc,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+            SourceId::new_random(),
+            None,
+        );
+        let journal = vec![row.clone(), assertion.clone()];
+        let effective = vec![&journal[0], &journal[1]];
+        let covered_eff = vec![row.clone()];
+
+        let stamps = |a: &str, r: &str| {
+            BTreeMap::from([(assertion.id, a.to_owned()), (row.id, r.to_owned())])
+        };
+
+        // Strictly earlier allows (including subsecond comparison where text order differs).
+        assert!(
+            undoes_only_its_own_declaration(
+                &principal,
+                target,
+                &journal,
+                &effective,
+                &covered_eff,
+                &stamps("2026-03-20T10:00:00Z", "2026-03-20T10:00:00.4Z"),
+            )
+            .is_ok()
+        );
+        // Strictly later blocks.
+        assert!(
+            undoes_only_its_own_declaration(
+                &principal,
+                target,
+                &journal,
+                &effective,
+                &covered_eff,
+                &stamps("2026-03-20T10:00:00.4Z", "2026-03-20T10:00:00Z"),
+            )
+            .is_err()
+        );
+        // Equal instants block, including distinct RFC 3339 offsets (no UUID tiebreak).
+        assert!(
+            undoes_only_its_own_declaration(
+                &principal,
+                target,
+                &journal,
+                &effective,
+                &covered_eff,
+                &stamps("2026-03-20T13:00:00+03:00", "2026-03-20T10:00:00Z"),
+            )
+            .is_err()
+        );
+        // Missing, unparseable, and fallback epoch timestamps all fail closed.
+        for bad in [
+            BTreeMap::new(),
+            BTreeMap::from([(row.id, "2026-03-20T10:00:00Z".to_owned())]),
+            stamps("not-rfc3339", "2026-03-20T10:00:00Z"),
+            stamps("1970-01-01T00:00:00Z", "2026-03-20T10:00:00Z"),
+            stamps("2026-03-20T09:00:00Z", "1970-01-01T00:00:00Z"),
+        ] {
+            assert!(
+                undoes_only_its_own_declaration(
+                    &principal,
+                    target,
+                    &journal,
+                    &effective,
+                    &covered_eff,
+                    &bad,
+                )
+                .is_err(),
+                "expected refusal for stamps {bad:?}"
+            );
+        }
+
+        // Mismatched (account, date) pairs across two covered rows do not cross-block.
+        let row_a = declared_deposit(11, acc, date!(2026 - 03 - 05), source, import, declared_by);
+        let row_b = declared_deposit(
+            12,
+            other,
+            date!(2026 - 03 - 20),
+            source,
+            import,
+            declared_by,
+        );
+        let late_assertion = assertion_event(
+            21,
+            acc,
+            date!(2026 - 03 - 15),
+            date!(2026 - 03 - 25),
+            SourceId::new_random(),
+            None,
+        );
+        let mixed = vec![row_a.clone(), row_b.clone(), late_assertion.clone()];
+        let mixed_eff = vec![&mixed[0], &mixed[1], &mixed[2]];
+        let mixed_covered = vec![row_a.clone(), row_b.clone()];
+        assert!(
+            overlapping_assertion_ids(&[&mixed[0], &mixed[1]], &mixed_eff).is_empty(),
+            "no single covered row both moves acc and falls in 15..=25"
+        );
+        let all_late = BTreeMap::from([
+            (row_a.id, "2026-03-20T09:00:00Z".to_owned()),
+            (row_b.id, "2026-03-20T09:00:00Z".to_owned()),
+            (late_assertion.id, "2026-03-20T12:00:00Z".to_owned()),
+        ]);
+        assert!(
+            undoes_only_its_own_declaration(
+                &principal,
+                target,
+                &mixed,
+                &mixed_eff,
+                &mixed_covered,
+                &all_late,
+            )
+            .is_ok()
+        );
+        // Assertion covered by the target itself does not block.
+        let own_assertion = assertion_event(
+            22,
+            acc,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+            source,
+            Some(declared_by),
+        );
+        let mut own_assertion = own_assertion;
+        own_assertion.provenance = own_assertion.provenance.with_import(import);
+        let self_journal = vec![row.clone(), own_assertion.clone()];
+        let self_eff = vec![&self_journal[0], &self_journal[1]];
+        assert!(
+            undoes_only_its_own_declaration(
+                &principal,
+                target,
+                &self_journal,
+                &self_eff,
+                &[row, own_assertion],
+                &BTreeMap::new(),
+            )
             .is_ok()
         );
     }

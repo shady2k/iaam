@@ -23,6 +23,8 @@ pub enum CashflowError {
     CouponUndetermined { period_start: Date },
     #[error("initial face value is unknown")]
     PrincipalUnknown,
+    #[error("future principal repayment is still indexed and not yet determined")]
+    IndexedPrincipalUndetermined,
     #[error("schedule is incomplete: {reason}")]
     ScheduleIncomplete { reason: String },
     #[error("schedule completeness is unknown")]
@@ -219,6 +221,9 @@ enum CurrencyPolicy {
     /// V3: projects payments in the obligation's own currency (`principal_base`),
     /// requiring all known coupons to match that currency without requiring
     /// equality with `report_currency` or uniform instrument currency roles.
+    /// Refuses future principal repayments / offer settlements when principal is
+    /// inflation-indexed (`indexed_principal.is_some()`), because today's indexed
+    /// face value does not prove the future redemption amount.
     ObligationCurrency,
 }
 
@@ -260,7 +265,7 @@ fn project_future_postings(
 
             let original = input
                 .schedule
-                .principal_base()
+                .initial_principal
                 .ok_or(CashflowError::PrincipalUnknown)?;
 
             if original.currency() != input.report_currency
@@ -396,6 +401,11 @@ fn project_future_postings(
                 entitlement: None,
             });
         } else if cutoff.is_none_or(|date| principal_return.repayment_date < date) {
+            if policy == CurrencyPolicy::ObligationCurrency
+                && input.schedule.indexed_principal.is_some()
+            {
+                return Err(CashflowError::IndexedPrincipalUndetermined);
+            }
             postings.push(ExpectedPosting {
                 date: principal_return.repayment_date,
                 amount: amount_for_per_unit(
@@ -414,11 +424,6 @@ fn project_future_postings(
                 window: terms.window,
             });
         };
-        let settlement = amount_for_per_unit(
-            original,
-            input.quantity,
-            price_percent.checked_div(dec_hundred())?,
-        )?;
         if terms.execution_date <= input.as_of {
             past.push(ScheduledPosting {
                 date: terms.execution_date,
@@ -426,6 +431,16 @@ fn project_future_postings(
                 entitlement: None,
             });
         } else {
+            if policy == CurrencyPolicy::ObligationCurrency
+                && input.schedule.indexed_principal.is_some()
+            {
+                return Err(CashflowError::IndexedPrincipalUndetermined);
+            }
+            let settlement = amount_for_per_unit(
+                original,
+                input.quantity,
+                price_percent.checked_div(dec_hundred())?,
+            )?;
             postings.push(ExpectedPosting {
                 date: terms.execution_date,
                 amount: settlement,
@@ -1681,5 +1696,56 @@ mod tests {
             CashflowProjectionV3.future_postings(&req),
             Err(CashflowError::CurrencyFormulaUnknown { .. })
         ));
+    }
+
+    #[test]
+    fn v1_and_v2_keep_initial_principal_while_v3_refuses_unproven_future_indexed_redemption() {
+        let mut schedule = valid_schedule(
+            vec![period(
+                date!(2026 - 06 - 24),
+                date!(2026 - 12 - 24),
+                Some("25"),
+            )],
+            vec![PrincipalReturn {
+                repayment_date: date!(2026 - 12 - 24),
+                share_percent: dec("100"),
+            }],
+        );
+        schedule.initial_principal = Some(per_unit("1000"));
+        schedule.indexed_principal = Some(per_unit("1200"));
+        let choice = OfferChoice::HoldToMaturity;
+        let req = input(&schedule, &choice, date!(2026 - 08 - 01));
+
+        // V1 and V2 preserve their historical `initial_principal` base (1000, not 1200).
+        let v1_plan = CashflowProjectionV1
+            .future_postings(&req)
+            .expect("v1 projects against initial_principal");
+        let v2_plan = CashflowProjectionV2
+            .future_postings(&req)
+            .expect("v2 projects against initial_principal");
+        let v1_redemption = v1_plan
+            .postings
+            .iter()
+            .find(|p| p.kind == PostingKind::PrincipalReturn)
+            .expect("v1 principal return");
+        let v2_redemption = v2_plan
+            .postings
+            .iter()
+            .find(|p| p.kind == PostingKind::PrincipalReturn)
+            .expect("v2 principal return");
+        assert_eq!(
+            v1_redemption.amount,
+            CalcMoney::new(dec("1000"), CurrencyCode::Rub)
+        );
+        assert_eq!(
+            v2_redemption.amount,
+            CalcMoney::new(dec("1000"), CurrencyCode::Rub)
+        );
+
+        // V3 refuses to treat today's indexed principal as a proven future cash repayment.
+        assert_eq!(
+            CashflowProjectionV3.future_postings(&req),
+            Err(CashflowError::IndexedPrincipalUndetermined)
+        );
     }
 }

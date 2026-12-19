@@ -700,25 +700,47 @@ fn money_per_unit(
     if selected.candidate.basis_evidence != "iss:engines/stock/markets/bonds" {
         return None;
     }
-    let accrued =
-        match AccruedInterestV1.accrued_per_unit(&schedules.get(&instrument)?.periods, as_of) {
-            Ok(accrued) => accrued,
-            Err(AccruedInterestError::CouponUndetermined) => {
-                let PriceOrigin::Market { venue, .. } = &selected.candidate.origin else {
-                    return None;
-                };
-                *accrued_observations.get(&(
-                    instrument,
-                    venue.clone(),
-                    selected.candidate.trade_date,
-                ))?
+    let periods = &schedules.get(&instrument)?.periods;
+    let accrued = match AccruedInterestV1.accrued_per_unit(periods, as_of) {
+        Ok(accrued) => accrued,
+        Err(AccruedInterestError::CouponUndetermined) => {
+            let PriceOrigin::Market { venue, .. } = &selected.candidate.origin else {
+                return None;
+            };
+            let trade_date = selected.candidate.trade_date;
+            if !same_accrual_period(periods, as_of, trade_date) {
+                return None;
             }
-            Err(_) => return None,
-        };
+            *accrued_observations.get(&(instrument, venue.clone(), trade_date))?
+        }
+        Err(_) => return None,
+    };
     if accrued.currency() != currency {
         return None;
     }
     Some((clean.checked_add(accrued.value()).ok()?, currency))
+}
+
+/// Whether `trade_date` belongs to the same half-open accrual period
+/// `[period_start, accrual_end)` that covers `as_of`.
+///
+/// Prevents a Friday `ACCINT` observation from leaking into a weekend report
+/// after a coupon period boundary when the new period's coupon is undetermined.
+fn same_accrual_period(
+    periods: &[crate::bond::AccrualPeriod],
+    as_of: Date,
+    trade_date: Date,
+) -> bool {
+    let mut covering = periods
+        .iter()
+        .filter(|period| period.period_start <= as_of && as_of < period.accrual_end);
+    let Some(period) = covering.next() else {
+        return false;
+    };
+    if covering.next().is_some() {
+        return false;
+    }
+    period.period_start <= trade_date && trade_date < period.accrual_end
 }
 
 /// The market-dependent half, at the prices the policy selected.
@@ -2294,6 +2316,56 @@ mod tests {
                 Dec::new(rust_decimal::Decimal::from_str_exact("4962.50").unwrap()),
                 CurrencyCode::Rub,
             ))
+        );
+
+        // Across a coupon period boundary: Friday's ACCINT from the elapsed
+        // period must NOT leak into a Saturday report in the new period whose
+        // coupon is undetermined.
+        let boundary_schedule = BondSchedule {
+            periods: vec![
+                crate::bond::AccrualPeriod {
+                    period_start: date!(2025 - 08 - 01),
+                    accrual_end: AS_OF,
+                    payment_date: AS_OF,
+                    record_date: None,
+                    coupon_per_unit: Some(PerUnitAmount::new(
+                        Dec::new(rust_decimal::Decimal::from_str_exact("45.00").unwrap()),
+                        CurrencyCode::Rub,
+                    )),
+                },
+                crate::bond::AccrualPeriod {
+                    period_start: AS_OF,
+                    accrual_end: date!(2026 - 08 - 01),
+                    payment_date: date!(2026 - 08 - 01),
+                    record_date: None,
+                    coupon_per_unit: None,
+                },
+            ],
+            principal_returns: vec![crate::bond::PrincipalReturn {
+                repayment_date: date!(2026 - 08 - 01),
+                share_percent: Dec::new(100.into()),
+            }],
+            initial_principal: Some(PerUnitAmount::new(Dec::new(1000.into()), CurrencyCode::Rub)),
+            completeness: crate::bond::offer::ScheduleCompleteness::Validated,
+            ..BondSchedule::default()
+        };
+        let boundary_schedules = BTreeMap::from([(floater, boundary_schedule)]);
+        let cross_boundary = asset_snapshot(
+            AS_OF,
+            &report,
+            &BTreeMap::new(),
+            SnapshotPrices {
+                board: &board,
+                market: &market,
+                schedules: &boundary_schedules,
+                accrued_observations: &accrued_observations,
+                coordinate,
+            },
+        )
+        .expect("cross-boundary snapshot");
+        assert!(
+            cross_boundary.positions.holdings[0].value.is_none(),
+            "prior-period ACCINT must not leak across a coupon period boundary"
         );
     }
 

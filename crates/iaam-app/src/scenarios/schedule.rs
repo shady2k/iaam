@@ -21,7 +21,9 @@
 use std::collections::BTreeMap;
 
 use iaam_core::ids::InstrumentId;
-use iaam_market::moex::bondization::parse_bondization_page;
+use iaam_market::moex::bondization::{
+    INDEXED_FACE_VALUE_TYPE, parse_bondization_page_with_indexing,
+};
 use iaam_market::moex::description::{parse_description, terms_request};
 use iaam_market::moex::{PAGE_LIMIT, ScheduleQuery, schedule_request};
 use iaam_market::observation::ObservedAt;
@@ -147,6 +149,7 @@ pub(crate) fn dictionaries(store: &MarketStore) -> Result<ScheduleDictionaries, 
 pub(crate) async fn read_schedule(
     transport: &dyn OutboundHttp,
     secid: &str,
+    indexed_principal: bool,
 ) -> Result<ParsedSchedule, AppError> {
     let observed_at = ObservedAt(OffsetDateTime::now_utc());
 
@@ -168,8 +171,9 @@ pub(crate) async fn read_schedule(
             ));
         }
         pages_seen.push(start);
-        let page = parse_bondization_page(&response.body, observed_at)
-            .map_err(|error| invalid("body", "parseable schedule", &error.to_string()))?;
+        let page =
+            parse_bondization_page_with_indexing(&response.body, observed_at, indexed_principal)
+                .map_err(|error| invalid("body", "parseable schedule", &error.to_string()))?;
         // The result set ends only when a page is empty in ALL blocks at once.
         // The offset is shared, and amortisations end before coupons.
         if page.total_rows == 0 {
@@ -293,7 +297,19 @@ pub async fn sync_schedule(
     transport: &dyn OutboundHttp,
     request: ScheduleSyncRequest,
 ) -> Result<ScheduleSyncResult, AppError> {
-    let parsed = read_schedule(transport, &request.secid).await?;
+    let now_rfc3339 = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|error| invalid("observed_at", "RFC 3339", &error.to_string()))?;
+    let indexed_principal = store
+        .issue_terms_latest_face_value_type(
+            &request.instrument.inner().to_string(),
+            SOURCE_ID,
+            &now_rfc3339,
+        )
+        .map_err(|error| invalid("issue_terms", "stored issue terms", &error.to_string()))?
+        .as_deref()
+        == Some(INDEXED_FACE_VALUE_TYPE);
+    let parsed = read_schedule(transport, &request.secid, indexed_principal).await?;
     let rows = schedule_rows(&parsed, request.instrument, &dictionaries(store)?)?;
     let outcome = store
         .record_schedule_snapshot(&rows.header, &rows.coupons, &rows.repayments, &rows.windows)

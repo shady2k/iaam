@@ -3511,3 +3511,138 @@ fn an_archive_written_before_the_receipt_fields_existed_still_restores() {
     assert_eq!(back.import_observations, archive.import_observations);
     assert_eq!(back.import_questions, archive.import_questions);
 }
+
+#[test]
+fn an_archive_written_at_schema_26_with_issue_terms_still_restores() {
+    use serde::Serialize;
+    use sha2::{Digest, Sha256};
+
+    /// Exact schema-26 `IssueTermsSection` shape (no `current_face_value`,
+    /// no `face_value_type`), serialized with CBOR just as a schema-26 build
+    /// computed its bundle checksum.
+    #[derive(Serialize)]
+    struct LegacyIssueTermsV26<'a> {
+        instrument_id: uuid::Uuid,
+        source_id: &'a str,
+        observed_at: &'a str,
+        effective_from: Option<&'a str>,
+        maturity_date: Option<&'a str>,
+        initial_face_value: Option<&'a str>,
+        face_currency_code: Option<&'a str>,
+        coupon_periods_per_year: Option<i64>,
+        day_count: Option<&'a str>,
+        calendar: Option<&'a str>,
+        default_declared: bool,
+        default_technical: bool,
+        recorded_at: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyInstrumentV26<'a> {
+        id: uuid::Uuid,
+        kind: Option<&'a str>,
+        symbol: &'a str,
+        title: &'a str,
+        denomination_currency: &'a str,
+        settlement_currency: &'a str,
+        quote_currency: &'a str,
+        lineage_parent: Option<uuid::Uuid>,
+        lineage_reason: Option<&'a str>,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyBundleContentV26<'a> {
+        bundle_version: u32,
+        schema_version: u32,
+        schema_generation: Option<u32>,
+        owner: OwnerId,
+        events: &'a [iaam_core::event::Event],
+        accounts: &'a [iaam_store::bundle::AccountSection],
+        contours: &'a [iaam_store::bundle::ContourSection],
+        instruments: &'a [LegacyInstrumentV26<'a>],
+        issue_terms: &'a [LegacyIssueTermsV26<'a>],
+    }
+
+    let owner = OwnerId::new_random();
+    let instrument = uuid::Uuid::new_v4();
+    let instruments = [LegacyInstrumentV26 {
+        id: instrument,
+        kind: Some("bond"),
+        symbol: "SU0000V26",
+        title: "Legacy V26 Bond",
+        denomination_currency: "RUB",
+        settlement_currency: "RUB",
+        quote_currency: "RUB",
+        lineage_parent: None,
+        lineage_reason: None,
+    }];
+    let issue_terms = [LegacyIssueTermsV26 {
+        instrument_id: instrument,
+        source_id: "moex-iss",
+        observed_at: "2026-06-01T10:00:00Z",
+        effective_from: None,
+        maturity_date: Some("2028-02-02"),
+        initial_face_value: Some("1000"),
+        face_currency_code: Some("RUB"),
+        coupon_periods_per_year: Some(2),
+        day_count: None,
+        calendar: None,
+        default_declared: false,
+        default_technical: false,
+        recorded_at: "2026-06-01T10:00:00Z",
+    }];
+    let legacy_content = LegacyBundleContentV26 {
+        bundle_version: 8,
+        schema_version: 26,
+        schema_generation: Some(1),
+        owner,
+        events: &[],
+        accounts: &[],
+        contours: &[],
+        instruments: &instruments,
+        issue_terms: &issue_terms,
+    };
+    let mut cbor_body = Vec::new();
+    ciborium::into_writer(&legacy_content, &mut cbor_body).expect("cbor serialize");
+    let digest = Sha256::digest(&cbor_body);
+    let legacy_checksum: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+
+    let legacy_json = format!(
+        r#"{{"bundle_version":8,"schema_version":26,"schema_generation":1,"exported_at":"2026-06-01T10:05:00Z","owner":"{}","events":[],"accounts":[],"contours":[],"instruments":[{{"id":"{instrument}","kind":"bond","symbol":"SU0000V26","title":"Legacy V26 Bond","denomination_currency":"RUB","settlement_currency":"RUB","quote_currency":"RUB","lineage_parent":null,"lineage_reason":null}}],"issue_terms":[{{"instrument_id":"{instrument}","source_id":"moex-iss","observed_at":"2026-06-01T10:00:00Z","effective_from":null,"maturity_date":"2028-02-02","initial_face_value":"1000","face_currency_code":"RUB","coupon_periods_per_year":2,"day_count":null,"calendar":null,"default_declared":false,"default_technical":false,"recorded_at":"2026-06-01T10:00:00Z"}}],"checksum":"{legacy_checksum}"}}"#,
+        owner.inner()
+    );
+    assert!(!legacy_json.contains("\"current_face_value\""));
+    assert!(!legacy_json.contains("\"face_value_type\""));
+
+    let archive: Bundle = serde_json::from_str(&legacy_json).expect("deserialize schema-26 bundle");
+    assert_eq!(archive.schema_version, 26);
+    assert_eq!(archive.issue_terms.len(), 1);
+    assert_eq!(archive.issue_terms[0].current_face_value, None);
+    assert_eq!(archive.issue_terms[0].face_value_type, None);
+    assert_eq!(
+        archive.checksum,
+        archive.compute_checksum(),
+        "schema-26 archive checksum must remain valid without the new issue_terms fields"
+    );
+
+    let mut restored = SqliteStore::open_in_memory().expect("memory store");
+    restored
+        .import_bundle(&archive)
+        .expect("schema-26 archive with issue_terms must restore");
+    let restored_terms = restored
+        .issue_terms_at_or_before(&instrument.to_string(), "moex-iss", "2026-06-02T00:00:00Z")
+        .expect("query restored issue_terms")
+        .expect("restored issue_terms row must exist");
+    assert_eq!(restored_terms.initial_face_value.as_deref(), Some("1000"));
+    assert_eq!(restored_terms.current_face_value, None);
+    assert_eq!(restored_terms.face_value_type, None);
+    let serialized = serde_json::to_string(&archive).expect("serialize archive");
+    assert!(
+        !serialized.contains("\"current_face_value\""),
+        "absent current_face_value must not be serialized as null"
+    );
+    assert!(
+        !serialized.contains("\"face_value_type\""),
+        "absent face_value_type must not be serialized as null"
+    );
+}

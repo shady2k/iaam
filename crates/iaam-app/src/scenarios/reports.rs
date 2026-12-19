@@ -34,7 +34,7 @@ use iaam_core::returns::{
 use iaam_core::rules::{LotRuleVersion, RuleRegistry};
 use iaam_core::valuation::{FxSource, FxTable, PriceCandidate, QuotationBasis, Venue as CoreVenue};
 use iaam_market::{Executability, ObservedAt, PriceKind, PriceObservation, TradeDate, Venue};
-use iaam_store::market::{MarketWindow, PriceRow, PriceVenue};
+use iaam_store::market::{MarketWindow, PriceRow};
 use rust_decimal::Decimal;
 use time::format_description::well_known::{Iso8601, Rfc3339};
 use time::{Date, OffsetDateTime};
@@ -1450,15 +1450,7 @@ async fn market_price_candidates(
                 },
             )
             .map_err(|error| AppError::Store(error.to_string()))?;
-        let mut venues = Vec::new();
         for row in rows {
-            let venue = PriceVenue {
-                board: row.board.clone(),
-                session: row.session,
-            };
-            if !venues.contains(&venue) {
-                venues.push(venue);
-            }
             candidates.push(market_candidate_from_row(row)?);
         }
 
@@ -1476,18 +1468,17 @@ async fn market_price_candidates(
             schedules.insert(instrument, schedule);
         }
 
-        for venue in venues {
-            let Some(row) = store
-                .accrued_interest_at_or_before(
-                    &instrument.inner().to_string(),
-                    &venue,
-                    &to_date,
-                    &knowledge_as_of,
-                )
-                .map_err(|error| AppError::Store(error.to_string()))?
-            else {
-                continue;
-            };
+        let accrued_rows = store
+            .accrued_interest_for_instrument_between(
+                &instrument.inner().to_string(),
+                MarketWindow {
+                    from: &from_date,
+                    to: &to_date,
+                    knowledge_as_of: &knowledge_as_of,
+                },
+            )
+            .map_err(|error| AppError::Store(error.to_string()))?;
+        for row in accrued_rows {
             let value = row
                 .per_unit
                 .parse::<Decimal>()
@@ -1504,8 +1495,8 @@ async fn market_price_candidates(
                 (
                     instrument,
                     CoreVenue {
-                        board: venue.board.clone(),
-                        session: venue.session,
+                        board: row.board,
+                        session: row.session,
                     },
                     trade_date,
                 ),

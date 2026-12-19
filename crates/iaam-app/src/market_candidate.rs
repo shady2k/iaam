@@ -263,29 +263,35 @@ pub fn schedule_from_store(
     // For inflation-indexed issues (`FACEVALUE_TYPE = 'Индексированный'`), the
     // indexed face value changes over time, so resolve it bitemporally at
     // `(as_of, knowledge_as_of)` rather than taking only the latest observation.
-    // When no observation applies on or before `as_of`, leave both principals
-    // unknown rather than silently valuing an indexed bond at its unindexed
-    // initial face value.
-    let is_indexed = terms
-        .as_ref()
-        .and_then(|row| row.face_value_type.as_deref())
-        == Some("Индексированный");
+    // Check the latest non-null `face_value_type` up to `knowledge_as_of` so a
+    // later incomplete description response without `FACEVALUE_TYPE` cannot
+    // downgrade a confirmed indexed issue to an ordinary one. Likewise, resolve
+    // `current_face_value` from the latest usable observation (non-null
+    // `current_face_value`) on or before `as_of`; when none exists, leave both
+    // principals unknown rather than silently valuing an indexed bond at its
+    // unindexed initial face value.
+    let latest_face_value_type = store
+        .issue_terms_latest_face_value_type(&instrument_id, MOEX_ISS_SOURCE_ID, knowledge_as_of)
+        .map_err(|error| AppError::Store(error.to_string()))?;
+    let is_indexed = latest_face_value_type.as_deref()
+        == Some(iaam_market::moex::bondization::INDEXED_FACE_VALUE_TYPE);
     let (initial_principal, indexed_principal) = if is_indexed {
-        let terms_as_of = match as_of {
-            Some(date) => store
-                .issue_terms_at_or_before_as_of(
-                    &instrument_id,
-                    MOEX_ISS_SOURCE_ID,
-                    &date.to_string(),
-                    knowledge_as_of,
-                )
-                .map_err(|error| AppError::Store(error.to_string()))?,
-            None => terms.clone(),
-        };
+        let as_of_str = as_of.map(|date| date.to_string());
+        let terms_as_of = store
+            .issue_terms_at_or_before_as_of(
+                &instrument_id,
+                MOEX_ISS_SOURCE_ID,
+                as_of_str.as_deref(),
+                knowledge_as_of,
+            )
+            .map_err(|error| AppError::Store(error.to_string()))?;
         let indexed = indexed_principal_from_terms(terms_as_of.as_ref(), currencies);
         let initial = indexed
             .is_some()
-            .then(|| initial_principal_from_terms(terms.as_ref(), currencies))
+            .then(|| {
+                initial_principal_from_terms(terms_as_of.as_ref(), currencies)
+                    .or_else(|| initial_principal_from_terms(terms.as_ref(), currencies))
+            })
             .flatten();
         (initial, indexed)
     } else {
@@ -1097,5 +1103,85 @@ mod tests {
         .expect("before snapshot");
         assert_eq!(before.indexed_principal, None);
         assert_eq!(before.principal_base(), None);
+
+        // A later incomplete MOEX description without `FACEVALUE_TYPE` and
+        // `FACEVALUE` (only `INITIALFACEVALUE`) must neither turn the confirmed
+        // indexed issue into an ordinary one nor hide earlier usable observations.
+        store
+            .record_issue_terms(&IssueTermsRow {
+                instrument_id: instrument.inner().to_string(),
+                source_id: MOEX_ISS_SOURCE_ID.to_owned(),
+                observed_at: "2026-12-21T10:00:00Z".to_owned(),
+                effective_from: None,
+                maturity_date: Some("2028-02-02".to_owned()),
+                initial_face_value: Some("1000".to_owned()),
+                current_face_value: None,
+                face_value_type: None,
+                face_currency_code: Some("RUB".to_owned()),
+                coupon_periods_per_year: Some(2),
+                day_count: None,
+                calendar: None,
+                default_declared: false,
+                default_technical: false,
+            })
+            .expect("incomplete terms");
+
+        let (historical_after_incomplete, _) = schedule_from_store(
+            &store,
+            instrument,
+            ScheduleCoordinate {
+                knowledge_as_of: "2026-12-22T00:00:00Z",
+                as_of: Some(date!(2026 - 12 - 15)),
+            },
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+        )
+        .expect("historical schedule")
+        .expect("historical snapshot");
+        assert_eq!(
+            historical_after_incomplete.indexed_principal,
+            Some(PerUnitAmount::new(
+                Dec::new(Decimal::from_str_exact("1780.0").unwrap()),
+                CurrencyCode::Rub
+            ))
+        );
+
+        let (current_after_incomplete, _) = schedule_from_store(
+            &store,
+            instrument,
+            ScheduleCoordinate {
+                knowledge_as_of: "2026-12-22T00:00:00Z",
+                as_of: Some(date!(2026 - 12 - 21)),
+            },
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+        )
+        .expect("current schedule")
+        .expect("current snapshot");
+        assert_eq!(
+            current_after_incomplete.indexed_principal,
+            Some(PerUnitAmount::new(
+                Dec::new(Decimal::from_str_exact("1784.9").unwrap()),
+                CurrencyCode::Rub
+            ))
+        );
+
+        let (before_after_incomplete, _) = schedule_from_store(
+            &store,
+            instrument,
+            ScheduleCoordinate {
+                knowledge_as_of: "2026-12-22T00:00:00Z",
+                as_of: Some(date!(2026 - 12 - 01)),
+            },
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+        )
+        .expect("before schedule")
+        .expect("before snapshot");
+        assert_eq!(before_after_incomplete.indexed_principal, None);
+        assert_eq!(before_after_incomplete.principal_base(), None);
     }
 }

@@ -146,13 +146,7 @@ fn position_account_values(
     for position in positions {
         let value = match &position.value {
             Ok(value) => *value,
-            Err(_)
-                if omit_uncovered
-                    && (matches!(
-                        position.assessment.kind,
-                        super::PositionAssessmentKind::Uncovered(_)
-                    ) || matches!(position.value, Err(NotComputable::MissingPrice { .. }))) =>
-            {
+            Err(_) if omit_uncovered && position.is_uncovered() => {
                 continue;
             }
             Err(reason) => return Err(reason.clone()),

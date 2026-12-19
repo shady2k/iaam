@@ -483,9 +483,12 @@ pub struct IssueTermsSection {
     pub effective_from: Option<String>,
     pub maturity_date: Option<String>,
     pub initial_face_value: Option<String>,
-    #[serde(default)]
+    /// `skip_serializing_if` is mandatory beside `default`: [`Bundle::compute_checksum`]
+    /// re-serializes this struct, so serializing absent fields as `null` would break
+    /// the checksum of every schema-26 archive carrying `issue_terms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_face_value: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_value_type: Option<String>,
     pub face_currency_code: Option<String>,
     pub coupon_periods_per_year: Option<i64>,

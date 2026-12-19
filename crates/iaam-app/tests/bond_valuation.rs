@@ -977,13 +977,11 @@ async fn indexed_bond_sync_values_assets_and_returns_without_schedule_missing() 
         report.terminal_value
     );
     assert_eq!(report.bond_metrics.len(), 1);
-    assert!(
-        report.bond_metrics[0].scenarios[0]
-            .prospective
-            .metrics
-            .value()
-            .is_some(),
-        "indexed bond prospective metrics must be computable: {:?}",
-        report.bond_metrics[0].scenarios[0].prospective.metrics
+    assert_eq!(
+        report.bond_metrics[0].scenarios[0].prospective.metrics,
+        iaam_core::returns::Computed::NotComputable {
+            reason: iaam_core::returns::NotComputable::PrincipalUnknown,
+        },
+        "indexed bond future redemption is still indexed, so prospective YTM must not treat today's indexed principal as fixed"
     );
 }

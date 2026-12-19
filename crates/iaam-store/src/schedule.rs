@@ -480,37 +480,87 @@ impl SqliteStore {
         Ok(row)
     }
 
-    /// The latest observation of the conditions effective on or before `as_of`
-    /// and known no later than `knowledge_as_of` (bitemporal lookup).
+    /// The latest non-null `face_value_type` observed no later than `knowledge_as_of`.
+    ///
+    /// A later incomplete description response without `FACEVALUE_TYPE` must not
+    /// erase an already-confirmed issue type (e.g. `'Индексированный'`).
+    pub fn issue_terms_latest_face_value_type(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let value = self
+            .conn
+            .query_row(
+                "SELECT face_value_type
+                 FROM issue_terms
+                 WHERE instrument_id = ?1 AND source_id = ?2
+                   AND observed_at <= ?3
+                   AND face_value_type IS NOT NULL
+                 ORDER BY observed_at DESC
+                 LIMIT 1",
+                params![instrument_id, source_id, knowledge_as_of],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    /// The latest observation of the conditions carrying a `current_face_value`,
+    /// effective on or before `as_of` (when given) and known no later than
+    /// `knowledge_as_of` (bitemporal lookup).
     ///
     /// When `effective_from` is absent (as on MOEX), the observation date
     /// (`substr(observed_at, 1, 10)`) governs applicability, matching
-    /// `IssueTerms::applies_at`.
+    /// `IssueTerms::applies_at`. Filtering `current_face_value IS NOT NULL`
+    /// ensures a later incomplete response without `FACEVALUE` does not shadow
+    /// an earlier usable observation.
     pub fn issue_terms_at_or_before_as_of(
         &self,
         instrument_id: &str,
         source_id: &str,
-        as_of: &str,
+        as_of: Option<&str>,
         knowledge_as_of: &str,
     ) -> Result<Option<IssueTermsRow>, StoreError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT instrument_id, source_id, observed_at, effective_from, maturity_date,
-                        initial_face_value, current_face_value, face_value_type,
-                        face_currency_code, coupon_periods_per_year,
-                        day_count, calendar, default_declared, default_technical
-                 FROM issue_terms
-                 WHERE instrument_id = ?1 AND source_id = ?2
-                   AND observed_at <= ?3
-                   AND COALESCE(effective_from, substr(observed_at, 1, 10)) <= ?4
-                 ORDER BY COALESCE(effective_from, substr(observed_at, 1, 10)) DESC,
-                          observed_at DESC
-                 LIMIT 1",
-                params![instrument_id, source_id, knowledge_as_of, as_of],
-                issue_terms_from_sql,
-            )
-            .optional()?;
+        let row = match as_of {
+            Some(date) => self
+                .conn
+                .query_row(
+                    "SELECT instrument_id, source_id, observed_at, effective_from, maturity_date,
+                            initial_face_value, current_face_value, face_value_type,
+                            face_currency_code, coupon_periods_per_year,
+                            day_count, calendar, default_declared, default_technical
+                     FROM issue_terms
+                     WHERE instrument_id = ?1 AND source_id = ?2
+                       AND observed_at <= ?3
+                       AND COALESCE(effective_from, substr(observed_at, 1, 10)) <= ?4
+                       AND current_face_value IS NOT NULL
+                     ORDER BY COALESCE(effective_from, substr(observed_at, 1, 10)) DESC,
+                              observed_at DESC
+                     LIMIT 1",
+                    params![instrument_id, source_id, knowledge_as_of, date],
+                    issue_terms_from_sql,
+                )
+                .optional()?,
+            None => self
+                .conn
+                .query_row(
+                    "SELECT instrument_id, source_id, observed_at, effective_from, maturity_date,
+                            initial_face_value, current_face_value, face_value_type,
+                            face_currency_code, coupon_periods_per_year,
+                            day_count, calendar, default_declared, default_technical
+                     FROM issue_terms
+                     WHERE instrument_id = ?1 AND source_id = ?2
+                       AND observed_at <= ?3
+                       AND current_face_value IS NOT NULL
+                     ORDER BY observed_at DESC
+                     LIMIT 1",
+                    params![instrument_id, source_id, knowledge_as_of],
+                    issue_terms_from_sql,
+                )
+                .optional()?,
+        };
         Ok(row)
     }
 }

@@ -1432,12 +1432,7 @@ pub fn returns_report_with_bond_inputs(
     let partial_terminal_value = (unprojected_positions
         .iter()
         .any(|failure| failure.reason.split_boundary().is_some())
-        || positions.iter().any(|position| {
-            matches!(
-                position.assessment.kind,
-                PositionAssessmentKind::Uncovered(_)
-            ) || matches!(position.value, Err(NotComputable::MissingPrice { .. }))
-        }))
+        || positions.iter().any(PositionValue::is_uncovered))
     .then(
         || match xirr::partial_terminal_value(state, request, &positions) {
             Ok(value) => Computed::Value(value),
@@ -1542,7 +1537,10 @@ fn cashflow_reason(error: crate::rules::CashflowError, instrument: InstrumentId)
         crate::rules::CashflowError::CouponUndetermined { .. } => {
             NotComputable::CouponUndetermined { instrument }
         }
-        crate::rules::CashflowError::PrincipalUnknown => NotComputable::PrincipalUnknown,
+        crate::rules::CashflowError::PrincipalUnknown
+        | crate::rules::CashflowError::IndexedPrincipalUndetermined => {
+            NotComputable::PrincipalUnknown
+        }
         crate::rules::CashflowError::ScheduleIncomplete { .. }
         | crate::rules::CashflowError::ScheduleCompletenessUnknown
         | crate::rules::CashflowError::IssueTermsUnknown => {
@@ -2123,6 +2121,15 @@ fn position_values(state: &LedgerState, request: &ReturnsRequest<'_>) -> Vec<Pos
 struct PositionValue {
     assessment: PositionAssessment,
     value: Result<Dec, NotComputable>,
+}
+
+impl PositionValue {
+    /// Unified unvalued-position predicate shared by `position_coverage.uncovered`
+    /// and `partial_terminal_value`: every position whose valuation failed
+    /// (missing price, missing remaining face, missing FX, etc.) is uncovered.
+    pub(super) const fn is_uncovered(&self) -> bool {
+        self.value.is_err()
+    }
 }
 
 fn position_values_from_assessments(
@@ -7454,6 +7461,151 @@ mod tests {
                 .any(|entry| {
                     entry.instrument == uncovered_etf
                         && entry.reason == UncoveredReason::NoObservation
+                })
+        );
+    }
+
+    #[test]
+    fn quoted_bond_without_principal_or_fx_uses_same_uncovered_criterion_for_partial_terminal_value()
+     {
+        let account = AccountId::new_random();
+        let valued_stock = InstrumentId::new_random();
+        let bond_without_schedule = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let rules = RuleRegistry::with_defaults();
+        let context = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let as_of = date!(2026 - 08 - 26);
+        let open_stock = event_with(
+            account,
+            date!(2026 - 07 - 01),
+            1,
+            EventKind::OpeningPosition {
+                instrument: valued_stock,
+                quantity: Quantity(dec("10")),
+                cost_basis: None,
+                assertions: Default::default(),
+            },
+            vec![Leg::security(
+                account,
+                custody,
+                valued_stock,
+                Quantity(dec("10")),
+            )],
+        );
+        let open_bond = event_with(
+            account,
+            date!(2026 - 07 - 01),
+            2,
+            EventKind::OpeningPosition {
+                instrument: bond_without_schedule,
+                quantity: Quantity(dec("3")),
+                cost_basis: None,
+                assertions: Default::default(),
+            },
+            vec![Leg::security(
+                account,
+                custody,
+                bond_without_schedule,
+                Quantity(dec("3")),
+            )],
+        );
+        let state = project(&[open_stock, open_bond], &context)
+            .expect("projection")
+            .snapshot()
+            .state()
+            .clone();
+
+        let stock_quote = PriceCandidate {
+            instrument: valued_stock,
+            price: dec("250"),
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::MoneyPerUnit,
+            basis_evidence: "iss:engines/stock/markets/shares".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: as_of,
+            observed_at: Some(time::macros::datetime!(2026-08-26 15:00 UTC)),
+            origin: crate::valuation::PriceOrigin::Market {
+                venue: Venue {
+                    board: "TQBR".to_owned(),
+                    session: 3,
+                },
+                kind: crate::valuation::PriceKind::Close,
+            },
+            executability: SourceExecutability::IndicativePreviousClose,
+        };
+        // Bond has a selected market quote, but no schedule/principal -> RemainingFaceUnknown.
+        let bond_quote = PriceCandidate {
+            instrument: bond_without_schedule,
+            price: dec("98"),
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::PercentOfRemainingFace,
+            basis_evidence: "iss:engines/stock/markets/bonds".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: as_of,
+            observed_at: Some(time::macros::datetime!(2026-08-26 15:00 UTC)),
+            origin: crate::valuation::PriceOrigin::Market {
+                venue: Venue {
+                    board: "TQOB".to_owned(),
+                    session: 3,
+                },
+                kind: crate::valuation::PriceKind::Close,
+            },
+            executability: SourceExecutability::IndicativePreviousClose,
+        };
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let report = returns_report(
+            &state,
+            &ReturnsRequest {
+                contour: &contour,
+                as_of,
+                report_currency: CurrencyCode::Rub,
+                fx: &fx,
+                solver_policy: SolverPolicy::returns_default(),
+                coordinate: KnowledgeCoordinate {
+                    knowledge_as_of: time::macros::datetime!(2026-08-26 18:00 UTC),
+                    source_priority_version: 1,
+                    valuation_policy_version: 1,
+                },
+                ledger: &ledger,
+                perimeter: &perimeter,
+                market_prices: &[stock_quote, bond_quote],
+                bond_schedules: &BTreeMap::new(),
+                accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+            },
+        );
+
+        assert!(matches!(
+            report.terminal_value,
+            Computed::NotComputable {
+                reason: NotComputable::RemainingFaceUnknown { instrument }
+            } if instrument == bond_without_schedule
+        ));
+        assert!(matches!(report.xirr, Computed::NotComputable { .. }));
+        assert_eq!(
+            report.partial_terminal_value,
+            Some(Computed::Value(dec("2500")))
+        );
+        assert!(
+            report
+                .data_quality
+                .position_coverage
+                .uncovered
+                .iter()
+                .any(|entry| {
+                    entry.instrument == bond_without_schedule
+                        && matches!(
+                            entry.reason,
+                            UncoveredReason::NotComputable {
+                                reason: NotComputable::RemainingFaceUnknown { instrument }
+                            } if instrument == bond_without_schedule
+                        )
                 })
         );
     }

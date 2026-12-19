@@ -137,6 +137,7 @@ fn schedule_from_fixture(raw: &str, instrument: InstrumentId) -> BondSchedule {
         periods,
         principal_returns,
         initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Rub)),
+        indexed_principal: None,
         offer_windows,
         completeness: ScheduleCompleteness::Validated,
         default_flags: Some(DefaultFlags {

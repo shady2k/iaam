@@ -92,6 +92,8 @@ pub struct IssueTermsRow {
     pub effective_from: Option<String>,
     pub maturity_date: Option<String>,
     pub initial_face_value: Option<String>,
+    pub current_face_value: Option<String>,
+    pub face_value_type: Option<String>,
     pub face_currency_code: Option<String>,
     pub coupon_periods_per_year: Option<i64>,
     pub day_count: Option<String>,
@@ -428,9 +430,10 @@ impl SqliteStore {
         self.conn.execute(
             "INSERT OR IGNORE INTO issue_terms
                  (instrument_id, source_id, observed_at, effective_from, maturity_date,
-                  initial_face_value, face_currency_code, coupon_periods_per_year,
+                  initial_face_value, current_face_value, face_value_type,
+                  face_currency_code, coupon_periods_per_year,
                   day_count, calendar, default_declared, default_technical, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 &row.instrument_id,
                 &row.source_id,
@@ -438,6 +441,8 @@ impl SqliteStore {
                 &row.effective_from,
                 &row.maturity_date,
                 &row.initial_face_value,
+                &row.current_face_value,
+                &row.face_value_type,
                 &row.face_currency_code,
                 &row.coupon_periods_per_year,
                 &row.day_count,
@@ -461,31 +466,70 @@ impl SqliteStore {
             .conn
             .query_row(
                 "SELECT instrument_id, source_id, observed_at, effective_from, maturity_date,
-                        initial_face_value, face_currency_code, coupon_periods_per_year,
+                        initial_face_value, current_face_value, face_value_type,
+                        face_currency_code, coupon_periods_per_year,
                         day_count, calendar, default_declared, default_technical
                  FROM issue_terms
                  WHERE instrument_id = ?1 AND source_id = ?2 AND observed_at <= ?3
                  ORDER BY observed_at DESC
                  LIMIT 1",
                 params![instrument_id, source_id, knowledge_as_of],
-                |row| {
-                    Ok(IssueTermsRow {
-                        instrument_id: row.get(0)?,
-                        source_id: row.get(1)?,
-                        observed_at: row.get(2)?,
-                        effective_from: row.get(3)?,
-                        maturity_date: row.get(4)?,
-                        initial_face_value: row.get(5)?,
-                        face_currency_code: row.get(6)?,
-                        coupon_periods_per_year: row.get(7)?,
-                        day_count: row.get(8)?,
-                        calendar: row.get(9)?,
-                        default_declared: row.get::<_, i64>(10)? != 0,
-                        default_technical: row.get::<_, i64>(11)? != 0,
-                    })
-                },
+                issue_terms_from_sql,
             )
             .optional()?;
         Ok(row)
     }
+
+    /// The latest observation of the conditions effective on or before `as_of`
+    /// and known no later than `knowledge_as_of` (bitemporal lookup).
+    ///
+    /// When `effective_from` is absent (as on MOEX), the observation date
+    /// (`substr(observed_at, 1, 10)`) governs applicability, matching
+    /// `IssueTerms::applies_at`.
+    pub fn issue_terms_at_or_before_as_of(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        as_of: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT instrument_id, source_id, observed_at, effective_from, maturity_date,
+                        initial_face_value, current_face_value, face_value_type,
+                        face_currency_code, coupon_periods_per_year,
+                        day_count, calendar, default_declared, default_technical
+                 FROM issue_terms
+                 WHERE instrument_id = ?1 AND source_id = ?2
+                   AND observed_at <= ?3
+                   AND COALESCE(effective_from, substr(observed_at, 1, 10)) <= ?4
+                 ORDER BY COALESCE(effective_from, substr(observed_at, 1, 10)) DESC,
+                          observed_at DESC
+                 LIMIT 1",
+                params![instrument_id, source_id, knowledge_as_of, as_of],
+                issue_terms_from_sql,
+            )
+            .optional()?;
+        Ok(row)
+    }
+}
+
+fn issue_terms_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueTermsRow> {
+    Ok(IssueTermsRow {
+        instrument_id: row.get(0)?,
+        source_id: row.get(1)?,
+        observed_at: row.get(2)?,
+        effective_from: row.get(3)?,
+        maturity_date: row.get(4)?,
+        initial_face_value: row.get(5)?,
+        current_face_value: row.get(6)?,
+        face_value_type: row.get(7)?,
+        face_currency_code: row.get(8)?,
+        coupon_periods_per_year: row.get(9)?,
+        day_count: row.get(10)?,
+        calendar: row.get(11)?,
+        default_declared: row.get::<_, i64>(12)? != 0,
+        default_technical: row.get::<_, i64>(13)? != 0,
+    })
 }

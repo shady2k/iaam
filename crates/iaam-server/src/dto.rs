@@ -2026,6 +2026,11 @@ fn describe(reason: &NotComputable) -> String {
                 actual.code()
             )
         }
+        NotComputable::CurrencyFormulaUnknown { instrument } => {
+            format!(
+                "bond {instrument:?} payment currencies do not share a single obligation currency"
+            )
+        }
         NotComputable::ExpenseUnknown => "expense is unknown".into(),
     }
 }
@@ -4922,7 +4927,7 @@ pub struct ReturnsReportDto {
     pub contributed: ComputedDto,
     pub withdrawn: ComputedDto,
     pub terminal_value: ComputedDto,
-    /// Subtotal excluding unresolved split-unit positions, never used for IRR.
+    /// Subtotal excluding unvalued/uncovered positions and unresolved split-unit positions; never used for IRR.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_terminal_value: Option<ComputedDto>,
     #[serde(default)]
@@ -7820,6 +7825,7 @@ mod tests {
                     NotComputable::HistoricalReceiptsUnknown => "historical_receipts_unknown",
                     NotComputable::CohortGap { .. } => "cohort_gap",
                     NotComputable::CurrencyMismatch { .. } => "currency_mismatch",
+                    NotComputable::CurrencyFormulaUnknown { .. } => "currency_formula_unknown",
                     NotComputable::ExpenseUnknown => "expense_unknown",
                 },
             }
@@ -7895,6 +7901,9 @@ mod tests {
             },
             UncoveredReason::NotComputable {
                 reason: NotComputable::ExitNotExecutable,
+            },
+            UncoveredReason::NotComputable {
+                reason: NotComputable::CurrencyFormulaUnknown { instrument },
             },
         ];
         for value in &values {

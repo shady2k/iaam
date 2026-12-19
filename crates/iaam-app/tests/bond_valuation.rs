@@ -695,3 +695,295 @@ async fn an_unknown_source_code_skips_only_its_own_evidence_and_keeps_the_prices
         "no principal is invented from a code the dictionary cannot read: {holding:?}"
     );
 }
+
+#[tokio::test]
+async fn indexed_bond_sync_values_assets_and_returns_without_schedule_missing() {
+    let today = time::OffsetDateTime::now_utc().date();
+    let period_start = today - time::Duration::days(90);
+    let coupon_1 = today + time::Duration::days(90);
+    let maturity = today + time::Duration::days(270);
+    let opening_date = today - time::Duration::days(30);
+
+    let history = format!(
+        r#"{{
+          "history": {{
+            "columns": ["BOARDID", "TRADEDATE", "CLOSE", "CURRENCYID", "TRADINGSESSION", "ACCINT", "FACEUNIT"],
+            "data": [["TQOB", "{today}", 93.057, "SUR", 3, 11.06, "SUR"]]
+          }}
+        }}"#
+    );
+    let bondization = format!(
+        r#"{{
+          "amortizations": {{
+            "columns": ["isin", "amortdate", "facevalue", "initialfacevalue", "faceunit",
+                        "valueprc", "value", "data_source", "secid", "primary_boardid"],
+            "data": [
+              ["RU000TESTIN01", "{maturity}", 1784.9, 1000, "RUB", 178.49, 1784.9, "maturity",
+               "SU52002TEST1", "TQOB"]
+            ]
+          }},
+          "coupons": {{
+            "columns": ["isin", "coupondate", "recorddate", "startdate", "value",
+                        "valueprc", "faceunit", "secid", "primary_boardid"],
+            "data": [
+              ["RU000TESTIN01", "{coupon_1}", "{coupon_1}", "{period_start}", 22.13, 2.5, "RUB",
+               "SU52002TEST1", "TQOB"],
+              ["RU000TESTIN01", "{maturity}", "{maturity}", "{coupon_1}", 22.13, 2.5, "RUB",
+               "SU52002TEST1", "TQOB"]
+            ]
+          }},
+          "offers": {{
+            "columns": ["offerdate", "offertype"],
+            "data": []
+          }}
+        }}"#
+    );
+    let description = format!(
+        r#"{{
+          "description": {{
+            "columns": ["name", "value", "type"],
+            "data": [
+              ["SECID", "SU52002TEST1", "string"],
+              ["ISIN", "RU000TESTIN01", "string"],
+              ["MATDATE", "{maturity}", "date"],
+              ["INITIALFACEVALUE", "1000", "number"],
+              ["FACEVALUE", "1784.9", "number"],
+              ["FACEVALUE_TYPE", "Индексированный", "string"],
+              ["FACEUNIT", "SUR", "string"],
+              ["COUPONFREQUENCY", "2", "number"],
+              ["HASDEFAULT", "0", "boolean"],
+              ["HASTECHNICALDEFAULT", "0", "boolean"]
+            ]
+          }}
+        }}"#
+    );
+
+    struct IndexedBondSource {
+        history: String,
+        bondization: String,
+        description: String,
+    }
+
+    #[async_trait]
+    impl OutboundHttp for IndexedBondSource {
+        async fn send(&self, request: HttpRequest) -> Result<OutboundResponse, AppError> {
+            let url = request.url();
+            let body = if url.contains("/bondization.json") {
+                if url.contains("start=0") {
+                    self.bondization.as_str()
+                } else {
+                    EMPTY_BONDIZATION
+                }
+            } else if url.contains("iss.only=description") {
+                self.description.as_str()
+            } else if url.contains("/history/engines/stock/markets/bonds/boards/TQOB/securities/") {
+                self.history.as_str()
+            } else {
+                panic!("unexpected request: {url}");
+            };
+            Ok(OutboundResponse {
+                status: 200,
+                body: body.as_bytes().to_vec(),
+                raw_hash: format!("{:064x}", body.len()),
+            })
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("iaam-indexed-bond-{}.db", Uuid::new_v4()));
+    let mut store = SqliteStore::open(&path).expect("market writer");
+    iaam_app::adapters::sqlite::refresh_market_source_codes(&mut store).expect("dictionary seeded");
+    let market_store = SqliteStore::open_existing(&path).expect("market reader");
+    let adapter = Arc::new(SqliteAdapter::new(store));
+    let mut services = AppServices::new(
+        adapter.clone(),
+        adapter.clone(),
+        adapter.clone(),
+        adapter,
+        Arc::new(FixedClock(today)),
+    );
+    services.http = Arc::new(IndexedBondSource {
+        history,
+        bondization,
+        description,
+    });
+    services.market_store = Arc::new(tokio::sync::Mutex::new(market_store));
+
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let custody = CustodyId::new_random();
+    let instrument = InstrumentId::new_random();
+    services
+        .directory
+        .record_custody_place(
+            owner,
+            CustodyUpsert {
+                id: custody,
+                title: "Depo".to_owned(),
+                institution: None,
+                origin: CustodyOrigin::Declared,
+            },
+        )
+        .await
+        .expect("custody");
+    services
+        .store
+        .upsert_account(
+            owner,
+            AccountView {
+                id: account,
+                title: "Broker".to_owned(),
+                institution: Some("Broker".to_owned()),
+            },
+        )
+        .await
+        .expect("account");
+    let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+    services
+        .store
+        .insert_contour_version(owner, contour.clone(), "Main".to_owned(), vec![account])
+        .await
+        .expect("contour");
+    services
+        .directory
+        .record_instrument(InstrumentUpsert {
+            id: instrument,
+            kind: Some(InstrumentKind::Bond),
+            symbol: "SU52002TEST1".to_owned(),
+            title: "OFZ-IN Test".to_owned(),
+            currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+            lineage: None,
+            metadata: None,
+        })
+        .await
+        .expect("instrument");
+
+    let fixture = Fixture {
+        owner,
+        instrument,
+        contour,
+        services,
+        path,
+    };
+
+    let operation = SubmittedOperation {
+        account,
+        kind: OperationKind::OpeningPosition {
+            instrument,
+            custody: Some(custody),
+            quantity: dec("10"),
+            cost_basis_minor: None,
+            currency: CurrencyCode::Rub,
+            assertions: None,
+        },
+        dates: OperationDates {
+            trade: Some(opening_date),
+            settled: Some(opening_date),
+            cash_posted: Some(opening_date),
+            paid: None,
+        },
+        source_time: None,
+        idempotency_key: None,
+        source_operation_id: None,
+        source_position_id: None,
+        source_category: None,
+        owner_category: None,
+        source_code: None,
+        source_kind: None,
+        description: None,
+        counterparty: None,
+    };
+    let event = normalize(
+        &operation,
+        &iaam_ingest::operation::NormalizationContext {
+            owner,
+            source: SourceId::new_random(),
+            parser_version: ParserVersion(PARSER_VERSION.to_owned()),
+        },
+    )
+    .expect("normalize")
+    .event;
+    fixture
+        .services
+        .store
+        .append_events(vec![event], IdentityScope::Source)
+        .await
+        .expect("append");
+
+    let sync_result = sync_market(
+        fixture.services.store.as_ref(),
+        fixture.services.http.as_ref(),
+        MarketSyncRequest {
+            source: MarketSource::Moex {
+                instrument: fixture.instrument,
+                engine: "stock".into(),
+                market: "bonds".into(),
+                board: "TQOB".into(),
+                secid: "SU52002TEST1".into(),
+            },
+            from: today,
+            to: today,
+        },
+    )
+    .await
+    .expect("sync indexed bond");
+    assert!(sync_result.published(), "{sync_result:?}");
+
+    let assets = asset_snapshot(
+        &fixture.services,
+        &principal(fixture.owner),
+        fixture.contour.id(),
+        Some(fixture.contour.version()),
+        today,
+        &HeldScope::None,
+    )
+    .await
+    .expect("assets")
+    .snapshot;
+    let holding = assets
+        .positions
+        .holdings
+        .iter()
+        .find(|holding| holding.instrument == fixture.instrument)
+        .expect("indexed bond holding");
+    let value = holding
+        .value
+        .expect("indexed bond must be valued in assets");
+    // 10 * (93.057% * 1784.9 + accrued) > 16_600 RUB
+    assert!(
+        value.value().inner() > Decimal::from(16_600),
+        "expected indexed valuation > 16600 RUB, got {:?}",
+        value
+    );
+
+    let report = returns(
+        &fixture.services,
+        &principal(fixture.owner),
+        &ReturnsQuery {
+            contour: fixture.contour.id(),
+            contour_version: Some(fixture.contour.version()),
+            as_of: Some(today),
+            report_currency: CurrencyCode::Rub,
+            fx: FxTable::new(FxSource::OwnerSupplied),
+            lot_rule: iaam_core::rules::LotRuleVersion(1),
+            held: HeldScope::None,
+        },
+    )
+    .await
+    .expect("returns")
+    .report;
+    assert!(
+        report.terminal_value.value().is_some(),
+        "indexed bond terminal_value must be computable without schedule_missing: {:?}",
+        report.terminal_value
+    );
+    assert_eq!(report.bond_metrics.len(), 1);
+    assert!(
+        report.bond_metrics[0].scenarios[0]
+            .prospective
+            .metrics
+            .value()
+            .is_some(),
+        "indexed bond prospective metrics must be computable: {:?}",
+        report.bond_metrics[0].scenarios[0].prospective.metrics
+    );
+}

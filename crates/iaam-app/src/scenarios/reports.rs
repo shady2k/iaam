@@ -985,6 +985,7 @@ pub async fn asset_snapshot(
             board: state.prices(),
             market: &market_inputs.candidates,
             schedules: &market_inputs.schedules,
+            accrued_observations: &market_inputs.accrued_observations,
             // The same coordinate the returns report states, so the two answers
             // are answers to the same question. `1` is the version both paths
             // carry today; when it becomes a stored decision, both read it.
@@ -1464,7 +1465,10 @@ async fn market_price_candidates(
         if let Some((schedule, _snapshot_id)) = crate::market_candidate::schedule_from_store(
             &store,
             instrument,
-            &knowledge_as_of,
+            crate::market_candidate::ScheduleCoordinate {
+                knowledge_as_of: &knowledge_as_of,
+                as_of: Some(as_of),
+            },
             &offer_kinds,
             &currencies,
             currency_roles.get(&instrument).copied().flatten(),

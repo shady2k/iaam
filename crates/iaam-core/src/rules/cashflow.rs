@@ -210,205 +210,263 @@ pub fn historical_schedule_postings(
     Ok(past)
 }
 
-impl CashflowProjection for CashflowProjectionV1 {
-    fn future_postings(&self, input: &CashflowInput) -> Result<CashflowPlan, CashflowError> {
-        match &input.schedule.completeness {
-            ScheduleCompleteness::Validated => {}
-            ScheduleCompleteness::Incomplete { reason } => {
-                return Err(CashflowError::ScheduleIncomplete {
-                    reason: reason.clone(),
-                });
-            }
-            ScheduleCompleteness::Unknown => {
-                return Err(CashflowError::ScheduleCompletenessUnknown);
-            }
-        }
+/// Currency compatibility policy for future cash flow projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurrencyPolicy {
+    /// V1/V2: requires uniform instrument currency roles matching `report_currency`
+    /// and all payments denominated in `report_currency`.
+    RequireReportCurrency,
+    /// V3: projects payments in the obligation's own currency (`principal_base`),
+    /// requiring all known coupons to match that currency without requiring
+    /// equality with `report_currency` or uniform instrument currency roles.
+    ObligationCurrency,
+}
 
-        match input.schedule.default_flags {
-            Some(flags) if flags.declared => return Err(CashflowError::IssuerDefaultDeclared),
-            Some(flags) if flags.technical => return Err(CashflowError::IssuerTechnicalDefault),
-            Some(_) => {}
-            None => return Err(CashflowError::IssueTermsUnknown),
-        }
-
-        let roles = input.schedule.currency_roles;
-        let Some(roles_value) = roles else {
-            return Err(CashflowError::CurrencyFormulaUnknown { roles });
-        };
-        if roles_value.denomination != roles_value.settlement
-            || roles_value.settlement != roles_value.quote
-            || roles_value.quote != input.report_currency
-        {
-            return Err(CashflowError::CurrencyFormulaUnknown { roles });
-        }
-
-        let original = input
-            .schedule
-            .initial_principal
-            .ok_or(CashflowError::PrincipalUnknown)?;
-
-        if original.currency() != input.report_currency
-            || input.schedule.periods.iter().any(|period| {
-                period
-                    .coupon_per_unit
-                    .is_some_and(|coupon| coupon.currency() != input.report_currency)
-            })
-        {
-            return Err(CashflowError::CurrencyFormulaUnknown { roles });
-        }
-
-        let total_shares = Dec::sum(
-            &input
-                .schedule
-                .principal_returns
-                .iter()
-                .map(|item| item.share_percent)
-                .collect::<Vec<_>>(),
-        )?;
-        if total_shares != dec_hundred() {
-            return Err(CashflowError::SharesDoNotSumToWhole {
-                total: total_shares,
+fn project_future_postings(
+    input: &CashflowInput,
+    policy: CurrencyPolicy,
+) -> Result<CashflowPlan, CashflowError> {
+    match &input.schedule.completeness {
+        ScheduleCompleteness::Validated => {}
+        ScheduleCompleteness::Incomplete { reason } => {
+            return Err(CashflowError::ScheduleIncomplete {
+                reason: reason.clone(),
             });
         }
+        ScheduleCompleteness::Unknown => {
+            return Err(CashflowError::ScheduleCompletenessUnknown);
+        }
+    }
 
-        let offer = match input.choice {
-            OfferChoice::HoldToMaturity => None,
-            OfferChoice::ExerciseAtOffer { window } => {
-                let terms = input
-                    .schedule
-                    .offer_windows
-                    .iter()
-                    .find(|terms| terms.window == *window);
-                let Some(terms) = terms else {
-                    return Err(CashflowError::OfferWindowNotExercisable { window: *window });
-                };
-                match terms.right {
-                    crate::bond::OfferRight::HolderPut => {
-                        if terms.price_percent.is_none() {
-                            return Err(CashflowError::OfferWindowNotExercisable {
-                                window: *window,
-                            });
-                        }
-                    }
-                    crate::bond::OfferRight::HolderPutSettled
-                    | crate::bond::OfferRight::IssuerCall
-                    | crate::bond::OfferRight::Other => {
+    match input.schedule.default_flags {
+        Some(flags) if flags.declared => return Err(CashflowError::IssuerDefaultDeclared),
+        Some(flags) if flags.technical => return Err(CashflowError::IssuerTechnicalDefault),
+        Some(_) => {}
+        None => return Err(CashflowError::IssueTermsUnknown),
+    }
+
+    let roles = input.schedule.currency_roles;
+    let original = match policy {
+        CurrencyPolicy::RequireReportCurrency => {
+            let Some(roles_value) = roles else {
+                return Err(CashflowError::CurrencyFormulaUnknown { roles });
+            };
+            if roles_value.denomination != roles_value.settlement
+                || roles_value.settlement != roles_value.quote
+                || roles_value.quote != input.report_currency
+            {
+                return Err(CashflowError::CurrencyFormulaUnknown { roles });
+            }
+
+            let original = input
+                .schedule
+                .principal_base()
+                .ok_or(CashflowError::PrincipalUnknown)?;
+
+            if original.currency() != input.report_currency
+                || input.schedule.periods.iter().any(|period| {
+                    period
+                        .coupon_per_unit
+                        .is_some_and(|coupon| coupon.currency() != input.report_currency)
+                })
+            {
+                return Err(CashflowError::CurrencyFormulaUnknown { roles });
+            }
+            original
+        }
+        CurrencyPolicy::ObligationCurrency => {
+            let original = input
+                .schedule
+                .principal_base()
+                .ok_or(CashflowError::PrincipalUnknown)?;
+            let obligation_currency = original.currency();
+            if input.schedule.periods.iter().any(|period| {
+                period
+                    .coupon_per_unit
+                    .is_some_and(|coupon| coupon.currency() != obligation_currency)
+            }) {
+                return Err(CashflowError::CurrencyFormulaUnknown { roles });
+            }
+            original
+        }
+    };
+
+    let total_shares = Dec::sum(
+        &input
+            .schedule
+            .principal_returns
+            .iter()
+            .map(|item| item.share_percent)
+            .collect::<Vec<_>>(),
+    )?;
+    if total_shares != dec_hundred() {
+        return Err(CashflowError::SharesDoNotSumToWhole {
+            total: total_shares,
+        });
+    }
+
+    let offer = match input.choice {
+        OfferChoice::HoldToMaturity => None,
+        OfferChoice::ExerciseAtOffer { window } => {
+            let terms = input
+                .schedule
+                .offer_windows
+                .iter()
+                .find(|terms| terms.window == *window);
+            let Some(terms) = terms else {
+                return Err(CashflowError::OfferWindowNotExercisable { window: *window });
+            };
+            match terms.right {
+                crate::bond::OfferRight::HolderPut => {
+                    if terms.price_percent.is_none() {
                         return Err(CashflowError::OfferWindowNotExercisable { window: *window });
                     }
                 }
-                Some(terms)
+                crate::bond::OfferRight::HolderPutSettled
+                | crate::bond::OfferRight::IssuerCall
+                | crate::bond::OfferRight::Other => {
+                    return Err(CashflowError::OfferWindowNotExercisable { window: *window });
+                }
             }
-        };
-        let cutoff = offer.map(|terms| terms.execution_date);
-        let terminal_date = offer.map_or_else(
-            || {
-                input
-                    .schedule
-                    .principal_returns
-                    .iter()
-                    .map(|item| item.repayment_date)
-                    .max()
-                    .unwrap_or(input.as_of)
-            },
-            |terms| terms.execution_date,
-        );
+            Some(terms)
+        }
+    };
+    let cutoff = offer.map(|terms| terms.execution_date);
+    let terminal_date = offer.map_or_else(
+        || {
+            input
+                .schedule
+                .principal_returns
+                .iter()
+                .map(|item| item.repayment_date)
+                .max()
+                .unwrap_or(input.as_of)
+        },
+        |terms| terms.execution_date,
+    );
 
-        // A coupon beyond the horizon of this scenario does not affect its result.
-        // For holding to maturity, the horizon is the final principal repayment.
-        for period in &input.schedule.periods {
-            if period.payment_date > input.as_of
-                && period.payment_date <= terminal_date
-                && period.coupon_per_unit.is_none()
-            {
+    // A coupon beyond the horizon of this scenario does not affect its result.
+    // For holding to maturity, the horizon is the final principal repayment.
+    for period in &input.schedule.periods {
+        if period.payment_date > input.as_of
+            && period.payment_date <= terminal_date
+            && period.coupon_per_unit.is_none()
+        {
+            return Err(CashflowError::CouponUndetermined {
+                period_start: period.period_start,
+            });
+        }
+    }
+
+    let mut postings = Vec::new();
+    let mut past = Vec::new();
+    // A coupon on the offer exercise date is included: `OfferSettlement`
+    // contains only a percentage of face value, so there is no double counting.
+    for period in &input.schedule.periods {
+        if period.payment_date <= input.as_of {
+            past.push(ScheduledPosting {
+                date: period.payment_date,
+                kind: PostingKind::Coupon,
+                entitlement: None,
+            });
+        } else if cutoff.is_none_or(|date| period.payment_date <= date) {
+            let Some(coupon) = period.coupon_per_unit else {
                 return Err(CashflowError::CouponUndetermined {
                     period_start: period.period_start,
                 });
-            }
-        }
-
-        let mut postings = Vec::new();
-        let mut past = Vec::new();
-        // A coupon on the offer exercise date is included: `OfferSettlement`
-        // contains only a percentage of face value, so there is no double counting.
-        for period in &input.schedule.periods {
-            if period.payment_date <= input.as_of {
-                past.push(ScheduledPosting {
-                    date: period.payment_date,
-                    kind: PostingKind::Coupon,
-                    entitlement: None,
-                });
-            } else if cutoff.is_none_or(|date| period.payment_date <= date) {
-                let Some(coupon) = period.coupon_per_unit else {
-                    return Err(CashflowError::CouponUndetermined {
-                        period_start: period.period_start,
-                    });
-                };
-                postings.push(ExpectedPosting {
-                    date: period.payment_date,
-                    amount: amount_for_per_unit(coupon, input.quantity, Dec::one())?,
-                    kind: PostingKind::Coupon,
-                });
-            }
-        }
-
-        // Principal repayment on the offer exercise date is excluded:
-        // `OfferSettlement` replaces redemption of the position at the offer price,
-        // so a separate repayment would create a duplicate cash flow.
-        // Unlike it, the coupon is added above, since
-        // `OfferSettlement` does not include it.
-        for principal_return in &input.schedule.principal_returns {
-            if principal_return.repayment_date <= input.as_of {
-                past.push(ScheduledPosting {
-                    date: principal_return.repayment_date,
-                    kind: PostingKind::PrincipalReturn,
-                    entitlement: None,
-                });
-            } else if cutoff.is_none_or(|date| principal_return.repayment_date < date) {
-                postings.push(ExpectedPosting {
-                    date: principal_return.repayment_date,
-                    amount: amount_for_per_unit(
-                        original,
-                        input.quantity,
-                        principal_return.share_percent.checked_div(dec_hundred())?,
-                    )?,
-                    kind: PostingKind::PrincipalReturn,
-                });
-            }
-        }
-
-        if let Some(terms) = offer {
-            let Some(price_percent) = terms.price_percent else {
-                return Err(CashflowError::OfferWindowNotExercisable {
-                    window: terms.window,
-                });
             };
-            let settlement = amount_for_per_unit(
-                original,
-                input.quantity,
-                price_percent.checked_div(dec_hundred())?,
-            )?;
-            if terms.execution_date <= input.as_of {
-                past.push(ScheduledPosting {
-                    date: terms.execution_date,
-                    kind: PostingKind::OfferSettlement,
-                    entitlement: None,
-                });
-            } else {
-                postings.push(ExpectedPosting {
-                    date: terms.execution_date,
-                    amount: settlement,
-                    kind: PostingKind::OfferSettlement,
-                });
-            }
+            postings.push(ExpectedPosting {
+                date: period.payment_date,
+                amount: amount_for_per_unit(coupon, input.quantity, Dec::one())?,
+                kind: PostingKind::Coupon,
+            });
         }
+    }
 
-        postings.sort_by_key(|posting| posting.date);
-        past.sort();
-        Ok(CashflowPlan {
-            postings,
-            terminal_date,
-            past,
-        })
+    // Principal repayment on the offer exercise date is excluded:
+    // `OfferSettlement` replaces redemption of the position at the offer price,
+    // so a separate repayment would create a duplicate cash flow.
+    // Unlike it, the coupon is added above, since
+    // `OfferSettlement` does not include it.
+    for principal_return in &input.schedule.principal_returns {
+        if principal_return.repayment_date <= input.as_of {
+            past.push(ScheduledPosting {
+                date: principal_return.repayment_date,
+                kind: PostingKind::PrincipalReturn,
+                entitlement: None,
+            });
+        } else if cutoff.is_none_or(|date| principal_return.repayment_date < date) {
+            postings.push(ExpectedPosting {
+                date: principal_return.repayment_date,
+                amount: amount_for_per_unit(
+                    original,
+                    input.quantity,
+                    principal_return.share_percent.checked_div(dec_hundred())?,
+                )?,
+                kind: PostingKind::PrincipalReturn,
+            });
+        }
+    }
+
+    if let Some(terms) = offer {
+        let Some(price_percent) = terms.price_percent else {
+            return Err(CashflowError::OfferWindowNotExercisable {
+                window: terms.window,
+            });
+        };
+        let settlement = amount_for_per_unit(
+            original,
+            input.quantity,
+            price_percent.checked_div(dec_hundred())?,
+        )?;
+        if terms.execution_date <= input.as_of {
+            past.push(ScheduledPosting {
+                date: terms.execution_date,
+                kind: PostingKind::OfferSettlement,
+                entitlement: None,
+            });
+        } else {
+            postings.push(ExpectedPosting {
+                date: terms.execution_date,
+                amount: settlement,
+                kind: PostingKind::OfferSettlement,
+            });
+        }
+    }
+
+    postings.sort_by_key(|posting| posting.date);
+    past.sort();
+    Ok(CashflowPlan {
+        postings,
+        terminal_date,
+        past,
+    })
+}
+
+fn enrich_past_with_entitlement(
+    mut plan: CashflowPlan,
+    schedule: &BondSchedule,
+    as_of: Date,
+) -> Result<CashflowPlan, CashflowError> {
+    // An offer is the owner's right, so `historical_schedule_postings`
+    // intentionally does not return it. We replace only coupons and principal
+    // repayments, preserving settlement for the selected window from the plan.
+    let offer_settlements = plan
+        .past
+        .iter()
+        .copied()
+        .filter(|posting| posting.kind == PostingKind::OfferSettlement)
+        .collect::<Vec<_>>();
+    let mut past = historical_schedule_postings(schedule, as_of)?;
+    past.extend(offer_settlements);
+    past.sort_by_key(|posting| (posting.date, posting.kind));
+    plan.past = past;
+    Ok(plan)
+}
+
+impl CashflowProjection for CashflowProjectionV1 {
+    fn future_postings(&self, input: &CashflowInput) -> Result<CashflowPlan, CashflowError> {
+        project_future_postings(input, CurrencyPolicy::RequireReportCurrency)
     }
 }
 
@@ -418,25 +476,22 @@ pub struct CashflowProjectionV2;
 
 impl CashflowProjection for CashflowProjectionV2 {
     fn future_postings(&self, input: &CashflowInput) -> Result<CashflowPlan, CashflowError> {
-        // Future V2 payments do not differ from V1: only the past changes,
-        // enriched with the entitlement date. Copying V1 logic here would create
-        // an unverifiable twin — the mutation run showed exactly that.
-        let mut plan = CashflowProjectionV1.future_postings(input)?;
+        let plan = CashflowProjectionV1.future_postings(input)?;
+        enrich_past_with_entitlement(plan, input.schedule, input.as_of)
+    }
+}
 
-        // An offer is the owner's right, so `historical_schedule_postings`
-        // intentionally does not return it. We replace only coupons and principal
-        // repayments, preserving settlement for the selected window from the V1 plan.
-        let offer_settlements = plan
-            .past
-            .iter()
-            .copied()
-            .filter(|posting| posting.kind == PostingKind::OfferSettlement)
-            .collect::<Vec<_>>();
-        let mut past = historical_schedule_postings(input.schedule, input.as_of)?;
-        past.extend(offer_settlements);
-        past.sort_by_key(|posting| (posting.date, posting.kind));
-        plan.past = past;
-        Ok(plan)
+/// Third version of the cash flow rule: projects payments in the obligation's
+/// own currency (`principal_base`), requiring every coupon to match that
+/// currency without requiring equality with `report_currency` or uniform
+/// instrument currency roles (e.g. USD substituting bonds in a RUB report).
+#[derive(Debug, Default)]
+pub struct CashflowProjectionV3;
+
+impl CashflowProjection for CashflowProjectionV3 {
+    fn future_postings(&self, input: &CashflowInput) -> Result<CashflowPlan, CashflowError> {
+        let plan = project_future_postings(input, CurrencyPolicy::ObligationCurrency)?;
+        enrich_past_with_entitlement(plan, input.schedule, input.as_of)
     }
 }
 
@@ -1546,5 +1601,85 @@ mod tests {
                     if actual == window
             ));
         }
+    }
+
+    #[test]
+    fn v3_projects_usd_bond_in_obligation_currency_under_rub_report() {
+        let mut schedule = valid_schedule(
+            vec![AccrualPeriod {
+                period_start: date!(2026 - 06 - 24),
+                accrual_end: date!(2026 - 12 - 24),
+                payment_date: date!(2026 - 12 - 24),
+                record_date: Some(date!(2026 - 12 - 23)),
+                coupon_per_unit: Some(PerUnitAmount::new(dec("63.75"), CurrencyCode::Usd)),
+            }],
+            vec![PrincipalReturn {
+                repayment_date: date!(2026 - 12 - 24),
+                share_percent: dec("100"),
+            }],
+        );
+        schedule.initial_principal = Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Usd));
+        schedule.currency_roles = Some(CurrencyRoles {
+            denomination: CurrencyCode::Usd,
+            settlement: CurrencyCode::Rub,
+            quote: CurrencyCode::Rub,
+        });
+        let choice = OfferChoice::HoldToMaturity;
+        let req = CashflowInput {
+            schedule: &schedule,
+            quantity: quantity("2"),
+            choice: &choice,
+            as_of: date!(2026 - 08 - 01),
+            report_currency: CurrencyCode::Rub,
+        };
+
+        // V1 and V2 keep refusing non-uniform currency roles for reproducibility.
+        assert!(matches!(
+            CashflowProjectionV1.future_postings(&req),
+            Err(CashflowError::CurrencyFormulaUnknown { .. })
+        ));
+        assert!(matches!(
+            CashflowProjectionV2.future_postings(&req),
+            Err(CashflowError::CurrencyFormulaUnknown { .. })
+        ));
+
+        // V3 projects all postings in the obligation currency (USD).
+        let plan = CashflowProjectionV3
+            .future_postings(&req)
+            .expect("v3 projects USD obligation under RUB report");
+        assert_eq!(plan.postings.len(), 2);
+        assert_eq!(
+            plan.postings[0].amount,
+            CalcMoney::new(dec("127.50"), CurrencyCode::Usd)
+        );
+        assert_eq!(
+            plan.postings[1].amount,
+            CalcMoney::new(dec("2000"), CurrencyCode::Usd)
+        );
+    }
+
+    #[test]
+    fn v3_rejects_coupon_currency_mismatch_with_obligation_principal() {
+        let mut schedule = valid_schedule(
+            vec![AccrualPeriod {
+                period_start: date!(2026 - 06 - 24),
+                accrual_end: date!(2026 - 12 - 24),
+                payment_date: date!(2026 - 12 - 24),
+                record_date: None,
+                coupon_per_unit: Some(PerUnitAmount::new(dec("50"), CurrencyCode::Eur)),
+            }],
+            vec![PrincipalReturn {
+                repayment_date: date!(2026 - 12 - 24),
+                share_percent: dec("100"),
+            }],
+        );
+        schedule.initial_principal = Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Usd));
+        let choice = OfferChoice::HoldToMaturity;
+        let req = input(&schedule, &choice, date!(2026 - 08 - 01));
+
+        assert!(matches!(
+            CashflowProjectionV3.future_postings(&req),
+            Err(CashflowError::CurrencyFormulaUnknown { .. })
+        ));
     }
 }

@@ -149,11 +149,46 @@ pub fn parse_bondization_page(
     let (amort_rows, amort_columns) = block(&root, "amortizations")?;
     let mut principal_repayments = Vec::with_capacity(amort_rows.len());
     for row in amort_rows {
+        let raw_share = decimal_of(&amort_columns, row, "valueprc")?
+            .ok_or_else(|| MarketError::Malformed("principal return without a share".to_owned()))?;
+        let face_value = decimal_of(&amort_columns, row, "facevalue")?;
+        let initial_face_value = decimal_of(&amort_columns, row, "initialfacevalue")?;
+        let amount = decimal_of(&amort_columns, row, "value")?;
+        // For inflation-linked bonds (e.g. OFZ-IN), MOEX reports `valueprc` as a
+        // percentage of `initialfacevalue` while `facevalue` has grown above it
+        // (e.g. facevalue=1784.9, initialfacevalue=1000, valueprc=178.49).
+        // Normalise the return share against the current indexed face value so
+        // the 100% completeness invariant stays intact for ordinary issues while
+        // indexed maturity expresses 100% of the indexed principal.
+        let share_percent = match (face_value, initial_face_value) {
+            (Some(current), Some(initial))
+                if current.inner() > initial.inner() && initial.is_positive() =>
+            {
+                if let Some(value) = amount {
+                    value
+                        .checked_mul(Dec::new(Decimal::ONE_HUNDRED))
+                        .and_then(|num| num.checked_div(current))
+                        .map_err(|error| {
+                            MarketError::Malformed(format!(
+                                "indexed principal return share overflow: {error}"
+                            ))
+                        })?
+                } else {
+                    raw_share
+                        .checked_mul(initial)
+                        .and_then(|num| num.checked_div(current))
+                        .map_err(|error| {
+                            MarketError::Malformed(format!(
+                                "indexed principal return share overflow: {error}"
+                            ))
+                        })?
+                }
+            }
+            _ => raw_share,
+        };
         principal_repayments.push(PrincipalRepayment {
             repayment_date: required_date(&amort_columns, row, "amortdate")?,
-            share_percent: decimal_of(&amort_columns, row, "valueprc")?.ok_or_else(|| {
-                MarketError::Malformed("principal return without a share".to_owned())
-            })?,
+            share_percent,
             source_kind: text_of(&amort_columns, row, "data_source").ok_or_else(|| {
                 MarketError::Malformed("principal return without a kind".to_owned())
             })?,
@@ -377,5 +412,62 @@ mod tests {
         assert_eq!(page.principal_repayments.len(), 1);
         assert_eq!(page.offer_windows.len(), 8);
         assert_eq!(page.total_rows, 49);
+    }
+
+    #[test]
+    fn indexed_bond_maturity_share_is_normalised_against_indexed_face_value() {
+        const INDEXED_BONDIZATION: &str = r#"{
+          "amortizations": {
+            "columns": ["amortdate", "facevalue", "initialfacevalue", "valueprc", "value", "data_source"],
+            "data": [["2028-02-02", 1784.9, 1000, 178.49, 1784.9, "maturity"]]
+          },
+          "coupons": {
+            "columns": ["coupondate", "startdate", "value", "valueprc", "faceunit"],
+            "data": [
+              ["2027-02-03", "2026-08-05", 22.13, 2.5, "RUB"],
+              ["2028-02-02", "2027-02-03", 22.13, 2.5, "RUB"]
+            ]
+          },
+          "offers": {"columns": ["offerdate", "offertype"], "data": []}
+        }"#;
+        let page = parsed(INDEXED_BONDIZATION.as_bytes());
+        assert_eq!(
+            page.principal_repayments[0].share_percent,
+            Dec::new(Decimal::from(100))
+        );
+        assert_eq!(
+            crate::schedule::completeness::validate_moex_profile(
+                &page.coupon_periods,
+                &page.principal_repayments,
+            ),
+            crate::schedule::completeness::Completeness::Validated
+        );
+    }
+
+    #[test]
+    fn non_indexed_bond_with_incomplete_share_remains_incomplete() {
+        const BROKEN_ORDINARY: &str = r#"{
+          "amortizations": {
+            "columns": ["amortdate", "facevalue", "initialfacevalue", "valueprc", "value", "data_source"],
+            "data": [["2028-02-02", 1000, 1000, 75, 750, "maturity"]]
+          },
+          "coupons": {
+            "columns": ["coupondate", "startdate", "value", "valueprc", "faceunit"],
+            "data": [["2028-02-02", "2027-08-02", 35, 7.0, "RUB"]]
+          },
+          "offers": {"columns": ["offerdate", "offertype"], "data": []}
+        }"#;
+        let page = parsed(BROKEN_ORDINARY.as_bytes());
+        assert_eq!(
+            page.principal_repayments[0].share_percent,
+            Dec::new(Decimal::from(75))
+        );
+        assert!(matches!(
+            crate::schedule::completeness::validate_moex_profile(
+                &page.coupon_periods,
+                &page.principal_repayments,
+            ),
+            crate::schedule::completeness::Completeness::Incomplete { .. }
+        ));
     }
 }

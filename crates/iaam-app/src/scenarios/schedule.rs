@@ -392,6 +392,11 @@ pub(crate) fn terms_row(
             .initial_face_value
             .known()
             .map(|value| value.inner().to_string()),
+        current_face_value: terms
+            .current_face_value
+            .known()
+            .map(|value| value.inner().to_string()),
+        face_value_type: terms.face_value_type.known().cloned(),
         face_currency_code: terms.face_currency_code.known().cloned(),
         coupon_periods_per_year: terms
             .coupon_periods_per_year

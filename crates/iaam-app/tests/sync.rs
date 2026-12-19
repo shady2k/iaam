@@ -3967,6 +3967,8 @@ async fn a_partial_bond_repayment_preserves_quantity_and_is_recorded_only_once()
             effective_from: Some("2026-03-01".to_owned()),
             maturity_date: Some("2026-12-15".to_owned()),
             initial_face_value: Some("1000".to_owned()),
+            current_face_value: None,
+            face_value_type: None,
             face_currency_code: Some("RUB".to_owned()),
             coupon_periods_per_year: None,
             day_count: None,

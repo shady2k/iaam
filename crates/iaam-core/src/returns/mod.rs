@@ -161,6 +161,8 @@ pub enum NotComputable {
         expected: CurrencyCode,
         actual: CurrencyCode,
     },
+    /// The bond's payment currencies do not share a single obligation currency.
+    CurrencyFormulaUnknown { instrument: InstrumentId },
     /// The expense is unknown and has no upper bound.
     ExpenseUnknown,
 }
@@ -233,6 +235,8 @@ macro_rules! not_computable_vocabulary {
                 "The cohort cannot be assembled: the history of lots has a gap.",
             CurrencyMismatch => "currency_mismatch":
                 "The amounts are in different currencies and were not converted.",
+            CurrencyFormulaUnknown => "currency_formula_unknown":
+                "The bond's payment currencies do not share a single obligation currency, so its cash flows cannot be projected.",
             ExpenseUnknown => "expense_unknown":
                 "The expense is unknown and has no upper bound, so not even a bounded estimate can be given.",
         }
@@ -726,7 +730,7 @@ pub struct ReturnsReport {
     pub withdrawn: Computed<Dec>,
     /// Portfolio value as of the report date: cash plus positions valued at their prices.
     pub terminal_value: Computed<Dec>,
-    /// Subtotal excluding only unresolved split units; never used for IRR.
+    /// Subtotal excluding unvalued/uncovered positions and unresolved split units; never used for IRR.
     pub partial_terminal_value: Option<Computed<Dec>>,
     /// Positions whose lots could not be reconstructed from the journal.
     pub unprojected_positions: Vec<UnprojectedPosition>,
@@ -1109,11 +1113,11 @@ pub(crate) const fn quotation_rule() -> (QuotationRuleVersion, QuotationV1) {
 /// Scenario cash flow construction rule version.
 pub(crate) const fn cashflow_projection_rule() -> (
     CashflowProjectionVersion,
-    crate::rules::CashflowProjectionV2,
+    crate::rules::CashflowProjectionV3,
 ) {
     (
-        CashflowProjectionVersion(2),
-        crate::rules::CashflowProjectionV2,
+        CashflowProjectionVersion(3),
+        crate::rules::CashflowProjectionV3,
     )
 }
 
@@ -1431,8 +1435,8 @@ pub fn returns_report_with_bond_inputs(
         || positions.iter().any(|position| {
             matches!(
                 position.assessment.kind,
-                PositionAssessmentKind::Uncovered(UncoveredReason::IncompatibleUnits)
-            )
+                PositionAssessmentKind::Uncovered(_)
+            ) || matches!(position.value, Err(NotComputable::MissingPrice { .. }))
         }))
     .then(
         || match xirr::partial_terminal_value(state, request, &positions) {
@@ -1544,10 +1548,12 @@ fn cashflow_reason(error: crate::rules::CashflowError, instrument: InstrumentId)
         | crate::rules::CashflowError::IssueTermsUnknown => {
             NotComputable::ScheduleMissing { instrument }
         }
+        crate::rules::CashflowError::CurrencyFormulaUnknown { .. } => {
+            NotComputable::CurrencyFormulaUnknown { instrument }
+        }
         crate::rules::CashflowError::IssuerDefaultDeclared
         | crate::rules::CashflowError::IssuerTechnicalDefault
         | crate::rules::CashflowError::SharesDoNotSumToWhole { .. }
-        | crate::rules::CashflowError::CurrencyFormulaUnknown { .. }
         | crate::rules::CashflowError::OfferWindowNotExercisable { .. }
         | crate::rules::CashflowError::Numeric(_) => NotComputable::Numeric { code: "cashflow" },
     }
@@ -3621,7 +3627,7 @@ mod tests {
     /// value and once in the coupon's own pay-out.
     #[test]
     fn an_amortised_bond_reports_xirr_on_its_remaining_face_without_counting_accrued_twice() {
-        use crate::bond::{AccrualPeriod, PrincipalReturn, offer::ScheduleCompleteness};
+        use crate::bond::{AccrualPeriod, PrincipalReturn};
 
         let account = AccountId::new_random();
         let instrument = InstrumentId::new_random();
@@ -3672,7 +3678,7 @@ mod tests {
                 },
             ],
             initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Rub)),
-            completeness: ScheduleCompleteness::Validated,
+            completeness: crate::bond::ScheduleCompleteness::Validated,
             ..Default::default()
         };
         let candidate = PriceCandidate {
@@ -5382,6 +5388,7 @@ mod tests {
                 share_percent: dec("100"),
             }],
             initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Rub)),
+            indexed_principal: None,
             offer_windows: vec![crate::bond::OfferWindowTerms {
                 window: crate::bond::OfferWindowId::new_random(),
                 right: crate::bond::OfferRight::HolderPut,
@@ -5414,7 +5421,7 @@ mod tests {
         assert!(share_report.bond_metrics.is_empty());
         assert_eq!(
             report.applied_rules.cashflow_projection,
-            crate::rules::CashflowProjectionVersion(2)
+            crate::rules::CashflowProjectionVersion(3)
         );
         assert_eq!(
             report.applied_rules.expense_policy,
@@ -5710,6 +5717,7 @@ mod tests {
                 share_percent: dec("100"),
             }],
             initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Rub)),
+            indexed_principal: None,
             offer_windows: offers
                 .iter()
                 .map(|execution_date| crate::bond::OfferWindowTerms {
@@ -6908,7 +6916,7 @@ mod tests {
 
         assert_eq!(
             report.applied_rules.cashflow_projection,
-            crate::rules::CashflowProjectionVersion(2)
+            crate::rules::CashflowProjectionVersion(3)
         );
         assert_eq!(
             report.applied_rules.posting_match,
@@ -7100,5 +7108,353 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn substituting_usd_bond_computes_bond_metrics_in_usd_and_terminal_value_in_rub() {
+        let account = AccountId::new_random();
+        let bond = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let rules = RuleRegistry::with_defaults();
+        let context = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let as_of = date!(2026 - 08 - 26);
+        let cash_in = event_with(
+            account,
+            date!(2026 - 07 - 01),
+            1,
+            EventKind::CashIn {
+                amount: Money::new(PostedMinor::new(10_000_000), CurrencyCode::Rub),
+            },
+            vec![Leg::cash(
+                account,
+                Money::new(PostedMinor::new(10_000_000), CurrencyCode::Rub),
+            )],
+        );
+        let buy = event_with(
+            account,
+            date!(2026 - 07 - 01),
+            2,
+            EventKind::Trade {
+                side: crate::event::kind::TradeSide::Buy,
+                instrument: bond,
+                quantity: Quantity(dec("1")),
+                gross: Money::new(PostedMinor::new(9_500_000), CurrencyCode::Rub),
+                fee: None,
+                accrued_interest: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+            },
+            vec![
+                Leg::cash(
+                    account,
+                    Money::new(PostedMinor::new(-9_500_000), CurrencyCode::Rub),
+                ),
+                Leg::security(account, custody, bond, Quantity(dec("1"))),
+            ],
+        );
+        let state = project(&[cash_in, buy], &context)
+            .expect("projection")
+            .snapshot()
+            .state()
+            .clone();
+
+        let schedule = BondSchedule {
+            periods: vec![crate::bond::AccrualPeriod {
+                period_start: date!(2026 - 06 - 24),
+                accrual_end: date!(2026 - 12 - 24),
+                payment_date: date!(2026 - 12 - 24),
+                record_date: Some(date!(2026 - 12 - 23)),
+                coupon_per_unit: Some(PerUnitAmount::new(dec("63.75"), CurrencyCode::Usd)),
+            }],
+            principal_returns: vec![crate::bond::PrincipalReturn {
+                repayment_date: date!(2026 - 12 - 24),
+                share_percent: dec("100"),
+            }],
+            initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Usd)),
+            indexed_principal: None,
+            offer_windows: Vec::new(),
+            completeness: crate::bond::ScheduleCompleteness::Validated,
+            default_flags: Some(crate::bond::DefaultFlags {
+                declared: false,
+                technical: false,
+            }),
+            currency_roles: Some(crate::instrument::CurrencyRoles {
+                denomination: CurrencyCode::Usd,
+                settlement: CurrencyCode::Rub,
+                quote: CurrencyCode::Rub,
+            }),
+        };
+        let schedules = BTreeMap::from([(bond, schedule)]);
+        let quote = PriceCandidate {
+            instrument: bond,
+            price: dec("98.5"),
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::PercentOfRemainingFace,
+            basis_evidence: "iss:engines/stock/markets/bonds".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: as_of,
+            observed_at: Some(time::macros::datetime!(2026-08-26 15:00 UTC)),
+            origin: crate::valuation::PriceOrigin::Market {
+                venue: Venue {
+                    board: "TQOD".to_owned(),
+                    session: 3,
+                },
+                kind: crate::valuation::PriceKind::Close,
+            },
+            executability: SourceExecutability::IndicativePreviousClose,
+        };
+        let fx = FxTable::new(FxSource::OwnerSupplied).with_rate(
+            CurrencyCode::Usd,
+            CurrencyCode::Rub,
+            as_of,
+            dec("90"),
+        );
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let report = returns_report(
+            &state,
+            &ReturnsRequest {
+                contour: &contour,
+                as_of,
+                report_currency: CurrencyCode::Rub,
+                fx: &fx,
+                solver_policy: SolverPolicy::returns_default(),
+                coordinate: KnowledgeCoordinate {
+                    knowledge_as_of: time::macros::datetime!(2026-08-26 18:00 UTC),
+                    source_priority_version: 1,
+                    valuation_policy_version: 1,
+                },
+                ledger: &ledger,
+                perimeter: &perimeter,
+                market_prices: &[quote],
+                bond_schedules: &schedules,
+                accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+            },
+        );
+
+        // Terminal value is in RUB: 5_000 RUB cash + 985 USD * 90 = 93_650 RUB.
+        assert_eq!(report.terminal_value, Computed::Value(dec("93650")));
+        assert!(report.xirr.value().is_some());
+
+        // Bond metrics are computable in USD with explicit USD currency.
+        assert_eq!(report.bond_metrics.len(), 1);
+        let prospective = &report.bond_metrics[0].scenarios[0].prospective;
+        let metrics = prospective
+            .metrics
+            .value()
+            .expect("USD bond metrics must be computable under RUB report");
+        assert_eq!(metrics.terminal_wealth.currency(), CurrencyCode::Usd);
+        assert_eq!(metrics.terminal_wealth.value(), dec("1063.75"));
+        assert!(prospective.irr.value().is_some());
+    }
+
+    #[test]
+    fn coupon_currency_mismatch_maps_to_currency_formula_unknown_not_numeric() {
+        let account = AccountId::new_random();
+        let bond = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let rules = RuleRegistry::with_defaults();
+        let context = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let as_of = date!(2026 - 08 - 26);
+        let opening = event_with(
+            account,
+            date!(2026 - 07 - 01),
+            1,
+            EventKind::OpeningPosition {
+                instrument: bond,
+                quantity: Quantity(dec("1")),
+                cost_basis: None,
+                assertions: Default::default(),
+            },
+            vec![Leg::security(account, custody, bond, Quantity(dec("1")))],
+        );
+        let state = project(&[opening], &context)
+            .expect("projection")
+            .snapshot()
+            .state()
+            .clone();
+
+        let schedule = BondSchedule {
+            periods: vec![crate::bond::AccrualPeriod {
+                period_start: date!(2026 - 06 - 24),
+                accrual_end: date!(2026 - 12 - 24),
+                payment_date: date!(2026 - 12 - 24),
+                record_date: None,
+                coupon_per_unit: Some(PerUnitAmount::new(dec("50"), CurrencyCode::Eur)),
+            }],
+            principal_returns: vec![crate::bond::PrincipalReturn {
+                repayment_date: date!(2026 - 12 - 24),
+                share_percent: dec("100"),
+            }],
+            initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Usd)),
+            indexed_principal: None,
+            offer_windows: Vec::new(),
+            completeness: crate::bond::ScheduleCompleteness::Validated,
+            default_flags: Some(crate::bond::DefaultFlags {
+                declared: false,
+                technical: false,
+            }),
+            currency_roles: None,
+        };
+        let schedules = BTreeMap::from([(bond, schedule)]);
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let report = returns_report(
+            &state,
+            &ReturnsRequest {
+                contour: &contour,
+                as_of,
+                report_currency: CurrencyCode::Rub,
+                fx: &fx,
+                solver_policy: SolverPolicy::returns_default(),
+                coordinate: KnowledgeCoordinate::default(),
+                ledger: &ledger,
+                perimeter: &perimeter,
+                market_prices: &[],
+                bond_schedules: &schedules,
+                accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+            },
+        );
+
+        let reason = report.bond_metrics[0].scenarios[0]
+            .prospective
+            .metrics
+            .reason()
+            .expect("mismatched coupon currency must refuse");
+        assert_eq!(reason.code(), "currency_formula_unknown");
+        assert!(matches!(
+            reason,
+            NotComputable::CurrencyFormulaUnknown { instrument } if *instrument == bond
+        ));
+    }
+
+    #[test]
+    fn uncovered_etf_publishes_partial_terminal_value_for_valued_holdings() {
+        let account = AccountId::new_random();
+        let valued_stock = InstrumentId::new_random();
+        let uncovered_etf = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let rules = RuleRegistry::with_defaults();
+        let context = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let as_of = date!(2026 - 08 - 26);
+        let open_stock = event_with(
+            account,
+            date!(2026 - 07 - 01),
+            1,
+            EventKind::OpeningPosition {
+                instrument: valued_stock,
+                quantity: Quantity(dec("10")),
+                cost_basis: None,
+                assertions: Default::default(),
+            },
+            vec![Leg::security(
+                account,
+                custody,
+                valued_stock,
+                Quantity(dec("10")),
+            )],
+        );
+        let open_etf = event_with(
+            account,
+            date!(2026 - 07 - 01),
+            2,
+            EventKind::OpeningPosition {
+                instrument: uncovered_etf,
+                quantity: Quantity(dec("5")),
+                cost_basis: None,
+                assertions: Default::default(),
+            },
+            vec![Leg::security(
+                account,
+                custody,
+                uncovered_etf,
+                Quantity(dec("5")),
+            )],
+        );
+        let state = project(&[open_stock, open_etf], &context)
+            .expect("projection")
+            .snapshot()
+            .state()
+            .clone();
+
+        let stock_quote = PriceCandidate {
+            instrument: valued_stock,
+            price: dec("250"),
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::MoneyPerUnit,
+            basis_evidence: "iss:engines/stock/markets/shares".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: as_of,
+            observed_at: Some(time::macros::datetime!(2026-08-26 15:00 UTC)),
+            origin: crate::valuation::PriceOrigin::Market {
+                venue: Venue {
+                    board: "TQBR".to_owned(),
+                    session: 3,
+                },
+                kind: crate::valuation::PriceKind::Close,
+            },
+            executability: SourceExecutability::IndicativePreviousClose,
+        };
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let report = returns_report(
+            &state,
+            &ReturnsRequest {
+                contour: &contour,
+                as_of,
+                report_currency: CurrencyCode::Rub,
+                fx: &fx,
+                solver_policy: SolverPolicy::returns_default(),
+                coordinate: KnowledgeCoordinate {
+                    knowledge_as_of: time::macros::datetime!(2026-08-26 18:00 UTC),
+                    source_priority_version: 1,
+                    valuation_policy_version: 1,
+                },
+                ledger: &ledger,
+                perimeter: &perimeter,
+                market_prices: &[stock_quote],
+                bond_schedules: &BTreeMap::new(),
+                accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+            },
+        );
+
+        assert!(matches!(
+            report.terminal_value,
+            Computed::NotComputable {
+                reason: NotComputable::MissingPrice { instrument }
+            } if instrument == uncovered_etf
+        ));
+        assert_eq!(
+            report.partial_terminal_value,
+            Some(Computed::Value(dec("2500")))
+        );
+        assert!(
+            report
+                .data_quality
+                .position_coverage
+                .uncovered
+                .iter()
+                .any(|entry| {
+                    entry.instrument == uncovered_etf
+                        && entry.reason == UncoveredReason::NoObservation
+                })
+        );
     }
 }

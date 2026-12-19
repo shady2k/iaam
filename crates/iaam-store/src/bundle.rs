@@ -483,6 +483,10 @@ pub struct IssueTermsSection {
     pub effective_from: Option<String>,
     pub maturity_date: Option<String>,
     pub initial_face_value: Option<String>,
+    #[serde(default)]
+    pub current_face_value: Option<String>,
+    #[serde(default)]
+    pub face_value_type: Option<String>,
     pub face_currency_code: Option<String>,
     pub coupon_periods_per_year: Option<i64>,
     pub day_count: Option<String>,
@@ -2061,7 +2065,8 @@ impl SqliteStore {
         if !instrument_ids.is_empty() {
             let sql = format!(
                 "SELECT instrument_id, source_id, observed_at, effective_from, maturity_date,
-                        initial_face_value, face_currency_code, coupon_periods_per_year,
+                        initial_face_value, current_face_value, face_value_type,
+                        face_currency_code, coupon_periods_per_year,
                         day_count, calendar, default_declared, default_technical, recorded_at
                  FROM issue_terms
                  WHERE instrument_id IN ({})
@@ -2078,12 +2083,14 @@ impl SqliteStore {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, i64>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, String>(12)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, i64>(12)?,
+                    row.get::<_, i64>(13)?,
+                    row.get::<_, String>(14)?,
                 ))
             })?;
             for row in rows {
@@ -2094,6 +2101,8 @@ impl SqliteStore {
                     effective_from,
                     maturity_date,
                     initial_face_value,
+                    current_face_value,
+                    face_value_type,
                     face_currency_code,
                     coupon_periods_per_year,
                     day_count,
@@ -2109,6 +2118,8 @@ impl SqliteStore {
                     effective_from,
                     maturity_date,
                     initial_face_value,
+                    current_face_value,
+                    face_value_type,
                     face_currency_code,
                     coupon_periods_per_year,
                     day_count,
@@ -3366,9 +3377,10 @@ impl SqliteStore {
             transaction.execute(
                 "INSERT INTO issue_terms (
                      instrument_id, source_id, observed_at, effective_from, maturity_date,
-                     initial_face_value, face_currency_code, coupon_periods_per_year,
+                     initial_face_value, current_face_value, face_value_type,
+                     face_currency_code, coupon_periods_per_year,
                      day_count, calendar, default_declared, default_technical, recorded_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT (instrument_id, source_id, observed_at) DO NOTHING",
                 params![
                     terms.instrument_id.to_string(),
@@ -3377,6 +3389,8 @@ impl SqliteStore {
                     terms.effective_from,
                     terms.maturity_date,
                     terms.initial_face_value,
+                    terms.current_face_value,
+                    terms.face_value_type,
                     terms.face_currency_code,
                     terms.coupon_periods_per_year,
                     terms.day_count,

@@ -192,6 +192,7 @@ fn schedule_with_principal() -> BondSchedule {
             share_percent: dec("100"),
         }],
         initial_principal: Some(per_unit("1000")),
+        indexed_principal: None,
         offer_windows: Vec::new(),
         completeness: iaam_core::bond::offer::ScheduleCompleteness::Validated,
         default_flags: Some(DefaultFlags {

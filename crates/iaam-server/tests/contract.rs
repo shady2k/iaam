@@ -30011,7 +30011,10 @@ async fn non_broker_trade_only_cash_events_are_not_paired() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{file_verdicts}");
-    assert_eq!(file_verdicts[0]["verdict"], "provisional", "{file_verdicts}");
+    assert_eq!(
+        file_verdicts[0]["verdict"], "provisional",
+        "{file_verdicts}"
+    );
     let file_in = file_verdicts[0]["event_id"]
         .as_str()
         .expect("file_in")

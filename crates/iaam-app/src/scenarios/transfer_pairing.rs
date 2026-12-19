@@ -34,8 +34,9 @@
 //! for the second caller would drift from the first, and the owner would be
 //! shown candidates the commit does not agree with.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use iaam_core::dates::EventDates;
 use iaam_core::event::Event;
 use iaam_core::event::kind::EventKind;
 use iaam_core::ids::{AccountId, EventId, ImportId, ImportSessionId};
@@ -231,11 +232,135 @@ pub fn propose(legs: &[CashLeg]) -> Proposals {
     }
 }
 
+/// Whether two legs are opposite sides of one candidate transfer.
+///
+/// Shared by [`propose`] and import commit validation so both judge currency,
+/// magnitude, distinct accounts, and the posting window by one predicate.
+#[must_use]
+pub fn is_matching_pair(first: &CashLeg, second: &CashLeg) -> bool {
+    match (first.direction, second.direction) {
+        (Movement::Out, Movement::In) => pairs(first, second),
+        (Movement::In, Movement::Out) => pairs(second, first),
+        _ => false,
+    }
+}
+
 fn pairs(outgoing: &CashLeg, incoming: &CashLeg) -> bool {
     outgoing.account != incoming.account
         && outgoing.currency == incoming.currency
         && outgoing.amount_minor == incoming.amount_minor
         && days_apart(outgoing.date, incoming.date) <= MATCH_WINDOW_DAYS
+}
+
+/// The cash-movement date for a source transfer row, preferring `cash_posted`.
+///
+/// Falls back to `trade` only when `settled`, `entitlement`, and `paid` are all
+/// absent. Recorded journal legs are dated by [`leg_of_event`] instead, which
+/// restricts any trade-date fallback to legacy broker-sync provenance.
+fn cash_movement_date(dates: &EventDates) -> Option<Date> {
+    dates.cash_posted.map(|posted| posted.0).or_else(|| {
+        (dates.settled.is_none() && dates.entitlement.is_none() && dates.paid.is_none())
+            .then_some(dates.trade)
+            .flatten()
+            .map(|trade| trade.0)
+    })
+}
+
+/// The date used when checking a source transfer row against recorded legs.
+///
+/// Follows [`cash_movement_date`] (`cash_posted` first, then `trade` when no
+/// other date is set) and falls back to the row's effective date when neither
+/// applies.
+#[must_use]
+pub fn source_cash_leg_date(event: &Event) -> Date {
+    cash_movement_date(&event.dates).unwrap_or_else(|| event.order.date())
+}
+
+/// Recorded effective legs indexed for O(log N) window lookup by target
+/// account, direction, currency, absolute amount, and posting date.
+type LegBucketKey = (AccountId, Movement, CurrencyCode, i64);
+type LegsByDate = BTreeMap<Date, Vec<CashLeg>>;
+
+#[derive(Debug, Default)]
+pub struct RecordedLegIndex {
+    buckets: BTreeMap<LegBucketKey, LegsByDate>,
+}
+
+impl RecordedLegIndex {
+    /// Index only the legs on `accounts`, dropping unrelated accounts before
+    /// allocating buckets so commit validation does not scan the whole journal
+    /// for every answered transfer row.
+    pub fn for_accounts(
+        legs: impl IntoIterator<Item = CashLeg>,
+        accounts: &BTreeSet<AccountId>,
+    ) -> Self {
+        let mut buckets: BTreeMap<LegBucketKey, LegsByDate> = BTreeMap::new();
+        for leg in legs {
+            if !accounts.contains(&leg.account) {
+                continue;
+            }
+            let key = (leg.account, leg.direction, leg.currency, leg.amount_minor);
+            buckets
+                .entry(key)
+                .or_default()
+                .entry(leg.date)
+                .or_default()
+                .push(leg);
+        }
+        Self { buckets }
+    }
+
+    /// Count recorded legs on `target_account` that satisfy [`is_matching_pair`]
+    /// with `source_leg`, scanning only the ±[`MATCH_WINDOW_DAYS`] date slice
+    /// of the matching `(account, opposite_direction, currency, amount)` bucket.
+    #[must_use]
+    pub fn count_matches(&self, source_leg: &CashLeg, target_account: AccountId) -> usize {
+        let opposite = match source_leg.direction {
+            Movement::Out => Movement::In,
+            Movement::In => Movement::Out,
+        };
+        let key = (
+            target_account,
+            opposite,
+            source_leg.currency,
+            source_leg.amount_minor,
+        );
+        let Some(by_date) = self.buckets.get(&key) else {
+            return 0;
+        };
+        let low = shift_date_clamped(source_leg.date, -MATCH_WINDOW_DAYS);
+        let high = shift_date_clamped(source_leg.date, MATCH_WINDOW_DAYS);
+        by_date
+            .range(low..=high)
+            .flat_map(|(_, bucket)| bucket.iter())
+            .filter(|existing| is_matching_pair(source_leg, existing))
+            .count()
+    }
+}
+
+/// Shift `date` by `days`, saturating at `Date::MIN` / `Date::MAX`.
+///
+/// Steps with `previous_day` / `next_day` (at most `MATCH_WINDOW_DAYS` steps)
+/// so the window never overflows at calendar extremes and uses no checked
+/// arithmetic methods forbidden in shell crates.
+fn shift_date_clamped(date: Date, days: i64) -> Date {
+    let mut current = date;
+    if days > 0 {
+        for _ in 0..days {
+            let Some(next) = current.next_day() else {
+                break;
+            };
+            current = next;
+        }
+    } else if days < 0 {
+        for _ in days..0 {
+            let Some(prev) = current.previous_day() else {
+                break;
+            };
+            current = prev;
+        }
+    }
+    current
 }
 
 fn days_apart(left: Date, right: Date) -> i64 {
@@ -756,6 +881,7 @@ mod tests {
                 }
                 let leg = leg_of_event(&event).expect("cash event with cash_posted yields a leg");
                 assert_eq!(leg.date, posted);
+                assert_eq!(source_cash_leg_date(&event), posted);
             }
         }
     }
@@ -871,6 +997,10 @@ mod tests {
             Some("op-settled"),
         );
         assert!(leg_of_event(&with_settled).is_none());
+        assert_eq!(
+            source_cash_leg_date(&with_settled),
+            with_settled.order.date()
+        );
 
         let mut with_entitlement = cash_event_with_provenance(
             account,
@@ -966,5 +1096,85 @@ mod tests {
                 assert!(leg_of_event(&event).is_none(), "{non_broker_parser}");
             }
         }
+    }
+
+    #[test]
+    fn is_matching_pair_checks_direction_account_and_window() {
+        let bank = AccountId::new_random();
+        let broker = AccountId::new_random();
+        let day = date!(2025 - 03 - 15);
+        let broker_in = cash_event_with_provenance(
+            broker,
+            OperationKind::Deposit {
+                amount_minor: 500_000,
+                currency: CurrencyCode::Rub,
+            },
+            OperationDates {
+                trade: Some(day),
+                settled: None,
+                cash_posted: None,
+                paid: None,
+            },
+            "tinkoff-api/13",
+            Some("legacy-in"),
+        );
+        let bank_out = leg(1, bank, Movement::Out, 500_000, date!(2025 - 03 - 18));
+        let incoming = leg_of_event(&broker_in).expect("trade-only broker deposit yields a leg");
+        assert_eq!(incoming.date, day);
+        assert!(is_matching_pair(&bank_out, &incoming));
+        assert!(is_matching_pair(&incoming, &bank_out));
+        assert!(!is_matching_pair(&bank_out, &bank_out));
+        assert!(!is_matching_pair(
+            &leg(2, bank, Movement::Out, 500_000, date!(2025 - 03 - 19)),
+            &incoming,
+        ));
+    }
+
+    #[test]
+    fn recorded_leg_index_filters_accounts_and_matches_within_clamped_window() {
+        let bank = AccountId::new_random();
+        let broker = AccountId::new_random();
+        let third = AccountId::new_random();
+        let day = date!(2026 - 05 - 10);
+        let mut usd_leg = leg(2, broker, Movement::In, 500_000, day);
+        usd_leg.currency = CurrencyCode::Usd;
+        let legs = vec![
+            // Unrelated account (dropped on build).
+            leg(1, third, Movement::In, 500_000, day),
+            // Wrong currency.
+            usd_leg,
+            // Wrong direction (same as outgoing source).
+            leg(3, broker, Movement::Out, 500_000, day),
+            // Wrong amount.
+            leg(4, broker, Movement::In, 499_999, day),
+            // Outside window (-4 and +4).
+            leg(5, broker, Movement::In, 500_000, date!(2026 - 05 - 06)),
+            leg(6, broker, Movement::In, 500_000, date!(2026 - 05 - 14)),
+            // Inside window (-3 and +3).
+            leg(7, broker, Movement::In, 500_000, date!(2026 - 05 - 07)),
+            leg(8, broker, Movement::In, 500_000, date!(2026 - 05 - 13)),
+            // Calendar extremes.
+            leg(9, broker, Movement::In, 123_000, Date::MIN),
+            leg(10, broker, Movement::In, 123_000, Date::MAX),
+        ];
+        let accounts = BTreeSet::from([broker]);
+        let index = RecordedLegIndex::for_accounts(legs, &accounts);
+
+        let src = leg(100, bank, Movement::Out, 500_000, day);
+        assert_eq!(index.count_matches(&src, broker), 2);
+        // Same-account self-match is still rejected by is_matching_pair.
+        let self_src = leg(101, broker, Movement::Out, 500_000, day);
+        assert_eq!(index.count_matches(&self_src, broker), 0);
+        // Unindexed account returns zero without scanning.
+        assert_eq!(index.count_matches(&src, third), 0);
+
+        // Date::MIN and Date::MAX saturate cleanly without overflow.
+        let min_src = leg(102, bank, Movement::Out, 123_000, Date::MIN);
+        assert_eq!(index.count_matches(&min_src, broker), 1);
+        let max_src = leg(103, bank, Movement::Out, 123_000, Date::MAX);
+        assert_eq!(index.count_matches(&max_src, broker), 1);
+        assert_eq!(shift_date_clamped(Date::MIN, -MATCH_WINDOW_DAYS), Date::MIN);
+        assert_eq!(shift_date_clamped(Date::MAX, MATCH_WINDOW_DAYS), Date::MAX);
+        assert_eq!(shift_date_clamped(day, 0), day);
     }
 }

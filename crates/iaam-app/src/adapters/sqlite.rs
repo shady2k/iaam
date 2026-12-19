@@ -289,6 +289,16 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(store_error)
     }
 
+    fn event_recorded_at(
+        &mut self,
+        owner: OwnerId,
+        events: &[iaam_core::ids::EventId],
+    ) -> Result<std::collections::BTreeMap<iaam_core::ids::EventId, String>, AppError> {
+        self.store
+            .event_recorded_at(owner, events)
+            .map_err(store_error)
+    }
+
     fn load_events(&mut self, owner: OwnerId) -> Result<Vec<Event>, AppError> {
         self.store
             .load_events_for_append_within(owner)
@@ -645,6 +655,24 @@ impl StoreTx for TransactionHandle<'_> {
             .answer_import_question_within(owner, session, question, &answer)
             .map(import_question_view)
             .map_err(import_session_error)
+    }
+
+    fn withdraw_unruled_import_answer(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        settled: &[ImportQuestionId],
+    ) -> Result<ImportQuestionView, AppError> {
+        self.store
+            .withdraw_unruled_import_answer_within(owner, session, question, settled)
+            .map(import_question_view)
+            .map_err(|error| match error {
+                iaam_store::StoreError::AlreadyExists { what } => AppError::Conflict {
+                    what: what.to_owned(),
+                },
+                other => import_session_error(other),
+            })
     }
 
     fn attach_import_question_rule(

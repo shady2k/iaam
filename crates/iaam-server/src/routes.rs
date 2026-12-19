@@ -885,7 +885,9 @@ pub async fn submit_corrections(
                    retract any import. An agent may retract only one it declared \
                    itself, under the label it submitted under, and only while \
                    every row of it is still effective and no control assertion \
-                   covers them; anything else is refused and the refusal says \
+                   outside the target covers a row's effective date on an account \
+                   that row moves unless recorded strictly before that row; \
+                   anything else is refused and the refusal says \
                    which of those it was.",
     request_body = CorrectImportRequest,
     responses(
@@ -5871,12 +5873,16 @@ pub async fn answer_import_questions(
     Ok(Json(outcomes))
 }
 
-/// Withdraw an answer whose standing rule has been retired.
+/// Withdraw an unruled answer, or an answer whose standing rule has been retired.
 ///
 /// This is the reversible pre-commit half of correcting a mistaken answer.
-/// It clears the question and every uncommitted row that answer settled, while
-/// leaving the retired rule and all committed journal facts unchanged. The
-/// caller then answers the reopened question through the ordinary answer route.
+/// When the answer minted no standing rule (`rule IS NULL`), it is withdrawn
+/// directly together with any sibling questions settled by the same receipt
+/// (`every_like_row_in_this_session`); address the question that owns that
+/// receipt. When the answer minted a standing rule, retire the rule first.
+/// The question(s), their receipt, and uncommitted observation answers are
+/// cleared while retired rules and committed journal facts stay unchanged, so
+/// the caller can answer the reopened question(s) again in the same session.
 #[utoipa::path(
     delete,
     path = "/v1/import-sessions/{session}/questions/{question}/answer",
@@ -5887,8 +5893,8 @@ pub async fn answer_import_questions(
     responses(
         (status = 200, description = "The reopened question", body = ImportQuestionDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
-        (status = 404, description = "No such question or minted classification rule", body = ApiError),
-        (status = 409, description = "The standing rule is still active", body = ApiError)
+        (status = 404, description = "No such open session, question, or minted classification rule", body = ApiError),
+        (status = 409, description = "The question is already open, was settled as a non-owner member of a grouped answer (withdraw the owning question instead), or its standing rule is still active", body = ApiError)
     ),
     security(("bearer" = []))
 )]
@@ -6026,6 +6032,18 @@ pub async fn assess_import_session(
 ///
 /// Refused, too, when the caller names a `revision` the session no longer
 /// answers to: what would be written is not what the caller read.
+///
+/// Refused before control reconciliation and before any write when an explicit
+/// `sent_to_own_account` or `received_from_own_account` answer would append a
+/// `CashTransfer` whose target account already holds a matching effective leg
+/// (`CashIn`/`CashOut`, or a matching-sign `OwnAccountMovement`) with the same
+/// currency and amount within 3 calendar days; the session stays open and the
+/// refusal names the conflicting `question_id` and
+/// `DELETE /v1/import-sessions/{session}/questions/{question}/answer` (or the
+/// owning question for a grouped answer, and retiring the standing rule first
+/// if one was minted) so the caller can withdraw and re-answer with
+/// `between_own_accounts` (`accept_control_mismatch` does not bypass this
+/// check).
 #[utoipa::path(
     post,
     path = "/v1/import-sessions/{session}/commit",
@@ -6035,7 +6053,7 @@ pub async fn assess_import_session(
         (status = 200, description = "The session, closed, and a verdict per row", body = ImportCommitDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 404, description = "No such open session", body = ApiError),
-        (status = 422, description = "Unanswered questions remain, or the revision no longer describes what would happen", body = ApiError)
+        (status = 422, description = "Unanswered questions remain, the revision no longer describes what would happen, control figures disagree without accept_control_mismatch, or an explicit sent_to_own_account/received_from_own_account answer duplicates a recorded cash leg on the target account (field: answers, pointer: /answers; names question_id and DELETE /v1/import-sessions/{session}/questions/{question}/answer to withdraw and re-answer with between_own_accounts)", body = ApiError)
     ),
     security(("bearer" = []))
 )]

@@ -38980,3 +38980,1154 @@ async fn import_intake_replays_the_first_answer_after_an_account_name_is_reassig
         }
     }
 }
+
+async fn open_and_feed_session(
+    harness: &Harness,
+    token: &str,
+    source: Option<Value>,
+    rows: Value,
+) -> (String, Vec<Value>) {
+    let body = match source {
+        Some(source) => json!({ "source": source }),
+        None => json!({}),
+    };
+    let (status, opened) = call(&harness.router, post("/v1/import-sessions", token, &body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    let session = opened["session"].as_str().expect("session").to_owned();
+    let (status, fed) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/rows"),
+            token,
+            &json!({ "operations": rows }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fed}");
+    let verdicts = fed.as_array().expect("row verdicts").clone();
+    (session, verdicts)
+}
+
+async fn answer_question(
+    harness: &Harness,
+    token: &str,
+    session: &str,
+    question: &str,
+    body: &Value,
+) {
+    let (status, answered) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/questions/{question}/answer"),
+            token,
+            body,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+}
+
+async fn plan_revision(harness: &Harness, token: &str, session: &str) -> String {
+    let (status, plan) = call(
+        &harness.router,
+        get(
+            &format!("/v1/import-sessions/{session}/assessment"),
+            Some(token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    plan["revision"].as_str().expect("revision").to_owned()
+}
+
+fn observed_cash_row(
+    account: Uuid,
+    direction: &str,
+    day: &str,
+    amount: &str,
+    currency: &str,
+    key: &str,
+) -> Value {
+    let signed_amount = if direction == "out" {
+        format!("-{amount}")
+    } else {
+        amount.to_owned()
+    };
+    json!({
+        "account": account,
+        "type": "unresolved_direction",
+        "direction": direction,
+        "amount": signed_amount,
+        "currency": currency,
+        "dates": { "cash_posted": day },
+        "counterparty": "Northline Savings",
+        "idempotency_key": key,
+    })
+}
+
+async fn ingest_cash_leg(
+    harness: &Harness,
+    account: Uuid,
+    kind: &str,
+    dates: Value,
+    (amount, currency): (&str, &str),
+    key: &str,
+) -> Uuid {
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source": { "account": account, "channel": "file", "label": "broker-seed" },
+                "operations": [{
+                    "account": account,
+                    "type": kind,
+                    "amount": amount,
+                    "currency": currency,
+                    "dates": dates,
+                    "idempotency_key": key,
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+    let id = verdicts[0]["event_id"].as_str().expect("event_id");
+    Uuid::parse_str(id).expect("event uuid")
+}
+
+#[tokio::test]
+async fn commit_refuses_explicit_own_account_answer_duplicating_recorded_leg() {
+    let (harness, path) = harness_on_disk().await;
+    let main = harness.account.inner();
+    let broker = another_account(&harness, "Broker").await;
+
+    // Seed one incoming leg on Broker for sent_to_own_account, and two outgoing
+    // legs on Broker for received_from_own_account (multi-candidate conflict).
+    let _in_leg = ingest_cash_leg(
+        &harness,
+        broker,
+        "deposit",
+        json!({ "cash_posted": "2026-06-10" }),
+        ("321.00", "RUB"),
+        "broker-in-1",
+    )
+    .await;
+    let _out_leg_1 = ingest_cash_leg(
+        &harness,
+        broker,
+        "withdrawal",
+        json!({ "cash_posted": "2026-06-10" }),
+        ("456.00", "RUB"),
+        "broker-out-1",
+    )
+    .await;
+    let _out_leg_2 = ingest_cash_leg(
+        &harness,
+        broker,
+        "withdrawal",
+        json!({ "cash_posted": "2026-06-11" }),
+        ("456.00", "RUB"),
+        "broker-out-2",
+    )
+    .await;
+
+    // Session 1: row 1 is unmatched, row 2 duplicates 1 recorded leg (sent),
+    // row 3 duplicates 2 recorded legs (received). Refusal must name row 2.
+    let (session, fed) = open_and_feed_session(
+        &harness,
+        &harness.agent_token,
+        None,
+        json!([
+            observed_cash_row(main, "out", "2026-06-10", "111.00", "RUB", "s1-r1"),
+            observed_cash_row(main, "out", "2026-06-12", "321.00", "RUB", "s1-r2"),
+            observed_cash_row(main, "in", "2026-06-10", "456.00", "RUB", "s1-r3"),
+        ]),
+    )
+    .await;
+    let q1 = fed[0]["question_id"].as_str().expect("q1");
+    let q2 = fed[1]["question_id"].as_str().expect("q2");
+    let q3 = fed[2]["question_id"].as_str().expect("q3");
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &session,
+        q1,
+        &json!({ "answer": "sent_to_own_account", "account": broker }),
+    )
+    .await;
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &session,
+        q2,
+        &json!({ "answer": "sent_to_own_account", "account": broker }),
+    )
+    .await;
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &session,
+        q3,
+        &json!({ "answer": "received_from_own_account", "account": broker }),
+    )
+    .await;
+
+    let before_rows = journal_rows(&harness).await;
+    // `accept_control_mismatch: true` must not bypass the duplicate-leg guard.
+    let (status, refused) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.agent_token,
+            &json!({ "accept_control_mismatch": true }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["code"], "invalid_request", "{refused}");
+    assert_eq!(refused["field"], "answers", "{refused}");
+    assert_eq!(refused["pointer"], "/answers", "{refused}");
+    assert_eq!(
+        refused["expected"], "a transfer answer that does not duplicate a recorded leg",
+        "{refused}"
+    );
+    let actual = refused["actual"].as_str().expect("actual");
+    let q2_delete = format!("/v1/import-sessions/{session}/questions/{q2}/answer");
+    assert!(actual.contains("row 2"), "{actual}");
+    assert!(actual.contains(q2), "{actual}");
+    assert!(actual.contains(&broker.to_string()), "{actual}");
+    assert!(actual.contains("1 matching recorded cash leg"), "{actual}");
+    assert!(actual.contains(&format!("DELETE {q2_delete}")), "{actual}");
+    assert!(actual.contains("between_own_accounts"), "{actual}");
+
+    // Journal, session state, and commit receipt remain untouched after 422.
+    assert_eq!(journal_rows(&harness).await, before_rows);
+    {
+        let db = rusqlite::Connection::open(&path).expect("connection");
+        let (state, rev, receipt): (String, Option<String>, Option<String>) = db
+            .query_row(
+                "SELECT state, commit_revision, commit_receipt FROM import_sessions WHERE id = ?1",
+                [&session],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("session row");
+        assert_eq!(state, "open");
+        assert!(rev.is_none());
+        assert!(receipt.is_none());
+    }
+
+    // ADR 0042 point 4 stays strict: overwriting directly with POST still returns 409.
+    let (status, overwrite) = call(
+        &harness.router,
+        post(
+            &q2_delete,
+            &harness.agent_token,
+            &json!({ "answer": "between_own_accounts" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{overwrite}");
+
+    // Recover row 2 inside the SAME session: DELETE -> repeat DELETE 409 -> POST between_own_accounts.
+    let (status, reopened) = call(&harness.router, delete(&q2_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    let (status, repeat_delete) =
+        call(&harness.router, delete(&q2_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{repeat_delete}");
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &session,
+        q2,
+        &json!({ "answer": "between_own_accounts" }),
+    )
+    .await;
+
+    // Next commit now refuses on row 3 (received_from_own_account against 2 matching outgoing legs).
+    let q3_delete = format!("/v1/import-sessions/{session}/questions/{q3}/answer");
+    let (status, refused) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.agent_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let actual = refused["actual"].as_str().expect("actual");
+    assert!(actual.contains("row 3"), "{actual}");
+    assert!(actual.contains(q3), "{actual}");
+    assert!(actual.contains(&broker.to_string()), "{actual}");
+    assert!(actual.contains("2 matching recorded cash legs"), "{actual}");
+    assert!(actual.contains(&format!("DELETE {q3_delete}")), "{actual}");
+    assert!(actual.contains("between_own_accounts"), "{actual}");
+
+    // Withdraw row 3 and re-answer it as one-sided inside the same session, then commit.
+    let (status, reopened_q3) =
+        call(&harness.router, delete(&q3_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::OK, "{reopened_q3}");
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &session,
+        q3,
+        &json!({ "answer": "between_own_accounts" }),
+    )
+    .await;
+    let rev = plan_revision(&harness, &harness.agent_token, &session).await;
+    let (status, first_commit) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.agent_token,
+            &json!({ "revision": rev }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first_commit}");
+    let (status, replay_commit) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.agent_token,
+            &json!({ "revision": rev }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replay_commit}");
+    assert_eq!(first_commit, replay_commit);
+
+    // Row 1 recorded as cash_transfer; rows 2 and 3 recorded as one-sided own_account_movement.
+    let events = journal_events(&harness).await;
+    let kind_of = |key: &str| {
+        events
+            .iter()
+            .find(|ev| ev["idempotency_key"].as_str() == Some(key))
+            .and_then(|ev| ev["kind"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(kind_of("s1-r1").as_deref(), Some("cash_transfer"));
+    assert_eq!(kind_of("s1-r2").as_deref(), Some("own_account_movement"));
+    assert_eq!(kind_of("s1-r3").as_deref(), Some("own_account_movement"));
+
+    // Withdrawing from the now-committed session returns 404.
+    let (status, closed_delete) =
+        call(&harness.router, delete(&q2_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{closed_delete}");
+
+    // OpenAPI documents both routes' recovery semantics.
+    let (status, spec) = call(&harness.router, get("/v1/openapi.json", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let desc = spec["paths"]["/v1/import-sessions/{session}/commit"]["post"]["responses"]["422"]
+        ["description"]
+        .as_str()
+        .expect("commit 422 description");
+    assert!(desc.contains("between_own_accounts"), "{desc}");
+    assert!(desc.contains("sent_to_own_account"), "{desc}");
+    assert!(desc.contains("received_from_own_account"), "{desc}");
+    assert!(desc.contains("question_id"), "{desc}");
+    assert!(
+        desc.contains("DELETE /v1/import-sessions/{session}/questions/{question}/answer"),
+        "{desc}"
+    );
+    let del_404 = spec["paths"]["/v1/import-sessions/{session}/questions/{question}/answer"]
+        ["delete"]["responses"]["404"]["description"]
+        .as_str()
+        .expect("withdraw 404 description");
+    assert!(del_404.contains("open session"), "{del_404}");
+    let del_409 = spec["paths"]["/v1/import-sessions/{session}/questions/{question}/answer"]
+        ["delete"]["responses"]["409"]["description"]
+        .as_str()
+        .expect("withdraw 409 description");
+    assert!(del_409.contains("already open"), "{del_409}");
+    assert!(del_409.contains("grouped answer"), "{del_409}");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn commit_duplicate_leg_guard_recovers_grouped_unruled_answer_in_same_session() {
+    let (harness, path) = harness_on_disk().await;
+    let main = harness.account.inner();
+    let broker = another_account(&harness, "Broker").await;
+
+    let _in_leg = ingest_cash_leg(
+        &harness,
+        broker,
+        "deposit",
+        json!({ "cash_posted": "2026-06-20" }),
+        ("700.00", "RUB"),
+        "grp-broker-in",
+    )
+    .await;
+
+    // Two rows sharing counterparty and direction; only row 1 conflicts with Broker.
+    let (session, fed) = open_and_feed_session(
+        &harness,
+        &harness.agent_token,
+        None,
+        json!([
+            observed_cash_row(main, "out", "2026-06-20", "700.00", "RUB", "grp-r1"),
+            observed_cash_row(main, "out", "2026-06-21", "800.00", "RUB", "grp-r2"),
+        ]),
+    )
+    .await;
+    let q1 = fed[0]["question_id"].as_str().expect("q1");
+    let q2 = fed[1]["question_id"].as_str().expect("q2");
+
+    // Answer q2 for every like row in this session (q2 owns the receipt, q1 is settled with it).
+    let (status, answered) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/questions/{q2}/answer"),
+            &harness.agent_token,
+            &json!({
+                "answer": "sent_to_own_account",
+                "account": broker,
+                "settles": "every_like_row_in_this_session",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let also = answered["also_settled"].as_array().expect("also_settled");
+    assert_eq!(also.len(), 1, "{answered}");
+
+    // Commit refuses row 1 (q1) and points to withdrawing owner question q2.
+    let q1_delete = format!("/v1/import-sessions/{session}/questions/{q1}/answer");
+    let q2_delete = format!("/v1/import-sessions/{session}/questions/{q2}/answer");
+    let (status, refused) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.agent_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let actual = refused["actual"].as_str().expect("actual");
+    assert!(actual.contains("row 1"), "{actual}");
+    assert!(actual.contains(q1), "{actual}");
+    assert!(actual.contains(q2), "{actual}");
+    assert!(actual.contains(&format!("DELETE {q2_delete}")), "{actual}");
+
+    // Withdrawing the non-owner member returns 409 naming owner question q2.
+    let (status, member_refused) =
+        call(&harness.router, delete(&q1_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{member_refused}");
+    assert!(member_refused.to_string().contains(q2), "{member_refused}");
+
+    // Withdrawing the receipt owner reopens both questions; re-answer individually and commit.
+    let (status, reopened) = call(&harness.router, delete(&q2_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &session,
+        q1,
+        &json!({ "answer": "between_own_accounts" }),
+    )
+    .await;
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &session,
+        q2,
+        &json!({ "answer": "sent_to_own_account", "account": broker }),
+    )
+    .await;
+    let rev = plan_revision(&harness, &harness.agent_token, &session).await;
+    let (status, committed) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.agent_token,
+            &json!({ "revision": rev }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    let (status, replayed) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.agent_token,
+            &json!({ "revision": rev }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(committed, replayed);
+
+    let events = journal_events(&harness).await;
+    let kind_of = |key: &str| {
+        events
+            .iter()
+            .find(|ev| ev["idempotency_key"].as_str() == Some(key))
+            .and_then(|ev| ev["kind"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(kind_of("grp-r1").as_deref(), Some("own_account_movement"));
+    assert_eq!(kind_of("grp-r2").as_deref(), Some("cash_transfer"));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn commit_duplicate_leg_guard_respects_boundaries_reversals_duplicates_and_broker_dates() {
+    let (harness, path) = harness_on_disk().await;
+    let main = harness.account.inner();
+    let broker = another_account(&harness, "Broker").await;
+    let third = another_account(&harness, "Third").await;
+
+    // Seed broker legs:
+    // 1. Standard deposit on 2026-07-10 for ±3 / ±4 day boundary checks.
+    let _b_window = ingest_cash_leg(
+        &harness,
+        broker,
+        "deposit",
+        json!({ "cash_posted": "2026-07-10" }),
+        ("200.00", "RUB"),
+        "b-window",
+    )
+    .await;
+    // 2. Deposit in USD on 2026-07-10 (different currency than RUB row).
+    let _b_usd = ingest_cash_leg(
+        &harness,
+        broker,
+        "deposit",
+        json!({ "cash_posted": "2026-07-10" }),
+        ("250.00", "USD"),
+        "b-usd",
+    )
+    .await;
+    // 3. Deposit on third account (different account than broker).
+    let _t_other = ingest_cash_leg(
+        &harness,
+        third,
+        "deposit",
+        json!({ "cash_posted": "2026-07-10" }),
+        ("260.00", "RUB"),
+        "t-other",
+    )
+    .await;
+    // 4. Reversed deposit on broker.
+    let reversed_id = ingest_cash_leg(
+        &harness,
+        broker,
+        "deposit",
+        json!({ "cash_posted": "2026-07-10" }),
+        ("270.00", "RUB"),
+        "b-reversed",
+    )
+    .await;
+    let (status, reversed) = call(
+        &harness.router,
+        post(
+            "/v1/corrections",
+            &harness.owner_token,
+            &json!({
+                "acknowledge_retraction": true,
+                "corrections": [{ "relation": "reversal", "target": reversed_id }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reversed}");
+    // 5. Historical broker-API CashIn carrying ONLY `trade` date (no cash_posted),
+    //    with `source_operation_id` and no `import`/`row` (matches PR #53 shape).
+    let legacy_day = date!(2026 - 07 - 10);
+    let legacy_amount = iaam_core::money::Money::new(
+        iaam_core::money::PostedMinor::new(28_000),
+        CurrencyCode::Rub,
+    );
+    SqliteAdapter::new(SqliteStore::open(&path).expect("second connection"))
+        .append_events(
+            vec![iaam_core::event::Event {
+                id: iaam_core::ids::EventId::new_random(),
+                owner: harness.owner,
+                account: AccountId(broker),
+                kind: EventKind::CashIn {
+                    amount: legacy_amount,
+                },
+                dates: EventDates {
+                    trade: Some(iaam_core::dates::TradeDate(legacy_day)),
+                    settled: None,
+                    cash_posted: None,
+                    entitlement: None,
+                    paid: None,
+                    tax_period_override: None,
+                },
+                order: EffectiveOrder::new(legacy_day, 1),
+                legs: vec![iaam_core::event::leg::Leg::cash(
+                    AccountId(broker),
+                    legacy_amount,
+                )],
+                provenance: iaam_core::event::provenance::Provenance::new(
+                    SourceId::new_random(),
+                    iaam_core::event::provenance::RawHash::parse(&"3".repeat(64)).expect("hash"),
+                    ParserVersion("tinkoff-api/13".to_owned()),
+                )
+                .with_source_operation_id("broker-op-trade-only".to_owned()),
+                relation: iaam_core::event::Relation::None,
+                confidence: iaam_core::event::Confidence::Known,
+                idempotency_key: Some("b-trade-only".to_owned()),
+            }],
+            IdentityScope::Source,
+        )
+        .await
+        .expect("seed legacy broker trade-only cash leg");
+    // 5b. Non-broker (file) CashIn carrying ONLY `trade` date -> no fallback.
+    let file_trade_only_id = ingest_cash_leg(
+        &harness,
+        broker,
+        "deposit",
+        json!({ "trade": "2026-07-10" }),
+        ("285.00", "RUB"),
+        "b-file-trade-only",
+    )
+    .await;
+    // 6. Broker CashIn with `trade` inside window (2026-07-10) but `cash_posted`
+    //    outside window (2026-07-15) -> cash_posted wins, so row on 2026-07-10 allows.
+    let _posted_far = ingest_cash_leg(
+        &harness,
+        broker,
+        "deposit",
+        json!({ "trade": "2026-07-10", "cash_posted": "2026-07-15" }),
+        ("290.00", "RUB"),
+        "b-posted-far",
+    )
+    .await;
+    // 7. Broker CashIn with `trade` and `settled` (no cash_posted) -> no fallback.
+    let _settled_only = ingest_cash_leg(
+        &harness,
+        broker,
+        "deposit",
+        json!({ "trade": "2026-07-10", "settled": "2026-07-10" }),
+        ("300.00", "RUB"),
+        "b-settled-only",
+    )
+    .await;
+    // Ensure non-broker trade-only really has NULL cash_posted/settled/paid/entitlement.
+    {
+        let db = rusqlite::Connection::open(&path).expect("connection");
+        db.execute(
+            "UPDATE events SET date_cash_posted = NULL, date_settled = NULL, date_paid = NULL, date_entitlement = NULL WHERE id = ?1",
+            [file_trade_only_id.to_string()],
+        )
+        .expect("file trade-only shape");
+    }
+
+    // Helper closure to attempt committing a single answered row.
+    let attempt = |day: &'static str, amount: &'static str, key: &'static str| {
+        let harness = &harness;
+        async move {
+            let (s, fed) = open_and_feed_session(
+                harness,
+                &harness.agent_token,
+                None,
+                json!([observed_cash_row(main, "out", day, amount, "RUB", key)]),
+            )
+            .await;
+            let q = fed[0]["question_id"].as_str().expect("q");
+            answer_question(
+                harness,
+                &harness.agent_token,
+                &s,
+                q,
+                &json!({ "answer": "sent_to_own_account", "account": broker }),
+            )
+            .await;
+            call(
+                &harness.router,
+                post(
+                    &format!("/v1/import-sessions/{s}/commit"),
+                    &harness.agent_token,
+                    &json!({}),
+                ),
+            )
+            .await
+        }
+    };
+
+    // ±3 days block.
+    for (day, key) in [("2026-07-07", "win-m3"), ("2026-07-13", "win-p3")] {
+        let (status, body) = attempt(day, "200.00", key).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{day}: {body}");
+    }
+    // Trade-only historical broker leg blocks.
+    let (status, body) = attempt("2026-07-10", "280.00", "hit-trade-only").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // ±4 days, different currency, different account, reversed leg,
+    // cash_posted-wins-over-trade, settled-only, and zero-match all commit.
+    for (day, amount, key) in [
+        ("2026-07-06", "200.00", "win-m4"),
+        ("2026-07-14", "200.00", "win-p4"),
+        ("2026-07-10", "250.00", "diff-ccy"),
+        ("2026-07-10", "260.00", "diff-acc"),
+        ("2026-07-10", "270.00", "after-rev"),
+        ("2026-07-10", "285.00", "non-broker-trade-only"),
+        ("2026-07-10", "290.00", "posted-wins"),
+        ("2026-07-10", "300.00", "settled-no-fallback"),
+        ("2026-07-10", "310.00", "zero-match"),
+    ] {
+        let (status, body) = attempt(day, amount, key).await;
+        assert_eq!(status, StatusCode::OK, "{key}: {body}");
+    }
+
+    // Wrong direction (existing CashOut on broker, answered sent_to_own_account) allows.
+    let _b_out = ingest_cash_leg(
+        &harness,
+        broker,
+        "withdrawal",
+        json!({ "cash_posted": "2026-07-10" }),
+        ("330.00", "RUB"),
+        "b-wrong-dir",
+    )
+    .await;
+    let (status, body) = attempt("2026-07-10", "330.00", "wrong-dir-ok").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Already-recorded duplicate by idempotency_key does not block even when a
+    // matching broker leg exists on the target account.
+    let _dup_broker = ingest_cash_leg(
+        &harness,
+        broker,
+        "deposit",
+        json!({ "cash_posted": "2026-07-10" }),
+        ("340.00", "RUB"),
+        "b-dup-leg",
+    )
+    .await;
+    // Record the exact key once (with no matching broker leg on third).
+    let (s_first, fed_first) = open_and_feed_session(
+        &harness,
+        &harness.agent_token,
+        None,
+        json!([observed_cash_row(
+            main,
+            "out",
+            "2026-07-10",
+            "340.00",
+            "RUB",
+            "dup-key-row"
+        )]),
+    )
+    .await;
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &s_first,
+        fed_first[0]["question_id"].as_str().expect("q"),
+        &json!({ "answer": "sent_to_own_account", "account": third }),
+    )
+    .await;
+    let (status, first_ok) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{s_first}/commit"),
+            &harness.agent_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first_ok}");
+    // Re-submit the same key answered toward broker (which holds a matching leg):
+    // it is a duplicate by key, not an appended CashTransfer, so it does not block.
+    let (status, dup_ok) = attempt("2026-07-10", "340.00", "dup-key-row").await;
+    assert_eq!(status, StatusCode::OK, "{dup_ok}");
+
+    // Absorbed mirrored row inside the same session does not block.
+    let (s_mirror, fed_mirror) = open_and_feed_session(
+        &harness,
+        &harness.agent_token,
+        None,
+        json!([
+            observed_cash_row(main, "out", "2026-07-10", "350.00", "RUB", "mirror-out"),
+            observed_cash_row(broker, "in", "2026-07-10", "350.00", "RUB", "mirror-in"),
+        ]),
+    )
+    .await;
+    let _main_out_leg = ingest_cash_leg(
+        &harness,
+        main,
+        "withdrawal",
+        json!({ "cash_posted": "2026-07-10" }),
+        ("350.00", "RUB"),
+        "main-mirror-leg",
+    )
+    .await;
+    // Answering ONLY the outgoing leg settles the incoming leg as a mirrored
+    // row (SecondLegOfOneMovement) rather than appending a second CashTransfer.
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &s_mirror,
+        fed_mirror[0]["question_id"].as_str().expect("q"),
+        &json!({ "answer": "sent_to_own_account", "account": broker }),
+    )
+    .await;
+    let (status, mirror_ok) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{s_mirror}/commit"),
+            &harness.agent_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mirror_ok}");
+
+    // Matching-sign OwnAccountMovement with cash_posted blocks, while opposite
+    // sign allows.
+    let (s_own_in, fed_own_in) = open_and_feed_session(
+        &harness,
+        &harness.agent_token,
+        None,
+        json!([observed_cash_row(
+            broker,
+            "in",
+            "2026-07-20",
+            "360.00",
+            "RUB",
+            "own-in-seed"
+        )]),
+    )
+    .await;
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &s_own_in,
+        fed_own_in[0]["question_id"].as_str().expect("q"),
+        &json!({ "answer": "between_own_accounts" }),
+    )
+    .await;
+    let (status, own_seed_ok) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{s_own_in}/commit"),
+            &harness.agent_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{own_seed_ok}");
+    let (status, own_blocked) = attempt("2026-07-20", "360.00", "own-in-hit").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{own_blocked}");
+
+    let (s_own_opp, fed_own_opp) = open_and_feed_session(
+        &harness,
+        &harness.agent_token,
+        None,
+        json!([observed_cash_row(
+            main,
+            "in",
+            "2026-07-20",
+            "360.00",
+            "RUB",
+            "own-in-opposite"
+        )]),
+    )
+    .await;
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &s_own_opp,
+        fed_own_opp[0]["question_id"].as_str().expect("q"),
+        &json!({ "answer": "received_from_own_account", "account": broker }),
+    )
+    .await;
+    let (status, own_opp_ok) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{s_own_opp}/commit"),
+            &harness.agent_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{own_opp_ok}");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn agent_import_retraction_orders_control_assertions_by_recorded_at() {
+    let (harness, path) = harness_on_disk().await;
+    let main = harness.account.inner();
+    let far = another_account(&harness, "Far").await;
+
+    let set_recorded_at = |event_id: &str, stamp: &str| {
+        let db = rusqlite::Connection::open(&path).expect("connection");
+        let changed = db
+            .execute(
+                "UPDATE events SET recorded_at = ?1 WHERE id = ?2",
+                rusqlite::params![stamp, event_id],
+            )
+            .expect("update recorded_at");
+        assert_eq!(changed, 1, "event {event_id} must exist");
+    };
+    let record_assertion = |account: Uuid, from: &str, to: &str, amount: &str| {
+        let harness = &harness;
+        let from = from.to_owned();
+        let to = to.to_owned();
+        let amount = amount.to_owned();
+        async move {
+            let (status, res) = call(
+                &harness.router,
+                post(
+                    "/v1/reconciliation/balance",
+                    &harness.owner_token,
+                    &json!({
+                        "account": account,
+                        "from": from,
+                        "to": to,
+                        "at": "closing",
+                        "cash": { "currency": "RUB", "amount": amount },
+                    }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{res}");
+            res["control_assertions"][0]["event"]
+                .as_str()
+                .expect("assertion id")
+                .to_owned()
+        }
+    };
+    let agent_ingest = |source_account: Uuid, label: &str, operations: Value| {
+        let harness = &harness;
+        let label = label.to_owned();
+        async move {
+            let (status, verdicts) = call(
+                &harness.router,
+                post(
+                    "/v1/ingest/operations",
+                    &harness.agent_token,
+                    &json!({
+                        "source": { "account": source_account, "channel": "file", "label": label },
+                        "operations": operations,
+                    }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{verdicts}");
+            verdicts
+                .as_array()
+                .expect("verdicts")
+                .iter()
+                .map(|v| v["event_id"].as_str().expect("event_id").to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    let retract = |token: &str, source_account: Uuid, label: &str| {
+        let harness = &harness;
+        let token = token.to_owned();
+        let label = label.to_owned();
+        async move {
+            call(
+                &harness.router,
+                post(
+                    "/v1/corrections/imports",
+                    &token,
+                    &json!({
+                        "acknowledge_retraction": true,
+                        "source": { "account": source_account, "channel": "file", "label": label },
+                    }),
+                ),
+            )
+            .await
+        }
+    };
+
+    // 1. Control assertion recorded strictly BEFORE the import (even though its
+    //    effective period covers the row's date) does NOT block agent retraction.
+    let early_assertion = record_assertion(main, "2026-08-01", "2026-08-31", "100.00").await;
+    let early_row = agent_ingest(
+        main,
+        "after-assertion",
+        json!([{
+            "account": main,
+            "type": "deposit",
+            "amount": "50.00",
+            "currency": "RUB",
+            "dates": { "cash_posted": "2026-08-15" },
+            "idempotency_key": "after-assertion-1",
+        }]),
+    )
+    .await;
+    set_recorded_at(&early_assertion, "2026-09-01T08:00:00Z");
+    set_recorded_at(&early_row[0], "2026-09-01T09:00:00Z");
+    let (status, retracted) = retract(&harness.agent_token, main, "after-assertion").await;
+    assert_eq!(status, StatusCode::OK, "{retracted}");
+    assert_eq!(retracted["written"], 1, "{retracted}");
+
+    // Repeating the same retraction is still refused by condition 3.
+    let (status, repeat_refused) = retract(&harness.agent_token, main, "after-assertion").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{repeat_refused}");
+
+    // 2. Later assertion on the FAR account of a transfer blocks, and equal
+    //    timestamps also block.
+    let transfer_row = agent_ingest(
+        main,
+        "transfer-imp",
+        json!([{
+            "account": main,
+            "type": "transfer",
+            "to_account": far,
+            "amount": "75.00",
+            "currency": "RUB",
+            "dates": { "cash_posted": "2026-09-10" },
+            "idempotency_key": "transfer-imp-1",
+        }]),
+    )
+    .await;
+    let far_assertion = record_assertion(far, "2026-09-01", "2026-09-30", "25.00").await;
+    set_recorded_at(&transfer_row[0], "2026-10-01T10:00:00Z");
+    set_recorded_at(&far_assertion, "2026-10-01T10:00:01Z");
+    let (status, refused) = retract(&harness.agent_token, main, "transfer-imp").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    set_recorded_at(&far_assertion, "2026-10-01T10:00:00Z");
+    let (status, refused_eq) = retract(&harness.agent_token, main, "transfer-imp").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused_eq}");
+
+    // 3. Mismatched (account, date) pair across two rows in one import does NOT
+    //    block: row 1 moves main on 2026-10-05, row 2 moves far on 2026-10-20,
+    //    assertion covers main on 2026-10-15..=2026-10-25 (recorded later).
+    let mixed_rows = agent_ingest(
+        main,
+        "mixed-pair-imp",
+        json!([
+            {
+                "account": main,
+                "type": "deposit",
+                "amount": "10.00",
+                "currency": "RUB",
+                "dates": { "cash_posted": "2026-10-05" },
+                "idempotency_key": "mixed-1",
+            },
+            {
+                "account": main,
+                "type": "deposit",
+                "amount": "20.00",
+                "currency": "RUB",
+                "dates": { "cash_posted": "2026-10-20" },
+                "idempotency_key": "mixed-2",
+            }
+        ]),
+    )
+    .await;
+    {
+        let db = rusqlite::Connection::open(&path).expect("connection");
+        db.execute(
+            "UPDATE events SET account = ?1 WHERE id = ?2",
+            rusqlite::params![far.to_string(), mixed_rows[1]],
+        )
+        .expect("move row 2 account to far");
+        db.execute(
+            "UPDATE event_legs SET account = ?1 WHERE event = ?2",
+            rusqlite::params![far.to_string(), mixed_rows[1]],
+        )
+        .expect("move row 2 leg to far");
+    }
+    let main_late = record_assertion(main, "2026-10-15", "2026-10-25", "10.00").await;
+    set_recorded_at(&mixed_rows[0], "2026-11-01T08:00:00Z");
+    set_recorded_at(&mixed_rows[1], "2026-11-01T08:00:00Z");
+    set_recorded_at(&main_late, "2026-11-01T12:00:00Z");
+    let (status, mixed_ok) = retract(&harness.agent_token, main, "mixed-pair-imp").await;
+    assert_eq!(status, StatusCode::OK, "{mixed_ok}");
+    assert_eq!(mixed_ok["written"], 2, "{mixed_ok}");
+
+    // 4. Assertion recorded INSIDE the target import itself does not block it.
+    let (s_self, _) = open_and_feed_session(
+        &harness,
+        &harness.agent_token,
+        Some(json!({ "account": main, "channel": "session", "label": "self-assert-imp" })),
+        json!([{
+            "account": main,
+            "type": "deposit",
+            "amount": "40.00",
+            "currency": "RUB",
+            "dates": { "cash_posted": "2026-11-05" },
+            "idempotency_key": "self-assert-1",
+        }]),
+    )
+    .await;
+    let (status, figures_body) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{s_self}/control-figures"),
+            &harness.agent_token,
+            &json!({
+                "from": "2026-11-01",
+                "to": "2026-11-30",
+                "figures": [{ "account": main, "currency": "RUB", "debit_turnover": "40.00" }],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{figures_body}");
+    let (status, committed) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{s_self}/commit"),
+            &harness.agent_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    let self_assertion = committed["control_assertions"][0]["event"]
+        .as_str()
+        .expect("self assertion id");
+    let self_row = committed["rows"][0]["event_id"]
+        .as_str()
+        .expect("self row id");
+    {
+        // Attach the target import id so the assertion is genuinely covered by
+        // the retraction target (`control_assertions` omits `import` today).
+        let db = rusqlite::Connection::open(&path).expect("connection");
+        db.execute(
+            "UPDATE events SET import = (SELECT import FROM events WHERE id = ?1) WHERE id = ?2",
+            rusqlite::params![self_row, self_assertion],
+        )
+        .expect("stamp import id on self assertion");
+    }
+    let (status, self_ok) = call(
+        &harness.router,
+        post(
+            "/v1/corrections/imports",
+            &harness.agent_token,
+            &json!({
+                "acknowledge_retraction": true,
+                "source": { "account": main, "channel": "session", "label": "self-assert-imp" },
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{self_ok}");
+
+    // 5. Foreign token cannot retract an owner-declared import.
+    let _owner_rows = declare_import(&harness, &harness.owner_token, "owner-foreign", "of-1").await;
+    let (status, foreign_refused) = retract(&harness.agent_token, main, "owner-foreign").await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{foreign_refused}"
+    );
+
+    // OpenAPI route description states the recorded-order rule.
+    let (status, spec) = call(&harness.router, get("/v1/openapi.json", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let desc = spec["paths"]["/v1/corrections/imports"]["post"]["description"]
+        .as_str()
+        .expect("description");
+    assert!(desc.contains("strictly before"), "{desc}");
+
+    let _ = std::fs::remove_file(&path);
+}

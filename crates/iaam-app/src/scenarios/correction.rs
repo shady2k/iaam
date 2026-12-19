@@ -2314,7 +2314,7 @@ mod tests {
             SourceId::new_random(),
             None,
         );
-        let journal = vec![row.clone(), assertion.clone()];
+        let journal = [row.clone(), assertion.clone()];
         let effective = vec![&journal[0], &journal[1]];
         let covered_eff = vec![row.clone()];
 
@@ -2404,7 +2404,7 @@ mod tests {
             SourceId::new_random(),
             None,
         );
-        let mixed = vec![row_a.clone(), row_b.clone(), late_assertion.clone()];
+        let mixed = [row_a.clone(), row_b.clone(), late_assertion.clone()];
         let mixed_eff = vec![&mixed[0], &mixed[1], &mixed[2]];
         let mixed_overlaps = overlapping_assertions(&[&mixed[0], &mixed[1]], &mixed_eff);
         assert!(
@@ -2429,7 +2429,7 @@ mod tests {
         );
         let mut own_assertion = own_assertion;
         own_assertion.provenance = own_assertion.provenance.with_import(import);
-        let self_journal = vec![row.clone(), own_assertion.clone()];
+        let self_journal = [row.clone(), own_assertion.clone()];
         let self_eff = vec![&self_journal[0], &self_journal[1]];
         let self_overlaps =
             overlapping_assertions(&[&self_journal[0], &self_journal[1]], &self_eff);

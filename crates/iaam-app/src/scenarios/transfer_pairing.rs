@@ -279,9 +279,12 @@ pub fn source_cash_leg_date(event: &Event) -> Date {
 
 /// Recorded effective legs indexed for O(log N) window lookup by target
 /// account, direction, currency, absolute amount, and posting date.
+type LegBucketKey = (AccountId, Movement, CurrencyCode, i64);
+type LegsByDate = BTreeMap<Date, Vec<CashLeg>>;
+
 #[derive(Debug, Default)]
 pub struct RecordedLegIndex {
-    buckets: BTreeMap<(AccountId, Movement, CurrencyCode, i64), BTreeMap<Date, Vec<CashLeg>>>,
+    buckets: BTreeMap<LegBucketKey, LegsByDate>,
 }
 
 impl RecordedLegIndex {
@@ -292,10 +295,7 @@ impl RecordedLegIndex {
         legs: impl IntoIterator<Item = CashLeg>,
         accounts: &BTreeSet<AccountId>,
     ) -> Self {
-        let mut buckets: BTreeMap<
-            (AccountId, Movement, CurrencyCode, i64),
-            BTreeMap<Date, Vec<CashLeg>>,
-        > = BTreeMap::new();
+        let mut buckets: BTreeMap<LegBucketKey, LegsByDate> = BTreeMap::new();
         for leg in legs {
             if !accounts.contains(&leg.account) {
                 continue;

@@ -252,12 +252,11 @@ fn pairs(outgoing: &CashLeg, incoming: &CashLeg) -> bool {
         && days_apart(outgoing.date, incoming.date) <= MATCH_WINDOW_DAYS
 }
 
-/// The cash-movement date used for transfer matching, preferring `cash_posted`.
+/// The cash-movement date for a source transfer row, preferring `cash_posted`.
 ///
-/// Read-side compatibility for historical broker-sync `CashIn`/`CashOut` rows
-/// carrying only `trade` (with no `cash_posted`, `settled`, `entitlement`, or
-/// `paid`): matched by fact shape, never by parser version or channel, and
-/// never written back to the journal.
+/// Falls back to `trade` only when `settled`, `entitlement`, and `paid` are all
+/// absent. Recorded journal legs are dated by [`leg_of_event`] instead, which
+/// restricts any trade-date fallback to legacy broker-sync provenance.
 fn cash_movement_date(dates: &EventDates) -> Option<Date> {
     dates.cash_posted.map(|posted| posted.0).or_else(|| {
         (dates.settled.is_none() && dates.entitlement.is_none() && dates.paid.is_none())
@@ -375,11 +374,16 @@ fn days_apart(left: Date, right: Date) -> i64 {
 /// valuation. An event with no cash-posted date is skipped rather than dated
 /// from something else — a proposal resting on a date nobody stated is a
 /// proposal resting on nothing. The one read-side compatibility fallback is for
-/// historical `CashIn`/`CashOut` rows carrying only `trade` (with no
-/// `cash_posted`, `settled`, `entitlement`, or `paid`), matching the shape
-/// written by broker syncs before they populated `cash_posted`: reading `trade`
-/// there allows matching already recorded legs without asserting a new date in
-/// the journal. `OwnAccountMovement` keeps requiring `cash_posted` strictly.
+/// historical `CashIn`/`CashOut` rows whose `cash_posted`, `settled`,
+/// `entitlement`, and `paid` are all absent while `trade` is present,
+/// `provenance.source_operation_id` is present, `provenance.import` and
+/// `provenance.row` are absent, and the recorded `provenance.parser_version`
+/// starts with `tinkoff-api/` or `finam-api/` (the adapter-family label only;
+/// no version number, release date, or current `SourceId` is inspected). That
+/// matches legacy broker-sync cash legs without asserting a new date in the
+/// journal and does not leak into deduplication, reports, or import.
+/// `OwnAccountMovement` and all other rows keep requiring `cash_posted`
+/// strictly.
 ///
 /// Every event of those kinds qualifies, deliberately and without judgement of
 /// what it looks like. Whether a row is half of a transfer is the question
@@ -411,6 +415,25 @@ fn days_apart(left: Date, right: Date) -> i64 {
 /// leg needs a side. Proposing it would mean choosing a direction for it here,
 /// which is the guess the whole shape exists to refuse; what it needs is the
 /// direction, and that is a question for the owner and not a pairing.
+fn legacy_broker_cash_trade_date(event: &Event) -> Option<Date> {
+    let parser_version = event.provenance.parser_version().0.as_str();
+    let is_legacy_broker_family =
+        parser_version.starts_with("tinkoff-api/") || parser_version.starts_with("finam-api/");
+    let is_cash_shape = matches!(
+        event.kind,
+        EventKind::CashIn { .. } | EventKind::CashOut { .. }
+    ) && event.dates.settled.is_none()
+        && event.dates.entitlement.is_none()
+        && event.dates.paid.is_none()
+        && event.provenance.source_operation_id().is_some()
+        && event.provenance.import().is_none()
+        && event.provenance.row().is_none();
+    (is_legacy_broker_family && is_cash_shape)
+        .then_some(event.dates.trade)
+        .flatten()
+        .map(|trade| trade.0)
+}
+
 #[must_use]
 pub fn leg_of_event(event: &Event) -> Option<CashLeg> {
     let (direction, amount) = match &event.kind {
@@ -433,10 +456,11 @@ pub fn leg_of_event(event: &Event) -> Option<CashLeg> {
         _ => return None,
     };
     let magnitude = amount.amount().raw().checked_abs().filter(|it| *it > 0)?;
-    let date = match &event.kind {
-        EventKind::CashIn { .. } | EventKind::CashOut { .. } => cash_movement_date(&event.dates)?,
-        _ => event.dates.cash_posted.map(|posted| posted.0)?,
-    };
+    let date = event
+        .dates
+        .cash_posted
+        .map(|posted| posted.0)
+        .or_else(|| legacy_broker_cash_trade_date(event))?;
     Some(CashLeg {
         origin: LegOrigin::Recorded { event: event.id },
         account: event.account,
@@ -773,7 +797,13 @@ mod tests {
         assert!(proposals.candidates.is_empty());
     }
 
-    fn cash_event(account: AccountId, kind: OperationKind, dates: OperationDates) -> Event {
+    fn cash_event_with_provenance(
+        account: AccountId,
+        kind: OperationKind,
+        dates: OperationDates,
+        parser_version: &str,
+        source_operation_id: Option<&str>,
+    ) -> Event {
         normalize(
             &SubmittedOperation {
                 account,
@@ -781,7 +811,7 @@ mod tests {
                 dates,
                 source_time: None,
                 idempotency_key: None,
-                source_operation_id: None,
+                source_operation_id: source_operation_id.map(str::to_owned),
                 source_position_id: None,
                 source_category: None,
                 owner_category: None,
@@ -793,41 +823,66 @@ mod tests {
             &NormalizationContext {
                 owner: OwnerId::new_random(),
                 source: SourceId::new_random(),
-                parser_version: ParserVersion(PARSER_VERSION.to_owned()),
+                parser_version: ParserVersion(parser_version.to_owned()),
             },
         )
         .expect("a cash operation normalises")
         .event
     }
 
+    fn cash_event(account: AccountId, kind: OperationKind, dates: OperationDates) -> Event {
+        cash_event_with_provenance(account, kind, dates, PARSER_VERSION, None)
+    }
+
     #[test]
     fn cash_posted_takes_priority_over_trade_for_cash_in_and_cash_out() {
+        use iaam_core::event::provenance::{RawHash, RowLocator};
+
         let account = AccountId::new_random();
         let posted = date!(2025 - 03 - 18);
         let trade = date!(2025 - 03 - 15);
-        for kind in [
-            OperationKind::Deposit {
-                amount_minor: 500_000,
-                currency: CurrencyCode::Rub,
-            },
-            OperationKind::Withdrawal {
-                amount_minor: 500_000,
-                currency: CurrencyCode::Rub,
-            },
+        for (parser_version, source_operation_id, attach_import_and_row) in [
+            (PARSER_VERSION, None, false),
+            (PARSER_VERSION, Some("manual-op"), true),
+            ("tinkoff-api/13", Some("tinkoff-op"), false),
+            ("finam-api/3", Some("finam-op"), false),
         ] {
-            let event = cash_event(
-                account,
-                kind,
-                OperationDates {
-                    trade: Some(trade),
-                    settled: None,
-                    cash_posted: Some(posted),
-                    paid: None,
+            for kind in [
+                OperationKind::Deposit {
+                    amount_minor: 500_000,
+                    currency: CurrencyCode::Rub,
                 },
-            );
-            let leg = leg_of_event(&event).expect("cash event with cash_posted yields a leg");
-            assert_eq!(leg.date, posted);
-            assert_eq!(source_cash_leg_date(&event), posted);
+                OperationKind::Withdrawal {
+                    amount_minor: 500_000,
+                    currency: CurrencyCode::Rub,
+                },
+            ] {
+                let mut event = cash_event_with_provenance(
+                    account,
+                    kind,
+                    OperationDates {
+                        trade: Some(trade),
+                        settled: None,
+                        cash_posted: Some(posted),
+                        paid: None,
+                    },
+                    parser_version,
+                    source_operation_id,
+                );
+                if attach_import_and_row {
+                    event.provenance = event
+                        .provenance
+                        .with_import(ImportId::new_random())
+                        .with_row(RowLocator {
+                            document: RawHash::parse(&"a".repeat(64)).expect("raw hash"),
+                            sheet: None,
+                            row: 1,
+                        });
+                }
+                let leg = leg_of_event(&event).expect("cash event with cash_posted yields a leg");
+                assert_eq!(leg.date, posted);
+                assert_eq!(source_cash_leg_date(&event), posted);
+            }
         }
     }
 
@@ -836,7 +891,219 @@ mod tests {
         let bank = AccountId::new_random();
         let broker = AccountId::new_random();
         let day = date!(2025 - 03 - 15);
-        let broker_in = cash_event(
+        for parser_version in ["tinkoff-api/13", "finam-api/3"] {
+            let bank_out = cash_event(
+                bank,
+                OperationKind::Withdrawal {
+                    amount_minor: 500_000,
+                    currency: CurrencyCode::Rub,
+                },
+                OperationDates {
+                    trade: Some(day),
+                    settled: None,
+                    cash_posted: Some(day),
+                    paid: None,
+                },
+            );
+            let broker_in = cash_event_with_provenance(
+                broker,
+                OperationKind::Deposit {
+                    amount_minor: 500_000,
+                    currency: CurrencyCode::Rub,
+                },
+                OperationDates {
+                    trade: Some(day),
+                    settled: None,
+                    cash_posted: None,
+                    paid: None,
+                },
+                parser_version,
+                Some("legacy-in"),
+            );
+            let broker_out = cash_event_with_provenance(
+                broker,
+                OperationKind::Withdrawal {
+                    amount_minor: 300_000,
+                    currency: CurrencyCode::Rub,
+                },
+                OperationDates {
+                    trade: Some(date!(2025 - 03 - 16)),
+                    settled: None,
+                    cash_posted: None,
+                    paid: None,
+                },
+                parser_version,
+                Some("legacy-out"),
+            );
+            let bank_in = cash_event(
+                bank,
+                OperationKind::Deposit {
+                    amount_minor: 300_000,
+                    currency: CurrencyCode::Rub,
+                },
+                OperationDates {
+                    trade: None,
+                    settled: None,
+                    cash_posted: Some(date!(2025 - 03 - 16)),
+                    paid: None,
+                },
+            );
+            let legs: Vec<CashLeg> = [&bank_out, &broker_in, &broker_out, &bank_in]
+                .into_iter()
+                .filter_map(leg_of_event)
+                .collect();
+            assert_eq!(legs.len(), 4, "{parser_version}");
+            let proposals = propose(&legs);
+            assert_eq!(proposals.candidates.len(), 2, "{parser_version}");
+            assert!(proposals.unmatched.is_empty(), "{parser_version}");
+            assert!(proposals.candidates.iter().all(|candidate| {
+                candidate.evidence.sole_candidate && candidate.evidence.days_apart == 0
+            }));
+        }
+    }
+
+    #[test]
+    fn trade_fallback_rejects_non_broker_parsers_and_invalid_shapes() {
+        use iaam_core::dates::EntitlementDate;
+        use iaam_core::event::provenance::{RawHash, RowLocator};
+
+        let account = AccountId::new_random();
+        let day = date!(2025 - 03 - 15);
+        let trade_only = OperationDates {
+            trade: Some(day),
+            settled: None,
+            cash_posted: None,
+            paid: None,
+        };
+        let deposit = || OperationKind::Deposit {
+            amount_minor: 100_000,
+            currency: CurrencyCode::Rub,
+        };
+        let withdrawal = || OperationKind::Withdrawal {
+            amount_minor: 100_000,
+            currency: CurrencyCode::Rub,
+        };
+
+        let with_settled = cash_event_with_provenance(
+            account,
+            deposit(),
+            OperationDates {
+                trade: Some(day),
+                settled: Some(date!(2025 - 03 - 17)),
+                cash_posted: None,
+                paid: None,
+            },
+            "tinkoff-api/13",
+            Some("op-settled"),
+        );
+        assert!(leg_of_event(&with_settled).is_none());
+        assert_eq!(
+            source_cash_leg_date(&with_settled),
+            with_settled.order.date()
+        );
+
+        let mut with_entitlement = cash_event_with_provenance(
+            account,
+            deposit(),
+            trade_only,
+            "finam-api/3",
+            Some("op-entitlement"),
+        );
+        with_entitlement.dates.entitlement = Some(EntitlementDate(date!(2025 - 03 - 16)));
+        assert!(leg_of_event(&with_entitlement).is_none());
+
+        let with_paid = cash_event_with_provenance(
+            account,
+            withdrawal(),
+            OperationDates {
+                trade: Some(day),
+                settled: None,
+                cash_posted: None,
+                paid: Some(date!(2025 - 03 - 17)),
+            },
+            "tinkoff-api/13",
+            Some("op-paid"),
+        );
+        assert!(leg_of_event(&with_paid).is_none());
+
+        let mut without_trade = cash_event_with_provenance(
+            account,
+            deposit(),
+            trade_only,
+            "tinkoff-api/13",
+            Some("op-no-trade"),
+        );
+        without_trade.dates.trade = None;
+        assert!(leg_of_event(&without_trade).is_none());
+
+        let without_source_op_id =
+            cash_event_with_provenance(account, deposit(), trade_only, "tinkoff-api/13", None);
+        assert!(leg_of_event(&without_source_op_id).is_none());
+
+        let mut with_import = cash_event_with_provenance(
+            account,
+            deposit(),
+            trade_only,
+            "finam-api/3",
+            Some("op-import"),
+        );
+        with_import.provenance = with_import.provenance.with_import(ImportId::new_random());
+        assert!(leg_of_event(&with_import).is_none());
+
+        let mut with_row = cash_event_with_provenance(
+            account,
+            withdrawal(),
+            trade_only,
+            "tinkoff-api/13",
+            Some("op-row"),
+        );
+        with_row.provenance = with_row.provenance.with_row(RowLocator {
+            document: RawHash::parse(&"b".repeat(64)).expect("raw hash"),
+            sheet: None,
+            row: 2,
+        });
+        assert!(leg_of_event(&with_row).is_none());
+
+        let own_movement = cash_event_with_provenance(
+            account,
+            OperationKind::OwnAccountMovement {
+                movement: Some(Movement::In),
+                amount_minor: 100_000,
+                currency: CurrencyCode::Rub,
+            },
+            trade_only,
+            "tinkoff-api/13",
+            Some("op-own"),
+        );
+        assert!(leg_of_event(&own_movement).is_none());
+
+        for non_broker_parser in [
+            PARSER_VERSION,
+            "tinkoff-xlsx/3",
+            "finam-xls/2",
+            "tinkoff-api",
+            "finam-api",
+            "other-api/1",
+        ] {
+            for kind in [deposit(), withdrawal()] {
+                let event = cash_event_with_provenance(
+                    account,
+                    kind,
+                    trade_only,
+                    non_broker_parser,
+                    Some("shared-op-id"),
+                );
+                assert!(leg_of_event(&event).is_none(), "{non_broker_parser}");
+            }
+        }
+    }
+
+    #[test]
+    fn is_matching_pair_checks_direction_account_and_window() {
+        let bank = AccountId::new_random();
+        let broker = AccountId::new_random();
+        let day = date!(2025 - 03 - 15);
+        let broker_in = cash_event_with_provenance(
             broker,
             OperationKind::Deposit {
                 amount_minor: 500_000,
@@ -848,6 +1115,8 @@ mod tests {
                 cash_posted: None,
                 paid: None,
             },
+            "tinkoff-api/13",
+            Some("legacy-in"),
         );
         let bank_out = leg(1, bank, Movement::Out, 500_000, date!(2025 - 03 - 18));
         let incoming = leg_of_event(&broker_in).expect("trade-only broker deposit yields a leg");
@@ -859,61 +1128,6 @@ mod tests {
             &leg(2, bank, Movement::Out, 500_000, date!(2025 - 03 - 19)),
             &incoming,
         ));
-    }
-
-    #[test]
-    fn trade_fallback_does_not_apply_with_other_dates_or_to_own_account_movement() {
-        let account = AccountId::new_random();
-        let day = date!(2025 - 03 - 15);
-        let with_settled = cash_event(
-            account,
-            OperationKind::Deposit {
-                amount_minor: 100_000,
-                currency: CurrencyCode::Rub,
-            },
-            OperationDates {
-                trade: Some(day),
-                settled: Some(date!(2025 - 03 - 17)),
-                cash_posted: None,
-                paid: None,
-            },
-        );
-        assert!(leg_of_event(&with_settled).is_none());
-        assert_eq!(
-            source_cash_leg_date(&with_settled),
-            with_settled.order.date()
-        );
-
-        let with_paid = cash_event(
-            account,
-            OperationKind::Withdrawal {
-                amount_minor: 100_000,
-                currency: CurrencyCode::Rub,
-            },
-            OperationDates {
-                trade: Some(day),
-                settled: None,
-                cash_posted: None,
-                paid: Some(date!(2025 - 03 - 17)),
-            },
-        );
-        assert!(leg_of_event(&with_paid).is_none());
-
-        let own_movement = cash_event(
-            account,
-            OperationKind::OwnAccountMovement {
-                movement: Some(Movement::In),
-                amount_minor: 100_000,
-                currency: CurrencyCode::Rub,
-            },
-            OperationDates {
-                trade: Some(day),
-                settled: None,
-                cash_posted: None,
-                paid: None,
-            },
-        );
-        assert!(leg_of_event(&own_movement).is_none());
     }
 
     #[test]

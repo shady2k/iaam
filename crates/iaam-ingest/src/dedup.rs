@@ -288,8 +288,19 @@ impl RecordedFact {
     }
 
     fn matches(&self, fresh: &Event) -> bool {
-        if self.account != fresh.account || self.dates != fresh.dates {
+        if self.account != fresh.account {
             return false;
+        }
+        if self.dates != fresh.dates {
+            // Historical broker syncs recorded cash deposits and withdrawals
+            // with only `trade`. A repeat that fills in that same day as
+            // `cash_posted` describes the same movement and preserves the
+            // recorded fact instead of quarantining it.
+            return matches!(
+                self.kind,
+                EventKind::CashIn { .. } | EventKind::CashOut { .. }
+            ) && self.kind == fresh.kind
+                && is_legacy_broker_cash_dates(self.dates, fresh.dates);
         }
         if let (
             EventKind::Tax {
@@ -310,6 +321,30 @@ impl RecordedFact {
         }
         self.kind == fresh.kind
     }
+}
+
+fn is_legacy_broker_cash_dates(recorded: EventDates, fresh: EventDates) -> bool {
+    matches!(
+        (recorded, fresh),
+        (
+            EventDates {
+                trade: Some(recorded_trade),
+                settled: None,
+                cash_posted: None,
+                entitlement: None,
+                paid: None,
+                tax_period_override: None,
+            },
+            EventDates {
+                trade: Some(fresh_trade),
+                settled: None,
+                cash_posted: Some(fresh_posted),
+                entitlement: None,
+                paid: None,
+                tax_period_override: None,
+            },
+        ) if recorded_trade == fresh_trade && fresh_posted.0 == recorded_trade.0
+    )
 }
 
 /// Posted basis commissions of two normalized executions with the same other

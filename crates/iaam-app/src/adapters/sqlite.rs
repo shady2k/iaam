@@ -657,6 +657,24 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(import_session_error)
     }
 
+    fn withdraw_unruled_import_answer(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        settled: &[ImportQuestionId],
+    ) -> Result<ImportQuestionView, AppError> {
+        self.store
+            .withdraw_unruled_import_answer_within(owner, session, question, settled)
+            .map(import_question_view)
+            .map_err(|error| match error {
+                iaam_store::StoreError::AlreadyExists { what } => AppError::Conflict {
+                    what: what.to_owned(),
+                },
+                other => import_session_error(other),
+            })
+    }
+
     fn attach_import_question_rule(
         &mut self,
         owner: OwnerId,

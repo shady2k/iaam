@@ -38753,9 +38753,12 @@ async fn commit_refuses_explicit_own_account_answer_duplicating_recorded_leg() {
         "{refused}"
     );
     let actual = refused["actual"].as_str().expect("actual");
+    let q2_delete = format!("/v1/import-sessions/{session}/questions/{q2}/answer");
     assert!(actual.contains("row 2"), "{actual}");
+    assert!(actual.contains(q2), "{actual}");
     assert!(actual.contains(&broker.to_string()), "{actual}");
     assert!(actual.contains("1 matching recorded cash leg"), "{actual}");
+    assert!(actual.contains(&format!("DELETE {q2_delete}")), "{actual}");
     assert!(actual.contains("between_own_accounts"), "{actual}");
 
     // Journal, session state, and commit receipt remain untouched after 422.
@@ -38774,34 +38777,39 @@ async fn commit_refuses_explicit_own_account_answer_duplicating_recorded_leg() {
         assert!(receipt.is_none());
     }
 
-    // Session 2: received_from_own_account against 2 matching outgoing legs.
-    let (s2, fed2) = open_and_feed_session(
-        &harness,
-        &harness.agent_token,
-        None,
-        json!([observed_cash_row(
-            main,
-            "in",
-            "2026-06-10",
-            "456.00",
-            "RUB",
-            "s2-r1"
-        )]),
+    // ADR 0042 point 4 stays strict: overwriting directly with POST still returns 409.
+    let (status, overwrite) = call(
+        &harness.router,
+        post(
+            &q2_delete,
+            &harness.agent_token,
+            &json!({ "answer": "between_own_accounts" }),
+        ),
     )
     .await;
-    let q = fed2[0]["question_id"].as_str().expect("q");
+    assert_eq!(status, StatusCode::CONFLICT, "{overwrite}");
+
+    // Recover row 2 inside the SAME session: DELETE -> repeat DELETE 409 -> POST between_own_accounts.
+    let (status, reopened) = call(&harness.router, delete(&q2_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    let (status, repeat_delete) =
+        call(&harness.router, delete(&q2_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{repeat_delete}");
     answer_question(
         &harness,
         &harness.agent_token,
-        &s2,
-        q,
-        &json!({ "answer": "received_from_own_account", "account": broker }),
+        &session,
+        q2,
+        &json!({ "answer": "between_own_accounts" }),
     )
     .await;
+
+    // Next commit now refuses on row 3 (received_from_own_account against 2 matching outgoing legs).
+    let q3_delete = format!("/v1/import-sessions/{session}/questions/{q3}/answer");
     let (status, refused) = call(
         &harness.router,
         post(
-            &format!("/v1/import-sessions/{s2}/commit"),
+            &format!("/v1/import-sessions/{session}/commit"),
             &harness.agent_token,
             &json!({}),
         ),
@@ -38809,41 +38817,30 @@ async fn commit_refuses_explicit_own_account_answer_duplicating_recorded_leg() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     let actual = refused["actual"].as_str().expect("actual");
-    assert!(actual.contains("row 1"), "{actual}");
+    assert!(actual.contains("row 3"), "{actual}");
+    assert!(actual.contains(q3), "{actual}");
     assert!(actual.contains(&broker.to_string()), "{actual}");
     assert!(actual.contains("2 matching recorded cash legs"), "{actual}");
+    assert!(actual.contains(&format!("DELETE {q3_delete}")), "{actual}");
     assert!(actual.contains("between_own_accounts"), "{actual}");
 
-    // Retry with a one-sided `between_own_accounts` answer commits cleanly,
-    // and repeating that commit replays the stored receipt.
-    let (s3, fed3) = open_and_feed_session(
-        &harness,
-        &harness.agent_token,
-        None,
-        json!([observed_cash_row(
-            main,
-            "out",
-            "2026-06-12",
-            "321.00",
-            "RUB",
-            "s3-r1"
-        )]),
-    )
-    .await;
-    let q = fed3[0]["question_id"].as_str().expect("q");
+    // Withdraw row 3 and re-answer it as one-sided inside the same session, then commit.
+    let (status, reopened_q3) =
+        call(&harness.router, delete(&q3_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::OK, "{reopened_q3}");
     answer_question(
         &harness,
         &harness.agent_token,
-        &s3,
-        q,
+        &session,
+        q3,
         &json!({ "answer": "between_own_accounts" }),
     )
     .await;
-    let rev = plan_revision(&harness, &harness.agent_token, &s3).await;
+    let rev = plan_revision(&harness, &harness.agent_token, &session).await;
     let (status, first_commit) = call(
         &harness.router,
         post(
-            &format!("/v1/import-sessions/{s3}/commit"),
+            &format!("/v1/import-sessions/{session}/commit"),
             &harness.agent_token,
             &json!({ "revision": rev }),
         ),
@@ -38853,7 +38850,7 @@ async fn commit_refuses_explicit_own_account_answer_duplicating_recorded_leg() {
     let (status, replay_commit) = call(
         &harness.router,
         post(
-            &format!("/v1/import-sessions/{s3}/commit"),
+            &format!("/v1/import-sessions/{session}/commit"),
             &harness.agent_token,
             &json!({ "revision": rev }),
         ),
@@ -38862,7 +38859,25 @@ async fn commit_refuses_explicit_own_account_answer_duplicating_recorded_leg() {
     assert_eq!(status, StatusCode::OK, "{replay_commit}");
     assert_eq!(first_commit, replay_commit);
 
-    // OpenAPI commit endpoint documents the refusal and remedy.
+    // Row 1 recorded as cash_transfer; rows 2 and 3 recorded as one-sided own_account_movement.
+    let events = journal_events(&harness).await;
+    let kind_of = |key: &str| {
+        events
+            .iter()
+            .find(|ev| ev["idempotency_key"].as_str() == Some(key))
+            .and_then(|ev| ev["kind"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(kind_of("s1-r1").as_deref(), Some("cash_transfer"));
+    assert_eq!(kind_of("s1-r2").as_deref(), Some("own_account_movement"));
+    assert_eq!(kind_of("s1-r3").as_deref(), Some("own_account_movement"));
+
+    // Withdrawing from the now-committed session returns 404.
+    let (status, closed_delete) =
+        call(&harness.router, delete(&q2_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{closed_delete}");
+
+    // OpenAPI documents both routes' recovery semantics.
     let (status, spec) = call(&harness.router, get("/v1/openapi.json", None)).await;
     assert_eq!(status, StatusCode::OK);
     let desc = spec["paths"]["/v1/import-sessions/{session}/commit"]["post"]["responses"]["422"]
@@ -38872,6 +38887,151 @@ async fn commit_refuses_explicit_own_account_answer_duplicating_recorded_leg() {
     assert!(desc.contains("between_own_accounts"), "{desc}");
     assert!(desc.contains("sent_to_own_account"), "{desc}");
     assert!(desc.contains("received_from_own_account"), "{desc}");
+    assert!(desc.contains("question_id"), "{desc}");
+    assert!(
+        desc.contains("DELETE /v1/import-sessions/{session}/questions/{question}/answer"),
+        "{desc}"
+    );
+    let del_404 = spec["paths"]["/v1/import-sessions/{session}/questions/{question}/answer"]
+        ["delete"]["responses"]["404"]["description"]
+        .as_str()
+        .expect("withdraw 404 description");
+    assert!(del_404.contains("open session"), "{del_404}");
+    let del_409 = spec["paths"]["/v1/import-sessions/{session}/questions/{question}/answer"]
+        ["delete"]["responses"]["409"]["description"]
+        .as_str()
+        .expect("withdraw 409 description");
+    assert!(del_409.contains("already open"), "{del_409}");
+    assert!(del_409.contains("grouped answer"), "{del_409}");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn commit_duplicate_leg_guard_recovers_grouped_unruled_answer_in_same_session() {
+    let (harness, path) = harness_on_disk().await;
+    let main = harness.account.inner();
+    let broker = another_account(&harness, "Broker").await;
+
+    let _in_leg = ingest_cash_leg(
+        &harness,
+        broker,
+        "deposit",
+        json!({ "cash_posted": "2026-06-20" }),
+        ("700.00", "RUB"),
+        "grp-broker-in",
+    )
+    .await;
+
+    // Two rows sharing counterparty and direction; only row 1 conflicts with Broker.
+    let (session, fed) = open_and_feed_session(
+        &harness,
+        &harness.agent_token,
+        None,
+        json!([
+            observed_cash_row(main, "out", "2026-06-20", "700.00", "RUB", "grp-r1"),
+            observed_cash_row(main, "out", "2026-06-21", "800.00", "RUB", "grp-r2"),
+        ]),
+    )
+    .await;
+    let q1 = fed[0]["question_id"].as_str().expect("q1");
+    let q2 = fed[1]["question_id"].as_str().expect("q2");
+
+    // Answer q2 for every like row in this session (q2 owns the receipt, q1 is settled with it).
+    let (status, answered) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/questions/{q2}/answer"),
+            &harness.agent_token,
+            &json!({
+                "answer": "sent_to_own_account",
+                "account": broker,
+                "settles": "every_like_row_in_this_session",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let also = answered["also_settled"].as_array().expect("also_settled");
+    assert_eq!(also.len(), 1, "{answered}");
+
+    // Commit refuses row 1 (q1) and points to withdrawing owner question q2.
+    let q1_delete = format!("/v1/import-sessions/{session}/questions/{q1}/answer");
+    let q2_delete = format!("/v1/import-sessions/{session}/questions/{q2}/answer");
+    let (status, refused) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.agent_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let actual = refused["actual"].as_str().expect("actual");
+    assert!(actual.contains("row 1"), "{actual}");
+    assert!(actual.contains(q1), "{actual}");
+    assert!(actual.contains(q2), "{actual}");
+    assert!(actual.contains(&format!("DELETE {q2_delete}")), "{actual}");
+
+    // Withdrawing the non-owner member returns 409 naming owner question q2.
+    let (status, member_refused) =
+        call(&harness.router, delete(&q1_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{member_refused}");
+    assert!(member_refused.to_string().contains(q2), "{member_refused}");
+
+    // Withdrawing the receipt owner reopens both questions; re-answer individually and commit.
+    let (status, reopened) = call(&harness.router, delete(&q2_delete, &harness.agent_token)).await;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &session,
+        q1,
+        &json!({ "answer": "between_own_accounts" }),
+    )
+    .await;
+    answer_question(
+        &harness,
+        &harness.agent_token,
+        &session,
+        q2,
+        &json!({ "answer": "sent_to_own_account", "account": broker }),
+    )
+    .await;
+    let rev = plan_revision(&harness, &harness.agent_token, &session).await;
+    let (status, committed) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.agent_token,
+            &json!({ "revision": rev }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    let (status, replayed) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.agent_token,
+            &json!({ "revision": rev }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(committed, replayed);
+
+    let events = journal_events(&harness).await;
+    let kind_of = |key: &str| {
+        events
+            .iter()
+            .find(|ev| ev["idempotency_key"].as_str() == Some(key))
+            .and_then(|ev| ev["kind"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(kind_of("grp-r1").as_deref(), Some("own_account_movement"));
+    assert_eq!(kind_of("grp-r2").as_deref(), Some("cash_transfer"));
 
     let _ = std::fs::remove_file(&path);
 }

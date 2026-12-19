@@ -738,23 +738,25 @@ fn correct_import_inside(
             .map(|event| (*event).clone())
             .collect();
         // Checked against the journal this correction is computed from, and not
-        // in a step before it: see [`undoes_only_its_own_declaration`].
+        // in a step before it: see [`check_retraction_declaration`] and [`check_no_blocking_assertion`].
         if !principal.scope.may_administer() {
             let covered: Vec<&Event> = events.iter().filter(|event| target.covers(event)).collect();
-            let ids = overlapping_assertion_ids(&covered, &effective);
+            check_retraction_declaration(principal, target, &covered, &targets)?;
+            let overlaps = overlapping_assertions(&covered, &effective);
+            let ids: Vec<EventId> = overlaps
+                .iter()
+                .flat_map(|overlap| {
+                    std::iter::once(overlap.assertion.id).chain(overlap.rows.iter().copied())
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
             let recorded_at = if ids.is_empty() {
                 BTreeMap::new()
             } else {
                 tx.event_recorded_at(principal.owner, &ids)?
             };
-            undoes_only_its_own_declaration(
-                principal,
-                target,
-                &events,
-                &effective,
-                &targets,
-                &recorded_at,
-            )?;
+            check_no_blocking_assertion(&overlaps, &recorded_at)?;
         }
 
         let by_id: BTreeMap<EventId, &Event> =
@@ -913,13 +915,14 @@ fn may_retract_an_import(principal: &Principal) -> Result<(), AppError> {
 /// made in a step before `correct_import` would run against its own read, and
 /// between that read and the write the owner can record the very assertion
 /// condition 4 exists to protect. One transaction, one decision.
-fn undoes_only_its_own_declaration(
+/// Conditions 1–3 of agent import retraction, checked before scanning
+/// control assertions or reading `recorded_at` stamps so a missing label,
+/// foreign token, or partially superseded import fails without extra reads.
+fn check_retraction_declaration(
     principal: &Principal,
     target: ImportTarget,
-    journal: &[Event],
-    effective: &[&Event],
+    covered: &[&Event],
     effective_covered: &[Event],
-    recorded_at: &BTreeMap<EventId, String>,
 ) -> Result<(), AppError> {
     let Some(import) = target.import() else {
         return Err(AppError::Invalid {
@@ -933,10 +936,6 @@ fn undoes_only_its_own_declaration(
     };
 
     let declared_by = PrincipalId(principal.token_id);
-    let covered: Vec<&Event> = journal
-        .iter()
-        .filter(|event| target.covers(event))
-        .collect();
     let foreign = covered
         .iter()
         .filter(|event| event.provenance.declared_by() != Some(declared_by))
@@ -966,11 +965,28 @@ fn undoes_only_its_own_declaration(
         });
     }
 
+    Ok(())
+}
+
+struct AssertionOverlap<'a> {
+    assertion: &'a Event,
+    period: &'a iaam_core::reconciliation::claim::AssertionPeriod,
+    rows: Vec<EventId>,
+}
+
+/// Find every effective control assertion outside `covered` that overlaps at
+/// least one covered row on both account and effective date, computed once and
+/// shared between `event_recorded_at` and [`check_no_blocking_assertion`].
+fn overlapping_assertions<'a>(
+    covered: &[&Event],
+    effective: &'a [&Event],
+) -> Vec<AssertionOverlap<'a>> {
     let covered_ids: BTreeSet<EventId> = covered.iter().map(|event| event.id).collect();
     let covered_touched: Vec<(&Event, BTreeSet<AccountId>)> = covered
         .iter()
         .map(|event| (*event, touched(event)))
         .collect();
+    let mut overlaps = Vec::new();
     for event in effective {
         let EventKind::ControlAssertion { period, .. } = &event.kind else {
             continue;
@@ -978,54 +994,48 @@ fn undoes_only_its_own_declaration(
         if covered_ids.contains(&event.id) {
             continue;
         }
-        let blocks = covered_touched.iter().any(|(row, accounts)| {
-            accounts.contains(&event.account)
-                && period.contains(row.order.date())
-                && !recorded_strictly_before(recorded_at, event.id, row.id)
-        });
+        let rows: Vec<EventId> = covered_touched
+            .iter()
+            .filter(|(row, accounts)| {
+                accounts.contains(&event.account) && period.contains(row.order.date())
+            })
+            .map(|(row, _)| row.id)
+            .collect();
+        if !rows.is_empty() {
+            overlaps.push(AssertionOverlap {
+                assertion: event,
+                period,
+                rows,
+            });
+        }
+    }
+    overlaps
+}
+
+/// Condition 4 of agent import retraction over the precomputed overlaps.
+fn check_no_blocking_assertion(
+    overlaps: &[AssertionOverlap<'_>],
+    recorded_at: &BTreeMap<EventId, String>,
+) -> Result<(), AppError> {
+    for overlap in overlaps {
+        let blocks = overlap
+            .rows
+            .iter()
+            .any(|row_id| !recorded_strictly_before(recorded_at, overlap.assertion.id, *row_id));
         if blocks {
             return Err(AppError::Invalid {
                 field: "source".to_owned(),
                 expected: "an import nothing has been reconciled against".to_owned(),
                 actual: format!(
                     "control assertion {} covers {}..={} on an account these rows moved",
-                    event.id.inner(),
-                    period.from,
-                    period.to
+                    overlap.assertion.id.inner(),
+                    overlap.period.from,
+                    overlap.period.to
                 ),
             });
         }
     }
-
     Ok(())
-}
-
-fn overlapping_assertion_ids(covered: &[&Event], effective: &[&Event]) -> Vec<EventId> {
-    let covered_ids: BTreeSet<EventId> = covered.iter().map(|event| event.id).collect();
-    let covered_touched: Vec<(&Event, BTreeSet<AccountId>)> = covered
-        .iter()
-        .map(|event| (*event, touched(event)))
-        .collect();
-    let mut ids: BTreeSet<EventId> = BTreeSet::new();
-    for event in effective {
-        let EventKind::ControlAssertion { period, .. } = &event.kind else {
-            continue;
-        };
-        if covered_ids.contains(&event.id) {
-            continue;
-        }
-        let mut matched_row = false;
-        for (row, accounts) in &covered_touched {
-            if accounts.contains(&event.account) && period.contains(row.order.date()) {
-                ids.insert(row.id);
-                matched_row = true;
-            }
-        }
-        if matched_row {
-            ids.insert(event.id);
-        }
-    }
-    ids.into_iter().collect()
 }
 
 fn usable_recorded_at(
@@ -2308,42 +2318,56 @@ mod tests {
         let effective = vec![&journal[0], &journal[1]];
         let covered_eff = vec![row.clone()];
 
+        let covered = vec![&journal[0]];
+        check_retraction_declaration(&principal, target, &covered, &covered_eff)
+            .expect("declaration conditions 1-3 pass");
+        let overlaps = overlapping_assertions(&covered, &effective);
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].assertion.id, assertion.id);
+        assert_eq!(overlaps[0].rows, vec![row.id]);
+
+        // Conditions 1-3 refuse missing label, foreign token, and non-effective rows.
+        assert!(
+            check_retraction_declaration(
+                &principal,
+                ImportTarget::Unnamed { source },
+                &covered,
+                &covered_eff,
+            )
+            .is_err()
+        );
+        let outsider = Principal {
+            token_id: uuid::Uuid::new_v4(),
+            owner: owner(),
+            scope: Scope::Agent,
+        };
+        assert!(check_retraction_declaration(&outsider, target, &covered, &covered_eff).is_err());
+        assert!(check_retraction_declaration(&principal, target, &covered, &[]).is_err());
+
         let stamps = |a: &str, r: &str| {
             BTreeMap::from([(assertion.id, a.to_owned()), (row.id, r.to_owned())])
         };
 
         // Strictly earlier allows (including subsecond comparison where text order differs).
         assert!(
-            undoes_only_its_own_declaration(
-                &principal,
-                target,
-                &journal,
-                &effective,
-                &covered_eff,
+            check_no_blocking_assertion(
+                &overlaps,
                 &stamps("2026-03-20T10:00:00Z", "2026-03-20T10:00:00.4Z"),
             )
             .is_ok()
         );
         // Strictly later blocks.
         assert!(
-            undoes_only_its_own_declaration(
-                &principal,
-                target,
-                &journal,
-                &effective,
-                &covered_eff,
+            check_no_blocking_assertion(
+                &overlaps,
                 &stamps("2026-03-20T10:00:00.4Z", "2026-03-20T10:00:00Z"),
             )
             .is_err()
         );
         // Equal instants block, including distinct RFC 3339 offsets (no UUID tiebreak).
         assert!(
-            undoes_only_its_own_declaration(
-                &principal,
-                target,
-                &journal,
-                &effective,
-                &covered_eff,
+            check_no_blocking_assertion(
+                &overlaps,
                 &stamps("2026-03-20T13:00:00+03:00", "2026-03-20T10:00:00Z"),
             )
             .is_err()
@@ -2357,15 +2381,7 @@ mod tests {
             stamps("2026-03-20T09:00:00Z", "1970-01-01T00:00:00Z"),
         ] {
             assert!(
-                undoes_only_its_own_declaration(
-                    &principal,
-                    target,
-                    &journal,
-                    &effective,
-                    &covered_eff,
-                    &bad,
-                )
-                .is_err(),
+                check_no_blocking_assertion(&overlaps, &bad).is_err(),
                 "expected refusal for stamps {bad:?}"
             );
         }
@@ -2390,9 +2406,9 @@ mod tests {
         );
         let mixed = vec![row_a.clone(), row_b.clone(), late_assertion.clone()];
         let mixed_eff = vec![&mixed[0], &mixed[1], &mixed[2]];
-        let mixed_covered = vec![row_a.clone(), row_b.clone()];
+        let mixed_overlaps = overlapping_assertions(&[&mixed[0], &mixed[1]], &mixed_eff);
         assert!(
-            overlapping_assertion_ids(&[&mixed[0], &mixed[1]], &mixed_eff).is_empty(),
+            mixed_overlaps.is_empty(),
             "no single covered row both moves acc and falls in 15..=25"
         );
         let all_late = BTreeMap::from([
@@ -2400,17 +2416,8 @@ mod tests {
             (row_b.id, "2026-03-20T09:00:00Z".to_owned()),
             (late_assertion.id, "2026-03-20T12:00:00Z".to_owned()),
         ]);
-        assert!(
-            undoes_only_its_own_declaration(
-                &principal,
-                target,
-                &mixed,
-                &mixed_eff,
-                &mixed_covered,
-                &all_late,
-            )
-            .is_ok()
-        );
+        assert!(check_no_blocking_assertion(&mixed_overlaps, &all_late).is_ok());
+
         // Assertion covered by the target itself does not block.
         let own_assertion = assertion_event(
             22,
@@ -2424,16 +2431,9 @@ mod tests {
         own_assertion.provenance = own_assertion.provenance.with_import(import);
         let self_journal = vec![row.clone(), own_assertion.clone()];
         let self_eff = vec![&self_journal[0], &self_journal[1]];
-        assert!(
-            undoes_only_its_own_declaration(
-                &principal,
-                target,
-                &self_journal,
-                &self_eff,
-                &[row, own_assertion],
-                &BTreeMap::new(),
-            )
-            .is_ok()
-        );
+        let self_overlaps =
+            overlapping_assertions(&[&self_journal[0], &self_journal[1]], &self_eff);
+        assert!(self_overlaps.is_empty());
+        assert!(check_no_blocking_assertion(&self_overlaps, &BTreeMap::new()).is_ok());
     }
 }

@@ -1173,3 +1173,132 @@ fn a_held_row_is_recognised_after_its_session_was_committed() {
         "a row the closed session does not hold is still refused"
     );
 }
+
+#[test]
+fn unruled_withdrawal_clears_single_and_grouped_answers_and_refuses_invalid_states() {
+    let mut store = store();
+    let owner = OwnerId::new_random();
+    let session = store
+        .open_import_session(owner, None, None, None)
+        .expect("session opens")
+        .id;
+    let r1 = store
+        .add_import_observation(owner, session, Some("row/u1"), false, "{}")
+        .expect("r1")
+        .row;
+    let r2 = store
+        .add_import_observation(owner, session, Some("row/u2"), false, "{}")
+        .expect("r2")
+        .row;
+    let r3 = store
+        .add_import_observation(owner, session, Some("row/u3"), false, "{}")
+        .expect("r3")
+        .row;
+    let q1 = store
+        .record_import_question(owner, session, r1, &asking())
+        .expect("q1");
+    let q2 = store
+        .record_import_question(owner, session, r2, &asking())
+        .expect("q2");
+    let q3 = store
+        .record_import_question(owner, session, r3, &asking())
+        .expect("q3");
+
+    // Single unruled answer + receipt cleared together.
+    store
+        .answer_import_question(owner, session, q1.id, r#"{"answer":"paid"}"#)
+        .expect("answer q1");
+    store
+        .with_immediate_transaction(
+            |e| e,
+            |store| store.record_answer_receipt_within(owner, session, q1.id, r#"{"settled":[]}"#),
+        )
+        .expect("receipt q1");
+    let reopened = store
+        .with_immediate_transaction(
+            |e| e,
+            |store| store.withdraw_unruled_import_answer_within(owner, session, q1.id, &[q1.id]),
+        )
+        .expect("withdraw q1");
+    assert!(reopened.is_open());
+    assert_eq!(reopened.answer, None);
+    assert!(
+        store
+            .import_answer_receipt(owner, session, q1.id)
+            .expect("read receipt")
+            .is_none()
+    );
+    let obs = store.list_import_observations(session).expect("obs");
+    assert_eq!(obs[0].answer, None);
+
+    // Repeat withdraw on already-open question returns AlreadyExists.
+    assert!(matches!(
+        store.with_immediate_transaction(
+            |e| e,
+            |store| store.withdraw_unruled_import_answer_within(owner, session, q1.id, &[q1.id]),
+        ),
+        Err(iaam_store::StoreError::AlreadyExists { .. })
+    ));
+
+    // Grouped unruled answer (q2 + q3) withdraws together, leaving receipt cleared.
+    for q in [q2.id, q3.id] {
+        store
+            .answer_import_question(owner, session, q, r#"{"answer":"paid"}"#)
+            .expect("answer group member");
+    }
+    store
+        .with_immediate_transaction(
+            |e| e,
+            |store| store.record_answer_receipt_within(owner, session, q3.id, r#"{"settled":[]}"#),
+        )
+        .expect("receipt q3");
+    let reopened_owner = store
+        .with_immediate_transaction(
+            |e| e,
+            |store| {
+                store.withdraw_unruled_import_answer_within(owner, session, q3.id, &[q2.id, q3.id])
+            },
+        )
+        .expect("withdraw group");
+    assert!(reopened_owner.is_open());
+    let qs = store.list_import_questions(session).expect("questions");
+    assert!(qs.iter().all(|q| q.is_open() && q.answer.is_none()));
+    assert!(
+        store
+            .import_answer_receipt(owner, session, q3.id)
+            .expect("read q3 receipt")
+            .is_none()
+    );
+    let obs = store.list_import_observations(session).expect("obs");
+    assert!(
+        obs.iter()
+            .all(|o| o.answer.is_none() && o.answer_rule.is_none())
+    );
+
+    // A question carrying a standing rule is refused as AlreadyExists.
+    store
+        .answer_import_question(owner, session, q1.id, r#"{"answer":"paid"}"#)
+        .expect("re-answer q1");
+    store
+        .attach_import_question_rule(owner, session, q1.id, "standing-rule")
+        .expect("attach rule");
+    assert!(matches!(
+        store.with_immediate_transaction(
+            |e| e,
+            |store| store.withdraw_unruled_import_answer_within(owner, session, q1.id, &[q1.id]),
+        ),
+        Err(iaam_store::StoreError::AlreadyExists { .. })
+    ));
+
+    // A closed session refuses withdrawal with NotFound.
+    store
+        .close_import_session(owner, session, SessionState::Abandoned)
+        .expect("close session");
+    assert!(matches!(
+        store.with_immediate_transaction(
+            |e| e,
+            |store| store.withdraw_unruled_import_answer_within(owner, session, q1.id, &[q1.id]),
+        ),
+        Err(iaam_store::StoreError::NotFound { .. })
+    ));
+}

@@ -407,6 +407,17 @@ pub trait StoreTx {
 
     /// Name the standing rule an answered question was generalised into,
     /// inside the caller's transaction.
+    /// Withdraw an unruled answer (and every sibling question settled by its
+    /// receipt) inside the caller's transaction, clearing answers and receipt
+    /// together.
+    fn withdraw_unruled_import_answer(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        settled: &[ImportQuestionId],
+    ) -> Result<ImportQuestionView, AppError>;
+
     fn attach_import_question_rule(
         &mut self,
         owner: OwnerId,

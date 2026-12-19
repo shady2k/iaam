@@ -29669,6 +29669,185 @@ async fn a_leg_already_used_by_a_confirmed_pairing_cannot_be_paired_again() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
 }
 
+#[tokio::test]
+async fn a_historical_broker_cash_leg_without_cash_posted_pairs_and_leaves_flow_outflows() {
+    let harness = harness().await;
+    let bank = harness.account.inner();
+    let broker = another_account(&harness, "Brokerage sync").await;
+
+    let (status, contour_response) = call(
+        &harness.router,
+        post(
+            "/v1/contours",
+            &harness.owner_token,
+            &json!({
+                "title": "Bank and broker",
+                "accounts": [bank, broker],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{contour_response}");
+    let contour_id = contour_response["contour"].as_str().expect("contour id");
+
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source": { "account": bank, "channel": "file", "label": "bank" },
+                "operations": [
+                    {
+                        "account": bank,
+                        "type": "withdrawal",
+                        "amount": "50000.00",
+                        "currency": "RUB",
+                        "dates": { "trade": "2026-08-10", "cash_posted": "2026-08-10" },
+                        "description": "Transfer to broker",
+                        "idempotency_key": "alx4679-bank-out",
+                    },
+                    {
+                        "account": bank,
+                        "type": "deposit",
+                        "amount": "15000.00",
+                        "currency": "RUB",
+                        "dates": { "trade": "2026-08-14", "cash_posted": "2026-08-14" },
+                        "description": "Transfer from broker",
+                        "idempotency_key": "alx4679-bank-in",
+                    },
+                ],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+    let bank_out = verdicts[0]["event_id"]
+        .as_str()
+        .expect("bank_out")
+        .to_owned();
+    let bank_in = verdicts[1]["event_id"]
+        .as_str()
+        .expect("bank_in")
+        .to_owned();
+
+    // Historical broker-sync shape: only `dates.trade` is recorded, no `cash_posted`.
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source": { "account": broker, "channel": "file", "label": "broker-legacy" },
+                "operations": [
+                    {
+                        "account": broker,
+                        "type": "deposit",
+                        "amount": "50000.00",
+                        "currency": "RUB",
+                        "dates": { "trade": "2026-08-10" },
+                        "idempotency_key": "alx4679-broker-in",
+                    },
+                    {
+                        "account": broker,
+                        "type": "withdrawal",
+                        "amount": "15000.00",
+                        "currency": "RUB",
+                        "dates": { "trade": "2026-08-14" },
+                        "idempotency_key": "alx4679-broker-out",
+                    },
+                ],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+    let broker_in = verdicts[0]["event_id"]
+        .as_str()
+        .expect("broker_in")
+        .to_owned();
+    let broker_out = verdicts[1]["event_id"]
+        .as_str()
+        .expect("broker_out")
+        .to_owned();
+
+    let (status, before_flow) = call(
+        &harness.router,
+        get(
+            &format!("/v1/reports/flow?contour={contour_id}&from=2026-08-01&to=2026-08-31"),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{before_flow}");
+    assert_eq!(
+        before_flow["currencies"][0]["went_out"], "65000.00",
+        "{before_flow}"
+    );
+    assert_eq!(
+        before_flow["confidence"]["undecomposed_outflows"][0]["amount"],
+        json!({ "amount": "65000.00", "currency": "RUB" }),
+        "{before_flow}"
+    );
+
+    let (status, proposals) = call(
+        &harness.router,
+        get("/v1/transfer-pairings", Some(&harness.owner_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{proposals}");
+    let candidates = proposals["candidates"].as_array().expect("candidates");
+    assert_eq!(candidates.len(), 2, "{proposals}");
+    assert!(
+        proposals["without_counterpart"]
+            .as_array()
+            .expect("without_counterpart")
+            .is_empty(),
+        "{proposals}"
+    );
+
+    for (outgoing, incoming) in [(&bank_out, &broker_in), (&broker_out, &bank_in)] {
+        let (status, confirmed) = call(
+            &harness.router,
+            post(
+                "/v1/transfer-pairings",
+                &harness.owner_token,
+                &json!({
+                    "outgoing": outgoing,
+                    "incoming": incoming,
+                    "acknowledge_retraction": true,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+        assert!(confirmed["transfer"].is_string(), "{confirmed}");
+    }
+
+    let (status, after_flow) = call(
+        &harness.router,
+        get(
+            &format!("/v1/reports/flow?contour={contour_id}&from=2026-08-01&to=2026-08-31"),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_flow}");
+    assert_eq!(
+        after_flow["currencies"][0]["went_out"], "0.00",
+        "{after_flow}"
+    );
+    assert_eq!(
+        after_flow["currencies"][0]["came_in"], "0.00",
+        "{after_flow}"
+    );
+    assert_eq!(
+        after_flow["confidence"]["undecomposed_outflows"],
+        json!([]),
+        "{after_flow}"
+    );
+}
+
 // --- Decision 0004: the identity a source prints for an account -------------
 
 #[tokio::test]

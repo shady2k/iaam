@@ -248,7 +248,12 @@ fn days_apart(left: Date, right: Date) -> i64 {
 /// accounts, so it is not half of anything, and neither is a fee, a trade or a
 /// valuation. An event with no cash-posted date is skipped rather than dated
 /// from something else — a proposal resting on a date nobody stated is a
-/// proposal resting on nothing.
+/// proposal resting on nothing. The one read-side compatibility fallback is for
+/// historical `CashIn`/`CashOut` rows carrying only `trade` (with no
+/// `cash_posted`, `settled`, `entitlement`, or `paid`), matching the shape
+/// written by broker syncs before they populated `cash_posted`: reading `trade`
+/// there allows matching already recorded legs without asserting a new date in
+/// the journal. `OwnAccountMovement` keeps requiring `cash_posted` strictly.
 ///
 /// Every event of those kinds qualifies, deliberately and without judgement of
 /// what it looks like. Whether a row is half of a transfer is the question
@@ -302,7 +307,24 @@ pub fn leg_of_event(event: &Event) -> Option<CashLeg> {
         _ => return None,
     };
     let magnitude = amount.amount().raw().checked_abs().filter(|it| *it > 0)?;
-    let date = event.dates.cash_posted.map(|posted| posted.0)?;
+    let date = match &event.kind {
+        EventKind::CashIn { .. } | EventKind::CashOut { .. } => {
+            event.dates.cash_posted.map(|posted| posted.0).or_else(|| {
+                // Read-side compatibility for historical broker-sync cash legs
+                // that recorded only `trade` (no posting, settlement,
+                // entitlement, or payment date). Matched by the fact's own
+                // shape, never by parser version or channel, and never written
+                // back to the journal.
+                (event.dates.settled.is_none()
+                    && event.dates.entitlement.is_none()
+                    && event.dates.paid.is_none())
+                .then_some(event.dates.trade)
+                .flatten()
+                .map(|trade| trade.0)
+            })?
+        }
+        _ => event.dates.cash_posted.map(|posted| posted.0)?,
+    };
     Some(CashLeg {
         origin: LegOrigin::Recorded { event: event.id },
         account: event.account,
@@ -637,5 +659,183 @@ mod tests {
             incoming,
         ]);
         assert!(proposals.candidates.is_empty());
+    }
+
+    fn cash_event(account: AccountId, kind: OperationKind, dates: OperationDates) -> Event {
+        normalize(
+            &SubmittedOperation {
+                account,
+                kind,
+                dates,
+                source_time: None,
+                idempotency_key: None,
+                source_operation_id: None,
+                source_position_id: None,
+                source_category: None,
+                owner_category: None,
+                source_code: None,
+                source_kind: None,
+                description: None,
+                counterparty: None,
+            },
+            &NormalizationContext {
+                owner: OwnerId::new_random(),
+                source: SourceId::new_random(),
+                parser_version: ParserVersion(PARSER_VERSION.to_owned()),
+            },
+        )
+        .expect("a cash operation normalises")
+        .event
+    }
+
+    #[test]
+    fn cash_posted_takes_priority_over_trade_for_cash_in_and_cash_out() {
+        let account = AccountId::new_random();
+        let posted = date!(2025 - 03 - 18);
+        let trade = date!(2025 - 03 - 15);
+        for kind in [
+            OperationKind::Deposit {
+                amount_minor: 500_000,
+                currency: CurrencyCode::Rub,
+            },
+            OperationKind::Withdrawal {
+                amount_minor: 500_000,
+                currency: CurrencyCode::Rub,
+            },
+        ] {
+            let event = cash_event(
+                account,
+                kind,
+                OperationDates {
+                    trade: Some(trade),
+                    settled: None,
+                    cash_posted: Some(posted),
+                    paid: None,
+                },
+            );
+            let leg = leg_of_event(&event).expect("cash event with cash_posted yields a leg");
+            assert_eq!(leg.date, posted);
+        }
+    }
+
+    #[test]
+    fn cash_in_and_cash_out_with_only_trade_date_fall_back_for_matching() {
+        let bank = AccountId::new_random();
+        let broker = AccountId::new_random();
+        let day = date!(2025 - 03 - 15);
+        let bank_out = cash_event(
+            bank,
+            OperationKind::Withdrawal {
+                amount_minor: 500_000,
+                currency: CurrencyCode::Rub,
+            },
+            OperationDates {
+                trade: Some(day),
+                settled: None,
+                cash_posted: Some(day),
+                paid: None,
+            },
+        );
+        let broker_in = cash_event(
+            broker,
+            OperationKind::Deposit {
+                amount_minor: 500_000,
+                currency: CurrencyCode::Rub,
+            },
+            OperationDates {
+                trade: Some(day),
+                settled: None,
+                cash_posted: None,
+                paid: None,
+            },
+        );
+        let broker_out = cash_event(
+            broker,
+            OperationKind::Withdrawal {
+                amount_minor: 300_000,
+                currency: CurrencyCode::Rub,
+            },
+            OperationDates {
+                trade: Some(date!(2025 - 03 - 16)),
+                settled: None,
+                cash_posted: None,
+                paid: None,
+            },
+        );
+        let bank_in = cash_event(
+            bank,
+            OperationKind::Deposit {
+                amount_minor: 300_000,
+                currency: CurrencyCode::Rub,
+            },
+            OperationDates {
+                trade: None,
+                settled: None,
+                cash_posted: Some(date!(2025 - 03 - 16)),
+                paid: None,
+            },
+        );
+        let legs: Vec<CashLeg> = [&bank_out, &broker_in, &broker_out, &bank_in]
+            .into_iter()
+            .filter_map(leg_of_event)
+            .collect();
+        assert_eq!(legs.len(), 4);
+        let proposals = propose(&legs);
+        assert_eq!(proposals.candidates.len(), 2);
+        assert!(proposals.unmatched.is_empty());
+        assert!(proposals.candidates.iter().all(
+            |candidate| candidate.evidence.sole_candidate && candidate.evidence.days_apart == 0
+        ));
+    }
+
+    #[test]
+    fn trade_fallback_does_not_apply_with_other_dates_or_to_own_account_movement() {
+        let account = AccountId::new_random();
+        let day = date!(2025 - 03 - 15);
+        let with_settled = cash_event(
+            account,
+            OperationKind::Deposit {
+                amount_minor: 100_000,
+                currency: CurrencyCode::Rub,
+            },
+            OperationDates {
+                trade: Some(day),
+                settled: Some(date!(2025 - 03 - 17)),
+                cash_posted: None,
+                paid: None,
+            },
+        );
+        assert!(leg_of_event(&with_settled).is_none());
+
+        let with_paid = cash_event(
+            account,
+            OperationKind::Withdrawal {
+                amount_minor: 100_000,
+                currency: CurrencyCode::Rub,
+            },
+            OperationDates {
+                trade: Some(day),
+                settled: None,
+                cash_posted: None,
+                paid: Some(date!(2025 - 03 - 17)),
+            },
+        );
+        assert!(leg_of_event(&with_paid).is_none());
+
+        let own_movement = cash_event(
+            account,
+            OperationKind::OwnAccountMovement {
+                movement: Some(Movement::In),
+                amount_minor: 100_000,
+                currency: CurrencyCode::Rub,
+            },
+            OperationDates {
+                trade: Some(day),
+                settled: None,
+                cash_posted: None,
+                paid: None,
+            },
+        );
+        assert!(leg_of_event(&own_movement).is_none());
     }
 }

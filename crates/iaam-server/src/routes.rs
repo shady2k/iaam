@@ -926,8 +926,6 @@ pub async fn correct_import(
         invalid_field("body", "import correction JSON object", error.to_string())
     })?;
     let idempotency = idempotency_request(&headers, &request)?;
-    let channel = declared_channel(&request.source)?.to_owned();
-    let label = declared_label("source.label", request.source.label.as_deref())?.map(str::to_owned);
     let response = iaam_app::scenarios::correction::correct_import(
         &state.services,
         &principal,
@@ -936,8 +934,8 @@ pub async fn correct_import(
             dry_run: request.dry_run,
             target: ImportCorrectionTarget::Declared {
                 account: request.source.account,
-                channel,
-                label,
+                channel: request.source.channel,
+                label: request.source.label,
             },
         },
         idempotency,

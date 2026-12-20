@@ -244,8 +244,7 @@ struct ChildArgs {
     account: AccountId,
     scope: Scope,
     label: String,
-    key: String,
-    hash: String,
+    idempotency: Option<IdempotencyRequest>,
 }
 
 fn child_args() -> ChildArgs {
@@ -254,6 +253,12 @@ fn child_args() -> ChildArgs {
         "agent" => Scope::Agent,
         other => panic!("unexpected scope {other}"),
     };
+    let key = std::env::var(KEY_VARIABLE).ok().filter(|v| !v.is_empty());
+    let hash = std::env::var(HASH_VARIABLE).ok().filter(|v| !v.is_empty());
+    let idempotency = key.map(|key| IdempotencyRequest {
+        key,
+        request_hash: hash.expect("hash required when key is set"),
+    });
     ChildArgs {
         database: PathBuf::from(std::env::var_os(fault::DATABASE_VARIABLE).expect("database")),
         owner: OwnerId(Uuid::parse_str(&std::env::var(OWNER_VARIABLE).expect("owner")).unwrap()),
@@ -263,8 +268,7 @@ fn child_args() -> ChildArgs {
         ),
         scope,
         label: std::env::var(LABEL_VARIABLE).expect("label"),
-        key: std::env::var(KEY_VARIABLE).expect("key"),
-        hash: std::env::var(HASH_VARIABLE).expect("hash"),
+        idempotency,
     }
 }
 
@@ -286,10 +290,7 @@ fn run_child(args: &ChildArgs) {
                 dry_run: false,
                 target,
             },
-            Some(IdempotencyRequest {
-                key: args.key.clone(),
-                request_hash: args.hash.clone(),
-            }),
+            args.idempotency.clone(),
             encode_outcome,
         )
         .await;
@@ -497,8 +498,8 @@ async fn a_kill_after_commit_keeps_reversals_and_receipt_and_the_identical_retry
     );
     assert_eq!(
         table_count(&store, "request_receipts"),
-        1,
-        "the receipt committed atomically with the reversals"
+        2,
+        "both the natural-key receipt and the Idempotency-Key receipt committed atomically with the reversals"
     );
 
     let reopened = {
@@ -519,12 +520,32 @@ async fn a_kill_after_commit_keeps_reversals_and_receipt_and_the_identical_retry
     assert_eq!(journal.len(), 4, "2 imported rows + 2 reversals committed");
     assert_eq!(reversal_count(&journal), 2);
 
-    // Retry as the same agent (and even under a rotated token): without receipt
-    // recognition, condition 3 ("rows are no longer effective") would refuse
-    // this with 422, and an owner retry would report written=0 instead of 2.
+    // Another agent token must NEVER read this agent's stored receipt, even
+    // with the exact same Idempotency-Key and request body.
+    let foreign_agent = Uuid::new_v4();
+    let foreign_err = correct_import(
+        &reopened,
+        &principal(owner, foreign_agent, Scope::Agent),
+        ImportCorrectionRequest {
+            acknowledge_retraction: true,
+            dry_run: false,
+            target: ImportCorrectionTarget::Resolved(target),
+        },
+        Some(idempotency.clone()),
+        encode_outcome,
+    )
+    .await
+    .expect_err("another agent token must not receive a stored receipt");
+    assert!(
+        matches!(foreign_err, AppError::Invalid { ref field, .. } if field == "source"),
+        "expected Invalid(source) for foreign agent token, got {foreign_err:?}"
+    );
+
+    // Retry as the same agent: without receipt recognition, condition 3
+    // ("rows are no longer effective") would refuse this with 422.
     let replayed = correct_import(
         &reopened,
-        &principal(owner, Uuid::new_v4(), Scope::Agent),
+        &principal(owner, agent_token, Scope::Agent),
         ImportCorrectionRequest {
             acknowledge_retraction: true,
             dry_run: false,
@@ -551,6 +572,53 @@ async fn a_kill_after_commit_keeps_reversals_and_receipt_and_the_identical_retry
     assert_eq!(
         parsed["preview_accounts"][0]["figures"][0]["after"], 0,
         "replayed preview preserves the post-retraction balance: {parsed}"
+    );
+
+    // Retrying WITHOUT Idempotency-Key as the same agent also replays the exact
+    // first response by natural key (ADR 0042 point 4).
+    let natural_replayed = correct_import(
+        &reopened,
+        &principal(owner, agent_token, Scope::Agent),
+        ImportCorrectionRequest {
+            acknowledge_retraction: true,
+            dry_run: false,
+            target: ImportCorrectionTarget::Resolved(target),
+        },
+        None,
+        encode_outcome,
+    )
+    .await
+    .expect("identical retry without Idempotency-Key replays by natural key");
+    assert_eq!(
+        natural_replayed,
+        IdempotentResponse::Replayed {
+            status: 200,
+            body: body.clone(),
+        }
+    );
+
+    // Reusing the same Idempotency-Key with acknowledge_retraction=false must
+    // fail with 409 IdempotencyKeyReused (before acknowledge_retraction 422).
+    let unacked_different = IdempotencyRequest::from_canonical_json(
+        idempotency.key.clone(),
+        br#"{"acknowledge_retraction":false,"dry_run":false,"label":"agent-august"}"#,
+    );
+    let unacked_err = correct_import(
+        &reopened,
+        &principal(owner, agent_token, Scope::Agent),
+        ImportCorrectionRequest {
+            acknowledge_retraction: false,
+            dry_run: false,
+            target: ImportCorrectionTarget::Resolved(target),
+        },
+        Some(unacked_different),
+        encode_outcome,
+    )
+    .await
+    .expect_err("reusing Idempotency-Key with acknowledge_retraction=false is 409");
+    assert!(
+        matches!(unacked_err, AppError::IdempotencyKeyReused { .. }),
+        "expected IdempotencyKeyReused, got {unacked_err:?}"
     );
 
     assert_eq!(
@@ -826,7 +894,30 @@ async fn dry_run_writes_no_receipt_and_reusing_committed_key_for_dry_run_is_refu
     .await
     .expect("real run with same key succeeds after dry_run");
     assert!(matches!(committed, IdempotentResponse::Executed(o) if !o.dry_run && o.written == 2));
-    assert_eq!(table_count(&store, "request_receipts"), 1);
+    assert_eq!(table_count(&store, "request_receipts"), 2);
+
+    // An agent must NOT receive the owner's stored receipt even with the same
+    // Idempotency-Key and body.
+    let agent_err = correct_import(
+        &services,
+        &principal(owner, Uuid::new_v4(), Scope::Agent),
+        ImportCorrectionRequest {
+            acknowledge_retraction: true,
+            dry_run: false,
+            target: ImportCorrectionTarget::Resolved(target),
+        },
+        Some(IdempotencyRequest::from_canonical_json(
+            "shared-key".to_owned(),
+            br#"{"acknowledge_retraction":true,"dry_run":false,"label":"dry-run"}"#,
+        )),
+        encode_outcome,
+    )
+    .await
+    .expect_err("agent cannot read owner's stored receipt");
+    assert!(
+        matches!(agent_err, AppError::Invalid { ref field, .. } if field == "source"),
+        "expected Invalid(source), got {agent_err:?}"
+    );
 
     let reused = correct_import(
         &services,
@@ -844,5 +935,200 @@ async fn dry_run_writes_no_receipt_and_reusing_committed_key_for_dry_run_is_refu
     assert!(
         matches!(reused, AppError::IdempotencyKeyReused { .. }),
         "expected IdempotencyKeyReused, got {reused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_kill_after_commit_without_idempotency_key_replays_by_natural_key() {
+    let directory = TempDirectory::new("after-commit-natural");
+    let database = directory.file("iaam.sqlite");
+    let services = services_at(&database, true);
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let owner_token = Uuid::new_v4();
+    let label = "natural-august";
+    let (target, _) = seed_two_row_import(&services, owner, account, owner_token, label).await;
+
+    let KillAt { store, child } = spawn_and_kill(
+        &directory,
+        &database,
+        KillSpec {
+            child_test: "killed_after_commit_import_correction_child",
+            point: fault::AFTER_COMMIT,
+            after_write: None,
+            owner,
+            token_id: owner_token,
+            account,
+            scope: "owner",
+            label,
+            key: "",
+            hash: "",
+        },
+    );
+    assert!(
+        child.marker.exists(),
+        "the child was killed after COMMIT before returning the response"
+    );
+    assert_eq!(
+        table_count(&store, "request_receipts"),
+        1,
+        "natural-key receipt committed atomically with the reversals"
+    );
+
+    let reopened = {
+        let adapter = Arc::new(SqliteAdapter::new(store));
+        AppServices::new(
+            adapter.clone(),
+            adapter.clone(),
+            adapter.clone(),
+            adapter,
+            Arc::new(FixedClock),
+        )
+    };
+    let replayed = correct_import(
+        &reopened,
+        &principal(owner, owner_token, Scope::Owner),
+        ImportCorrectionRequest {
+            acknowledge_retraction: true,
+            dry_run: false,
+            target: ImportCorrectionTarget::Resolved(target),
+        },
+        None,
+        encode_outcome,
+    )
+    .await
+    .expect("identical retry without Idempotency-Key returns first response");
+    let IdempotentResponse::Replayed { status, body } = replayed else {
+        panic!("expected replayed natural-key receipt, got {replayed:?}");
+    };
+    assert_eq!(status, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid JSON receipt");
+    assert_eq!(parsed["affected"], 2);
+    assert_eq!(parsed["already_reversed"], 0);
+    assert_eq!(parsed["written"], 2);
+    assert_eq!(
+        parsed["preview_accounts"][0]["figures"][0]["before"],
+        30_000
+    );
+    assert_eq!(parsed["preview_accounts"][0]["figures"][0]["after"], 0);
+
+    // An agent must not receive the owner's natural-key receipt either.
+    let agent_err = correct_import(
+        &reopened,
+        &principal(owner, Uuid::new_v4(), Scope::Agent),
+        ImportCorrectionRequest {
+            acknowledge_retraction: true,
+            dry_run: false,
+            target: ImportCorrectionTarget::Resolved(target),
+        },
+        None,
+        encode_outcome,
+    )
+    .await
+    .expect_err("agent cannot replay owner's natural-key receipt");
+    assert!(
+        matches!(agent_err, AppError::Invalid { ref field, .. } if field == "source"),
+        "expected Invalid(source), got {agent_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn declared_account_is_resolved_inside_the_transaction_not_before_it() {
+    let directory = TempDirectory::new("stale-declared-account");
+    let database = directory.file("iaam.sqlite");
+    let services = services_at(&database, true);
+    let owner = OwnerId::new_random();
+    let account_a = AccountId::new_random();
+    let account_b = AccountId::new_random();
+    let owner_token = Uuid::new_v4();
+    let label = "stale-alias";
+
+    let (_target_a, _) = seed_two_row_import(&services, owner, account_a, owner_token, label).await;
+    services
+        .store
+        .upsert_account(
+            owner,
+            AccountView {
+                id: account_b,
+                title: "Secondary".to_owned(),
+                institution: Some("Invented Bank".to_owned()),
+            },
+        )
+        .await
+        .expect("seed second account");
+
+    // Hold a concurrent write transaction on a second SQLite connection that
+    // moves the title "Main" from account_a to account_b. In WAL mode, any
+    // pre-transaction directory SELECT would read the old snapshot ("Main" ->
+    // account_a) and then wait on BEGIN IMMEDIATE, retracting account_a's rows
+    // after the rename committed. Resolving inside the transaction waits on
+    // BEGIN IMMEDIATE first and observes the post-commit binding ("Main" ->
+    // account_b).
+    let writer = SqliteStore::open_existing(&database).expect("second writer connection");
+    writer
+        .connection()
+        .execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             UPDATE accounts SET title = 'Archived' WHERE id = '{}';
+             UPDATE accounts SET title = 'Main' WHERE id = '{}';",
+            account_a.inner(),
+            account_b.inner(),
+        ))
+        .expect("begin concurrent account rename");
+
+    let services = Arc::new(services);
+    let services_for_call = Arc::clone(&services);
+    let call_handle = tokio::spawn(async move {
+        correct_import(
+            &services_for_call,
+            &principal(owner, owner_token, Scope::Owner),
+            ImportCorrectionRequest {
+                acknowledge_retraction: true,
+                dry_run: false,
+                target: ImportCorrectionTarget::Declared {
+                    account: "Main".to_owned(),
+                    channel: "file".to_owned(),
+                    label: Some(label.to_owned()),
+                },
+            },
+            None,
+            encode_outcome,
+        )
+        .await
+    });
+
+    // Give the spawned call enough time to reach BEGIN IMMEDIATE (and, in a
+    // broken implementation that reads the directory outside the transaction,
+    // to finish reading the stale "Main" -> account_a binding).
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    writer
+        .connection()
+        .execute_batch("COMMIT;")
+        .expect("commit concurrent account rename");
+
+    let response = call_handle
+        .await
+        .expect("join correct_import")
+        .expect("correct_import succeeds against post-commit binding");
+    let IdempotentResponse::Executed(outcome) = response else {
+        panic!("expected fresh execution against account_b, got {response:?}");
+    };
+    assert_eq!(
+        outcome.source,
+        SourceId::declared(owner, account_b, "file"),
+        "declared account must resolve inside the transaction to account_b"
+    );
+    assert_eq!(outcome.written, 0, "account_b has no rows to retract");
+    assert_eq!(outcome.affected, 0);
+
+    let journal = services
+        .store
+        .load_events_through(owner, time::Date::MAX)
+        .await
+        .expect("journal after concurrent rename");
+    assert_eq!(
+        reversal_count(&journal),
+        0,
+        "account_a's rows must remain untouched after 'Main' was reassigned"
     );
 }

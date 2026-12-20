@@ -14151,8 +14151,9 @@ async fn reversing_a_reversal_is_refused() {
     assert_eq!(body["field"], "corrections[0].target");
 }
 
-/// A repeated import correction reports what an earlier run retracted and adds
-/// no second reversal of the same event.
+/// A repeated import correction recognises the retry by its natural key
+/// (ADR 0042 point 4), returns the first answer, and writes no second reversal;
+/// a `dry_run` preview afterwards still reports the current journal state.
 #[tokio::test]
 async fn correcting_one_import_twice_writes_nothing_the_second_time() {
     let harness = harness().await;
@@ -14172,6 +14173,7 @@ async fn correcting_one_import_twice_writes_nothing_the_second_time() {
     assert_eq!(first["affected"], 2);
     assert_eq!(first["already_reversed"], 0);
     assert_eq!(first["written"], 2);
+    let rows_after_first = journal_rows(&harness).await;
 
     let (status, second) = call(
         &harness.router,
@@ -14180,15 +14182,32 @@ async fn correcting_one_import_twice_writes_nothing_the_second_time() {
     .await;
     assert_eq!(status, StatusCode::OK, "{second}");
     assert_eq!(
-        second["source"], first["source"],
-        "the same declared source"
+        second, first,
+        "identical retry without Idempotency-Key returns the first response"
     );
     assert_eq!(
-        second["affected"], 0,
-        "nothing effective is left to retract"
+        journal_rows(&harness).await,
+        rows_after_first,
+        "retry writes nothing"
     );
-    assert_eq!(second["already_reversed"], 2);
-    assert_eq!(second["written"], 0);
+
+    let (status, preview) = call(
+        &harness.router,
+        post(
+            "/v1/corrections/imports",
+            &harness.owner_token,
+            &json!({
+                "dry_run": true,
+                "source": { "account": harness.account.inner(), "channel": "file" }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["affected"], 0);
+    assert_eq!(preview["already_reversed"], 2);
+    assert_eq!(preview["written"], 0);
+    assert_eq!(preview["dry_run"], true);
 }
 
 fn journal_of(path: &std::path::Path, owner: OwnerId) -> Vec<iaam_core::event::Event> {
@@ -32772,14 +32791,16 @@ async fn an_agent_may_not_retract_anything_it_did_not_declare() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert_eq!(refused["field"], "source.label", "{refused}");
 
-    // 3. Already reversed: the second retraction is refused, and the refusal is
-    // also the answer to "did my first call land".
+    // 3. Already reversed by someone else (e.g. the owner): the agent's
+    // retraction is refused under condition 3, and the agent never inherits
+    // the owner's receipt. (By contrast, the agent retrying its own retraction
+    // replays its first 200 by natural key — ADR 0042 point 4.)
     let mine = declare_import(&harness, &harness.agent_token, "agent-august", "agent-own").await;
     let (status, done) = call(
         &harness.router,
         post(
             "/v1/corrections/imports",
-            &harness.agent_token,
+            &harness.owner_token,
             &json!({ "acknowledge_retraction": true, "source": mine.clone() }),
         ),
     )
@@ -39977,9 +39998,11 @@ async fn agent_import_retraction_orders_control_assertions_by_recorded_at() {
     assert_eq!(status, StatusCode::OK, "{retracted}");
     assert_eq!(retracted["written"], 1, "{retracted}");
 
-    // Repeating the same retraction is still refused by condition 3.
-    let (status, repeat_refused) = retract(&harness.agent_token, main, "after-assertion").await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{repeat_refused}");
+    // Repeating the same retraction by the same agent recognises the retry by
+    // natural key (ADR 0042 point 4) and returns the first 200 response.
+    let (status, repeat_replayed) = retract(&harness.agent_token, main, "after-assertion").await;
+    assert_eq!(status, StatusCode::OK, "{repeat_replayed}");
+    assert_eq!(repeat_replayed, retracted);
 
     // 2. Later assertion on the FAR account of a transfer blocks, and equal
     //    timestamps also block.
@@ -40612,6 +40635,59 @@ async fn correct_import_with_idempotency_key_replays_first_response_and_rejects_
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
     assert_eq!(conflict["code"], "idempotency_key_reused", "{conflict}");
 
+    // Same key, different body where acknowledge_retraction=false (with
+    // dry_run=false), invalid channel, or blank label: must fail with 409
+    // idempotency_key_reused BEFORE body validation returns 422.
+    for different_body in [
+        json!({
+            "acknowledge_retraction": false,
+            "dry_run": false,
+            "source": { "account": harness.account.inner(), "channel": "file" }
+        }),
+        json!({
+            "acknowledge_retraction": true,
+            "source": { "account": harness.account.inner(), "channel": "" }
+        }),
+        json!({
+            "acknowledge_retraction": true,
+            "source": { "account": harness.account.inner(), "channel": "file", "label": "   " }
+        }),
+    ] {
+        let req = Request::builder()
+            .uri("/v1/corrections/imports")
+            .method("POST")
+            .header("Authorization", format!("Bearer {}", harness.owner_token))
+            .header("Content-Type", "application/json")
+            .header("Idempotency-Key", "import-corr-key-1")
+            .body(Body::from(different_body.to_string()))
+            .expect("request");
+        let (status, conflict) = call(&harness.router, req).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "reused key must return 409 before 422 validation for {different_body}: {conflict}"
+        );
+        assert_eq!(conflict["code"], "idempotency_key_reused", "{conflict}");
+    }
+
+    // An agent sending the owner's Idempotency-Key and body must NOT receive
+    // the owner's stored 200 response — it must be refused with 422 like a
+    // fresh request.
+    let agent_owner_key_req = Request::builder()
+        .uri("/v1/corrections/imports")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.agent_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "import-corr-key-1")
+        .body(Body::from(first_body.to_string()))
+        .expect("request");
+    let (status, agent_refused) = call(&harness.router, agent_owner_key_req).await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "agent must not read owner's stored receipt: {agent_refused}"
+    );
+
     // Agent retracting its own named import with Idempotency-Key: retry returns
     // the exact first 200 OK instead of 422 "rows are no longer effective".
     let mine = declare_import(
@@ -40658,6 +40734,24 @@ async fn correct_import_with_idempotency_key_replays_first_response_and_rejects_
         "agent replay must write nothing"
     );
 
+    // Agent retrying its own retraction WITHOUT Idempotency-Key also replays
+    // the exact first 200 by natural key (ADR 0042 point 4).
+    let (status, agent_natural_replayed) = call(
+        &harness.router,
+        post("/v1/corrections/imports", &harness.agent_token, &agent_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{agent_natural_replayed}");
+    assert_eq!(
+        agent_natural_replayed, agent_first,
+        "agent retry without Idempotency-Key must replay first 200 by natural key"
+    );
+    assert_eq!(
+        journal_of(&path, harness.owner).len(),
+        events_after_agent,
+        "natural-key replay must write nothing"
+    );
+
     // Blank Idempotency-Key header is refused with 422.
     let blank_req = Request::builder()
         .uri("/v1/corrections/imports")
@@ -40669,6 +40763,107 @@ async fn correct_import_with_idempotency_key_replays_first_response_and_rejects_
         .expect("request");
     let (status, blank) = call(&harness.router, blank_req).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{blank}");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn correct_import_http_resolves_declared_account_inside_the_transaction() {
+    let (harness, path) = harness_on_disk().await;
+    let (status, account_a_body) = call(
+        &harness.router,
+        post(
+            "/v1/accounts",
+            &harness.owner_token,
+            &json!({ "title": "Primary" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{account_a_body}");
+    let account_a: Uuid = serde_json::from_value(account_a_body["id"].clone()).expect("account_a");
+
+    let (status, account_b_body) = call(
+        &harness.router,
+        post(
+            "/v1/accounts",
+            &harness.owner_token,
+            &json!({ "title": "Secondary" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{account_b_body}");
+    let account_b: Uuid = serde_json::from_value(account_b_body["id"].clone()).expect("account_b");
+
+    // Seed an import on account_a ("Primary").
+    let (status, seeded) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source": { "account": account_a, "channel": "file", "label": "http-stale" },
+                "operations": [{
+                    "account": account_a,
+                    "type": "deposit",
+                    "amount": "150.00",
+                    "currency": "RUB",
+                    "dates": { "cash_posted": "2026-08-10" },
+                    "idempotency_key": "http-stale-row-1"
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{seeded}");
+    let before_events = journal_of(&path, harness.owner).len();
+
+    // Hold a concurrent write transaction that reassigns "Primary" from
+    // account_a to account_b. If the HTTP handler resolved "Primary" before
+    // entering Store::transact, its WAL SELECT would see account_a and retract
+    // account_a's row after COMMIT.
+    let writer = rusqlite::Connection::open(&path).expect("second sqlite connection");
+    writer
+        .execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             UPDATE accounts SET title = 'Archived' WHERE id = '{account_a}';
+             UPDATE accounts SET title = 'Primary' WHERE id = '{account_b}';"
+        ))
+        .expect("begin concurrent rename");
+
+    let router = harness.router.clone();
+    let token = harness.owner_token.clone();
+    let req_handle = tokio::spawn(async move {
+        call(
+            &router,
+            post(
+                "/v1/corrections/imports",
+                &token,
+                &json!({
+                    "acknowledge_retraction": true,
+                    "source": { "account": "Primary", "channel": "file", "label": "http-stale" }
+                }),
+            ),
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    writer
+        .execute_batch("COMMIT;")
+        .expect("commit concurrent rename");
+
+    let (status, body) = req_handle.await.expect("join HTTP call");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["written"], 0,
+        "HTTP route must resolve 'Primary' inside the transaction to account_b: {body}"
+    );
+    assert_eq!(body["affected"], 0, "{body}");
+    assert_eq!(
+        journal_of(&path, harness.owner).len(),
+        before_events,
+        "account_a's import must remain untouched"
+    );
 
     let _ = std::fs::remove_file(&path);
 }

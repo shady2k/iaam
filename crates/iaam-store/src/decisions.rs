@@ -31,6 +31,17 @@ pub struct StoredDecision {
     pub recorded_at: String,
 }
 
+/// One entry to append to `decision_history`.
+#[derive(Debug, Clone)]
+pub struct NewDecision<'a> {
+    pub owner: OwnerId,
+    pub declared_by: Option<PrincipalId>,
+    pub operation: &'a str,
+    pub subject: &'a str,
+    pub decision: &'a Value,
+    pub undo: &'a str,
+}
+
 impl SqliteStore {
     #[allow(clippy::too_many_arguments)]
     pub fn record_decision(
@@ -42,20 +53,25 @@ impl SqliteStore {
         decision: &Value,
         undo: &str,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT INTO decision_history
-                 (owner, declared_by, operation, subject, decision, undo, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                owner.inner().to_string(),
-                declared_by.map(|id| id.inner().to_string()),
+        insert_decision(
+            &self.conn,
+            &NewDecision {
+                owner,
+                declared_by,
                 operation,
                 subject,
-                serde_json::to_string(decision).map_err(StoreError::EventEncode)?,
+                decision,
                 undo,
-                crate::now(),
-            ],
-        )?;
+            },
+        )
+    }
+
+    /// Append one decision row inside the caller's transaction.
+    pub fn record_decision_within(&mut self, entry: &NewDecision<'_>) -> Result<(), StoreError> {
+        self.require_transaction("record_decision_within")?;
+        insert_decision(&self.conn, entry)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::write_completed();
         Ok(())
     }
 
@@ -162,6 +178,24 @@ impl SqliteStore {
             .optional()
             .map_err(StoreError::from)
     }
+}
+
+fn insert_decision(conn: &rusqlite::Connection, entry: &NewDecision<'_>) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO decision_history
+             (owner, declared_by, operation, subject, decision, undo, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            entry.owner.inner().to_string(),
+            entry.declared_by.map(|id| id.inner().to_string()),
+            entry.operation,
+            entry.subject,
+            serde_json::to_string(entry.decision).map_err(StoreError::EventEncode)?,
+            entry.undo,
+            crate::now(),
+        ],
+    )?;
+    Ok(())
 }
 
 fn parse_principal(value: Option<&str>) -> Result<Option<PrincipalId>, StoreError> {

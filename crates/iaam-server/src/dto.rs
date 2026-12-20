@@ -6809,7 +6809,7 @@ impl AccountBatchResultDto {
 }
 
 /// Several account creation requests, answered one row at a time.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateAccountsBatchRequest {
     pub accounts: Vec<CreateAccountRequest>,
 }

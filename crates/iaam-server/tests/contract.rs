@@ -15823,9 +15823,16 @@ async fn every_documented_parameter_sits_where_the_route_reads_it() {
             for parameter in parameters {
                 let name = parameter["name"].as_str().expect("parameter name");
                 let location = parameter["in"].as_str().expect("parameter location");
+                // `header` parameters (such as `Idempotency-Key`) are valid
+                // only when the path template does not name them; `IntoParams`
+                // query structs still must not be published in `path`.
                 let templated = path.contains(&format!("{{{name}}}"));
-                let expected = if templated { "path" } else { "query" };
-                if location != expected {
+                let valid = if templated {
+                    location == "path"
+                } else {
+                    location == "query" || location == "header"
+                };
+                if !valid {
                     wrong.push(format!(
                         "{method} {path}: `{name}` is documented in `{location}`, \
                          but the path template {} it",
@@ -40133,4 +40140,399 @@ async fn agent_import_retraction_orders_control_assertions_by_recorded_at() {
     assert!(desc.contains("strictly before"), "{desc}");
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn create_account_with_idempotency_key_replays_first_response_and_rejects_different_body() {
+    let harness = empty_owner_harness().await;
+    let first_body = json!({
+        "title": "Main",
+        "aliases": [],
+    });
+    let request = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "acct-key-1")
+        .body(Body::from(first_body.to_string()))
+        .expect("request");
+    let (status, first) = call(&harness.router, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+
+    // Same key, equivalent canonical body (different whitespace and key omission).
+    let retry_request = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "acct-key-1")
+        .body(Body::from("{ \"title\" : \"Main\" }"))
+        .expect("request");
+    let (status, retried) = call(&harness.router, retry_request).await;
+    assert_eq!(status, StatusCode::CREATED, "{retried}");
+    assert_eq!(retried, first, "retry must return the exact first response");
+
+    // Same key, different body -> 409 idempotency_key_reused.
+    let conflict_request = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "acct-key-1")
+        .body(Body::from(json!({ "title": "Other" }).to_string()))
+        .expect("request");
+    let (status, conflict) = call(&harness.router, conflict_request).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency_key_reused", "{conflict}");
+
+    let (status, accounts) = call(
+        &harness.router,
+        get("/v1/accounts", Some(&harness.owner_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accounts}");
+    assert_eq!(
+        accounts.as_array().expect("accounts").len(),
+        1,
+        "retry and conflict must not create a second account: {accounts}"
+    );
+    let (status, decisions) = call(
+        &harness.router,
+        get("/v1/decisions", Some(&harness.owner_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decisions}");
+    let create_decisions = decisions
+        .as_array()
+        .expect("decisions")
+        .iter()
+        .filter(|decision| decision["operation"] == "create_account")
+        .count();
+    assert_eq!(
+        create_decisions, 1,
+        "retry and conflict must not record a second decision: {decisions}"
+    );
+}
+
+#[tokio::test]
+async fn create_account_refused_requests_store_no_idempotency_receipt() {
+    let harness = empty_owner_harness().await;
+
+    // 1. Validation refusal (half external identity) stores no receipt.
+    let refused = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "reusable-after-refusal")
+        .body(Body::from(
+            json!({ "title": "Broken", "provider": "bank-one" }).to_string(),
+        ))
+        .expect("request");
+    let (status, body) = call(&harness.router, refused).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // 2. The same key now succeeds with a valid body.
+    let valid = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "reusable-after-refusal")
+        .body(Body::from(json!({ "title": "Fixed" }).to_string()))
+        .expect("request");
+    let (status, body) = call(&harness.router, valid).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // 3. Blank and duplicate Idempotency-Key headers are refused 422.
+    let blank = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "   ")
+        .body(Body::from(json!({ "title": "Blank Key" }).to_string()))
+        .expect("request");
+    let (status, body) = call(&harness.router, blank).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["field"], "Idempotency-Key", "{body}");
+
+    let duplicate = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "one")
+        .header("Idempotency-Key", "two")
+        .body(Body::from(json!({ "title": "Two Keys" }).to_string()))
+        .expect("request");
+    let (status, body) = call(&harness.router, duplicate).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["field"], "Idempotency-Key", "{body}");
+
+    // 4. Read-only token is rejected 403 and stores no receipt.
+    let forbidden = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header(
+            "Authorization",
+            format!("Bearer {}", harness.readonly_token),
+        )
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "after-403")
+        .body(Body::from(json!({ "title": "No Auth" }).to_string()))
+        .expect("request");
+    let (status, body) = call(&harness.router, forbidden).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let after_403 = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "after-403")
+        .body(Body::from(json!({ "title": "Now Allowed" }).to_string()))
+        .expect("request");
+    let (status, body) = call(&harness.router, after_403).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn create_account_existing_identity_replays_first_receipt_even_after_retraction() {
+    let harness = empty_owner_harness().await;
+    let payload = json!({
+        "title": "Main",
+        "provider": "bank-one",
+        "provider_account_id": "opaque-42",
+    });
+
+    let (status, created) = call(
+        &harness.router,
+        post("/v1/accounts", &harness.owner_token, &payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("account id").to_owned();
+
+    let existing_req = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "existing-acct-key")
+        .body(Body::from(payload.to_string()))
+        .expect("request");
+    let (status, first_existing) = call(&harness.router, existing_req).await;
+    assert_eq!(status, StatusCode::OK, "{first_existing}");
+    assert_eq!(first_existing["retracted"], false, "{first_existing}");
+
+    let (status, retracted) = call(
+        &harness.router,
+        post(
+            &format!("/v1/accounts/{id}/retraction"),
+            &harness.owner_token,
+            &json!({ "retracted": true }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retracted}");
+
+    let replay_req = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "existing-acct-key")
+        .body(Body::from(payload.to_string()))
+        .expect("request");
+    let (status, replayed) = call(&harness.router, replay_req).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, first_existing, "{replayed}");
+}
+
+#[tokio::test]
+async fn create_accounts_batch_with_idempotency_key_and_same_identity_in_one_batch() {
+    let harness = empty_owner_harness().await;
+    let body = json!({
+        "accounts": [
+            { "title": "Main", "provider": "bank-one", "provider_account_id": "dup-1" },
+            { "title": "Main Again", "provider": "bank-one", "provider_account_id": "dup-1" },
+            { "title": "Broken", "provider": "bank-one" }
+        ]
+    });
+
+    // Using the same key on the single route and batch route must not collide.
+    let single_req = Request::builder()
+        .uri("/v1/accounts")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "shared-route-key")
+        .body(Body::from(
+            json!({ "title": "Separate Single" }).to_string(),
+        ))
+        .expect("request");
+    let (status, single) = call(&harness.router, single_req).await;
+    assert_eq!(status, StatusCode::CREATED, "{single}");
+
+    let first_req = Request::builder()
+        .uri("/v1/accounts/batch")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "shared-route-key")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let (status, first) = call(&harness.router, first_req).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first[0]["outcome"], "created", "{first}");
+    assert_eq!(first[1]["outcome"], "existing", "{first}");
+    assert_eq!(
+        first[1]["account"]["id"], first[0]["account"]["id"],
+        "{first}"
+    );
+    assert_eq!(first[2]["outcome"], "rejected", "{first}");
+
+    let retry_req = Request::builder()
+        .uri("/v1/accounts/batch")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "shared-route-key")
+        .body(Body::from(format!("  {}  ", body)))
+        .expect("request");
+    let (status, retried) = call(&harness.router, retry_req).await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(retried, first, "{retried}");
+
+    let conflict_req = Request::builder()
+        .uri("/v1/accounts/batch")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "shared-route-key")
+        .body(Body::from(
+            json!({ "accounts": [{ "title": "Different Batch" }] }).to_string(),
+        ))
+        .expect("request");
+    let (status, conflict) = call(&harness.router, conflict_req).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency_key_reused", "{conflict}");
+
+    let (status, accounts) = call(
+        &harness.router,
+        get("/v1/accounts", Some(&harness.owner_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accounts}");
+    assert_eq!(
+        accounts.as_array().expect("accounts").len(),
+        2,
+        "{accounts}"
+    );
+
+    let (status, decisions) = call(
+        &harness.router,
+        get("/v1/decisions", Some(&harness.owner_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decisions}");
+    let create_decisions = decisions
+        .as_array()
+        .expect("decisions")
+        .iter()
+        .filter(|decision| decision["operation"] == "create_account")
+        .count();
+    assert_eq!(create_decisions, 2, "{decisions}");
+}
+
+#[tokio::test]
+async fn create_accounts_batch_store_failure_rejects_entire_batch() {
+    let (harness, path) = harness_on_disk().await;
+    let (accounts_before, decisions_before) = {
+        let conn = rusqlite::Connection::open(&path).expect("open db");
+        let accounts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+            .expect("count accounts");
+        let decisions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM decision_history", [], |row| {
+                row.get(0)
+            })
+            .expect("count decisions");
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_second_decision
+             BEFORE INSERT ON decision_history
+             WHEN (SELECT COUNT(*) FROM decision_history) >= {}
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated failure');
+             END;",
+            decisions + 1
+        ))
+        .expect("install trigger");
+        (accounts, decisions)
+    };
+
+    let request = Request::builder()
+        .uri("/v1/accounts/batch")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "failing-batch-key")
+        .body(Body::from(
+            json!({
+                "accounts": [
+                    { "title": "First" },
+                    { "title": "Second" }
+                ]
+            })
+            .to_string(),
+        ))
+        .expect("request");
+    let (status, body) = call(&harness.router, request).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+    {
+        let conn = rusqlite::Connection::open(&path).expect("open db");
+        let accounts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+            .expect("count accounts");
+        let receipts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM request_receipts", [], |row| {
+                row.get(0)
+            })
+            .expect("count receipts");
+        let decisions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM decision_history", [], |row| {
+                row.get(0)
+            })
+            .expect("count decisions");
+        assert_eq!(accounts, accounts_before, "whole batch must roll back");
+        assert_eq!(decisions, decisions_before, "whole batch must roll back");
+        assert_eq!(receipts, 0, "failed batch must store no receipt");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn create_account_routes_document_idempotency_key_and_conflict_in_openapi() {
+    let harness = empty_owner_harness().await;
+    let (status, spec) = call(&harness.router, get("/v1/openapi.json", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    for path in ["/v1/accounts", "/v1/accounts/batch"] {
+        let operation = &spec["paths"][path]["post"];
+        let has_header = operation["parameters"]
+            .as_array()
+            .expect("parameters")
+            .iter()
+            .any(|param| param["in"] == "header" && param["name"] == "Idempotency-Key");
+        assert!(
+            has_header,
+            "{path} must document Idempotency-Key header: {operation}"
+        );
+        assert!(
+            operation["responses"]["409"].is_object(),
+            "{path} must document 409 idempotency_key_reused: {operation}"
+        );
+    }
 }

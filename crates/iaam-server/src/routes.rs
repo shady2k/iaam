@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use iaam_app::AppServices;
 use iaam_app::actions::{
@@ -27,6 +27,11 @@ use iaam_app::ports::{
     AccountAliasView, AccountCreated, AccountDeclarations, AccountDetailView, AccountIdentityView,
     AccountScopeExclusionView, AccountTransferStatementView, AccountView, ContourView,
     DecisionQuery, Declared, DeclinedAccountNameView, Principal, Scope, required_scope,
+};
+use iaam_app::scenarios::accounts::{
+    BatchAccountInput, BatchAccountOutcome, CreatedAccountOutcome, IdempotencyRequest,
+    IdempotentResponse, create_account as create_account_scenario,
+    create_accounts_batch as create_accounts_batch_scenario,
 };
 use iaam_app::scenarios::categories::{
     CategoryRuleInput, create_category, create_category_rule, create_group, list_categories,
@@ -2580,11 +2585,104 @@ async fn retracted_accounts(
         .collect())
 }
 
+const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+
+fn idempotency_request<T: serde::Serialize>(
+    headers: &HeaderMap,
+    request: &T,
+) -> Result<Option<IdempotencyRequest>, ApiFailure> {
+    let mut values = headers.get_all(IDEMPOTENCY_KEY_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(unprocessable(
+            "Idempotency-Key",
+            "at most one Idempotency-Key header",
+            "multiple values",
+            "a request may carry only one idempotency key",
+        ));
+    }
+    let key = first.to_str().map_err(|_| {
+        unprocessable(
+            "Idempotency-Key",
+            "a non-empty UTF-8 string",
+            "non-UTF-8 header value",
+            "the Idempotency-Key header must be valid UTF-8",
+        )
+    })?;
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(unprocessable(
+            "Idempotency-Key",
+            "a non-empty UTF-8 string",
+            "blank header value",
+            "an empty Idempotency-Key cannot distinguish one request from another",
+        ));
+    }
+    let canonical = serde_json::to_vec(request).map_err(|error| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::simple("store_unavailable", error.to_string()),
+        )
+    })?;
+    Ok(Some(IdempotencyRequest::from_canonical_json(
+        trimmed.to_owned(),
+        &canonical,
+    )))
+}
+
+fn json_response(status: StatusCode, body: String) -> Response {
+    (status, [(CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+fn encode_created_account(
+    outcome: &CreatedAccountOutcome,
+) -> Result<(u16, String), iaam_app::error::AppError> {
+    let (status, account) = match outcome.created.clone() {
+        AccountCreated::Created(account) => (StatusCode::CREATED, account),
+        AccountCreated::Existing(account) => (StatusCode::OK, account),
+    };
+    let body = serde_json::to_string(&account_dto(account, outcome.retracted))
+        .map_err(|error| iaam_app::error::AppError::Store(error.to_string()))?;
+    Ok((status.as_u16(), body))
+}
+
+fn encode_account_batch(
+    outcomes: &[BatchAccountOutcome<ApiError>],
+) -> Result<(u16, String), iaam_app::error::AppError> {
+    let rows: Vec<AccountBatchResultDto> = outcomes
+        .iter()
+        .map(|entry| match entry {
+            BatchAccountOutcome::Rejected { row, rejection } => {
+                AccountBatchResultDto::rejected(*row, rejection.clone())
+            }
+            BatchAccountOutcome::Accepted {
+                row,
+                created,
+                retracted,
+            } => {
+                let (label, account) = match created.clone() {
+                    AccountCreated::Created(account) => ("created", account),
+                    AccountCreated::Existing(account) => ("existing", account),
+                };
+                AccountBatchResultDto::accepted(*row, label, account_dto(account, *retracted))
+            }
+        })
+        .collect();
+    let body = serde_json::to_string(&rows)
+        .map_err(|error| iaam_app::error::AppError::Store(error.to_string()))?;
+    Ok((StatusCode::OK.as_u16(), body))
+}
+
 /// Create an account.
 #[utoipa::path(
     post,
     path = "/v1/accounts",
     operation_id = CREATE_ACCOUNT_OPERATION_ID,
+    params(
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional client-chosen key making retries safe: repeating the same key with the same body returns the first response without writing again; reusing it with a different body is refused with 409 idempotency_key_reused")
+    ),
     request_body = CreateAccountRequest,
     responses(
         (status = 201, description = "Account created", body = AccountDto),
@@ -2592,6 +2690,7 @@ async fn retracted_accounts(
                                       account created last time, unchanged", body = AccountDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
+        (status = 409, description = "The Idempotency-Key was already used on this route with a different request body (code `idempotency_key_reused`)", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError),
         (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError),
         (status = 422, description = "Request could not be read", body = ApiError)
@@ -2601,74 +2700,31 @@ async fn retracted_accounts(
 pub async fn create_account(
     State(state): State<ServerState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     ApiJson(request): ApiJson<CreateAccountRequest>,
-) -> Result<(StatusCode, Json<AccountDto>), ApiFailure> {
+) -> Result<Response, ApiFailure> {
     require(&principal, OperationKey::CreateAccount)?;
-    // The pair is the identity, so half of it is refused rather than silently
-    // stored as no identity at all. This is a check on the shape of the pair and
-    // never on the value: `provider_account_id` stays opaque, and the refusal
-    // does not echo it back.
-    let (provider, provider_account_id) =
-        external_identity_pair(request.provider, request.provider_account_id)?;
-
-    let aliases = alias_views(request.aliases)?;
-
-    let account = AccountDetailView {
-        id: AccountId::new_random(),
-        title: request.title,
-        institution: request.institution,
-        provider,
-        provider_account_id,
-        cash_class: request.cash_class.map(CashAssetClassDto::to_domain),
-        negative_balance_expectation: request
-            .negative_balance_expectation
-            .map(NegativeBalanceExpectationDto::to_domain),
-        aliases,
-        // Written from the credential that called, never from anything the
-        // request body carries — `CreateAccountRequest` has no field a caller
-        // could use to state this instead, the same way a caller cannot state
-        // a fact's own source.
-        declared_by: Some(PrincipalId(principal.token_id)),
+    let idempotency = idempotency_request(&headers, &request)?;
+    let account = account_detail_from_request(request, principal.token_id)?;
+    let response = create_account_scenario(
+        &state.services,
+        &principal,
+        account,
+        idempotency,
+        encode_created_account,
+    )
+    .await?;
+    let (status, body) = match response {
+        IdempotentResponse::Executed(outcome) => encode_created_account(&outcome)?,
+        IdempotentResponse::Replayed { status, body } => (status, body),
     };
-    let created = state
-        .services
-        .store
-        .create_account(principal.owner, account)
-        .await?;
-
-    // `200 OK` when the identity was already known: nothing was created, and
-    // reporting `201` for an account minted on an earlier call would be a lie a
-    // client cannot check.
-    //
-    // A decision is recorded only for `Created`: `Existing` means the call
-    // matched an account that was already there, and a decision trail
-    // carrying an entry for it would claim a creation that did not happen —
-    // the account itself already carries who created it (`declared_by`), so
-    // the trail has nothing left to add for a call that minted nothing.
-    let (status, account) = match created {
-        AccountCreated::Created(account) => {
-            record_decision(
-                &state,
-                &principal,
-                OperationKey::CreateAccount,
-                account.id.inner().to_string(),
-                serde_json::json!({"account": account.id.inner()}),
-                "retire the account; an account carrying no facts is inert",
-            )
-            .await?;
-            (StatusCode::CREATED, account)
-        }
-        AccountCreated::Existing(account) => (StatusCode::OK, account),
-    };
-    // `Created` never has: the account did not exist a moment ago, so it
-    // cannot be in anyone's declared set yet. `Existing` might — the matched
-    // identity could name an account retracted since the call that first
-    // minted it — so the membership test runs either way rather than
-    // special-casing the branch that is usually `false`.
-    let retracted = retracted_accounts(&state, principal.owner)
-        .await?
-        .contains(&account.id);
-    Ok((status, Json(account_dto(account, retracted))))
+    let status = StatusCode::from_u16(status).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::simple("store_unavailable", "stored receipt status is invalid"),
+        )
+    })?;
+    Ok(json_response(status, body))
 }
 
 /// Validate the external identity pair used by account creation and declaration
@@ -2703,10 +2759,12 @@ fn external_identity_pair(
 
 /// Create several accounts, returning one outcome per request row.
 ///
-/// Account creation is per-element: each row is an independent account or an
-/// idempotent upsert, so a malformed identity on one row is not something the
-/// owner meant to apply to the other accounts in the batch. The response keeps
-/// the distinction between `created` and `existing` from the single route.
+/// Account creation validation is per-element: a malformed identity or alias on
+/// one row is reported as `rejected` without aborting the other rows. All
+/// accepted rows, their `decision_history` entries, and any `Idempotency-Key`
+/// receipt commit in one transaction, so a store failure rejects the whole
+/// batch. The response keeps the distinction between `created` and `existing`
+/// from the single route.
 ///
 /// `/v1/accounts/batch` is deliberate rather than `/v1/accounts`: the latter
 /// already names the single-account create operation, and changing its body
@@ -2715,104 +2773,80 @@ fn external_identity_pair(
     post,
     path = "/v1/accounts/batch",
     operation_id = CREATE_ACCOUNTS_BATCH_OPERATION_ID,
+    params(
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional client-chosen key making retries safe: repeating the same key with the same body returns the first response without writing again; reusing it with a different body is refused with 409 idempotency_key_reused")
+    ),
     request_body = CreateAccountsBatchRequest,
     responses(
         (status = 200, description = "One account outcome per request row", body = Vec<AccountBatchResultDto>),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
+        (status = 409, description = "The Idempotency-Key was already used on this route with a different request body (code `idempotency_key_reused`)", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError),
-        (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError)
+        (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError),
+        (status = 422, description = "Idempotency-Key header could not be read", body = ApiError)
     ),
     security(("bearer" = []))
 )]
 pub async fn create_accounts_batch(
     State(state): State<ServerState>,
     Extension(principal): Extension<Principal>,
-    Extension(catalog): Extension<Arc<ActionCatalog>>,
+    headers: HeaderMap,
     ApiJson(request): ApiJson<CreateAccountsBatchRequest>,
-) -> Result<Json<Vec<AccountBatchResultDto>>, ApiFailure> {
+) -> Result<Response, ApiFailure> {
     require(&principal, OperationKey::CreateAccount)?;
-    let mut outcomes = Vec::with_capacity(request.accounts.len());
-    // One read for the whole batch, not one per row — see [`retracted_accounts`].
-    // Mostly answers `false` here, since a row usually mints a fresh account,
-    // but the `Existing` branch can match an account retracted since it was
-    // first created.
-    let retracted = retracted_accounts(&state, principal.owner).await?;
-    for (index, request) in request.accounts.into_iter().enumerate() {
-        let row = index + 1;
-        let (provider, provider_account_id) =
-            match external_identity_pair(request.provider, request.provider_account_id) {
-                Ok(identity) => identity,
-                Err(error) => {
-                    outcomes.push(AccountBatchResultDto::rejected(row, error.into_error()));
-                    continue;
-                }
-            };
-        let aliases = match alias_views(request.aliases) {
-            Ok(aliases) => aliases,
-            Err(error) => {
-                outcomes.push(AccountBatchResultDto::rejected(row, error.into_error()));
-                continue;
-            }
-        };
-        let account = AccountDetailView {
-            id: AccountId::new_random(),
-            title: request.title,
-            institution: request.institution,
-            provider,
-            provider_account_id,
-            cash_class: request.cash_class.map(CashAssetClassDto::to_domain),
-            negative_balance_expectation: request
-                .negative_balance_expectation
-                .map(NegativeBalanceExpectationDto::to_domain),
-            aliases,
-            // See the single-account route's own comment: written from the
-            // credential that called, never from the request body.
-            declared_by: Some(PrincipalId(principal.token_id)),
-        };
-        let created = match state
-            .services
-            .store
-            .create_account(principal.owner, account)
-            .await
-        {
-            Ok(created) => created,
-            Err(error) => {
-                outcomes.push(AccountBatchResultDto::rejected(
-                    row,
-                    ApiFailure::body_from_app(error, &catalog),
-                ));
-                continue;
-            }
-        };
-        // A decision is recorded only for a row that minted an account — see
-        // the single-account route's own comment for why `Existing` gets
-        // none: the account already names its own creator, and a decision
-        // entry for a row that created nothing would claim a creation that
-        // did not happen.
-        let (outcome, account) = match created {
-            AccountCreated::Created(account) => {
-                record_decision(
-                    &state,
-                    &principal,
-                    OperationKey::CreateAccount,
-                    account.id.inner().to_string(),
-                    serde_json::json!({"account": account.id.inner()}),
-                    "retire the account; an account carrying no facts is inert",
-                )
-                .await?;
-                ("created", account)
-            }
-            AccountCreated::Existing(account) => ("existing", account),
-        };
-        let is_retracted = retracted.contains(&account.id);
-        outcomes.push(AccountBatchResultDto::accepted(
-            row,
-            outcome,
-            account_dto(account, is_retracted),
-        ));
-    }
-    Ok(Json(outcomes))
+    let idempotency = idempotency_request(&headers, &request)?;
+    let inputs = request
+        .accounts
+        .into_iter()
+        .map(
+            |row| match account_detail_from_request(row, principal.token_id) {
+                Ok(account) => BatchAccountInput::Valid(account),
+                Err(error) => BatchAccountInput::Rejected(error.into_error()),
+            },
+        )
+        .collect();
+    let response = create_accounts_batch_scenario(
+        &state.services,
+        &principal,
+        inputs,
+        idempotency,
+        encode_account_batch,
+    )
+    .await?;
+    let (status, body) = match response {
+        IdempotentResponse::Executed(outcomes) => encode_account_batch(&outcomes)?,
+        IdempotentResponse::Replayed { status, body } => (status, body),
+    };
+    let status = StatusCode::from_u16(status).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::simple("store_unavailable", "stored receipt status is invalid"),
+        )
+    })?;
+    Ok(json_response(status, body))
+}
+
+fn account_detail_from_request(
+    request: CreateAccountRequest,
+    token_id: Uuid,
+) -> Result<AccountDetailView, ApiFailure> {
+    let (provider, provider_account_id) =
+        external_identity_pair(request.provider, request.provider_account_id)?;
+    let aliases = alias_views(request.aliases)?;
+    Ok(AccountDetailView {
+        id: AccountId::new_random(),
+        title: request.title,
+        institution: request.institution,
+        provider,
+        provider_account_id,
+        cash_class: request.cash_class.map(CashAssetClassDto::to_domain),
+        negative_balance_expectation: request
+            .negative_balance_expectation
+            .map(NegativeBalanceExpectationDto::to_domain),
+        aliases,
+        declared_by: Some(PrincipalId(token_id)),
+    })
 }
 
 /// Replace several accounts' alias sets, returning one outcome per row.

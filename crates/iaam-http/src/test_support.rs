@@ -515,9 +515,7 @@ fn read_request_target_observed(
         }
         body_read += read;
     }
-    let request_line = headers.lines().next().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "missing request line")
-    })?;
+    let request_line = headers.lines().next().unwrap_or_default();
     request_line
         .split_ascii_whitespace()
         .nth(1)
@@ -883,10 +881,32 @@ mod tests {
         stream
             .read_to_end(&mut response)
             .expect("response completes without TCP RST");
-        assert!(
-            response.starts_with(b"HTTP/1.1 200 ") && response.ends_with(b"\r\n\r\n{}"),
-            "unexpected response: {}",
-            String::from_utf8_lossy(&response)
-        );
+        let response = String::from_utf8(response).expect("utf-8 response");
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert!(response.ends_with("\r\n\r\n{}"));
+    }
+
+    #[test]
+    fn non_utf8_request_headers_are_refused() {
+        let (mut writer, mut reader) = tcp_pair();
+        writer
+            .write_all(b"GET /\xff HTTP/1.1\r\nHost: loopback\r\n\r\n")
+            .expect("non-utf8 request");
+        writer.shutdown(Shutdown::Write).expect("finish request");
+
+        let error = read_request_target(&mut reader).expect_err("non-utf8 headers");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn eof_before_declared_request_body_is_refused() {
+        let (mut writer, mut reader) = tcp_pair();
+        writer
+            .write_all(b"POST /truncated HTTP/1.1\r\nHost: loopback\r\nContent-Length: 4\r\n\r\n{")
+            .expect("truncated body request");
+        writer.shutdown(Shutdown::Write).expect("finish request");
+
+        let error = read_request_target(&mut reader).expect_err("truncated body");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

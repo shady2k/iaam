@@ -1132,3 +1132,149 @@ async fn declared_account_is_resolved_inside_the_transaction_not_before_it() {
         "account_a's rows must remain untouched after 'Main' was reassigned"
     );
 }
+
+#[tokio::test]
+async fn declared_channel_and_label_validation_rejects_blank_and_overlong_values() {
+    let directory = TempDirectory::new("declared-validation");
+    let database = directory.file("iaam.sqlite");
+    let services = services_at(&database, true);
+    let owner = OwnerId::new_random();
+    let owner_token = Uuid::new_v4();
+    let caller = principal(owner, owner_token, Scope::Owner);
+
+    for bad_channel in ["   ".to_owned(), "c".repeat(33)] {
+        let err = correct_import(
+            &services,
+            &caller,
+            ImportCorrectionRequest {
+                acknowledge_retraction: true,
+                dry_run: false,
+                target: ImportCorrectionTarget::Declared {
+                    account: "Main".to_owned(),
+                    channel: bad_channel,
+                    label: None,
+                },
+            },
+            None,
+            encode_outcome,
+        )
+        .await
+        .expect_err("blank or overlong channel must be rejected");
+        assert!(
+            matches!(err, AppError::Invalid { ref field, .. } if field == "source.channel"),
+            "expected Invalid(source.channel), got {err:?}"
+        );
+    }
+
+    for bad_label in ["   ".to_owned(), "l".repeat(129)] {
+        let err = correct_import(
+            &services,
+            &caller,
+            ImportCorrectionRequest {
+                acknowledge_retraction: true,
+                dry_run: false,
+                target: ImportCorrectionTarget::Declared {
+                    account: "Main".to_owned(),
+                    channel: "file".to_owned(),
+                    label: Some(bad_label),
+                },
+            },
+            None,
+            encode_outcome,
+        )
+        .await
+        .expect_err("blank or overlong label must be rejected");
+        assert!(
+            matches!(err, AppError::Invalid { ref field, .. } if field == "source.label"),
+            "expected Invalid(source.label), got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn natural_key_replay_with_fresh_idempotency_key_records_the_new_key() {
+    let directory = TempDirectory::new("natural-replay-fresh-key");
+    let database = directory.file("iaam.sqlite");
+    let services = services_at(&database, true);
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let owner_token = Uuid::new_v4();
+    let caller = principal(owner, owner_token, Scope::Owner);
+    let (target, _) =
+        seed_two_row_import(&services, owner, account, owner_token, "fresh-key").await;
+
+    // First retraction commits without an Idempotency-Key, storing only the
+    // natural-key receipt.
+    let first = correct_import(
+        &services,
+        &caller,
+        ImportCorrectionRequest {
+            acknowledge_retraction: true,
+            dry_run: false,
+            target: ImportCorrectionTarget::Resolved(target),
+        },
+        None,
+        encode_outcome,
+    )
+    .await
+    .expect("initial retraction succeeds");
+    assert!(matches!(first, IdempotentResponse::Executed(o) if o.written == 2));
+
+    let store = SqliteStore::open_existing(&database).expect("reopen store");
+    assert_eq!(table_count(&store, "request_receipts"), 1);
+
+    // Retrying the same retraction with a fresh Idempotency-Key hits the
+    // natural-key receipt and records the replayed answer under the new key.
+    let retry_key = IdempotencyRequest::from_canonical_json(
+        "late-retry-key".to_owned(),
+        br#"{"acknowledge_retraction":true,"dry_run":false,"label":"fresh-key"}"#,
+    );
+    let replayed = correct_import(
+        &services,
+        &caller,
+        ImportCorrectionRequest {
+            acknowledge_retraction: true,
+            dry_run: false,
+            target: ImportCorrectionTarget::Resolved(target),
+        },
+        Some(retry_key),
+        encode_outcome,
+    )
+    .await
+    .expect("retry with fresh key replays via natural key");
+    let IdempotentResponse::Replayed { status, body } = replayed else {
+        panic!("expected replayed natural-key receipt, got {replayed:?}");
+    };
+    assert_eq!(status, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid JSON receipt");
+    assert_eq!(parsed["affected"], 2);
+    assert_eq!(parsed["already_reversed"], 0);
+    assert_eq!(parsed["written"], 2);
+    assert_eq!(
+        table_count(&store, "request_receipts"),
+        2,
+        "natural-key replay with a fresh Idempotency-Key must persist the new key's receipt"
+    );
+
+    // Reusing that newly recorded key with a different body is now rejected.
+    let reused = correct_import(
+        &services,
+        &caller,
+        ImportCorrectionRequest {
+            acknowledge_retraction: false,
+            dry_run: true,
+            target: ImportCorrectionTarget::Resolved(target),
+        },
+        Some(IdempotencyRequest::from_canonical_json(
+            "late-retry-key".to_owned(),
+            br#"{"acknowledge_retraction":false,"dry_run":true,"label":"fresh-key"}"#,
+        )),
+        encode_outcome,
+    )
+    .await
+    .expect_err("reusing the recorded key with a different body must fail");
+    assert!(
+        matches!(reused, AppError::IdempotencyKeyReused { .. }),
+        "expected IdempotencyKeyReused, got {reused:?}"
+    );
+}

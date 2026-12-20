@@ -30,6 +30,8 @@ use uuid::Uuid;
 /// migration that adds a column or a table belongs here too**, in the same
 /// commit as the migration.
 fn rewind_later_migrations(conn: &rusqlite::Connection) {
+    conn.execute_batch("DROP TABLE request_receipts;")
+        .expect("remove version-28 request receipts table");
     conn.execute_batch(
         "ALTER TABLE issue_terms DROP COLUMN current_face_value; \
          ALTER TABLE issue_terms DROP COLUMN face_value_type;",

@@ -17,13 +17,14 @@ use crate::ports::{
     BrokerPortfolioSnapshotRecord, BrokerSyncTargets, BrokerVault, CategoryGroupView,
     CategoryRuleUpsert, CategoryRuleView, CategoryStore, CategoryView, ClassificationRuleStore,
     ClassificationRuleView, ContourView, ControlAssertionView, CustodyUpsert, CustodyView,
-    DecisionQuery, DecisionRecord, Declared, DeclinedAccountNameView, DocumentToKeep,
-    HeldImportRow, ImportCommitReceipt, ImportObservationView, ImportPlanReads, ImportQuestionView,
-    ImportSessionState, ImportSessionSummaryView, ImportSessionView, InstrumentDirectory,
-    InstrumentUpsert, InstrumentView, IssuedToken, JournalQuery, JournalSourceCategoryQuery,
-    NewImportQuestion, Principal, Recorded, RecordedEvent, Removal, Scope, SoleOwner, Store,
-    StoreTx, SyncRefusalFilter, SyncRefusalRecord, TokenAdmin, TokenView, TransactionalWork,
-    TxResult, UnresolvedAccountSourceView, UnresolvedAccountView,
+    DecisionEntry, DecisionQuery, DecisionRecord, Declared, DeclinedAccountNameView,
+    DocumentToKeep, HeldImportRow, ImportCommitReceipt, ImportObservationView, ImportPlanReads,
+    ImportQuestionView, ImportSessionState, ImportSessionSummaryView, ImportSessionView,
+    InstrumentDirectory, InstrumentUpsert, InstrumentView, IssuedToken, JournalQuery,
+    JournalSourceCategoryQuery, NewImportQuestion, Principal, Recorded, RecordedEvent, Removal,
+    RequestReceipt, Scope, SoleOwner, Store, StoreTx, SyncRefusalFilter, SyncRefusalRecord,
+    TokenAdmin, TokenView, TransactionalWork, TxResult, UnresolvedAccountSourceView,
+    UnresolvedAccountView,
 };
 use crate::ports::{
     AccruedInterestRow, CouponPeriodRow, Coverage, FxRow, IssueTermsRow, KeyRateRow,
@@ -58,6 +59,7 @@ use iaam_store::SqliteStore;
 use iaam_store::broker_access::{NewBrokerAccess, SoleOwner as StoredSoleOwner};
 use iaam_store::broker_operation_kinds::BrokerOperationKind;
 use iaam_store::categories::NewCategoryRule;
+use iaam_store::decisions::NewDecision;
 use iaam_store::documents::{
     BrokerCode, DocumentStored, NewDocument as StoredNewDocument,
     ReportFormat as StoredReportFormat,
@@ -76,6 +78,7 @@ use iaam_store::reference::{
     AccountScopeExclusionRecord, AccountTransferStatementRecord, AliasRecord, ContourRecord,
     Declared as StoredDeclared, InstrumentRecord,
 };
+use iaam_store::request_receipts::RequestReceipt as StoredRequestReceipt;
 use iaam_store::tokens::{TokenRecord, TokenScope};
 use time::Date;
 use uuid::Uuid;
@@ -267,6 +270,84 @@ impl StoreTx for TransactionHandle<'_> {
                     })
                     .collect()
             })
+            .map_err(store_error)
+    }
+
+    fn create_account(
+        &mut self,
+        owner: OwnerId,
+        account: AccountDetailView,
+    ) -> Result<AccountCreated, AppError> {
+        let record = account_detail_record(owner, account);
+        match self
+            .store
+            .create_account_within(&record)
+            .map_err(store_error)?
+        {
+            AccountCreation::Created(stored) => {
+                Ok(AccountCreated::Created(account_detail_view(stored)))
+            }
+            AccountCreation::Existing(stored) => {
+                Ok(AccountCreated::Existing(account_detail_view(stored)))
+            }
+        }
+    }
+
+    fn record_decision(&mut self, entry: DecisionEntry) -> Result<(), AppError> {
+        self.store
+            .record_decision_within(&NewDecision {
+                owner: entry.owner,
+                declared_by: entry.declared_by,
+                operation: &entry.operation,
+                subject: &entry.subject,
+                decision: &entry.decision,
+                undo: &entry.undo,
+            })
+            .map_err(store_error)
+    }
+
+    fn list_account_retractions(&mut self, owner: OwnerId) -> Result<Vec<AccountId>, AppError> {
+        self.store
+            .list_account_retractions(owner)
+            .map_err(store_error)
+    }
+
+    fn request_receipt(
+        &mut self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+    ) -> Result<Option<RequestReceipt>, AppError> {
+        self.store
+            .request_receipt(owner, route, key)
+            .map(|found| {
+                found.map(|receipt| RequestReceipt {
+                    request_hash: receipt.request_hash,
+                    response_status: receipt.response_status,
+                    response_body: receipt.response_body,
+                })
+            })
+            .map_err(store_error)
+    }
+
+    fn record_request_receipt(
+        &mut self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+        receipt: &RequestReceipt,
+    ) -> Result<(), AppError> {
+        self.store
+            .record_request_receipt_within(
+                owner,
+                route,
+                key,
+                &StoredRequestReceipt {
+                    request_hash: receipt.request_hash.clone(),
+                    response_status: receipt.response_status,
+                    response_body: receipt.response_body.clone(),
+                },
+            )
             .map_err(store_error)
     }
 
@@ -1518,25 +1599,6 @@ impl Store for SqliteAdapter {
                     institution: account.institution,
                 })
                 .map_err(store_error)
-        })
-        .await
-    }
-
-    async fn create_account(
-        &self,
-        owner: OwnerId,
-        account: AccountDetailView,
-    ) -> Result<AccountCreated, AppError> {
-        self.blocking(move |store| {
-            let record = account_detail_record(owner, account);
-            match store.create_account(&record).map_err(store_error)? {
-                AccountCreation::Created(stored) => {
-                    Ok(AccountCreated::Created(account_detail_view(stored)))
-                }
-                AccountCreation::Existing(stored) => {
-                    Ok(AccountCreated::Existing(account_detail_view(stored)))
-                }
-            }
         })
         .await
     }

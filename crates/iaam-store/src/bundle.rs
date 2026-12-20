@@ -1465,6 +1465,10 @@ pub const TABLE_DISPOSITIONS: &[(&str, TableDisposition)] = &[
     // See `TableDisposition::InstanceLocal` for why it stays behind when a
     // bundle moves (iaam-h0b8i.1.2).
     ("broker_egress", TableDisposition::InstanceLocal),
+    // HTTP retry receipts for routes without a natural key (ADR 0042 point 4):
+    // each row holds one response sent by this instance for a caller retrying
+    // after a lost response, not portfolio state to restore onto another one.
+    ("request_receipts", TableDisposition::InstanceLocal),
     // --- Credentials: must not travel in a file the owner copies between
     // machines (see the module doc above `Bundle`). ---
     ("api_tokens", TableDisposition::Credential),

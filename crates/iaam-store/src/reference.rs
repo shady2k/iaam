@@ -501,12 +501,24 @@ impl SqliteStore {
         &mut self,
         account: &AccountDetailRecord,
     ) -> Result<AccountCreation, StoreError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_immediate_transaction(|error| error, |store| store.create_account_within(account))
+    }
+
+    /// Create an account inside the caller's transaction, upserting by external
+    /// identity.
+    ///
+    /// Runs only inside `with_immediate_transaction`, so the account, its
+    /// aliases, its `decision_history` entry and any request receipt commit or
+    /// roll back together (ADR 0042 point 1).
+    pub fn create_account_within(
+        &mut self,
+        account: &AccountDetailRecord,
+    ) -> Result<AccountCreation, StoreError> {
+        self.require_transaction("create_account_within")?;
 
         if let Some(identity) = &account.identity {
-            let existing: Option<String> = transaction
+            let existing: Option<String> = self
+                .conn
                 .query_row(
                     "SELECT id FROM accounts
                      WHERE owner = ?1 AND provider = ?2 AND provider_account_id = ?3",
@@ -520,13 +532,12 @@ impl SqliteStore {
                 .optional()?;
             if let Some(id) = existing {
                 let id = AccountId(parse_uuid(&id, "account")?);
-                let stored = read_account_detail(&transaction, account.owner, id)?;
-                transaction.commit()?;
+                let stored = read_account_detail(&self.conn, account.owner, id)?;
                 return Ok(AccountCreation::Existing(stored));
             }
         }
 
-        transaction.execute(
+        self.conn.execute(
             "INSERT INTO accounts
                  (id, owner, title, institution, created_at,
                   provider, provider_account_id, cash_class,
@@ -553,7 +564,7 @@ impl SqliteStore {
             ],
         )?;
         for alias in &account.aliases {
-            transaction.execute(
+            self.conn.execute(
                 "INSERT INTO account_aliases (owner, account, value, valid_from, valid_to)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
@@ -565,8 +576,9 @@ impl SqliteStore {
                 ],
             )?;
         }
-        let stored = read_account_detail(&transaction, account.owner, account.id)?;
-        transaction.commit()?;
+        let stored = read_account_detail(&self.conn, account.owner, account.id)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::write_completed();
         Ok(AccountCreation::Created(stored))
     }
 
@@ -2124,7 +2136,7 @@ fn parse_principal(value: Option<&str>) -> Result<Option<PrincipalId>, StoreErro
 
 /// One account with its identity, class and aliases, read inside a transaction.
 fn read_account_detail(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &rusqlite::Connection,
     owner: OwnerId,
     id: AccountId,
 ) -> Result<AccountDetailRecord, StoreError> {

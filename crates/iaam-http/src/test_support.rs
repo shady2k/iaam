@@ -459,7 +459,7 @@ fn read_request_target_observed(
 
     let mut request = Vec::new();
     let mut buffer = [0_u8; 1024];
-    loop {
+    let header_end = loop {
         let read = stream.read(&mut buffer)?;
         if read == 0 {
             return Err(std::io::Error::new(
@@ -479,7 +479,7 @@ fn read_request_target_observed(
                     "loopback request headers exceed 64 KiB",
                 ));
             }
-            break;
+            break header_end;
         }
         if request.len() >= MAX_REQUEST_HEADERS {
             return Err(std::io::Error::new(
@@ -488,14 +488,36 @@ fn read_request_target_observed(
             ));
         }
         incomplete(request.len());
+    };
+    let headers = std::str::from_utf8(&request[..header_end]).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 request headers")
+    })?;
+    let content_length = headers
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body_read = request.len().saturating_sub(header_end);
+    while body_read < content_length {
+        let to_read = (content_length - body_read).min(buffer.len());
+        let read = stream.read(&mut buffer[..to_read])?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "loopback request ended before its declared body",
+            ));
+        }
+        body_read += read;
     }
-    let request_line = request
-        .split(|byte| *byte == b'\n')
-        .next()
-        .and_then(|line| std::str::from_utf8(line).ok())
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "missing request line")
-        })?;
+    let request_line = headers.lines().next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "missing request line")
+    })?;
     request_line
         .split_ascii_whitespace()
         .nth(1)
@@ -517,19 +539,21 @@ fn write_reply(
             return Ok(());
         }
     }
-    write!(stream, "HTTP/1.1 {} Test\r\n", reply.status)?;
-    for (name, value) in &reply.headers {
-        write!(stream, "{name}: {value}\r\n")?;
-    }
     let declared_length = match reply.ending {
         BodyEnding::Complete => reply.body.len(),
         BodyEnding::Truncated | BodyEnding::Stall => reply.body.len().saturating_add(1024),
     };
+    let mut frame = Vec::with_capacity(128 + reply.body.len());
+    write!(frame, "HTTP/1.1 {} Test\r\n", reply.status)?;
+    for (name, value) in &reply.headers {
+        write!(frame, "{name}: {value}\r\n")?;
+    }
     write!(
-        stream,
+        frame,
         "Content-Length: {declared_length}\r\nConnection: close\r\n\r\n"
     )?;
-    stream.write_all(&reply.body)?;
+    frame.extend_from_slice(&reply.body);
+    stream.write_all(&frame)?;
     stream.flush()?;
 
     match reply.ending {
@@ -838,5 +862,31 @@ mod tests {
         let dropped = std::panic::catch_unwind(AssertUnwindSafe(|| drop(server)));
 
         assert!(dropped.is_err(), "server thread failure was discarded");
+    }
+
+    #[test]
+    fn a_post_request_with_a_delayed_body_is_drained_without_resetting_the_connection() {
+        let server =
+            LoopbackServer::start([LoopbackReply::complete(200, "{}")]).expect("loopback server");
+        let mut stream = TcpStream::connect(server.address).expect("connect post request");
+        stream
+            .write_all(
+                b"POST /delayed-body HTTP/1.1\r\nHost: loopback\r\nContent-Length: 2\r\n\r\n",
+            )
+            .expect("write post headers");
+        thread::sleep(Duration::from_millis(20));
+        stream.write_all(b"{}").expect("write delayed post body");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("bound response read");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .expect("response completes without TCP RST");
+        assert!(
+            response.starts_with(b"HTTP/1.1 200 ") && response.ends_with(b"\r\n\r\n{}"),
+            "unexpected response: {}",
+            String::from_utf8_lossy(&response)
+        );
     }
 }

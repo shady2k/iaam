@@ -36,7 +36,11 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::AppServices;
 use crate::error::AppError;
-use crate::ports::{Principal, Recorded, StoreTx, TxResult};
+use crate::ports::{Principal, Recorded, RequestReceipt, StoreTx, TxResult};
+use crate::scenarios::accounts::{
+    IdempotencyRequest, IdempotentResponse, check_receipt, downcast_response,
+};
+use crate::scenarios::import_session::AccountDirectory;
 
 /// Parser version stamped on every correction fact.
 ///
@@ -52,6 +56,23 @@ pub const CORRECTION_PARSER_VERSION: &str = "correction/1";
 /// set that [`correct_import`] sweeps, so correcting an import twice would
 /// retract the corrections made the first time.
 pub const CORRECTION_CHANNEL: &str = "correction";
+
+/// Route key for `request_receipts` on import retractions.
+pub const CORRECT_IMPORT_ROUTE: &str = "POST /v1/corrections/imports";
+
+/// How a caller names the import to retract: either an already-resolved
+/// [`ImportTarget`] or a declared account reference, channel and optional
+/// label resolved against the owner's account directory inside the same
+/// transaction as the retraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportCorrectionTarget {
+    Resolved(ImportTarget),
+    Declared {
+        account: String,
+        channel: String,
+        label: Option<String>,
+    },
+}
 
 /// What the owner asks a correction to do to one event.
 ///
@@ -668,6 +689,15 @@ fn standing_rule_for(
     })
 }
 
+/// One import-retraction request: what to retract, whether it is a preview,
+/// and whether the caller acknowledged that retracted facts stop counting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportCorrectionRequest {
+    pub acknowledge_retraction: bool,
+    pub dry_run: bool,
+    pub target: ImportCorrectionTarget,
+}
+
 /// Retract every effective event one declared import left in the journal.
 ///
 /// The key is the declared import, because that is the handle a caller actually
@@ -693,41 +723,86 @@ fn standing_rule_for(
 /// this route has an extra journal-bound precondition because an arbitrary
 /// import target can include facts the agent did not submit. The distinction is
 /// evidence about the target, not a second scope grade.
-pub async fn correct_import(
+pub async fn correct_import<F>(
     services: &AppServices,
     principal: &Principal,
-    acknowledge_retraction: bool,
-    dry_run: bool,
-    target: ImportTarget,
-) -> Result<ImportCorrectionOutcome, AppError> {
+    request: ImportCorrectionRequest,
+    idempotency: Option<IdempotencyRequest>,
+    encode_receipt: F,
+) -> Result<IdempotentResponse<ImportCorrectionOutcome>, AppError>
+where
+    F: FnOnce(&ImportCorrectionOutcome) -> Result<(u16, String), AppError> + Send + 'static,
+{
     may_retract_an_import(principal)?;
-    if !dry_run {
-        acknowledged(acknowledge_retraction)?;
+    if !request.dry_run {
+        acknowledged(request.acknowledge_retraction)?;
     }
 
-    // One deliberate retraction is one transaction (ADR 0042 point 1), so the
-    // journal read, the `recorded_at` metadata read and the reversal append all
-    // observe the same snapshot.
+    // One deliberate retraction is one transaction (ADR 0042 points 1, 2 and 4):
+    // the retry receipt check, account directory resolution, journal read,
+    // `recorded_at` metadata read, reversal append and receipt write all
+    // observe and mutate the same snapshot.
     let principal = principal.clone();
     let result = services
         .store
         .transact(Box::new(move |tx: &mut dyn StoreTx| {
-            let outcome = correct_import_inside(tx, &principal, dry_run, target)?;
-            Ok(Box::new(outcome) as TxResult)
+            let response = correct_import_inside(
+                tx,
+                &principal,
+                request.dry_run,
+                request.target,
+                idempotency,
+                encode_receipt,
+            )?;
+            Ok(Box::new(response) as TxResult)
         }))
         .await?;
-    result
-        .downcast::<ImportCorrectionOutcome>()
-        .map(|outcome| *outcome)
-        .map_err(|_| AppError::Store("import correction returned an unexpected result".to_owned()))
+    downcast_response(result, "import correction returned an unexpected result")
 }
 
-fn correct_import_inside(
+fn correct_import_inside<F>(
     tx: &mut dyn StoreTx,
     principal: &Principal,
     dry_run: bool,
-    target: ImportTarget,
-) -> Result<ImportCorrectionOutcome, AppError> {
+    target: ImportCorrectionTarget,
+    idempotency: Option<IdempotencyRequest>,
+    encode_receipt: F,
+) -> Result<IdempotentResponse<ImportCorrectionOutcome>, AppError>
+where
+    F: FnOnce(&ImportCorrectionOutcome) -> Result<(u16, String), AppError>,
+{
+    if let Some(replayed) = check_receipt(
+        tx,
+        principal.owner,
+        CORRECT_IMPORT_ROUTE,
+        idempotency.as_ref(),
+    )? {
+        return Ok(IdempotentResponse::Replayed {
+            status: replayed.response_status,
+            body: replayed.response_body,
+        });
+    }
+
+    let target = match target {
+        ImportCorrectionTarget::Resolved(target) => target,
+        ImportCorrectionTarget::Declared {
+            account,
+            channel,
+            label,
+        } => {
+            let accounts = tx.list_account_details(principal.owner)?;
+            let resolved = AccountDirectory::from_accounts(accounts).resolve_declared(&account)?;
+            let source = SourceId::declared(principal.owner, resolved.id, &channel);
+            match label {
+                Some(label) => ImportTarget::Named {
+                    source,
+                    import: ImportId::declared(principal.owner, resolved.id, &channel, &label),
+                },
+                None => ImportTarget::Unnamed { source },
+            }
+        }
+    };
+
     let events = tx.load_events_through(principal.owner, time::Date::MAX)?;
 
     let (effective, targets, already_reversed) = {
@@ -785,48 +860,68 @@ fn correct_import_inside(
 
     let affected = targets.len();
     let preview = preview_for(&effective, &targets)?;
-    if dry_run || targets.is_empty() {
-        return Ok(ImportCorrectionOutcome {
+    if dry_run {
+        return Ok(IdempotentResponse::Executed(ImportCorrectionOutcome {
             source: target.source(),
             import: target.import(),
             affected,
             already_reversed,
             written: 0,
             preview,
-            dry_run,
-        });
+            dry_run: true,
+        }));
     }
 
-    let declared_by = PrincipalId(principal.token_id);
-    let candidates: Vec<Event> = targets
-        .iter()
-        .map(|target| reversal_for(target, declared_by))
-        .collect();
-    let candidates = checked_against_resolve(events, candidates)?;
-    let recorded =
-        crate::scenarios::ingest::append_checked_within(tx, candidates, IdentityScope::Source)?;
+    let (written, already_reversed) = if targets.is_empty() {
+        (0, already_reversed)
+    } else {
+        let declared_by = PrincipalId(principal.token_id);
+        let candidates: Vec<Event> = targets
+            .iter()
+            .map(|target| reversal_for(target, declared_by))
+            .collect();
+        let candidates = checked_against_resolve(events, candidates)?;
+        let recorded =
+            crate::scenarios::ingest::append_checked_within(tx, candidates, IdentityScope::Source)?;
 
-    let mut written = 0;
-    let mut already_reversed = already_reversed;
-    for outcome in recorded {
-        match outcome {
-            Recorded::Inserted { .. } => written += 1,
-            // The key is derived from the target, so an occupied one means this
-            // event was reversed before. `refuse_occupied_keys` has already
-            // ruled out the case where something else holds it.
-            Recorded::Duplicate { .. } => already_reversed += 1,
+        let mut written = 0;
+        let mut already_reversed = already_reversed;
+        for outcome in recorded {
+            match outcome {
+                Recorded::Inserted { .. } => written += 1,
+                // The key is derived from the target, so an occupied one means this
+                // event was reversed before. `refuse_occupied_keys` has already
+                // ruled out the case where something else holds it.
+                Recorded::Duplicate { .. } => already_reversed += 1,
+            }
         }
-    }
+        (written, already_reversed)
+    };
 
-    Ok(ImportCorrectionOutcome {
+    let outcome = ImportCorrectionOutcome {
         source: target.source(),
         import: target.import(),
         affected,
         already_reversed,
         written,
         preview,
-        dry_run,
-    })
+        dry_run: false,
+    };
+    if let Some(idempotency) = idempotency {
+        let (response_status, response_body) = encode_receipt(&outcome)?;
+        tx.record_request_receipt(
+            principal.owner,
+            CORRECT_IMPORT_ROUTE,
+            &idempotency.key,
+            &RequestReceipt {
+                request_hash: idempotency.request_hash,
+                response_status,
+                response_body,
+            },
+        )?;
+    }
+
+    Ok(IdempotentResponse::Executed(outcome))
 }
 
 /// A correction is two append-only facts: a reversal and, where requested, its

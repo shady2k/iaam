@@ -41,7 +41,9 @@ use iaam_app::scenarios::categories::{
 use iaam_app::scenarios::classification::{
     RuleBatchRow, create_rule, create_rules_batch, list_rules, recompute_history, retire_rule,
 };
-use iaam_app::scenarios::correction::{ImportTarget, correct_events};
+use iaam_app::scenarios::correction::{
+    ImportCorrectionOutcome, ImportCorrectionRequest, ImportCorrectionTarget, correct_events,
+};
 use iaam_app::scenarios::documents::{reparse_report, upload_report};
 use iaam_app::scenarios::import_session::{IntakeOutcome, SessionContents, submit_intake};
 use iaam_app::scenarios::ingest::RowOrigin;
@@ -879,6 +881,9 @@ pub async fn submit_corrections(
 #[utoipa::path(
     post,
     path = "/v1/corrections/imports",
+    params(
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional client-chosen key making retries safe: repeating the same key with the same body returns the first response without writing again; reusing it with a different body is refused with 409 idempotency_key_reused")
+    ),
     description = "Retract one import: the rows submitted under the account, \
                    channel and label named here. Other imports through the same \
                    account and channel, under other labels, keep counting. A \
@@ -898,8 +903,8 @@ pub async fn submit_corrections(
     responses(
         (status = 200, description = "What the correction retracted", body = ImportCorrectionDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
-        (status = 409, description = "A correction key is held by an unrelated event", body = ApiError),
-        (status = 422, description = "Invalid source, the acknowledgement is missing, or this import is not the caller's to retract", body = ApiError),
+        (status = 409, description = "A correction key is held by an unrelated event, or the Idempotency-Key was already used on this route with a different request body (code `idempotency_key_reused`)", body = ApiError),
+        (status = 422, description = "Invalid source, invalid Idempotency-Key header, the acknowledgement is missing, or this import is not the caller's to retract", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError)
     ),
@@ -908,8 +913,9 @@ pub async fn submit_corrections(
 pub async fn correct_import(
     State(state): State<ServerState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     ApiBytes(body): ApiBytes,
-) -> Result<Json<ImportCorrectionDto>, ApiFailure> {
+) -> Result<Response, ApiFailure> {
     // Only the floor is checked here. What an agent may retract depends on what
     // the journal says it declared, and the transport has no journal: the
     // scenario decides it against the same read the reversal is computed from.
@@ -919,23 +925,44 @@ pub async fn correct_import(
     let request: CorrectImportRequest = serde_json::from_slice(&body).map_err(|error| {
         invalid_field("body", "import correction JSON object", error.to_string())
     })?;
-    let account = declared_account(&state, &principal, &request.source)
-        .await?
-        .id;
-    let source = declared_source(principal.owner, account, &request.source)?;
-    let target = match declared_import(principal.owner, account, &request.source)? {
-        Some(import) => ImportTarget::Named { source, import },
-        None => ImportTarget::Unnamed { source },
-    };
-    let outcome = iaam_app::scenarios::correction::correct_import(
+    let idempotency = idempotency_request(&headers, &request)?;
+    let channel = declared_channel(&request.source)?.to_owned();
+    let label = declared_label("source.label", request.source.label.as_deref())?.map(str::to_owned);
+    let response = iaam_app::scenarios::correction::correct_import(
         &state.services,
         &principal,
-        request.acknowledge_retraction,
-        request.dry_run,
-        target,
+        ImportCorrectionRequest {
+            acknowledge_retraction: request.acknowledge_retraction,
+            dry_run: request.dry_run,
+            target: ImportCorrectionTarget::Declared {
+                account: request.source.account,
+                channel,
+                label,
+            },
+        },
+        idempotency,
+        encode_import_correction,
     )
     .await?;
-    Ok(Json(ImportCorrectionDto::from_domain(outcome)))
+    let (status, body) = match response {
+        IdempotentResponse::Executed(outcome) => encode_import_correction(&outcome)?,
+        IdempotentResponse::Replayed { status, body } => (status, body),
+    };
+    let status = StatusCode::from_u16(status).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::simple("store_unavailable", "stored receipt status is invalid"),
+        )
+    })?;
+    Ok(json_response(status, body))
+}
+
+fn encode_import_correction(
+    outcome: &ImportCorrectionOutcome,
+) -> Result<(u16, String), iaam_app::error::AppError> {
+    let body = serde_json::to_string(&ImportCorrectionDto::from_domain(outcome.clone()))
+        .map_err(|error| iaam_app::error::AppError::Store(error.to_string()))?;
+    Ok((StatusCode::OK.as_u16(), body))
 }
 
 /// Reconciliation statuses with grounds and assertion outcomes.

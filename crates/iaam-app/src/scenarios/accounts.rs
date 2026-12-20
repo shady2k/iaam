@@ -205,7 +205,7 @@ where
     )
 }
 
-fn check_receipt(
+pub(crate) fn check_receipt(
     tx: &mut dyn StoreTx,
     owner: iaam_core::ids::OwnerId,
     route: &str,
@@ -245,7 +245,7 @@ fn create_and_record_decision(
     Ok(created)
 }
 
-fn downcast_response<T: 'static>(
+pub(crate) fn downcast_response<T: 'static>(
     result: TxResult,
     unexpected: &'static str,
 ) -> Result<IdempotentResponse<T>, AppError> {

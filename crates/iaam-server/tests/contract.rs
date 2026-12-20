@@ -40519,7 +40519,11 @@ async fn create_account_routes_document_idempotency_key_and_conflict_in_openapi(
     let harness = empty_owner_harness().await;
     let (status, spec) = call(&harness.router, get("/v1/openapi.json", None)).await;
     assert_eq!(status, StatusCode::OK);
-    for path in ["/v1/accounts", "/v1/accounts/batch"] {
+    for path in [
+        "/v1/accounts",
+        "/v1/accounts/batch",
+        "/v1/corrections/imports",
+    ] {
         let operation = &spec["paths"][path]["post"];
         let has_header = operation["parameters"]
             .as_array()
@@ -40535,4 +40539,136 @@ async fn create_account_routes_document_idempotency_key_and_conflict_in_openapi(
             "{path} must document 409 idempotency_key_reused: {operation}"
         );
     }
+}
+
+#[tokio::test]
+async fn correct_import_with_idempotency_key_replays_first_response_and_rejects_different_body() {
+    let (harness, path) = harness_on_disk().await;
+    seed_correctable_deposit(&harness, "file", "idem-imp-a", "100.00").await;
+    seed_correctable_deposit(&harness, "file", "idem-imp-b", "200.00").await;
+
+    let first_body = json!({
+        "acknowledge_retraction": true,
+        "source": { "account": harness.account.inner(), "channel": "file" }
+    });
+    let first_req = Request::builder()
+        .uri("/v1/corrections/imports")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "import-corr-key-1")
+        .body(Body::from(first_body.to_string()))
+        .expect("request");
+    let (status, first) = call(&harness.router, first_req).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["affected"], 2);
+    assert_eq!(first["already_reversed"], 0);
+    assert_eq!(first["written"], 2);
+
+    let events_after_first = journal_of(&path, harness.owner).len();
+
+    // Retry with semantically identical JSON (explicit default dry_run=false and
+    // label=null): must return the exact first response and write nothing.
+    let retry_body = json!({
+        "source": { "channel": "file", "account": harness.account.inner(), "label": null },
+        "dry_run": false,
+        "acknowledge_retraction": true
+    });
+    let retry_req = Request::builder()
+        .uri("/v1/corrections/imports")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "  import-corr-key-1  ")
+        .body(Body::from(retry_body.to_string()))
+        .expect("request");
+    let (status, replayed) = call(&harness.router, retry_req).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(
+        replayed, first,
+        "retry with Idempotency-Key must replay the exact first response"
+    );
+    assert_eq!(
+        journal_of(&path, harness.owner).len(),
+        events_after_first,
+        "replay must not write additional events"
+    );
+
+    // Same key, different body (dry_run=true): must fail with 409 idempotency_key_reused.
+    let conflict_body = json!({
+        "acknowledge_retraction": false,
+        "dry_run": true,
+        "source": { "account": harness.account.inner(), "channel": "file" }
+    });
+    let conflict_req = Request::builder()
+        .uri("/v1/corrections/imports")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "import-corr-key-1")
+        .body(Body::from(conflict_body.to_string()))
+        .expect("request");
+    let (status, conflict) = call(&harness.router, conflict_req).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency_key_reused", "{conflict}");
+
+    // Agent retracting its own named import with Idempotency-Key: retry returns
+    // the exact first 200 OK instead of 422 "rows are no longer effective".
+    let mine = declare_import(
+        &harness,
+        &harness.agent_token,
+        "agent-idem-aug",
+        "agent-idem-row",
+    )
+    .await;
+    let agent_body = json!({
+        "acknowledge_retraction": true,
+        "source": mine
+    });
+    let agent_first_req = Request::builder()
+        .uri("/v1/corrections/imports")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.agent_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "agent-import-corr-key-1")
+        .body(Body::from(agent_body.to_string()))
+        .expect("request");
+    let (status, agent_first) = call(&harness.router, agent_first_req).await;
+    assert_eq!(status, StatusCode::OK, "{agent_first}");
+    assert_eq!(agent_first["written"], 1);
+    let events_after_agent = journal_of(&path, harness.owner).len();
+
+    let agent_retry_req = Request::builder()
+        .uri("/v1/corrections/imports")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.agent_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "agent-import-corr-key-1")
+        .body(Body::from(agent_body.to_string()))
+        .expect("request");
+    let (status, agent_replayed) = call(&harness.router, agent_retry_req).await;
+    assert_eq!(status, StatusCode::OK, "{agent_replayed}");
+    assert_eq!(
+        agent_replayed, agent_first,
+        "agent retry with Idempotency-Key must replay first 200 instead of 422"
+    );
+    assert_eq!(
+        journal_of(&path, harness.owner).len(),
+        events_after_agent,
+        "agent replay must write nothing"
+    );
+
+    // Blank Idempotency-Key header is refused with 422.
+    let blank_req = Request::builder()
+        .uri("/v1/corrections/imports")
+        .method("POST")
+        .header("Authorization", format!("Bearer {}", harness.owner_token))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "   ")
+        .body(Body::from(first_body.to_string()))
+        .expect("request");
+    let (status, blank) = call(&harness.router, blank_req).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{blank}");
+
+    let _ = std::fs::remove_file(&path);
 }

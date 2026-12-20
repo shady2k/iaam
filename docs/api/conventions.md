@@ -1301,6 +1301,7 @@ the transport to match on a retry. Those routes accept an optional
 |---|---|---|---|---|
 | `POST /v1/accounts` | `(owner, route, key)` | stored status (`201` or `200`) and JSON body, no write and no extra decision row | `409` `idempotency_key_reused`, no write | stores no receipt |
 | `POST /v1/accounts/batch` | `(owner, route, key)` | stored `200` and JSON body, no write and no extra decision row | `409` `idempotency_key_reused`, no write | stores no receipt |
+| `POST /v1/corrections/imports` | `(owner, route, key)` | stored `200` and JSON body (including original `affected`, `written` and `preview`), no write | `409` `idempotency_key_reused`, no write | stores no receipt (`dry_run: true` also writes no receipt) |
 
 - **Header shape.** Optional; at most one non-empty UTF-8 value (surrounding
   whitespace is trimmed). Duplicate, blank, or non-UTF-8 values are refused
@@ -1317,8 +1318,10 @@ the transport to match on a retry. Those routes accept an optional
   stores no receipt.
 - **Without the header.** Behaviour is unchanged aside from atomicity:
   `POST /v1/accounts` deduplicates only on `(provider, provider_account_id)`
-  when supplied, and `POST /v1/accounts/batch` resolves repeated external
-  identities within the same transaction.
+  when supplied, `POST /v1/accounts/batch` resolves repeated external
+  identities within the same transaction, and `POST /v1/corrections/imports`
+  keeps its non-keyed repeat semantics (owners see `affected: 0, already_reversed: N, written: 0`;
+  agents are refused under condition 3).
 - **Scope.** Receipts are instance-local (not carried in bundles) and keyed by
   `(owner, route, key)`, so using the same key on `POST /v1/accounts` and
   `POST /v1/accounts/batch` does not collide.

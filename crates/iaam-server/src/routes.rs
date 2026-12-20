@@ -47,7 +47,7 @@ use iaam_app::scenarios::correction::{
 use iaam_app::scenarios::documents::{reparse_report, upload_report};
 use iaam_app::scenarios::import_session::{IntakeOutcome, SessionContents, submit_intake};
 use iaam_app::scenarios::ingest::RowOrigin;
-use iaam_app::scenarios::ingest::{submit_journal_events, submit_operations};
+use iaam_app::scenarios::ingest::{SubmissionRoute, submit_journal_events, submit_operations};
 use iaam_app::scenarios::journal::{
     DeclaredSource, JournalAggregateGroupBy, JournalAggregateQuery, JournalReadQuery,
     aggregate_journal, list_journal_source_categories, read_journal, read_operation_history,
@@ -5276,6 +5276,7 @@ fn contour_version_dto(contour: &ContourView, created: bool) -> ContourVersionDt
         (status = 200, description = "Verdict for each operation", body = Vec<VerdictDto>),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
+        (status = 409, description = "The Idempotency-Key is already held by a different command (code `idempotency_key_reused`)", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError),
         (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError),
         (status = 422, description = "Request could not be read", body = ApiError)
@@ -5356,13 +5357,14 @@ pub async fn ingest_operations(
     }
 
     let domain: Vec<Intake> = accepted.iter().map(|(_, intake)| intake.clone()).collect();
+    let source_declared = declared.is_some();
     let outcomes = submit_intake(
         &state.services,
         &principal,
         declared.map(|(_, account)| account),
-        source,
-        import,
+        RowOrigin { source, import },
         &domain,
+        SubmissionRoute::new("POST /v1/ingest/operations", source_declared),
     )
     .await?;
     for ((row, _), outcome) in accepted.iter().zip(outcomes.iter()) {
@@ -6461,6 +6463,7 @@ fn session_contents_dto(
         (status = 200, description = "Verdict for each fact", body = Vec<VerdictDto>),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
+        (status = 409, description = "The Idempotency-Key is already held by a different command (code `idempotency_key_reused`)", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError),
         (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError),
         (status = 422, description = "Request could not be read, or a fact names an account the declaration does not", body = ApiError)
@@ -6528,8 +6531,16 @@ pub async fn ingest_journal_events(
 
     let domain: Vec<SubmittedJournalEvent> =
         accepted.iter().map(|(_, event)| event.clone()).collect();
-    let outcomes =
-        submit_journal_events(&state.services, &principal, source, import, &domain).await?;
+    let source_declared = declared.is_some();
+    let outcomes = submit_journal_events(
+        &state.services,
+        &principal,
+        source,
+        import,
+        &domain,
+        source_declared,
+    )
+    .await?;
     for ((row, _), verdict) in accepted.iter().zip(outcomes.iter()) {
         verdicts.push(VerdictDto::from_domain(*row, verdict));
     }
@@ -6643,6 +6654,7 @@ pub struct IngestCsvParams {
     responses(
         (status = 200, description = "Verdict for each row", body = Vec<VerdictDto>),
         (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 409, description = "The Idempotency-Key is already held by a different command (code `idempotency_key_reused`)", body = ApiError),
         (status = 422, description = "The label names an import it cannot mean", body = ApiError)
     ),
     security(("bearer" = []))
@@ -6700,6 +6712,7 @@ pub async fn ingest_csv(
         &principal,
         &ParserVersion(iaam_app::ingest::csv_source::PARSER_VERSION.to_owned()),
         &domain,
+        SubmissionRoute::new("POST /v1/ingest/csv", true),
     )
     .await?;
     for ((row, _, _), verdict) in accepted.iter().zip(outcomes.iter()) {

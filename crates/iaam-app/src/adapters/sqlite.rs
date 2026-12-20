@@ -28,8 +28,8 @@ use crate::ports::{
 };
 use crate::ports::{
     AccruedInterestRow, CouponPeriodRow, Coverage, FxRow, IssueTermsRow, KeyRateRow,
-    OfferWindowRow, PriceRow, PrincipalRepaymentRow, RunHandle, RunOutcome, ScheduleSnapshotRow,
-    SeriesKey, SnapshotOutcome,
+    OfferWindowRow, PriceRow, PrincipalRepaymentRow, RunHandle, RunOutcome,
+    ScheduleCompletenessRow, ScheduleSnapshotRow, SeriesKey, SnapshotOutcome, StoredSnapshot,
 };
 use crate::tokens::{hash_token, secret_hex};
 use async_trait::async_trait;
@@ -378,6 +378,14 @@ impl StoreTx for TransactionHandle<'_> {
         self.store
             .event_recorded_at(owner, events)
             .map_err(store_error)
+    }
+
+    fn event(
+        &mut self,
+        owner: OwnerId,
+        id: iaam_core::ids::EventId,
+    ) -> Result<Option<Event>, AppError> {
+        self.store.event_by_id(owner, id).map_err(store_error)
     }
 
     fn load_events(&mut self, owner: OwnerId) -> Result<Vec<Event>, AppError> {
@@ -826,6 +834,60 @@ impl StoreTx for TransactionHandle<'_> {
     ) -> Result<std::collections::BTreeMap<String, String>, AppError> {
         self.store
             .market_source_codes(source_id, domain)
+            .map_err(store_error)
+    }
+
+    fn schedule_at_or_before(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<StoredSnapshot>, AppError> {
+        self.store
+            .schedule_at_or_before(instrument_id, source_id, knowledge_as_of)
+            .map_err(store_error)
+    }
+
+    fn schedule_completeness(
+        &mut self,
+        snapshot_id: &str,
+    ) -> Result<Option<ScheduleCompletenessRow>, AppError> {
+        self.store
+            .schedule_completeness(snapshot_id)
+            .map_err(store_error)
+    }
+
+    fn issue_terms_at_or_before(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError> {
+        self.store
+            .issue_terms_at_or_before(instrument_id, source_id, knowledge_as_of)
+            .map_err(store_error)
+    }
+
+    fn issue_terms_latest_face_value_type(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<String>, AppError> {
+        self.store
+            .issue_terms_latest_face_value_type(instrument_id, source_id, knowledge_as_of)
+            .map_err(store_error)
+    }
+
+    fn issue_terms_at_or_before_as_of(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        as_of: Option<&str>,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError> {
+        self.store
+            .issue_terms_at_or_before_as_of(instrument_id, source_id, as_of, knowledge_as_of)
             .map_err(store_error)
     }
 

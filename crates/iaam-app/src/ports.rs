@@ -52,8 +52,8 @@ pub use iaam_store::reference::{BrokerSyncTarget, BrokerSyncTargets};
 /// prices, and the outcome of writing them. Store vocabulary, as the market
 /// rows above.
 pub use iaam_store::schedule::{
-    CouponPeriodRow, IssueTermsRow, OfferWindowRow, PrincipalRepaymentRow, ScheduleSnapshotRow,
-    SnapshotOutcome,
+    CouponPeriodRow, IssueTermsRow, OfferWindowRow, PrincipalRepaymentRow, ScheduleCompletenessRow,
+    ScheduleSnapshotRow, SnapshotOutcome, StoredSnapshot,
 };
 pub use iaam_store::sync_refusals::{SyncRefusalFilter, SyncRefusalRecord};
 use serde::{Deserialize, Serialize};
@@ -153,6 +153,15 @@ pub trait StoreTx {
         owner: OwnerId,
         through: Date,
     ) -> Result<Vec<Event>, AppError>;
+
+    /// One event of `owner` by identifier, read inside the caller's
+    /// transaction — what a duplicate candidate is compared with to tell a
+    /// retry of the same command from another command holding its key.
+    fn event(
+        &mut self,
+        owner: OwnerId,
+        id: iaam_core::ids::EventId,
+    ) -> Result<Option<Event>, AppError>;
 
     /// Database-local `recorded_at` RFC 3339 stamps for the named events of
     /// `owner`, read on the same transaction without hydrating event bodies.
@@ -534,6 +543,51 @@ pub trait StoreTx {
         source_id: &str,
         domain: &str,
     ) -> Result<std::collections::BTreeMap<String, String>, AppError>;
+
+    /// The last complete payment schedule no later than `knowledge_as_of`,
+    /// read inside the caller's transaction.
+    fn schedule_at_or_before(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<StoredSnapshot>, AppError>;
+
+    /// The saved completeness verdict for a schedule snapshot, read inside
+    /// the caller's transaction.
+    fn schedule_completeness(
+        &mut self,
+        snapshot_id: &str,
+    ) -> Result<Option<ScheduleCompletenessRow>, AppError>;
+
+    /// The latest issue terms no later than `knowledge_as_of`, read inside
+    /// the caller's transaction.
+    fn issue_terms_at_or_before(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError>;
+
+    /// The latest non-null face value type no later than `knowledge_as_of`,
+    /// read inside the caller's transaction.
+    fn issue_terms_latest_face_value_type(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<String>, AppError>;
+
+    /// The latest issue terms carrying a current face value effective on or
+    /// before `as_of` and known no later than `knowledge_as_of`, read inside
+    /// the caller's transaction.
+    fn issue_terms_at_or_before_as_of(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        as_of: Option<&str>,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError>;
 
     /// Write the payment schedule snapshot inside the caller's transaction.
     fn record_schedule_snapshot(

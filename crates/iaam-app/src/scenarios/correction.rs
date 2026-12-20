@@ -588,31 +588,7 @@ fn same_correction_identity(candidate: &Event, existing: &Event) -> bool {
 /// the date and the source's time of day, which a caller can change while
 /// keeping the same key.
 fn same_command(candidate: &Event, existing: &Event) -> bool {
-    let mut normalized = candidate.clone();
-    normalized.id = existing.id;
-    let stated = normalized.order;
-    normalized.order = stated.source_time().map_or_else(
-        || EffectiveOrder::new(stated.date(), existing.order.sequence()),
-        |source_time| {
-            EffectiveOrder::with_source_time(stated.date(), source_time, existing.order.sequence())
-        },
-    );
-    normalized.provenance = normalized.provenance.without_declared_by();
-    let mut existing = existing.clone();
-    existing.provenance = existing.provenance.without_declared_by();
-    // A transfer's link identifier is generated per attempt, not stated by the
-    // command: two corrections of the same row name the same transfer.
-    if let (
-        EventKind::CashTransfer { transfer_id, .. },
-        EventKind::CashTransfer {
-            transfer_id: existing_transfer,
-            ..
-        },
-    ) = (&mut normalized.kind, &existing.kind)
-    {
-        *transfer_id = *existing_transfer;
-    }
-    normalized == existing
+    candidate.records_same_command(existing)
 }
 
 /// The standing rule behind each corrected row, in the order they were asked for.

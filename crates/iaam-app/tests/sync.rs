@@ -226,10 +226,10 @@ fn services_at(today: Date) -> AppServices {
 /// before the wrap; custody places no longer are — `seed_custody` goes
 /// through `InstrumentDirectory::record_custody_place` on the returned
 /// `AppServices` instead.
-fn services_with(today: Date, setup: impl FnOnce(&SqliteStore)) -> AppServices {
-    let store =
+fn services_with(today: Date, setup: impl FnOnce(&mut SqliteStore)) -> AppServices {
+    let mut store =
         SqliteStore::open_in_memory().unwrap_or_else(|error| panic!("memory store: {error}"));
-    setup(&store);
+    setup(&mut store);
     let adapter = Arc::new(SqliteAdapter::new(store));
     let mut services = AppServices::new(
         adapter.clone(),
@@ -3927,57 +3927,54 @@ async fn a_partial_bond_repayment_preserves_quantity_and_is_recorded_only_once()
     let services = services_with(date!(2026 - 03 - 31), |store| {
         seed_account(store, owner, account, "Main");
         seed_instrument(store, instrument, "INVENTEDAMORTISINGBOND");
-    });
-    let mut store = services.market_store.lock().await;
-    seed_instrument(&store, instrument, "INVENTEDAMORTISINGBOND");
-    let snapshot = store
-        .record_schedule_snapshot(
-            &iaam_store::schedule::ScheduleSnapshotRow {
+        let snapshot = store
+            .record_schedule_snapshot(
+                &iaam_store::schedule::ScheduleSnapshotRow {
+                    instrument_id: instrument.inner().to_string(),
+                    source_id: "moex-iss".to_owned(),
+                    observed_at: "2026-03-01T00:00:00Z".to_owned(),
+                    content_hash: "invented-amortising-bond-schedule".to_owned(),
+                },
+                &[],
+                &[
+                    iaam_store::schedule::PrincipalRepaymentRow {
+                        repayment_date: "2026-03-15".to_owned(),
+                        share_percent: "20".to_owned(),
+                        source_kind: "maturity".to_owned(),
+                        source_entry_id: Some("invented-first-repayment".to_owned()),
+                    },
+                    iaam_store::schedule::PrincipalRepaymentRow {
+                        repayment_date: "2026-12-15".to_owned(),
+                        share_percent: "80".to_owned(),
+                        source_kind: "maturity".to_owned(),
+                        source_entry_id: Some("invented-final-repayment".to_owned()),
+                    },
+                ],
+                &[],
+            )
+            .expect("invented repayment schedule");
+        store
+            .record_schedule_completeness(&snapshot.snapshot_id, true, true, None, &[0])
+            .expect("validated invented schedule");
+        store
+            .record_issue_terms(&iaam_store::schedule::IssueTermsRow {
                 instrument_id: instrument.inner().to_string(),
                 source_id: "moex-iss".to_owned(),
                 observed_at: "2026-03-01T00:00:00Z".to_owned(),
-                content_hash: "invented-amortising-bond-schedule".to_owned(),
-            },
-            &[],
-            &[
-                iaam_store::schedule::PrincipalRepaymentRow {
-                    repayment_date: "2026-03-15".to_owned(),
-                    share_percent: "20".to_owned(),
-                    source_kind: "maturity".to_owned(),
-                    source_entry_id: Some("invented-first-repayment".to_owned()),
-                },
-                iaam_store::schedule::PrincipalRepaymentRow {
-                    repayment_date: "2026-12-15".to_owned(),
-                    share_percent: "80".to_owned(),
-                    source_kind: "maturity".to_owned(),
-                    source_entry_id: Some("invented-final-repayment".to_owned()),
-                },
-            ],
-            &[],
-        )
-        .expect("invented repayment schedule");
-    store
-        .record_schedule_completeness(&snapshot.snapshot_id, true, true, None, &[0])
-        .expect("validated invented schedule");
-    store
-        .record_issue_terms(&iaam_store::schedule::IssueTermsRow {
-            instrument_id: instrument.inner().to_string(),
-            source_id: "moex-iss".to_owned(),
-            observed_at: "2026-03-01T00:00:00Z".to_owned(),
-            effective_from: Some("2026-03-01".to_owned()),
-            maturity_date: Some("2026-12-15".to_owned()),
-            initial_face_value: Some("1000".to_owned()),
-            current_face_value: None,
-            face_value_type: None,
-            face_currency_code: Some("RUB".to_owned()),
-            coupon_periods_per_year: None,
-            day_count: None,
-            calendar: None,
-            default_declared: false,
-            default_technical: false,
-        })
-        .expect("invented initial principal");
-    drop(store);
+                effective_from: Some("2026-03-01".to_owned()),
+                maturity_date: Some("2026-12-15".to_owned()),
+                initial_face_value: Some("1000".to_owned()),
+                current_face_value: None,
+                face_value_type: None,
+                face_currency_code: Some("RUB".to_owned()),
+                coupon_periods_per_year: None,
+                day_count: None,
+                calendar: None,
+                default_declared: false,
+                default_technical: false,
+            })
+            .expect("invented initial principal");
+    });
     seed_redemption_history(
         &services,
         owner,
@@ -4049,6 +4046,7 @@ async fn a_partial_bond_repayment_preserves_quantity_and_is_recorded_only_once()
                     principal_returned_per_unit,
                     compensation,
                     effective_date,
+                    basis_allocation,
                     ..
                 },
         } => {
@@ -4063,6 +4061,16 @@ async fn a_partial_bond_repayment_preserves_quantity_and_is_recorded_only_once()
             assert_eq!(compensation.amount().raw(), 40_000);
             assert_eq!(compensation.currency(), CurrencyCode::Rub);
             assert_eq!(*effective_date, date!(2026 - 03 - 15));
+            match basis_allocation {
+                iaam_core::event::allocation::BasisAllocation::Known { share, .. } => {
+                    assert_eq!(
+                        share.inner(),
+                        Dec::new(rust_decimal::Decimal::new(2, 1)),
+                        "the schedule seeded on the main connection yields share 0.2"
+                    );
+                }
+                other => panic!("schedule read outside the transaction: {other:?}"),
+            }
         }
         other => panic!("expected partial redemption, got {other:?}"),
     }

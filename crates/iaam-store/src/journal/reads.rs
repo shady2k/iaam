@@ -50,6 +50,18 @@ impl SqliteStore {
         load_owner_events(&self.conn, owner)
     }
 
+    /// One event of `owner` by identifier, or `None` when it is absent or
+    /// belongs to another owner (the same indistinguishable answer as the
+    /// journal routes, §14).
+    pub fn event_by_id(&self, owner: OwnerId, id: EventId) -> Result<Option<Event>, StoreError> {
+        let ids = event_ids(
+            &self.conn,
+            "SELECT id FROM events WHERE owner = ?1 AND id = ?2",
+            params![owner.inner().to_string(), id.inner().to_string()],
+        )?;
+        Ok(hydrate(&self.conn, &ids)?.pop())
+    }
+
     /// Owner ledger through and including the date. The report-date slice
     /// is assembled by the wrapper: the event core does not filter by date (§6.1).
     pub fn load_events_through(

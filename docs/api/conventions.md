@@ -1257,6 +1257,7 @@ The import routes recognise a repeat by a natural key rather than by a header:
 | `POST /v1/import-sessions/{session}/questions/{question}/answer` | the session and the question | `200` with the first answer | `409` `already_exists` — «answered by another request» |
 | `POST /v1/import-sessions/{session}/answers` | the session and each question in the batch | `200`, with the first answer in that question's own element | `200` — the whole batch has one status, so a conflict is reported in the element it belongs to, as `already_exists` |
 | `POST /v1/import-sessions/{session}/commit` | the session and the command: the revision the caller stated (`null` for a blind commit) and whether it accepted a control mismatch | `200` with the first answer | falls through to the session's state, which a committed session answers `404` `not_found` for |
+| `POST /v1/corrections/imports` | the resolved import target (account, channel, optional label) and its retracted row set, scoped to the caller's authority | `200` with the first answer (including original `affected`, `written` and `preview`), no write | `dry_run: true` previews the current journal; another caller without authority (e.g. an agent on an owner's or another agent's retraction) falls through to normal authorization (`422`) |
 
 **«The same request» is a meaning, not a byte count.** A row stored by an
 earlier build without a field that now carries `#[serde(default)]` is the same
@@ -1301,6 +1302,7 @@ the transport to match on a retry. Those routes accept an optional
 |---|---|---|---|---|
 | `POST /v1/accounts` | `(owner, route, key)` | stored status (`201` or `200`) and JSON body, no write and no extra decision row | `409` `idempotency_key_reused`, no write | stores no receipt |
 | `POST /v1/accounts/batch` | `(owner, route, key)` | stored `200` and JSON body, no write and no extra decision row | `409` `idempotency_key_reused`, no write | stores no receipt |
+| `POST /v1/corrections/imports` | `(owner, caller authority, route, key)` | stored `200` and JSON body (including original `affected`, `written` and `preview`), no write | `409` `idempotency_key_reused` (checked before body validation), no write | stores no receipt (`dry_run: true` also writes no receipt) |
 
 - **Header shape.** Optional; at most one non-empty UTF-8 value (surrounding
   whitespace is trimmed). Duplicate, blank, or non-UTF-8 values are refused
@@ -1315,10 +1317,16 @@ the transport to match on a retry. Those routes accept an optional
   `POST /v1/accounts/batch`, per-row validation errors stay `rejected` inside
   the `200` array, whereas any store failure rolls back the entire batch and
   stores no receipt.
-- **Without the header.** Behaviour is unchanged aside from atomicity:
-  `POST /v1/accounts` deduplicates only on `(provider, provider_account_id)`
-  when supplied, and `POST /v1/accounts/batch` resolves repeated external
-  identities within the same transaction.
+- **Without the header.** `POST /v1/accounts` deduplicates only on
+  `(provider, provider_account_id)` when supplied, `POST /v1/accounts/batch`
+  resolves repeated external identities within the same transaction, and
+  `POST /v1/corrections/imports` recognises an identical non-`dry_run` retry by
+  its natural key (see §11 above), returning the first `200` response without
+  writing again for the caller that committed the retraction (while refusing
+  other callers under the normal authorization rules).
 - **Scope.** Receipts are instance-local (not carried in bundles) and keyed by
   `(owner, route, key)`, so using the same key on `POST /v1/accounts` and
-  `POST /v1/accounts/batch` does not collide.
+  `POST /v1/accounts/batch` does not collide. On `POST /v1/corrections/imports`,
+  receipts are additionally scoped by caller authority (all owner tokens share
+  the owner scope, while each agent token is isolated to its own token identity)
+  so an agent cannot read an owner's or another agent's stored response.

@@ -243,23 +243,230 @@ pub fn schedule_from_store(
     currencies: &BTreeMap<String, String>,
     currency_roles: Option<iaam_core::instrument::CurrencyRoles>,
 ) -> Result<Option<(iaam_core::bond::BondSchedule, String)>, AppError> {
+    schedule_from_source(
+        store,
+        instrument,
+        coordinate,
+        offer_kinds,
+        currencies,
+        currency_roles,
+    )
+}
+
+/// Builds the same schedule from reads inside the caller's transaction.
+///
+/// Journal fact acceptance runs inside the write transaction (ADR 0042 point
+/// 1), and its schedule read must see the state that transaction writes
+/// (point 2), never the separate market connection.
+pub fn schedule_from_tx(
+    tx: &mut dyn crate::ports::StoreTx,
+    instrument: InstrumentId,
+    coordinate: ScheduleCoordinate<'_>,
+    offer_kinds: &BTreeMap<String, String>,
+    currencies: &BTreeMap<String, String>,
+    currency_roles: Option<iaam_core::instrument::CurrencyRoles>,
+) -> Result<Option<(iaam_core::bond::BondSchedule, String)>, AppError> {
+    let source = TransactionScheduleSource {
+        tx: std::cell::RefCell::new(tx),
+    };
+    schedule_from_source(
+        &source,
+        instrument,
+        coordinate,
+        offer_kinds,
+        currencies,
+        currency_roles,
+    )
+}
+
+trait ScheduleReadSource {
+    fn schedule_at_or_before(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<StoredSnapshot>, AppError>;
+    fn schedule_completeness(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<iaam_store::schedule::ScheduleCompletenessRow>, AppError>;
+    fn issue_terms_at_or_before(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError>;
+    fn issue_terms_latest_face_value_type(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<String>, AppError>;
+    fn issue_terms_at_or_before_as_of(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        as_of: Option<&str>,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError>;
+}
+
+impl ScheduleReadSource for iaam_store::market::MarketStore {
+    fn schedule_at_or_before(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<StoredSnapshot>, AppError> {
+        iaam_store::market::MarketStore::schedule_at_or_before(
+            self,
+            instrument_id,
+            source_id,
+            knowledge_as_of,
+        )
+        .map_err(|error| AppError::Store(error.to_string()))
+    }
+
+    fn schedule_completeness(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<iaam_store::schedule::ScheduleCompletenessRow>, AppError> {
+        iaam_store::market::MarketStore::schedule_completeness(self, snapshot_id)
+            .map_err(|error| AppError::Store(error.to_string()))
+    }
+
+    fn issue_terms_at_or_before(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError> {
+        iaam_store::market::MarketStore::issue_terms_at_or_before(
+            self,
+            instrument_id,
+            source_id,
+            knowledge_as_of,
+        )
+        .map_err(|error| AppError::Store(error.to_string()))
+    }
+
+    fn issue_terms_latest_face_value_type(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<String>, AppError> {
+        iaam_store::market::MarketStore::issue_terms_latest_face_value_type(
+            self,
+            instrument_id,
+            source_id,
+            knowledge_as_of,
+        )
+        .map_err(|error| AppError::Store(error.to_string()))
+    }
+
+    fn issue_terms_at_or_before_as_of(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        as_of: Option<&str>,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError> {
+        iaam_store::market::MarketStore::issue_terms_at_or_before_as_of(
+            self,
+            instrument_id,
+            source_id,
+            as_of,
+            knowledge_as_of,
+        )
+        .map_err(|error| AppError::Store(error.to_string()))
+    }
+}
+
+struct TransactionScheduleSource<'a> {
+    tx: std::cell::RefCell<&'a mut dyn crate::ports::StoreTx>,
+}
+
+impl ScheduleReadSource for TransactionScheduleSource<'_> {
+    fn schedule_at_or_before(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<StoredSnapshot>, AppError> {
+        self.tx
+            .borrow_mut()
+            .schedule_at_or_before(instrument_id, source_id, knowledge_as_of)
+    }
+
+    fn schedule_completeness(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<iaam_store::schedule::ScheduleCompletenessRow>, AppError> {
+        self.tx.borrow_mut().schedule_completeness(snapshot_id)
+    }
+
+    fn issue_terms_at_or_before(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError> {
+        self.tx
+            .borrow_mut()
+            .issue_terms_at_or_before(instrument_id, source_id, knowledge_as_of)
+    }
+
+    fn issue_terms_latest_face_value_type(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<String>, AppError> {
+        self.tx.borrow_mut().issue_terms_latest_face_value_type(
+            instrument_id,
+            source_id,
+            knowledge_as_of,
+        )
+    }
+
+    fn issue_terms_at_or_before_as_of(
+        &self,
+        instrument_id: &str,
+        source_id: &str,
+        as_of: Option<&str>,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError> {
+        self.tx.borrow_mut().issue_terms_at_or_before_as_of(
+            instrument_id,
+            source_id,
+            as_of,
+            knowledge_as_of,
+        )
+    }
+}
+
+fn schedule_from_source(
+    store: &dyn ScheduleReadSource,
+    instrument: InstrumentId,
+    coordinate: ScheduleCoordinate<'_>,
+    offer_kinds: &BTreeMap<String, String>,
+    currencies: &BTreeMap<String, String>,
+    currency_roles: Option<iaam_core::instrument::CurrencyRoles>,
+) -> Result<Option<(iaam_core::bond::BondSchedule, String)>, AppError> {
     let ScheduleCoordinate {
         knowledge_as_of,
         as_of,
     } = coordinate;
     let instrument_id = instrument.inner().to_string();
-    let Some(snapshot) = store
-        .schedule_at_or_before(&instrument_id, MOEX_ISS_SOURCE_ID, knowledge_as_of)
-        .map_err(|error| AppError::Store(error.to_string()))?
+    let Some(snapshot) =
+        store.schedule_at_or_before(&instrument_id, MOEX_ISS_SOURCE_ID, knowledge_as_of)?
     else {
         return Ok(None);
     };
-    let completeness_row = store
-        .schedule_completeness(&snapshot.snapshot_id)
-        .map_err(|error| AppError::Store(error.to_string()))?;
-    let terms = store
-        .issue_terms_at_or_before(&instrument_id, MOEX_ISS_SOURCE_ID, knowledge_as_of)
-        .map_err(|error| AppError::Store(error.to_string()))?;
+    let completeness_row = store.schedule_completeness(&snapshot.snapshot_id)?;
+    let terms =
+        store.issue_terms_at_or_before(&instrument_id, MOEX_ISS_SOURCE_ID, knowledge_as_of)?;
     // For inflation-indexed issues (`FACEVALUE_TYPE = 'Индексированный'`), the
     // indexed face value changes over time, so resolve it bitemporally at
     // `(as_of, knowledge_as_of)` rather than taking only the latest observation.
@@ -270,21 +477,21 @@ pub fn schedule_from_store(
     // `current_face_value`) on or before `as_of`; when none exists, leave both
     // principals unknown rather than silently valuing an indexed bond at its
     // unindexed initial face value.
-    let latest_face_value_type = store
-        .issue_terms_latest_face_value_type(&instrument_id, MOEX_ISS_SOURCE_ID, knowledge_as_of)
-        .map_err(|error| AppError::Store(error.to_string()))?;
+    let latest_face_value_type = store.issue_terms_latest_face_value_type(
+        &instrument_id,
+        MOEX_ISS_SOURCE_ID,
+        knowledge_as_of,
+    )?;
     let is_indexed = latest_face_value_type.as_deref()
         == Some(iaam_market::moex::bondization::INDEXED_FACE_VALUE_TYPE);
     let (initial_principal, indexed_principal) = if is_indexed {
         let as_of_str = as_of.map(|date| date.to_string());
-        let terms_as_of = store
-            .issue_terms_at_or_before_as_of(
-                &instrument_id,
-                MOEX_ISS_SOURCE_ID,
-                as_of_str.as_deref(),
-                knowledge_as_of,
-            )
-            .map_err(|error| AppError::Store(error.to_string()))?;
+        let terms_as_of = store.issue_terms_at_or_before_as_of(
+            &instrument_id,
+            MOEX_ISS_SOURCE_ID,
+            as_of_str.as_deref(),
+            knowledge_as_of,
+        )?;
         let indexed = indexed_principal_from_terms(terms_as_of.as_ref(), currencies);
         let initial = indexed
             .is_some()

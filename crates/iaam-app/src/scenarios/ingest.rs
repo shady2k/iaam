@@ -16,10 +16,12 @@ use time::format_description::well_known::Rfc3339;
 use crate::AppServices;
 use crate::error::AppError;
 use crate::market_candidate::MOEX_ISS_SOURCE_ID;
-use crate::ports::{Principal, Recorded};
+use crate::ports::{Principal, Recorded, StoreTx, TxResult};
 
-pub(crate) async fn journal_enrichment(
-    services: &AppServices,
+/// The schedule facts a partial-redemption fact is judged against, read
+/// through the transaction that will record it (ADR 0042 points 1 and 2).
+pub(crate) fn journal_enrichment_within(
+    tx: &mut dyn StoreTx,
     submitted: &SubmittedJournalEvent,
     knowledge_as_of: OffsetDateTime,
 ) -> Result<JournalEventEnrichment, AppError> {
@@ -33,26 +35,19 @@ pub(crate) async fn journal_enrichment(
             effective_date,
             ..
         }) => {
-            let loaded_schedule = {
-                let store = services.market_store.lock().await;
-                let offer_kinds = store
-                    .market_source_codes(MOEX_ISS_SOURCE_ID, "offer_kind")
-                    .map_err(|error| AppError::Store(error.to_string()))?;
-                let currencies = store
-                    .market_source_codes(MOEX_ISS_SOURCE_ID, "currency")
-                    .map_err(|error| AppError::Store(error.to_string()))?;
-                crate::market_candidate::schedule_from_store(
-                    &store,
-                    *instrument,
-                    crate::market_candidate::ScheduleCoordinate {
-                        knowledge_as_of: &knowledge_as_of_wire,
-                        as_of: Some(*effective_date),
-                    },
-                    &offer_kinds,
-                    &currencies,
-                    None,
-                )?
-            };
+            let offer_kinds = tx.market_source_codes(MOEX_ISS_SOURCE_ID, "offer_kind")?;
+            let currencies = tx.market_source_codes(MOEX_ISS_SOURCE_ID, "currency")?;
+            let loaded_schedule = crate::market_candidate::schedule_from_tx(
+                tx,
+                *instrument,
+                crate::market_candidate::ScheduleCoordinate {
+                    knowledge_as_of: &knowledge_as_of_wire,
+                    as_of: Some(*effective_date),
+                },
+                &offer_kinds,
+                &currencies,
+                None,
+            )?;
             let (schedule, snapshot_id) = match loaded_schedule {
                 Some((schedule, snapshot_id)) => (Some(schedule), snapshot_id),
                 None => (None, String::new()),
@@ -171,31 +166,51 @@ pub async fn submit_journal_events(
     import: Option<ImportId>,
     events: &[SubmittedJournalEvent],
 ) -> Result<Vec<Verdict>, AppError> {
-    let knowledge_as_of = OffsetDateTime::now_utc();
-    // One reader for the whole batch, and it is this crate: a journal fact
-    // arrives as JSON and nothing outside parsed it.
-    let context = NormalizationContext {
-        owner: principal.owner,
-        source,
-        parser_version: ParserVersion(iaam_ingest::journal_event::PARSER_VERSION.to_owned()),
-    };
-    let mut candidates = Vec::with_capacity(events.len());
-
-    for submitted in events {
-        let enrichment = journal_enrichment(services, submitted, knowledge_as_of).await?;
-
-        candidates.push(
-            normalize_journal_event(submitted, &enrichment, &context).map(|normalized| {
-                let mut event = normalized.event;
-                if let Some(import) = import {
-                    event.provenance = event.provenance.with_import(import);
-                }
-                event
-            }),
-        );
-    }
-
-    submit_candidates(services, principal, "fact", None, candidates).await
+    require_submit(principal)?;
+    let owner = principal.owner;
+    let token_id = principal.token_id;
+    let events = events.to_vec();
+    let result = services
+        .store
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            let knowledge_as_of = OffsetDateTime::now_utc();
+            // One reader for the whole batch, and it is this crate: a journal
+            // fact arrives as JSON and nothing outside parsed it.
+            let context = NormalizationContext {
+                owner,
+                source,
+                parser_version: ParserVersion(
+                    iaam_ingest::journal_event::PARSER_VERSION.to_owned(),
+                ),
+            };
+            let mut candidates = Vec::with_capacity(events.len());
+            for submitted in &events {
+                let enrichment = journal_enrichment_within(tx, submitted, knowledge_as_of)?;
+                candidates.push(
+                    normalize_journal_event(submitted, &enrichment, &context).map(|normalized| {
+                        let mut event = normalized.event;
+                        if let Some(import) = import {
+                            event.provenance = event.provenance.with_import(import);
+                        }
+                        event
+                    }),
+                );
+            }
+            let verdicts = record_candidates_within(
+                tx,
+                PrincipalId(token_id),
+                None,
+                "fact",
+                candidates,
+                "POST /v1/ingest/journal-events",
+            )?;
+            Ok(Box::new(verdicts) as TxResult)
+        }))
+        .await?;
+    result
+        .downcast::<Vec<Verdict>>()
+        .map(|verdicts| *verdicts)
+        .map_err(|_| AppError::Store("journal ingestion returned an unexpected result".to_owned()))
 }
 
 /// Ingestion of prepared candidates: submission permission, form, writing, verdict.
@@ -243,26 +258,42 @@ pub async fn submit_candidates(
     session: Option<ImportSessionId>,
     candidates: Vec<Result<Event, Rejection>>,
 ) -> Result<Vec<Verdict>, AppError> {
-    if !principal.scope.may_submit() {
-        return Err(AppError::Invalid {
+    require_submit(principal)?;
+    let declared_by = PrincipalId(principal.token_id);
+    // One request is one transaction (ADR 0042 point 1): either every row the
+    // caller submitted stands or none does. A kill between two rows leaves no
+    // partial batch for an identical retry to meet as duplicates.
+    let result = services
+        .store
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            let verdicts = record_candidates_within(
+                tx,
+                declared_by,
+                session,
+                field,
+                candidates,
+                "POST /v1/ingest/operations",
+            )?;
+            Ok(Box::new(verdicts) as TxResult)
+        }))
+        .await?;
+    result
+        .downcast::<Vec<Verdict>>()
+        .map(|verdicts| *verdicts)
+        .map_err(|_| AppError::Store("ingestion returned an unexpected result".to_owned()))
+}
+
+/// The submission permission shared by the batch writers.
+fn require_submit(principal: &Principal) -> Result<(), AppError> {
+    if principal.scope.may_submit() {
+        Ok(())
+    } else {
+        Err(AppError::Invalid {
             field: "scope".into(),
             expected: "permission to submit operations".into(),
             actual: principal.scope.code().to_owned(),
-        });
+        })
     }
-    let declared_by = PrincipalId(principal.token_id);
-
-    let mut verdicts = Vec::with_capacity(candidates.len());
-    for candidate in stamp_candidates(candidates, declared_by, session) {
-        // The sequence number within a day is assigned by the store in the same
-        // transaction as the insert: calling «get next» separately is
-        // a race that gives two events the same number (§4.8).
-        match candidate {
-            Ok(event) => verdicts.push(record_candidate(services, event, field).await?),
-            Err(rejection) => verdicts.push(Verdict::Rejected { rejection }),
-        }
-    }
-    Ok(verdicts)
 }
 
 /// The same submission inside the caller's transaction (ADR 0042 point 1).
@@ -274,16 +305,58 @@ pub async fn submit_candidates(
 /// read through the transaction's own handle, so it holds what this commit has
 /// already written (ADR 0042 point 2).
 pub fn submit_candidates_within(
-    tx: &mut dyn crate::ports::StoreTx,
+    tx: &mut dyn StoreTx,
     declared_by: PrincipalId,
     session: ImportSessionId,
     field: &'static str,
     candidates: Vec<Result<Event, Rejection>>,
 ) -> Result<Vec<Verdict>, AppError> {
+    record_candidates_within(
+        tx,
+        declared_by,
+        Some(session),
+        field,
+        candidates,
+        "POST /v1/import-sessions/{session}/commit",
+    )
+}
+
+fn record_candidates_within(
+    tx: &mut dyn StoreTx,
+    declared_by: PrincipalId,
+    session: Option<ImportSessionId>,
+    field: &'static str,
+    candidates: Vec<Result<Event, Rejection>>,
+    route: &'static str,
+) -> Result<Vec<Verdict>, AppError> {
     let mut verdicts = Vec::with_capacity(candidates.len());
-    for candidate in stamp_candidates(candidates, declared_by, Some(session)) {
+    // A key carried by an earlier row of this same request was a duplicate
+    // when the store reached this row; a retry of that request must be
+    // answered as the first call answered it, not promoted to `Provisional`.
+    let mut keys_seen = std::collections::BTreeSet::new();
+    for candidate in stamp_candidates(candidates, declared_by, session) {
+        // The sequence number within a day is assigned by the store in the same
+        // transaction as the insert: calling «get next» separately is
+        // a race that gives two events the same number (§4.8).
         match candidate {
-            Ok(event) => verdicts.push(record_candidate_within(tx, event, field)?),
+            Ok(event) => {
+                let repeated_key = event
+                    .idempotency_key
+                    .as_ref()
+                    .is_some_and(|key| !keys_seen.insert(key.clone()));
+                // A commit of an import session keeps its own duplicate
+                // vocabulary against rows written by another session; a retry
+                // of that commit is answered by its stored receipt before it
+                // reaches here.
+                let recognize_retry = session.is_none() && !repeated_key;
+                verdicts.push(record_candidate_within_mode(
+                    tx,
+                    event,
+                    field,
+                    recognize_retry,
+                    route,
+                )?);
+            }
             Err(rejection) => verdicts.push(Verdict::Rejected { rejection }),
         }
     }
@@ -380,16 +453,17 @@ pub async fn record_candidate(
     if let Some(rejection) = structural_rejection(&event, field) {
         return Ok(Verdict::Rejected { rejection });
     }
-    let owner = event.owner;
-    let idempotency_key = event.idempotency_key.clone();
-    let recorded = append_checked(services, vec![event], IdentityScope::Source).await?;
-    let removal = match recorded.first() {
-        Some(Recorded::Duplicate { existing }) => {
-            services.store.removal_of(owner, *existing).await?
-        }
-        _ => None,
-    };
-    verdict_of(&recorded, idempotency_key.as_deref(), removal)
+    let result = services
+        .store
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            let verdict = record_candidate_within(tx, event, field)?;
+            Ok(Box::new(verdict) as TxResult)
+        }))
+        .await?;
+    result
+        .downcast::<Verdict>()
+        .map(|verdict| *verdict)
+        .map_err(|_| AppError::Store("ingestion returned an unexpected verdict".to_owned()))
 }
 
 /// The same write inside the caller's transaction (ADR 0042 point 1).
@@ -406,16 +480,57 @@ pub fn record_candidate_within(
     event: Event,
     field: &'static str,
 ) -> Result<Verdict, AppError> {
+    record_candidate_within_mode(tx, event, field, true, "POST /v1/ingest/operations")
+}
+
+fn record_candidate_within_mode(
+    tx: &mut dyn crate::ports::StoreTx,
+    event: Event,
+    field: &'static str,
+    recognize_retry: bool,
+    route: &'static str,
+) -> Result<Verdict, AppError> {
     if let Some(rejection) = structural_rejection(&event, field) {
         return Ok(Verdict::Rejected { rejection });
     }
     let owner = event.owner;
     let idempotency_key = event.idempotency_key.clone();
-    let recorded = append_checked_within(tx, vec![event], IdentityScope::Source)?;
+    let recorded = append_checked_within(tx, vec![event.clone()], IdentityScope::Source)?;
     let removal = match recorded.first() {
         Some(Recorded::Duplicate { existing }) => tx.removal_of(owner, *existing)?,
         _ => None,
     };
+    if recognize_retry
+        && removal.is_none()
+        && let Some(Recorded::Duplicate { existing }) = recorded.first()
+        && let Some(held) = tx.event(owner, *existing)?
+    {
+        let same = if event.idempotency_key.is_some() {
+            event.records_same_command_under_any_source(&held)
+        } else {
+            event.records_same_command(&held)
+        };
+        if same {
+            // The key is held by a fact recording this very command: the
+            // request is a retry of the first call (ADR 0042 point 4), and its
+            // answer is the first answer reconstructed rather than `Duplicate`.
+            return Ok(Verdict::Provisional { event: *existing });
+        }
+        // The same key with a different payload is refused, never answered as
+        // the first command's duplicate (ADR 0042 point 4).
+        if event.idempotency_key.is_some() && event.idempotency_key == held.idempotency_key {
+            return Err(AppError::IdempotencyKeyReused {
+                route: route.to_owned(),
+            });
+        }
+        return Err(AppError::Conflict {
+            what: format!(
+                "the natural key of this row is held by event {:?}, which records a different \
+                 command",
+                existing
+            ),
+        });
+    }
     verdict_of(&recorded, idempotency_key.as_deref(), removal)
 }
 

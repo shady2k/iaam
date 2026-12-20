@@ -2473,7 +2473,10 @@ async fn repeating_an_idempotent_operation_returns_the_same_event() {
     .await;
 
     assert_eq!(first[0]["verdict"], "provisional");
-    assert_eq!(second[0]["verdict"], "duplicate");
+    assert_eq!(
+        second[0]["verdict"], "provisional",
+        "a retry of the same command repeats the first answer rather than          reporting a duplicate (ADR 0042 point 4)"
+    );
     assert_eq!(first[0]["event_id"], second[0]["event_id"]);
 }
 
@@ -5424,7 +5427,10 @@ async fn re_sending_one_csv_document_writes_nothing_the_second_time() {
     let second = second.as_array().expect("verdicts");
     assert_eq!(second.len(), 2, "{second:?}");
     for (repeat, original) in second.iter().zip(first.iter()) {
-        assert_eq!(repeat["verdict"], "duplicate", "{repeat}");
+        assert_eq!(
+            repeat["verdict"], "provisional",
+            "a repeat of the same document is the same command and repeats              the first answer, not a duplicate: {repeat}"
+        );
         assert_eq!(
             repeat["event_id"], original["event_id"],
             "a repeat must be answered with the event it repeats"
@@ -7073,11 +7079,11 @@ async fn ingest_verdicts_return_their_populated_fields() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{second}");
-    assert_eq!(second[0]["verdict"], "duplicate");
+    assert_eq!(second[0]["verdict"], "provisional");
     assert_eq!(second[0]["event_id"], provisional_event);
     assert!(
         second[0]["event_id"].as_str().is_some(),
-        "duplicate must identify the existing event"
+        "a retry must identify the event it repeats"
     );
 
     let rejected_body = json!({

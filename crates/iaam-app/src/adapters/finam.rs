@@ -1429,11 +1429,22 @@ async fn operation_to_submitted(
         }
     };
 
+    // For deposits and withdrawals Finam's transaction timestamp dates the
+    // cash movement itself; other transaction kinds keep `cash_posted` empty.
+    let cash_posted = if matches!(
+        kind,
+        OperationKind::Deposit { .. } | OperationKind::Withdrawal { .. }
+    ) {
+        operation.date
+    } else {
+        None
+    };
     Ok(SubmittedOperation {
         account,
         kind,
         dates: OperationDates {
             trade: operation.date,
+            cash_posted,
             ..OperationDates::default()
         },
         source_time: None,
@@ -1783,6 +1794,7 @@ mod tests {
             Some(date!(2025 - 06 - 10)),
             "a non-trade row still carries the day Finam stamped on it"
         );
+        assert_eq!(parsed.accepted[0].dates.cash_posted, None);
         assert_eq!(*currency, iaam_core::money::CurrencyCode::Rub);
         assert_eq!(*kind, Some(IncomeKind::Dividend));
         // The symbol resolved through the asset description to the ISIN,
@@ -1815,6 +1827,7 @@ mod tests {
         );
         assert_eq!(*currency, iaam_core::money::CurrencyCode::Rub);
         assert_eq!(parsed.accepted[1].dates.trade, Some(date!(2025 - 06 - 12)));
+        assert_eq!(parsed.accepted[1].dates.cash_posted, None);
         assert_eq!(parsed.accepted[1].source_kind.as_deref(), Some("TRADE_BUY"));
         assert_eq!(parsed.accepted[1].source_category.as_deref(), Some("TRADE"));
         assert_eq!(
@@ -1835,6 +1848,73 @@ mod tests {
         // The fee row printed no grouping of its own: absence stays absent.
         assert_eq!(parsed.accepted[2].source_category, None);
         assert_eq!(parsed.accepted[2].source_kind.as_deref(), Some("FEE"));
+        assert_eq!(parsed.accepted[2].dates.cash_posted, None);
+    }
+
+    #[tokio::test]
+    async fn deposit_and_withdrawal_populate_cash_posted_while_other_kinds_leave_it_empty() {
+        let body = json!({
+            "transactions": [
+                {
+                    "id": "invented-deposit",
+                    "timestamp": "2025-06-10T10:00:00Z",
+                    "category": "DEPOSIT",
+                    "change": { "units": "1000", "nanos": 0, "currencyCode": "rub" },
+                },
+                {
+                    "id": "invented-withdrawal",
+                    "timestamp": "2025-06-11T10:00:00Z",
+                    "category": "WITHDRAWAL",
+                    "change": { "units": "-500", "nanos": 0, "currencyCode": "rub" },
+                },
+                {
+                    "id": "invented-fee",
+                    "timestamp": "2025-06-12T10:00:00Z",
+                    "category": "FEE",
+                    "change": { "units": "-15", "nanos": 0, "currencyCode": "rub" },
+                },
+            ],
+        })
+        .to_string();
+        let channel = channel(
+            fake::gateway(vec![session_answer(), page(&body), trades_answer()], None).0,
+            directory(&[]).await.0,
+        );
+
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                account().inner().to_string().as_str(),
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("the page is parsed");
+
+        assert!(parsed.quarantined.is_empty(), "{:?}", parsed.quarantined);
+        assert_eq!(parsed.accepted.len(), 3, "{:?}", parsed.accepted);
+        assert!(matches!(
+            parsed.accepted[0].kind,
+            OperationKind::Deposit { .. }
+        ));
+        assert_eq!(parsed.accepted[0].dates.trade, Some(date!(2025 - 06 - 10)));
+        assert_eq!(
+            parsed.accepted[0].dates.cash_posted,
+            Some(date!(2025 - 06 - 10))
+        );
+        assert!(matches!(
+            parsed.accepted[1].kind,
+            OperationKind::Withdrawal { .. }
+        ));
+        assert_eq!(parsed.accepted[1].dates.trade, Some(date!(2025 - 06 - 11)));
+        assert_eq!(
+            parsed.accepted[1].dates.cash_posted,
+            Some(date!(2025 - 06 - 11))
+        );
+        assert!(matches!(parsed.accepted[2].kind, OperationKind::Fee { .. }));
+        assert_eq!(parsed.accepted[2].dates.trade, Some(date!(2025 - 06 - 12)));
+        assert_eq!(parsed.accepted[2].dates.cash_posted, None);
     }
 
     #[tokio::test]

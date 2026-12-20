@@ -3492,7 +3492,24 @@ async fn read_bond_evidence(
     instrument: InstrumentId,
     secid: &str,
 ) -> BondEvidence {
-    let schedule = match read_schedule(transport, secid).await {
+    // Read issue terms first so schedule parsing knows whether the exchange
+    // confirmed inflation-indexed principal (`FACEVALUE_TYPE = 'Индексированный'`).
+    let terms = match read_terms(transport, instrument, secid).await {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            tracing::warn!(
+                secid,
+                error = %error,
+                "bond issue terms not read; the prices are published without them"
+            );
+            None
+        }
+    };
+    let indexed_principal = terms.as_ref().is_some_and(|parsed| {
+        parsed.terms.face_value_type.known().map(String::as_str)
+            == Some(iaam_market::moex::bondization::INDEXED_FACE_VALUE_TYPE)
+    });
+    let schedule = match read_schedule(transport, secid, indexed_principal).await {
         Ok(parsed) => Some(parsed),
         // The run publishes prices, and its range is what it was asked for.
         // A schedule the source did not answer for is absent evidence, not a
@@ -3503,17 +3520,6 @@ async fn read_bond_evidence(
                 secid,
                 error = %error,
                 "bond schedule not read; the prices are published without it"
-            );
-            None
-        }
-    };
-    let terms = match read_terms(transport, instrument, secid).await {
-        Ok(parsed) => Some(parsed),
-        Err(error) => {
-            tracing::warn!(
-                secid,
-                error = %error,
-                "bond issue terms not read; the prices are published without them"
             );
             None
         }

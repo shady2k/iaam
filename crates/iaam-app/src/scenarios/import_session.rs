@@ -1743,13 +1743,21 @@ fn decision_of_read_row(
     Some(stored_question(question)?.about(row.movement()))
 }
 
-/// Withdraw a retired rule's answer from an open import session.
+enum WithdrawStep {
+    Withdrawn(ImportQuestionView),
+    Ruled { rule: String },
+}
+
+/// Withdraw an unruled answer directly, or a retired rule's answer from an open
+/// import session.
 ///
-/// This is deliberately two calls from the owner's perspective: retiring the
-/// standing rule remains its own action, and this operation then withdraws the
-/// answer that rule came from. The store clears the question and every
-/// uncommitted observation stamped by that rule in one transaction. A rule is
-/// never revived, and facts already committed to the journal are not touched.
+/// Unruled answers (`rule IS NULL`) are cleared together with any sibling
+/// questions settled by the same receipt in one transaction so the caller can
+/// re-answer in the same session (for instance after a duplicate-leg `422` on
+/// commit). A non-owner member of a grouped answer is refused with `409` naming
+/// the owning question. Rule-backed answers keep the two-step contract: retire
+/// the standing rule first, then withdraw the answer that minted it. A rule is
+/// never revived, and committed journal facts are never touched.
 pub async fn withdraw_answer(
     services: &AppServices,
     principal: &Principal,
@@ -1757,46 +1765,47 @@ pub async fn withdraw_answer(
     question: ImportQuestionId,
 ) -> Result<AnswerableQuestion, AppError> {
     require_submit(principal)?;
-    let contents = read_session(services, principal, session).await?;
-    let stored = contents
-        .questions
-        .iter()
-        .find(|candidate| candidate.id == question)
-        .ok_or(AppError::NotFound {
-            what: "an import question",
-            id: question.inner().to_string(),
-        })?;
-    let rule = stored.rule.as_deref().ok_or_else(|| AppError::Conflict {
-        what: format!(
-            "import question {} has no minted standing rule to withdraw",
-            question.inner()
-        ),
-    })?;
-    let rule_id = Uuid::parse_str(rule).map_err(|error| {
-        AppError::Store(format!("stored import question has invalid rule: {error}"))
-    })?;
-    let rule = services
-        .rules
-        .list_rules(principal.owner)
-        .await?
-        .into_iter()
-        .find(|candidate| candidate.id == rule_id)
-        .ok_or(AppError::NotFound {
-            what: "the classification rule minted by this import answer",
-            id: rule_id.to_string(),
-        })?;
-    if rule.retired_at.is_none() {
-        return Err(AppError::Conflict {
-            what: format!(
-                "classification rule {rule_id} still stands; retire it before withdrawing \
-                 the answer that minted it"
-            ),
-        });
-    }
-    let withdrawn = services
+    let step_principal = principal.clone();
+    let step = services
         .store
-        .withdraw_import_answer(principal.owner, session, question)
-        .await?;
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            let outcome = withdraw_answer_inside(tx, &step_principal, session, question)?;
+            Ok(Box::new(outcome) as TxResult)
+        }))
+        .await?
+        .downcast::<WithdrawStep>()
+        .map(|outcome| *outcome)
+        .map_err(|_| AppError::Store("withdraw_answer returned an unexpected result".to_owned()))?;
+    let withdrawn = match step {
+        WithdrawStep::Withdrawn(withdrawn) => withdrawn,
+        WithdrawStep::Ruled { rule } => {
+            let rule_id = Uuid::parse_str(&rule).map_err(|error| {
+                AppError::Store(format!("stored import question has invalid rule: {error}"))
+            })?;
+            let rule = services
+                .rules
+                .list_rules(principal.owner)
+                .await?
+                .into_iter()
+                .find(|candidate| candidate.id == rule_id)
+                .ok_or(AppError::NotFound {
+                    what: "the classification rule minted by this import answer",
+                    id: rule_id.to_string(),
+                })?;
+            if rule.retired_at.is_none() {
+                return Err(AppError::Conflict {
+                    what: format!(
+                        "classification rule {rule_id} still stands; retire it before withdrawing \
+                         the answer that minted it"
+                    ),
+                });
+            }
+            services
+                .store
+                .withdraw_import_answer(principal.owner, session, question)
+                .await?
+        }
+    };
     let reopened = read_session(services, principal, session).await?;
     answerable_questions(services, principal, &reopened, &[withdrawn])
         .await?
@@ -1805,6 +1814,133 @@ pub async fn withdraw_answer(
         .ok_or(AppError::Store(
             "withdrawn import question could not be read back".to_owned(),
         ))
+}
+
+fn withdraw_answer_inside(
+    tx: &mut dyn StoreTx,
+    principal: &Principal,
+    session: ImportSessionId,
+    question: ImportQuestionId,
+) -> Result<WithdrawStep, AppError> {
+    let view = tx
+        .load_import_session(principal.owner, session)?
+        .ok_or_else(|| AppError::NotFound {
+            what: "an import session",
+            id: session.inner().to_string(),
+        })?;
+    if view.state != ImportSessionState::Open {
+        return Err(AppError::NotFound {
+            what: "an open import session",
+            id: session.inner().to_string(),
+        });
+    }
+    let questions = tx.list_import_questions(principal.owner, session)?;
+    let stored = questions
+        .iter()
+        .find(|candidate| candidate.id == question)
+        .ok_or_else(|| AppError::NotFound {
+            what: "an import question",
+            id: question.inner().to_string(),
+        })?;
+    if let Some(rule) = stored.rule.clone() {
+        return Ok(WithdrawStep::Ruled { rule });
+    }
+    if stored.is_open() {
+        return Err(AppError::Conflict {
+            what: format!(
+                "import question {} is already open and has no answer to withdraw",
+                question.inner()
+            ),
+        });
+    }
+    let settled = match find_answer_receipt_owner(
+        tx,
+        principal.owner,
+        session,
+        &questions,
+        question,
+    )? {
+        Some((owner_id, _)) if owner_id != question => {
+            return Err(AppError::Conflict {
+                what: format!(
+                    "import question {} was settled with question {}; withdraw                      DELETE /v1/import-sessions/{}/questions/{}/answer instead",
+                    question.inner(),
+                    owner_id.inner(),
+                    session.inner(),
+                    owner_id.inner()
+                ),
+            });
+        }
+        Some((_, receipt)) => {
+            for id in &receipt.settled {
+                let member = questions.iter().find(|candidate| candidate.id == *id);
+                match member {
+                    Some(member) if member.rule.is_none() => {}
+                    Some(_) => {
+                        return Err(AppError::Conflict {
+                            what: format!(
+                                "import question {} settled with a question carrying a standing rule",
+                                question.inner()
+                            ),
+                        });
+                    }
+                    None => {
+                        return Err(AppError::Store(format!(
+                            "the question the recorded answer settled, {}, is not in the session",
+                            id.inner()
+                        )));
+                    }
+                }
+            }
+            receipt.settled
+        }
+        None => vec![question],
+    };
+    let withdrawn =
+        tx.withdraw_unruled_import_answer(principal.owner, session, question, &settled)?;
+    Ok(WithdrawStep::Withdrawn(withdrawn))
+}
+
+fn parse_answer_receipt(
+    stored: &str,
+    session: ImportSessionId,
+    question: ImportQuestionId,
+) -> Result<AnswerReceipt, AppError> {
+    serde_json::from_str(stored).map_err(|error| {
+        AppError::Store(format!(
+            "the answer this session holds for import question {}, of session {}, cannot be \
+             read by this build, so the request is neither repeated nor taken again: {error}",
+            question.inner(),
+            session.inner()
+        ))
+    })
+}
+
+fn find_answer_receipt_owner(
+    tx: &mut dyn StoreTx,
+    owner: OwnerId,
+    session: ImportSessionId,
+    questions: &[ImportQuestionView],
+    target: ImportQuestionId,
+) -> Result<Option<(ImportQuestionId, AnswerReceipt)>, AppError> {
+    if let Some(stored) = tx.import_answer_receipt(owner, session, target)? {
+        return Ok(Some((
+            target,
+            parse_answer_receipt(&stored, session, target)?,
+        )));
+    }
+    for candidate in questions {
+        if candidate.id == target || candidate.is_open() || candidate.rule.is_some() {
+            continue;
+        }
+        if let Some(stored) = tx.import_answer_receipt(owner, session, candidate.id)? {
+            let receipt = parse_answer_receipt(&stored, session, candidate.id)?;
+            if receipt.settled.contains(&target) {
+                return Ok(Some((candidate.id, receipt)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Record the answer to one question.
@@ -2246,14 +2382,7 @@ fn repeated_request(
     session: ImportSessionId,
     question: ImportQuestionId,
 ) -> Result<AnswerReceipt, AppError> {
-    let receipt: AnswerReceipt = serde_json::from_str(stored).map_err(|error| {
-        AppError::Store(format!(
-            "the answer this session holds for import question {}, of session {}, cannot be \
-             read by this build, so the request is neither repeated nor taken again: {error}",
-            question.inner(),
-            session.inner()
-        ))
-    })?;
+    let receipt = parse_answer_receipt(stored, session, question)?;
     if receipt.answer != payload || receipt.reach != reach {
         return Err(AppError::Conflict {
             what: "this question was answered by another request, and answering it again \
@@ -2653,7 +2782,7 @@ fn commit_inside(
     }
     let answer_accounts = account_views(&reads.accounts);
     let questions = reads.questions.clone();
-    let planned = assemble_plan(reads, principal)?;
+    let (planned, journal) = assemble_plan_inner(reads, principal)?;
     if let Some(stated) = revision
         && *stated != planned.plan.revision
     {
@@ -2671,6 +2800,15 @@ fn commit_inside(
             session,
             &planned.plan.interpretation.open_questions,
         ));
+    }
+    if let Some(hit) = first_duplicate_answered_transfer(&journal, &planned.answered_transfers)? {
+        return Err(duplicate_answered_transfer_refusal(
+            tx,
+            principal.owner,
+            session,
+            &questions,
+            hit,
+        )?);
     }
 
     if !accept_control_mismatch
@@ -3182,6 +3320,27 @@ pub struct PlannedSession {
     /// Read through [`PlannedSession::would_append`], which says what these may
     /// and may not be used for.
     appended: Vec<iaam_core::event::Event>,
+    /// Explicit `sent_to_own_account` / `received_from_own_account` rows that
+    /// this commit would actually append as `CashTransfer`, checked at commit
+    /// against effective journal legs inside the write transaction.
+    answered_transfers: Vec<AnsweredTransferCheck>,
+}
+
+/// One candidate `CashTransfer` produced by an explicit own-account answer.
+#[derive(Debug)]
+struct AnsweredTransferCheck {
+    row: u32,
+    question: Option<ImportQuestionId>,
+    target_account: AccountId,
+    source_leg: CashLeg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DuplicateAnsweredTransfer {
+    row: u32,
+    question: Option<ImportQuestionId>,
+    target_account: AccountId,
+    matches: usize,
 }
 
 impl PlannedSession {
@@ -4580,6 +4739,15 @@ impl SessionReading {
                 Ok(RowResolution::Fact { basis, .. }) => Some(basis.clone()),
                 Ok(RowResolution::NoFact(_)) | Err(_) => None,
             };
+            let answered_transfer = if matches!(intake, Some(Intake::Observed { .. }))
+                && matches!(
+                    basis,
+                    Some(FactBasis::Answered | FactBasis::AnsweredMintingRule { .. })
+                ) {
+                explicit_transfer_answer(observation)
+            } else {
+                None
+            };
             let operation = match resolution {
                 Ok(RowResolution::Fact { operation, .. }) => Ok(*operation),
                 Ok(RowResolution::NoFact(_)) => Err(Rejection {
@@ -4648,6 +4816,7 @@ impl SessionReading {
                 },
                 settled,
                 basis,
+                answered_transfer,
             });
         }
 
@@ -4770,6 +4939,14 @@ fn assemble_plan(
     reads: ImportPlanReads,
     principal: &Principal,
 ) -> Result<PlannedSession, AppError> {
+    let (planned, _journal) = assemble_plan_inner(reads, principal)?;
+    Ok(planned)
+}
+
+fn assemble_plan_inner(
+    reads: ImportPlanReads,
+    principal: &Principal,
+) -> Result<(PlannedSession, Vec<iaam_core::event::Event>), AppError> {
     let ImportPlanReads {
         session: session_view,
         observations,
@@ -4904,6 +5081,12 @@ fn assemble_plan(
     // beside the journal folds what the commit would write. See
     // [`PlannedSession::would_append`].
     let mut appended: Vec<iaam_core::event::Event> = Vec::new();
+    let mut answered_transfers: Vec<AnsweredTransferCheck> = Vec::new();
+    let question_by_row: BTreeMap<u32, ImportQuestionId> = contents
+        .questions
+        .iter()
+        .map(|question| (question.row, question.id))
+        .collect();
     // Rows this commit was handed and will not take, in the shape a coverage
     // gap names them (iaam-bufs). Collected in the same pass as everything
     // else, for the reason the whole planner is one function: a second walk
@@ -4958,6 +5141,38 @@ fn assemble_plan(
                             fact: fact.clone(),
                             resembles: existing,
                         });
+                    }
+                    if let Some((direction, target_account)) = read.answered_transfer
+                        && let EventKind::CashTransfer {
+                            from, to, amount, ..
+                        } = &event.kind
+                        && let Some(amount_minor) =
+                            amount.amount().raw().checked_abs().filter(|it| *it > 0)
+                    {
+                        let (statement_account, matches_direction) = match direction {
+                            Movement::Out => (*from, *to == target_account),
+                            Movement::In => (*to, *from == target_account),
+                        };
+                        if matches_direction {
+                            answered_transfers.push(AnsweredTransferCheck {
+                                row: read.row,
+                                question: question_by_row.get(&read.row).copied(),
+                                target_account,
+                                source_leg: CashLeg {
+                                    origin: LegOrigin::Observed {
+                                        session: contents.session.id,
+                                        row: read.row,
+                                    },
+                                    account: statement_account,
+                                    direction,
+                                    amount_minor,
+                                    currency: amount.currency(),
+                                    date: transfer_pairing::source_cash_leg_date(event),
+                                    reference: None,
+                                    import: None,
+                                },
+                            });
+                        }
                     }
                     facts.push(fact);
                     // The same event, taken here rather than recovered later by
@@ -5136,23 +5351,140 @@ fn assemble_plan(
         &readiness,
     );
 
-    Ok(PlannedSession {
-        declined,
-        dispositions,
-        appended,
-        plan: ImportPlan {
-            session: contents.session,
-            revision,
-            source_inventory,
-            account_resolution,
-            scope_assessment,
-            interpretation,
-            cross_source_matching,
-            commit_delta,
-            control_reconciliation,
-            readiness,
+    Ok((
+        PlannedSession {
+            declined,
+            dispositions,
+            appended,
+            answered_transfers,
+            plan: ImportPlan {
+                session: contents.session,
+                revision,
+                source_inventory,
+                account_resolution,
+                scope_assessment,
+                interpretation,
+                cross_source_matching,
+                commit_delta,
+                control_reconciliation,
+                readiness,
+            },
+            candidates,
         },
-        candidates,
+        journal,
+    ))
+}
+
+fn explicit_transfer_answer(observation: &ImportObservationView) -> Option<(Movement, AccountId)> {
+    let answer: Answer = serde_json::from_str(observation.answer.as_deref()?).ok()?;
+    match answer {
+        Answer::SentToOwnAccount { to } => Some((Movement::Out, to)),
+        Answer::ReceivedFromOwnAccount { from } => Some((Movement::In, from)),
+        Answer::Paid
+        | Answer::Received
+        | Answer::Fee { .. }
+        | Answer::Income { .. }
+        | Answer::Refund
+        | Answer::BetweenOwnAccounts => None,
+    }
+}
+
+/// Find the first explicit `sent_to_own_account` / `received_from_own_account`
+/// row (in session row order) whose target account already holds a matching
+/// effective leg, indexing only target accounts once over the resolved journal.
+fn first_duplicate_answered_transfer(
+    journal: &[iaam_core::event::Event],
+    checks: &[AnsweredTransferCheck],
+) -> Result<Option<DuplicateAnsweredTransfer>, AppError> {
+    if checks.is_empty() {
+        return Ok(None);
+    }
+    let effective = iaam_core::event::correction::resolve(journal).map_err(AppError::Correction)?;
+    let target_accounts: BTreeSet<AccountId> =
+        checks.iter().map(|check| check.target_account).collect();
+    let index = transfer_pairing::RecordedLegIndex::for_accounts(
+        effective
+            .into_iter()
+            .filter_map(transfer_pairing::leg_of_event),
+        &target_accounts,
+    );
+    let mut ordered: Vec<&AnsweredTransferCheck> = checks.iter().collect();
+    ordered.sort_by_key(|check| check.row);
+    for check in ordered {
+        let matches = index.count_matches(&check.source_leg, check.target_account);
+        if matches > 0 {
+            return Ok(Some(DuplicateAnsweredTransfer {
+                row: check.row,
+                question: check.question,
+                target_account: check.target_account,
+                matches,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn duplicate_answered_transfer_refusal(
+    tx: &mut dyn StoreTx,
+    owner: OwnerId,
+    session: ImportSessionId,
+    questions: &[ImportQuestionView],
+    hit: DuplicateAnsweredTransfer,
+) -> Result<AppError, AppError> {
+    let leg_word = if hit.matches == 1 { "leg" } else { "legs" };
+    let (question_label, remedy) = match hit.question {
+        Some(qid) => {
+            let has_rule = questions
+                .iter()
+                .find(|candidate| candidate.id == qid)
+                .is_some_and(|candidate| candidate.rule.is_some());
+            let label = format!(" (question {})", qid.inner());
+            let action = if has_rule {
+                format!(
+                    "retire the standing rule minted by question {}, withdraw it with DELETE /v1/import-sessions/{}/questions/{}/answer, re-answer with between_own_accounts, review the plan, commit the one-sided leg, and confirm the pair through transfer pairings",
+                    qid.inner(),
+                    session.inner(),
+                    qid.inner(),
+                )
+            } else {
+                let withdraw_q =
+                    find_answer_receipt_owner(tx, owner, session, questions, qid)?
+                        .map_or(qid, |(owner_id, _)| owner_id);
+                if withdraw_q != qid {
+                    format!(
+                        "withdraw question {} (which settled question {}) with DELETE /v1/import-sessions/{}/questions/{}/answer, re-answer with between_own_accounts, review the plan, commit the one-sided leg, and confirm the pair through transfer pairings",
+                        withdraw_q.inner(),
+                        qid.inner(),
+                        session.inner(),
+                        withdraw_q.inner(),
+                    )
+                } else {
+                    format!(
+                        "withdraw question {} with DELETE /v1/import-sessions/{}/questions/{}/answer, re-answer with between_own_accounts, review the plan, commit the one-sided leg, and confirm the pair through transfer pairings",
+                        qid.inner(),
+                        session.inner(),
+                        qid.inner(),
+                    )
+                }
+            };
+            (label, action)
+        }
+        None => (
+            String::new(),
+            "re-answer that row with between_own_accounts, review the plan, commit the one-sided leg, and confirm the pair through transfer pairings".to_owned(),
+        ),
+    };
+    Ok(AppError::Invalid {
+        field: "answers".to_owned(),
+        expected: "a transfer answer that does not duplicate a recorded leg".to_owned(),
+        actual: format!(
+            "row {}{} names account {}, which already has {} matching recorded cash {leg_word} within {} days; {remedy}",
+            hit.row,
+            question_label,
+            hit.target_account.inner(),
+            hit.matches,
+            transfer_pairing::MATCH_WINDOW_DAYS,
+        ),
     })
 }
 
@@ -5307,6 +5639,9 @@ struct ReadRow {
     /// settled without one — because there is no fact for it to be the basis
     /// of. It is not the absence of a basis: a row nobody settled has none.
     basis: Option<FactBasis>,
+    /// Explicit `sent_to_own_account` or `received_from_own_account` answer
+    /// recorded on this observation, when that answer settled the row.
+    answered_transfer: Option<(Movement, AccountId)>,
 }
 
 impl ReadRow {
@@ -11431,6 +11766,7 @@ mod tests {
             candidate: Some(candidate),
             settled: None,
             basis: answer.map(|_| FactBasis::Answered),
+            answered_transfer: None,
         }
     }
 
@@ -12022,6 +12358,7 @@ mod tests {
                     candidate: Some(Ok(event)),
                     settled: None,
                     basis: Some(FactBasis::SourceAsserted),
+                    answered_transfer: None,
                 }
             })
             .collect();
@@ -12962,6 +13299,7 @@ mod tests {
             candidate,
             settled,
             basis,
+            answered_transfer: None,
         }
     }
 
@@ -15077,6 +15415,109 @@ mod recorded_identities {
         assert_eq!(
             identities.resembling(&recorded(source(3), None, Some("three"), 100)),
             Some(journal[0].id)
+        );
+    }
+
+    #[test]
+    fn explicit_transfer_answer_selects_only_own_account_transfer_answers() {
+        let target = AccountId::new_random();
+        let obs = |answer: Option<Answer>| ImportObservationView {
+            row: 1,
+            row_key: None,
+            concluded: false,
+            payload: String::new(),
+            answer: answer.map(|value| serde_json::to_string(&value).expect("answer json")),
+            answer_rule: None,
+        };
+        assert_eq!(
+            explicit_transfer_answer(&obs(Some(Answer::SentToOwnAccount { to: target }))),
+            Some((Movement::Out, target))
+        );
+        assert_eq!(
+            explicit_transfer_answer(&obs(Some(Answer::ReceivedFromOwnAccount { from: target }))),
+            Some((Movement::In, target))
+        );
+        assert_eq!(
+            explicit_transfer_answer(&obs(Some(Answer::BetweenOwnAccounts))),
+            None
+        );
+        assert_eq!(explicit_transfer_answer(&obs(Some(Answer::Paid))), None);
+        assert_eq!(explicit_transfer_answer(&obs(None)), None);
+    }
+
+    #[test]
+    fn duplicate_answered_transfer_check_reports_first_conflicting_row_in_session_order() {
+        let bank = AccountId::new_random();
+        let broker = AccountId::new_random();
+        let session = ImportSessionId::new_random();
+        let day = time::macros::date!(2025 - 04 - 10);
+        let mk_leg =
+            |row: u32, account: AccountId, direction: Movement, amount_minor: i64| CashLeg {
+                origin: LegOrigin::Observed { session, row },
+                account,
+                direction,
+                amount_minor,
+                currency: CurrencyCode::Rub,
+                date: day,
+                reference: None,
+                import: None,
+            };
+        let recorded_one = recorded(source(1), None, Some("leg-1"), 50_000);
+        let mut recorded_one = recorded_one;
+        recorded_one.account = broker;
+        recorded_one.kind = EventKind::CashIn {
+            amount: iaam_core::money::Money::new(
+                iaam_core::money::PostedMinor::new(50_000),
+                CurrencyCode::Rub,
+            ),
+        };
+        recorded_one.dates =
+            iaam_core::dates::EventDates::for_cash(iaam_core::dates::CashPostedDate(day));
+        recorded_one.legs = vec![iaam_core::event::leg::Leg::cash(
+            broker,
+            iaam_core::money::Money::new(
+                iaam_core::money::PostedMinor::new(50_000),
+                CurrencyCode::Rub,
+            ),
+        )];
+        let mut recorded_two = recorded_one.clone();
+        recorded_two.id = EventId::new_random();
+        recorded_two.idempotency_key = Some("leg-2".to_owned());
+
+        assert_eq!(first_duplicate_answered_transfer(&[], &[]).unwrap(), None);
+
+        let q2 = ImportQuestionId::new_random();
+        let checks = vec![
+            AnsweredTransferCheck {
+                row: 4,
+                question: Some(ImportQuestionId::new_random()),
+                target_account: broker,
+                source_leg: mk_leg(4, bank, Movement::Out, 50_000),
+            },
+            AnsweredTransferCheck {
+                row: 2,
+                question: Some(q2),
+                target_account: broker,
+                source_leg: mk_leg(2, bank, Movement::Out, 50_000),
+            },
+            AnsweredTransferCheck {
+                row: 1,
+                question: Some(ImportQuestionId::new_random()),
+                target_account: broker,
+                source_leg: mk_leg(1, bank, Movement::Out, 99_999),
+            },
+        ];
+        let hit = first_duplicate_answered_transfer(&[recorded_one, recorded_two], &checks)
+            .expect("indexed lookup succeeds")
+            .expect("two matching legs on broker must conflict");
+        assert_eq!(
+            hit,
+            DuplicateAnsweredTransfer {
+                row: 2,
+                question: Some(q2),
+                target_account: broker,
+                matches: 2,
+            }
         );
     }
 }

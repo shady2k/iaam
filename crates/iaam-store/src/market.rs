@@ -580,6 +580,51 @@ impl SqliteStore {
             .optional()
             .map_err(StoreError::from)
     }
+
+    /// Return all published accrued-interest observations for one instrument in
+    /// the trading-date window as of `knowledge_as_of`, ordered from oldest to
+    /// newest `observed_at` so callers folding into a map keyed by
+    /// `(venue, trade_date)` keep the latest known reading for each date.
+    pub fn accrued_interest_for_instrument_between(
+        &self,
+        instrument_id: &str,
+        window: MarketWindow<'_>,
+    ) -> Result<Vec<AccruedInterestRow>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT a.instrument_id, a.board, a.session, a.trade_date,
+                    a.observed_at, a.per_unit, a.currency
+             FROM accrued_interest_observations AS a
+             JOIN sync_runs AS r ON r.id = a.sync_run_id
+             WHERE a.instrument_id = ?1
+               AND a.trade_date >= ?2
+               AND a.trade_date <= ?3
+               AND a.observed_at <= ?4
+               AND r.status = 'succeeded'
+             ORDER BY a.board ASC, a.session ASC, a.trade_date ASC, a.observed_at ASC",
+        )?;
+        let rows = statement
+            .query_map(
+                params![
+                    instrument_id,
+                    window.from,
+                    window.to,
+                    window.knowledge_as_of,
+                ],
+                |row| {
+                    Ok(AccruedInterestRow {
+                        instrument_id: row.get(0)?,
+                        board: row.get(1)?,
+                        session: row.get(2)?,
+                        trade_date: row.get(3)?,
+                        observed_at: row.get(4)?,
+                        per_unit: row.get(5)?,
+                        currency: row.get(6)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
     /// Return all published instrument price observations in the range
     /// as of the knowledge time, without selecting a venue in advance.
     ///

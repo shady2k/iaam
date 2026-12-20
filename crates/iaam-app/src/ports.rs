@@ -109,6 +109,43 @@ pub trait StoreTx {
         identity_scope: IdentityScope,
     ) -> Result<Vec<Recorded>, AppError>;
 
+    /// Create an account inside the caller's transaction, upserting by external
+    /// identity (decision 0004).
+    ///
+    /// Runs inside [`Store::transact`] so the account, its `decision_history`
+    /// entry and any `Idempotency-Key` receipt commit or roll back together.
+    fn create_account(
+        &mut self,
+        owner: OwnerId,
+        account: AccountDetailView,
+    ) -> Result<AccountCreated, AppError>;
+
+    /// Append one reversible-decision audit entry inside the caller's
+    /// transaction.
+    fn record_decision(&mut self, entry: DecisionEntry) -> Result<(), AppError>;
+
+    /// Every retracted account of `owner`, read inside the caller's
+    /// transaction.
+    fn list_account_retractions(&mut self, owner: OwnerId) -> Result<Vec<AccountId>, AppError>;
+
+    /// Read a stored HTTP retry receipt for `(owner, route, key)` inside the
+    /// caller's transaction.
+    fn request_receipt(
+        &mut self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+    ) -> Result<Option<RequestReceipt>, AppError>;
+
+    /// Record an HTTP retry receipt inside the caller's transaction.
+    fn record_request_receipt(
+        &mut self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+        receipt: &RequestReceipt,
+    ) -> Result<(), AppError>;
+
     /// The owner's journal through `through`, read inside the caller's
     /// transaction and therefore seeing what the same work already wrote.
     fn load_events_through(
@@ -116,6 +153,14 @@ pub trait StoreTx {
         owner: OwnerId,
         through: Date,
     ) -> Result<Vec<Event>, AppError>;
+
+    /// Database-local `recorded_at` RFC 3339 stamps for the named events of
+    /// `owner`, read on the same transaction without hydrating event bodies.
+    fn event_recorded_at(
+        &mut self,
+        owner: OwnerId,
+        events: &[iaam_core::ids::EventId],
+    ) -> Result<std::collections::BTreeMap<iaam_core::ids::EventId, String>, AppError>;
 
     /// A superset for both accounting dates and exchange quantity dates,
     /// including correction chains.
@@ -399,6 +444,17 @@ pub trait StoreTx {
 
     /// Name the standing rule an answered question was generalised into,
     /// inside the caller's transaction.
+    /// Withdraw an unruled answer (and every sibling question settled by its
+    /// receipt) inside the caller's transaction, clearing answers and receipt
+    /// together.
+    fn withdraw_unruled_import_answer(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        settled: &[ImportQuestionId],
+    ) -> Result<ImportQuestionView, AppError>;
+
     fn attach_import_question_rule(
         &mut self,
         owner: OwnerId,
@@ -806,7 +862,7 @@ pub struct AccountDetailView {
     /// The credential this account was created under, in
     /// [`iaam_core::event::provenance::Provenance::declared_by`]'s own
     /// vocabulary — not a new word for the same idea. Written once, by
-    /// [`Store::create_account`], from the principal that called it; nothing
+    /// [`StoreTx::create_account`], from the principal that called it; nothing
     /// else ever changes it, the same way nothing but a fact's own creation
     /// sets its provenance.
     ///
@@ -829,7 +885,7 @@ pub struct AccountAliasView {
     pub valid_to: Option<Date>,
 }
 
-/// What [`Store::create_account`] did.
+/// What [`StoreTx::create_account`] did.
 ///
 /// `Existing` is the upsert by external identity working, not a failure: a
 /// create carrying an identity already known returns the account created last
@@ -1371,6 +1427,25 @@ pub struct DeclinedAccountNameView {
     pub reason: String,
 }
 
+/// One reversible-decision audit entry written inside [`Store::transact`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionEntry {
+    pub owner: OwnerId,
+    pub declared_by: Option<PrincipalId>,
+    pub operation: String,
+    pub subject: String,
+    pub decision: serde_json::Value,
+    pub undo: String,
+}
+
+/// Stored response for one `(owner, route, Idempotency-Key)` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestReceipt {
+    pub request_hash: String,
+    pub response_status: u16,
+    pub response_body: String,
+}
+
 /// Store for facts and reference data.
 #[async_trait]
 pub trait Store: Send + Sync {
@@ -1529,18 +1604,6 @@ pub trait Store: Send + Sync {
 
     async fn upsert_account(&self, owner: OwnerId, account: AccountView) -> Result<(), AppError>;
 
-    /// Create an account, upserting by external identity (decision 0004).
-    ///
-    /// A create carrying an identity that already exists returns the account
-    /// created last time and changes nothing about it. An account carrying no
-    /// identity is always created: two accounts that state none are not the
-    /// same account.
-    async fn create_account(
-        &self,
-        owner: OwnerId,
-        account: AccountDetailView,
-    ) -> Result<AccountCreated, AppError>;
-
     /// Every account of the owner, with its identity, aliases and class.
     async fn list_account_details(
         &self,
@@ -1559,7 +1622,7 @@ pub trait Store: Send + Sync {
     /// cash class, and what the owner expects a negative balance on it to mean.
     ///
     /// The three could previously be stated only at creation, and
-    /// [`Store::create_account`] ignores them once the identity is known,
+    /// [`StoreTx::create_account`] ignores them once the identity is known,
     /// because it is an upsert rather than an update. Without this, every
     /// account the owner already had could never acquire any of the three.
     ///

@@ -44,7 +44,10 @@ pub(crate) async fn journal_enrichment(
                 crate::market_candidate::schedule_from_store(
                     &store,
                     *instrument,
-                    &knowledge_as_of_wire,
+                    crate::market_candidate::ScheduleCoordinate {
+                        knowledge_as_of: &knowledge_as_of_wire,
+                        as_of: Some(*effective_date),
+                    },
                     &offer_kinds,
                     &currencies,
                     None,

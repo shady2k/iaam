@@ -712,10 +712,11 @@ evidence behind it. An agent may retract an import when all four hold:
 3. every row of it is still effective — none reversed, none replaced. One that
    is not is one somebody has already ruled on, and sweeping the remainder would
    finish a judgement the agent did not make;
-4. no control assertion of the owner's covers those rows. An assertion was
-   compared against the projection over an interval; retracting rows inside it
-   changes what the comparison was made against, and a reconciliation status he
-   has already read becomes a statement about a journal that no longer exists.
+4. no effective control assertion outside the target covers the effective date
+   of a target row on an account that row moves, unless the assertion was
+   recorded strictly before that row. If the recorded times are equal or cannot
+   establish that the assertion came first, the retraction is refused. An
+   assertion retracted with the target does not block it.
 
 Three consequences a client should expect. The refusal names which condition
 failed, because "no" without the reason sends an agent to ask the owner for
@@ -1256,6 +1257,7 @@ The import routes recognise a repeat by a natural key rather than by a header:
 | `POST /v1/import-sessions/{session}/questions/{question}/answer` | the session and the question | `200` with the first answer | `409` `already_exists` — «answered by another request» |
 | `POST /v1/import-sessions/{session}/answers` | the session and each question in the batch | `200`, with the first answer in that question's own element | `200` — the whole batch has one status, so a conflict is reported in the element it belongs to, as `already_exists` |
 | `POST /v1/import-sessions/{session}/commit` | the session and the command: the revision the caller stated (`null` for a blind commit) and whether it accepted a control mismatch | `200` with the first answer | falls through to the session's state, which a committed session answers `404` `not_found` for |
+| `POST /v1/corrections/imports` | the resolved import target (account, channel, optional label) and its retracted row set, scoped to the caller's authority | `200` with the first answer (including original `affected`, `written` and `preview`), no write | `dry_run: true` previews the current journal; another caller without authority (e.g. an agent on an owner's or another agent's retraction) falls through to normal authorization (`422`) |
 
 **«The same request» is a meaning, not a byte count.** A row stored by an
 earlier build without a field that now carries `#[serde(default)]` is the same
@@ -1288,3 +1290,43 @@ run of its interval, and it answers what that run did. Its facts cannot be
 recorded twice — the deduplication ports decide each row against the journal as
 the transaction finds it — but the answer describes the repeat, not the first
 call.
+
+### 11.1 Routes without a natural key: `Idempotency-Key`
+
+Account creation draws a random identifier when no external identity
+(`provider`, `provider_account_id`) is supplied, so there is no natural key for
+the transport to match on a retry. Those routes accept an optional
+`Idempotency-Key` header instead:
+
+| Route | Scope | Same key, same canonical body | Same key, different body | Refused request |
+|---|---|---|---|---|
+| `POST /v1/accounts` | `(owner, route, key)` | stored status (`201` or `200`) and JSON body, no write and no extra decision row | `409` `idempotency_key_reused`, no write | stores no receipt |
+| `POST /v1/accounts/batch` | `(owner, route, key)` | stored `200` and JSON body, no write and no extra decision row | `409` `idempotency_key_reused`, no write | stores no receipt |
+| `POST /v1/corrections/imports` | `(owner, caller authority, route, key)` | stored `200` and JSON body (including original `affected`, `written` and `preview`), no write | `409` `idempotency_key_reused` (checked before body validation), no write | stores no receipt (`dry_run: true` also writes no receipt) |
+
+- **Header shape.** Optional; at most one non-empty UTF-8 value (surrounding
+  whitespace is trimmed). Duplicate, blank, or non-UTF-8 values are refused
+  `422` `invalid_request` and store no receipt.
+- **Canonical body comparison.** The receipt stores the SHA-256 of the
+  re-encoded JSON of the parsed request body, so whitespace, key order, and
+  omitted default fields (`null` optionals, empty `aliases`) match the original
+  request, while any changed value is refused with `409`
+  `idempotency_key_reused`.
+- **Atomicity.** The account row(s), their `decision_history` entries (written
+  only for `created` accounts), and the receipt commit in one transaction. On
+  `POST /v1/accounts/batch`, per-row validation errors stay `rejected` inside
+  the `200` array, whereas any store failure rolls back the entire batch and
+  stores no receipt.
+- **Without the header.** `POST /v1/accounts` deduplicates only on
+  `(provider, provider_account_id)` when supplied, `POST /v1/accounts/batch`
+  resolves repeated external identities within the same transaction, and
+  `POST /v1/corrections/imports` recognises an identical non-`dry_run` retry by
+  its natural key (see §11 above), returning the first `200` response without
+  writing again for the caller that committed the retraction (while refusing
+  other callers under the normal authorization rules).
+- **Scope.** Receipts are instance-local (not carried in bundles) and keyed by
+  `(owner, route, key)`, so using the same key on `POST /v1/accounts` and
+  `POST /v1/accounts/batch` does not collide. On `POST /v1/corrections/imports`,
+  receipts are additionally scoped by caller authority (all owner tokens share
+  the owner scope, while each agent token is isolated to its own token identity)
+  so an agent cannot read an owner's or another agent's stored response.

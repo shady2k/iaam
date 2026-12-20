@@ -220,10 +220,12 @@ pub fn compare_replay_key(left: &Event, right: &Event) -> std::cmp::Ordering {
 impl Event {
     /// Whether `existing` records the same command as this event.
     ///
-    /// Four things differ on a replay by construction and are not part of the
+    /// Five things differ on a replay by construction and are not part of the
     /// command: the identifier this attempt minted, the sequence the store
-    /// assigned, the transfer link generated per attempt, and the credential
-    /// that presented the fact. Everything else is what the command stated, so
+    /// assigned, the transfer link generated per attempt, the credential that
+    /// presented the fact, and the basis allocation the server computed for a
+    /// partial redemption from the knowledge coordinate of that attempt.
+    /// Everything else is what the command stated, so
     /// a difference in any of it is a different command under one key —
     /// including the date and the source's time of day when the caller stated
     /// one.
@@ -274,6 +276,28 @@ impl Event {
         ) = (&mut normalized.kind, &existing.kind)
         {
             *transfer_id = *existing_transfer;
+        }
+        // The basis allocation enrichment is computed by the server from the
+        // knowledge coordinate at submission time, not stated by the command:
+        // a retry carries a fresh coordinate (or a fuller schedule) and is the
+        // same command all the same. Compare it against the recorded answer.
+        if let (
+            EventKind::CorporateAction {
+                action:
+                    CorporateAction::PartialRedemption {
+                        basis_allocation, ..
+                    },
+            },
+            EventKind::CorporateAction {
+                action:
+                    CorporateAction::PartialRedemption {
+                        basis_allocation: existing_allocation,
+                        ..
+                    },
+            },
+        ) = (&mut normalized.kind, &existing.kind)
+        {
+            *basis_allocation = existing_allocation.clone();
         }
         normalized == existing
     }

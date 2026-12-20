@@ -92,6 +92,27 @@ pub struct RowOrigin {
     pub import: Option<ImportId>,
 }
 
+/// The route a request arrived through and whether it declared its source.
+///
+/// Both are properties of the request, not of a row: the route names itself in
+/// an idempotency-key refusal, and only an attempt that declared no source
+/// minted a fresh one and may compare across sources.
+#[derive(Debug, Clone, Copy)]
+pub struct SubmissionRoute {
+    route: &'static str,
+    source_declared: bool,
+}
+
+impl SubmissionRoute {
+    #[must_use]
+    pub const fn new(route: &'static str, source_declared: bool) -> Self {
+        Self {
+            route,
+            source_declared,
+        }
+    }
+}
+
 /// Submitting a batch of operations.
 ///
 /// A verdict is issued **for each line**: one unrecognised operation
@@ -119,6 +140,7 @@ pub async fn submit_operations(
     principal: &Principal,
     parser_version: &ParserVersion,
     operations: &[(RowOrigin, SubmittedOperation)],
+    route: SubmissionRoute,
 ) -> Result<Vec<Verdict>, AppError> {
     let candidates = operations
         .iter()
@@ -142,7 +164,7 @@ pub async fn submit_operations(
         .collect();
     // No session: this route writes straight to the journal, and a session
     // identifier stamped here would name an act that never happened.
-    submit_candidates(services, principal, "operation", None, candidates).await
+    submit_candidates(services, principal, "operation", None, candidates, route).await
 }
 
 /// Ingestion of journal facts with schedule-based depreciation enrichment.
@@ -165,6 +187,7 @@ pub async fn submit_journal_events(
     source: SourceId,
     import: Option<ImportId>,
     events: &[SubmittedJournalEvent],
+    source_declared: bool,
 ) -> Result<Vec<Verdict>, AppError> {
     require_submit(principal)?;
     let owner = principal.owner;
@@ -202,7 +225,7 @@ pub async fn submit_journal_events(
                 None,
                 "fact",
                 candidates,
-                "POST /v1/ingest/journal-events",
+                SubmissionRoute::new("POST /v1/ingest/journal-events", source_declared),
             )?;
             Ok(Box::new(verdicts) as TxResult)
         }))
@@ -257,6 +280,7 @@ pub async fn submit_candidates(
     field: &'static str,
     session: Option<ImportSessionId>,
     candidates: Vec<Result<Event, Rejection>>,
+    route: SubmissionRoute,
 ) -> Result<Vec<Verdict>, AppError> {
     require_submit(principal)?;
     let declared_by = PrincipalId(principal.token_id);
@@ -266,14 +290,8 @@ pub async fn submit_candidates(
     let result = services
         .store
         .transact(Box::new(move |tx: &mut dyn StoreTx| {
-            let verdicts = record_candidates_within(
-                tx,
-                declared_by,
-                session,
-                field,
-                candidates,
-                "POST /v1/ingest/operations",
-            )?;
+            let verdicts =
+                record_candidates_within(tx, declared_by, session, field, candidates, route)?;
             Ok(Box::new(verdicts) as TxResult)
         }))
         .await?;
@@ -317,8 +335,30 @@ pub fn submit_candidates_within(
         Some(session),
         field,
         candidates,
-        "POST /v1/import-sessions/{session}/commit",
+        SubmissionRoute::new("POST /v1/import-sessions/{session}/commit", true),
     )
+}
+
+/// What a row is keyed on, for deciding whether a later row of the same batch
+/// repeats a command this batch already accepted.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum RowKey {
+    Idempotency(String),
+    Natural(SourceId, String),
+}
+
+fn row_keys(event: &Event) -> Vec<RowKey> {
+    let mut keys = Vec::new();
+    if let Some(key) = &event.idempotency_key {
+        keys.push(RowKey::Idempotency(key.clone()));
+    }
+    if let Some(operation) = event.provenance.source_operation_id() {
+        keys.push(RowKey::Natural(
+            event.provenance.source(),
+            operation.to_owned(),
+        ));
+    }
+    keys
 }
 
 fn record_candidates_within(
@@ -327,35 +367,47 @@ fn record_candidates_within(
     session: Option<ImportSessionId>,
     field: &'static str,
     candidates: Vec<Result<Event, Rejection>>,
-    route: &'static str,
+    route: SubmissionRoute,
 ) -> Result<Vec<Verdict>, AppError> {
     let mut verdicts = Vec::with_capacity(candidates.len());
-    // A key carried by an earlier row of this same request was a duplicate
-    // when the store reached this row; a retry of that request must be
-    // answered as the first call answered it, not promoted to `Provisional`.
-    let mut keys_seen = std::collections::BTreeSet::new();
+    // Keys accepted by an earlier, structurally valid row of this same request.
+    // A matching command under such a key is answered `Duplicate` (this batch
+    // already wrote it), while a matching command whose key stood in the journal
+    // before the batch is a retry and repeats `Provisional`. A structurally
+    // rejected row records no key, so it cannot shadow a later valid row.
+    let mut keys_accepted = std::collections::BTreeSet::new();
+    // A commit of an import session keeps its own duplicate vocabulary against
+    // rows written by another session; a retry of that commit is answered by
+    // its stored receipt before it reaches here.
+    let recognize_retry = session.is_none();
     for candidate in stamp_candidates(candidates, declared_by, session) {
         // The sequence number within a day is assigned by the store in the same
         // transaction as the insert: calling «get next» separately is
         // a race that gives two events the same number (§4.8).
         match candidate {
             Ok(event) => {
-                let repeated_key = event
-                    .idempotency_key
-                    .as_ref()
-                    .is_some_and(|key| !keys_seen.insert(key.clone()));
-                // A commit of an import session keeps its own duplicate
-                // vocabulary against rows written by another session; a retry
-                // of that commit is answered by its stored receipt before it
-                // reaches here.
-                let recognize_retry = session.is_none() && !repeated_key;
-                verdicts.push(record_candidate_within_mode(
+                if let Some(rejection) = structural_rejection(&event, field) {
+                    verdicts.push(Verdict::Rejected { rejection });
+                    continue;
+                }
+                let keys = row_keys(&event);
+                let seen_in_batch =
+                    recognize_retry && keys.iter().any(|key| keys_accepted.contains(key));
+                let verdict = record_candidate_within_mode(
                     tx,
                     event,
                     field,
-                    recognize_retry,
-                    route,
-                )?);
+                    CandidateMode {
+                        recognize_retry,
+                        route: route.route,
+                        source_declared: route.source_declared,
+                        seen_in_batch,
+                    },
+                )?;
+                if recognize_retry {
+                    keys_accepted.extend(keys);
+                }
+                verdicts.push(verdict);
             }
             Err(rejection) => verdicts.push(Verdict::Rejected { rejection }),
         }
@@ -480,15 +532,32 @@ pub fn record_candidate_within(
     event: Event,
     field: &'static str,
 ) -> Result<Verdict, AppError> {
-    record_candidate_within_mode(tx, event, field, true, "POST /v1/ingest/operations")
+    record_candidate_within_mode(
+        tx,
+        event,
+        field,
+        CandidateMode {
+            recognize_retry: false,
+            route: "POST /v1/documents",
+            source_declared: false,
+            seen_in_batch: false,
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CandidateMode {
+    recognize_retry: bool,
+    route: &'static str,
+    source_declared: bool,
+    seen_in_batch: bool,
 }
 
 fn record_candidate_within_mode(
     tx: &mut dyn crate::ports::StoreTx,
     event: Event,
     field: &'static str,
-    recognize_retry: bool,
-    route: &'static str,
+    mode: CandidateMode,
 ) -> Result<Verdict, AppError> {
     if let Some(rejection) = structural_rejection(&event, field) {
         return Ok(Verdict::Rejected { rejection });
@@ -500,27 +569,36 @@ fn record_candidate_within_mode(
         Some(Recorded::Duplicate { existing }) => tx.removal_of(owner, *existing)?,
         _ => None,
     };
-    if recognize_retry
+    if mode.recognize_retry
         && removal.is_none()
         && let Some(Recorded::Duplicate { existing }) = recorded.first()
         && let Some(held) = tx.event(owner, *existing)?
     {
-        let same = if event.idempotency_key.is_some() {
+        // Only an attempt that declared no source minted a fresh one; an
+        // attempt that declared one is compared on it, so two declared sources
+        // under one key stay two different commands.
+        let same = if event.idempotency_key.is_some() && !mode.source_declared {
             event.records_same_command_under_any_source(&held)
         } else {
             event.records_same_command(&held)
         };
         if same {
-            // The key is held by a fact recording this very command: the
-            // request is a retry of the first call (ADR 0042 point 4), and its
-            // answer is the first answer reconstructed rather than `Duplicate`.
+            // The key is held by a fact recording this very command. When an
+            // earlier accepted row of this same batch wrote it, this row is a
+            // duplicate of that row; otherwise the request is a retry of the
+            // first call (ADR 0042 point 4) and repeats its `Provisional`.
+            if mode.seen_in_batch {
+                return Ok(Verdict::Duplicate {
+                    existing: *existing,
+                });
+            }
             return Ok(Verdict::Provisional { event: *existing });
         }
         // The same key with a different payload is refused, never answered as
         // the first command's duplicate (ADR 0042 point 4).
         if event.idempotency_key.is_some() && event.idempotency_key == held.idempotency_key {
             return Err(AppError::IdempotencyKeyReused {
-                route: route.to_owned(),
+                route: mode.route.to_owned(),
             });
         }
         return Err(AppError::Conflict {

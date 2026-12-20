@@ -70,7 +70,9 @@ use crate::ports::{
 };
 use crate::scenarios::classification::{ClassifiedAs, classified_as, subject};
 use crate::scenarios::coverage_gap;
-use crate::scenarios::ingest::{RowOrigin, submit_candidates, submit_candidates_within};
+use crate::scenarios::ingest::{
+    RowOrigin, SubmissionRoute, submit_candidates, submit_candidates_within,
+};
 use crate::scenarios::transfer_pairing::{self, CashLeg, LegOrigin, Proposals};
 
 /// The durable question one row raised.
@@ -362,10 +364,11 @@ pub async fn submit_intake(
     services: &AppServices,
     principal: &Principal,
     account: Option<AccountId>,
-    source: SourceId,
-    import: Option<ImportId>,
+    origin: RowOrigin,
     rows: &[Intake],
+    route: SubmissionRoute,
 ) -> Result<Vec<IntakeOutcome>, AppError> {
+    let RowOrigin { source, import } = origin;
     if !principal.scope.may_submit() {
         return Err(AppError::Invalid {
             field: "scope".into(),
@@ -489,7 +492,7 @@ pub async fn submit_intake(
     // could, and they reach the journal without ever having been in it.
     // Stamping the session on them would say the commit wrote what the
     // conclusive route did.
-    let mut recorded = submit_candidates(services, principal, "operation", None, candidates)
+    let mut recorded = submit_candidates(services, principal, "operation", None, candidates, route)
         .await?
         .into_iter();
 

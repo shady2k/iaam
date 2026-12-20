@@ -2475,7 +2475,7 @@ async fn repeating_an_idempotent_operation_returns_the_same_event() {
     assert_eq!(first[0]["verdict"], "provisional");
     assert_eq!(
         second[0]["verdict"], "provisional",
-        "a retry of the same command repeats the first answer rather than          reporting a duplicate (ADR 0042 point 4)"
+        "a retry of the same command repeats the first answer rather than reporting a duplicate (ADR 0042 point 4)"
     );
     assert_eq!(first[0]["event_id"], second[0]["event_id"]);
 }
@@ -5429,7 +5429,7 @@ async fn re_sending_one_csv_document_writes_nothing_the_second_time() {
     for (repeat, original) in second.iter().zip(first.iter()) {
         assert_eq!(
             repeat["verdict"], "provisional",
-            "a repeat of the same document is the same command and repeats              the first answer, not a duplicate: {repeat}"
+            "a repeat of the same document is the same command and repeats the first answer, not a duplicate: {repeat}"
         );
         assert_eq!(
             repeat["event_id"], original["event_id"],
@@ -40871,5 +40871,140 @@ async fn correct_import_http_resolves_declared_account_inside_the_transaction() 
         "account_a's import must remain untouched"
     );
 
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn ingest_routes_document_409_and_refuse_a_reused_key_with_a_different_body() {
+    let harness = harness().await;
+    let (status, spec) = call(&harness.router, get("/v1/openapi.json", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    for path in [
+        "/v1/ingest/operations",
+        "/v1/ingest/journal-events",
+        "/v1/ingest/csv",
+    ] {
+        assert!(
+            spec["paths"][path]["post"]["responses"]["409"].is_object(),
+            "{path} must document 409 idempotency_key_reused"
+        );
+    }
+
+    let first_body = json!({
+        "source_label": "contract",
+        "operations": [{
+            "account": harness.account.inner(),
+            "type": "deposit",
+            "amount": "1000.00",
+            "currency": "RUB",
+            "dates": { "cash_posted": "2025-01-01" },
+            "idempotency_key": "contract-ingest-key",
+        }],
+    });
+    let (status, written) = call(
+        &harness.router,
+        post("/v1/ingest/operations", &harness.owner_token, &first_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+
+    let changed_body = json!({
+        "source_label": "contract",
+        "operations": [{
+            "account": harness.account.inner(),
+            "type": "deposit",
+            "amount": "2000.00",
+            "currency": "RUB",
+            "dates": { "cash_posted": "2025-01-02" },
+            "idempotency_key": "contract-ingest-key",
+        }],
+    });
+    let (status, conflict) = call(
+        &harness.router,
+        post("/v1/ingest/operations", &harness.owner_token, &changed_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency_key_reused", "{conflict}");
+    assert!(
+        conflict["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("POST /v1/ingest/operations")),
+        "{conflict}"
+    );
+
+    let header = "date,type,account,counterparty_account,instrument,custody,quantity,amount,fee,accrued_interest,currency,idempotency_key";
+    let first_csv = format!(
+        "{header}\n2025-01-01,deposit,{},{},,,,1000.00,,,RUB,csv-conflict-key\n",
+        harness.account.inner(),
+        ""
+    );
+    let (status, csv_written) = post_csv(&harness, "", &first_csv).await;
+    assert_eq!(status, StatusCode::OK, "{csv_written}");
+    let changed_csv = format!(
+        "{header}\n2025-01-02,deposit,{},{},,,,2000.00,,,RUB,csv-conflict-key\n",
+        harness.account.inner(),
+        ""
+    );
+    let (status, csv_conflict) = post_csv(&harness, "", &changed_csv).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{csv_conflict}");
+    assert_eq!(
+        csv_conflict["code"], "idempotency_key_reused",
+        "{csv_conflict}"
+    );
+    assert!(
+        csv_conflict["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("POST /v1/ingest/csv")),
+        "{csv_conflict}"
+    );
+}
+
+#[tokio::test]
+async fn journal_ingest_route_refuses_a_reused_key_with_a_different_body() {
+    let (harness, path) = harness_on_disk().await;
+    seed_instrument_and_custody(&path, &harness).await;
+    let body = json!({
+        "source_label": "test",
+        "events": [{
+            "account": harness.account.inner(),
+            "type": "corporate_action",
+            "idempotency_key": "journal-contract-key",
+            "action": {
+                "type": "partial_redemption",
+                "instrument": harness.instrument.inner(),
+                "custody": harness.custody.inner(),
+                "quantity": "10",
+                "principal_returned_per_unit": { "amount": "100", "currency": "RUB" },
+                "compensation": { "amount": "1000.00", "currency": "RUB" },
+                "effective_date": "2026-05-20",
+                "record_date": "2026-05-18"
+            }
+        }]
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/ingest/journal-events", &harness.owner_token, &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    let mut changed = body.clone();
+    changed["events"][0]["action"]["compensation"]["amount"] = json!("2000.00");
+    let (status, conflict) = call(
+        &harness.router,
+        post("/v1/ingest/journal-events", &harness.owner_token, &changed),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency_key_reused", "{conflict}");
+    assert!(
+        conflict["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("POST /v1/ingest/journal-events")),
+        "{conflict}"
+    );
+
+    drop(harness);
     let _ = std::fs::remove_file(&path);
 }

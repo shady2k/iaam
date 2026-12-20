@@ -291,8 +291,8 @@ impl LoopbackServer {
                     break;
                 }
                 thread_accepted.fetch_add(1, Ordering::SeqCst);
-                let target = match read_request_target(&mut stream) {
-                    Ok(target) => target,
+                let request = match read_request_head(&mut stream) {
+                    Ok(request) => request,
                     Err(error)
                         if thread_stopping.load(Ordering::SeqCst)
                             && error.kind() == std::io::ErrorKind::UnexpectedEof =>
@@ -307,14 +307,21 @@ impl LoopbackServer {
                 thread_targets
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(target.clone());
+                    .push(request.target.clone());
                 let reply = replies
                     .pop_front()
                     .unwrap_or_else(|| LoopbackReply::complete(500, "unscripted request"));
-                observe(&target, reply.status);
+                observe(&request.target, reply.status);
                 let handler_gate = Arc::clone(&thread_gate);
                 let handler_stopping = Arc::clone(&thread_stopping);
                 handlers.push(thread::spawn(move || {
+                    drain_request_body(&mut stream, request.remaining_body, &handler_stopping)
+                        .unwrap_or_else(|error| {
+                            panic!("loopback HTTP server could not read a request body: {error}")
+                        });
+                    if handler_stopping.load(Ordering::SeqCst) {
+                        return;
+                    }
                     write_reply(&mut stream, &reply, &handler_gate, &handler_stopping)
                         .unwrap_or_else(|error| {
                             panic!("loopback HTTP server could not write a response: {error}")
@@ -447,14 +454,19 @@ impl Transport for HttpClientHarness {
     }
 }
 
-fn read_request_target(stream: &mut TcpStream) -> std::io::Result<String> {
-    read_request_target_observed(stream, |_| {})
+struct ParsedRequest {
+    target: String,
+    remaining_body: usize,
 }
 
-fn read_request_target_observed(
+fn read_request_head(stream: &mut TcpStream) -> std::io::Result<ParsedRequest> {
+    read_request_head_observed(stream, |_| {})
+}
+
+fn read_request_head_observed(
     stream: &mut TcpStream,
     mut incomplete: impl FnMut(usize),
-) -> std::io::Result<String> {
+) -> std::io::Result<ParsedRequest> {
     const MAX_REQUEST_HEADERS: usize = 64 * 1024;
 
     let mut request = Vec::new();
@@ -503,26 +515,56 @@ fn read_request_target_observed(
                 .flatten()
         })
         .unwrap_or(0);
-    let mut body_read = request.len().saturating_sub(header_end);
-    while body_read < content_length {
-        let to_read = (content_length - body_read).min(buffer.len());
-        let read = stream.read(&mut buffer[..to_read])?;
-        if read == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "loopback request ended before its declared body",
-            ));
-        }
-        body_read += read;
-    }
+    let remaining_body = content_length.saturating_sub(request.len().saturating_sub(header_end));
     let request_line = headers.lines().next().unwrap_or_default();
-    request_line
+    let target = request_line
         .split_ascii_whitespace()
         .nth(1)
         .map(str::to_owned)
         .ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "missing request target")
-        })
+        })?;
+    Ok(ParsedRequest {
+        target,
+        remaining_body,
+    })
+}
+
+fn drain_request_body(
+    stream: &mut TcpStream,
+    mut remaining: usize,
+    stopping: &AtomicBool,
+) -> std::io::Result<()> {
+    if remaining == 0 {
+        return Ok(());
+    }
+    stream.set_read_timeout(Some(Duration::from_millis(20)))?;
+    let mut buffer = [0_u8; 1024];
+    while remaining > 0 {
+        if stopping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let to_read = remaining.min(buffer.len());
+        match stream.read(&mut buffer[..to_read]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "loopback request ended before its declared body",
+                ));
+            }
+            Ok(read) => {
+                remaining -= read;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    stream.set_read_timeout(None)?;
+    Ok(())
 }
 
 fn write_reply(
@@ -592,11 +634,12 @@ mod tests {
     ) -> (mpsc::Receiver<ParseEvent>, thread::JoinHandle<()>) {
         let (events, observed) = mpsc::channel();
         let handle = thread::spawn(move || {
-            let result = read_request_target_observed(&mut reader, |len| {
+            let result = read_request_head_observed(&mut reader, |len| {
                 events
                     .send(ParseEvent::Incomplete(len))
                     .expect("parser observer remains");
             })
+            .map(|request| request.target)
             .map_err(|error| error.kind());
             events
                 .send(ParseEvent::Complete(result))
@@ -864,15 +907,40 @@ mod tests {
 
     #[test]
     fn a_post_request_with_a_delayed_body_is_drained_without_resetting_the_connection() {
-        let server =
-            LoopbackServer::start([LoopbackReply::complete(200, "{}")]).expect("loopback server");
+        let (headers_seen_tx, headers_seen_rx) = mpsc::channel();
+        let server = LoopbackServer::start_observed(
+            [LoopbackReply::complete(200, "{}")],
+            move |target, _| {
+                headers_seen_tx
+                    .send(target.to_owned())
+                    .expect("headers observer");
+            },
+        )
+        .expect("loopback server");
         let mut stream = TcpStream::connect(server.address).expect("connect post request");
         stream
             .write_all(
                 b"POST /delayed-body HTTP/1.1\r\nHost: loopback\r\nContent-Length: 2\r\n\r\n",
             )
             .expect("write post headers");
-        thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            headers_seen_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("server observes headers before body arrives"),
+            "/delayed-body"
+        );
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("bound early response probe");
+        let mut probe = [0_u8; 16];
+        let probe_err = stream
+            .read(&mut probe)
+            .expect_err("server must wait for the declared body before replying");
+        assert!(matches!(
+            probe_err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+
         stream.write_all(b"{}").expect("write delayed post body");
         stream
             .set_read_timeout(Some(Duration::from_secs(1)))
@@ -887,6 +955,62 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_request_body_does_not_block_other_clients_or_server_drop() {
+        let (headers_seen_tx, headers_seen_rx) = mpsc::channel();
+        let server = LoopbackServer::start_observed(
+            [
+                LoopbackReply::complete(200, "stalled"),
+                LoopbackReply::complete(200, "second"),
+            ],
+            move |target, _| {
+                headers_seen_tx
+                    .send(target.to_owned())
+                    .expect("headers observer");
+            },
+        )
+        .expect("loopback server");
+
+        let mut stalled = TcpStream::connect(server.address).expect("connect stalled post");
+        stalled
+            .write_all(
+                b"POST /stalled-body HTTP/1.1\r\nHost: loopback\r\nContent-Length: 2\r\n\r\n",
+            )
+            .expect("write stalled post headers");
+        assert_eq!(
+            headers_seen_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("server observes stalled request headers"),
+            "/stalled-body"
+        );
+
+        let mut second = TcpStream::connect(server.address).expect("connect second client");
+        second
+            .write_all(b"GET /second HTTP/1.1\r\nHost: loopback\r\n\r\n")
+            .expect("write second request");
+        second
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("bound second response read");
+        let mut response = Vec::new();
+        second
+            .read_to_end(&mut response)
+            .expect("second client is served while first body stalls");
+        let response = String::from_utf8(response).expect("utf-8 second response");
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert!(response.ends_with("\r\n\r\nsecond"));
+
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            drop(server);
+            dropped_tx.send(()).expect("drop observer");
+        });
+        dropped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("dropping server interrupts stalled body drain");
+        dropper.join().expect("server drop finishes cleanly");
+        drop(stalled);
+    }
+
+    #[test]
     fn non_utf8_request_headers_are_refused() {
         let (mut writer, mut reader) = tcp_pair();
         writer
@@ -894,7 +1018,9 @@ mod tests {
             .expect("non-utf8 request");
         writer.shutdown(Shutdown::Write).expect("finish request");
 
-        let error = read_request_target(&mut reader).expect_err("non-utf8 headers");
+        let error = read_request_head(&mut reader)
+            .err()
+            .expect("non-utf8 headers");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
@@ -906,7 +1032,12 @@ mod tests {
             .expect("truncated body request");
         writer.shutdown(Shutdown::Write).expect("finish request");
 
-        let error = read_request_target(&mut reader).expect_err("truncated body");
+        let request = read_request_head(&mut reader).expect("valid headers");
+        assert_eq!(request.target, "/truncated");
+        assert_eq!(request.remaining_body, 3);
+        let error =
+            drain_request_body(&mut reader, request.remaining_body, &AtomicBool::new(false))
+                .expect_err("truncated body");
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

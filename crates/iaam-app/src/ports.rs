@@ -25,7 +25,7 @@ use iaam_ingest::SubmittedOperation;
 use iaam_ingest::classification::{Classification, RuleMatcher};
 use iaam_ingest::dedup::IdentityScope;
 use iaam_ingest::profile::UnresolvedAccountName;
-use iaam_store::documents::BrokerCode;
+pub use iaam_store::documents::{BrokerCode, DocumentStored};
 // Not retyped on this side, unlike [`Recorded`] beside it, and for the reason
 // [`Store::list_import_control_figures`] gives for carrying a core type: a view
 // exists where the store's shape and the port's differ, and here nothing does.
@@ -52,8 +52,8 @@ pub use iaam_store::reference::{BrokerSyncTarget, BrokerSyncTargets};
 /// prices, and the outcome of writing them. Store vocabulary, as the market
 /// rows above.
 pub use iaam_store::schedule::{
-    CouponPeriodRow, IssueTermsRow, OfferWindowRow, PrincipalRepaymentRow, ScheduleSnapshotRow,
-    SnapshotOutcome,
+    CouponPeriodRow, IssueTermsRow, OfferWindowRow, PrincipalRepaymentRow, ScheduleCompletenessRow,
+    ScheduleSnapshotRow, SnapshotOutcome, StoredSnapshot,
 };
 pub use iaam_store::sync_refusals::{SyncRefusalFilter, SyncRefusalRecord};
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,51 @@ pub trait StoreTx {
         identity_scope: IdentityScope,
     ) -> Result<Vec<Recorded>, AppError>;
 
+    /// Keep the raw source document inside the caller's transaction, or return
+    /// the identifier already kept for `(owner, document_hash)`.
+    ///
+    /// Runs inside [`Store::transact`] so the document row, its parsed rows,
+    /// its control assertions and its replay receipt commit or roll back
+    /// together (ADR 0042 points 1 and 4).
+    fn keep_document(&mut self, document: DocumentToKeep) -> Result<DocumentStored, AppError>;
+
+    /// Create an account inside the caller's transaction, upserting by external
+    /// identity (decision 0004).
+    ///
+    /// Runs inside [`Store::transact`] so the account, its `decision_history`
+    /// entry and any `Idempotency-Key` receipt commit or roll back together.
+    fn create_account(
+        &mut self,
+        owner: OwnerId,
+        account: AccountDetailView,
+    ) -> Result<AccountCreated, AppError>;
+
+    /// Append one reversible-decision audit entry inside the caller's
+    /// transaction.
+    fn record_decision(&mut self, entry: DecisionEntry) -> Result<(), AppError>;
+
+    /// Every retracted account of `owner`, read inside the caller's
+    /// transaction.
+    fn list_account_retractions(&mut self, owner: OwnerId) -> Result<Vec<AccountId>, AppError>;
+
+    /// Read a stored HTTP retry receipt for `(owner, route, key)` inside the
+    /// caller's transaction.
+    fn request_receipt(
+        &mut self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+    ) -> Result<Option<RequestReceipt>, AppError>;
+
+    /// Record an HTTP retry receipt inside the caller's transaction.
+    fn record_request_receipt(
+        &mut self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+        receipt: &RequestReceipt,
+    ) -> Result<(), AppError>;
+
     /// The owner's journal through `through`, read inside the caller's
     /// transaction and therefore seeing what the same work already wrote.
     fn load_events_through(
@@ -116,6 +161,23 @@ pub trait StoreTx {
         owner: OwnerId,
         through: Date,
     ) -> Result<Vec<Event>, AppError>;
+
+    /// One event of `owner` by identifier, read inside the caller's
+    /// transaction — what a duplicate candidate is compared with to tell a
+    /// retry of the same command from another command holding its key.
+    fn event(
+        &mut self,
+        owner: OwnerId,
+        id: iaam_core::ids::EventId,
+    ) -> Result<Option<Event>, AppError>;
+
+    /// Database-local `recorded_at` RFC 3339 stamps for the named events of
+    /// `owner`, read on the same transaction without hydrating event bodies.
+    fn event_recorded_at(
+        &mut self,
+        owner: OwnerId,
+        events: &[iaam_core::ids::EventId],
+    ) -> Result<std::collections::BTreeMap<iaam_core::ids::EventId, String>, AppError>;
 
     /// A superset for both accounting dates and exchange quantity dates,
     /// including correction chains.
@@ -166,6 +228,11 @@ pub trait StoreTx {
     /// Every alias the catalogue holds, for the one diagnostic that names an
     /// instrument's ISIN beside a refusal.
     fn list_aliases(&mut self) -> Result<Vec<AliasView>, AppError>;
+
+    /// The owner's custody places, read inside the caller's transaction so a
+    /// report parsed against a directory snapshot can recheck it before write
+    /// (ADR 0042 point 2).
+    fn list_custody_places(&mut self, owner: OwnerId) -> Result<Vec<CustodyView>, AppError>;
 
     /// Bind one of the owner's accounts to the broker's own account number
     /// for it, inside the caller's transaction.
@@ -311,6 +378,28 @@ pub trait StoreTx {
         owner: OwnerId,
     ) -> Result<Vec<AccountTransferStatementView>, AppError>;
 
+    /// Create or amend a category rule inside the caller's transaction
+    /// (ADR 0042 point 1).
+    ///
+    /// When `replaces` is `Some(previous)`, retiring `previous` and inserting
+    /// the replacement run on the caller's transaction; paired with
+    /// [`Self::rebuild_category_index`] inside [`Store::transact`], a kill
+    /// leaves either both the rule change and the rebuilt projection or
+    /// neither.
+    fn create_category_rule(
+        &mut self,
+        owner: OwnerId,
+        rule: CategoryRuleUpsert,
+        replaces: Option<CategoryRuleId>,
+    ) -> Result<CategoryRuleView, AppError>;
+
+    /// Retire a category rule inside the caller's transaction (ADR 0042 point 1).
+    fn retire_category_rule(&mut self, owner: OwnerId, id: CategoryRuleId) -> Result<(), AppError>;
+
+    /// Recompute the owner's `event_category_assignments` projection inside
+    /// the caller's transaction (ADR 0042 point 1).
+    fn rebuild_category_index(&mut self, owner: OwnerId) -> Result<u32, AppError>;
+
     /// The owner's classification rules, retired ones included, read inside the
     /// caller's transaction.
     ///
@@ -399,6 +488,17 @@ pub trait StoreTx {
 
     /// Name the standing rule an answered question was generalised into,
     /// inside the caller's transaction.
+    /// Withdraw an unruled answer (and every sibling question settled by its
+    /// receipt) inside the caller's transaction, clearing answers and receipt
+    /// together.
+    fn withdraw_unruled_import_answer(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        settled: &[ImportQuestionId],
+    ) -> Result<ImportQuestionView, AppError>;
+
     fn attach_import_question_rule(
         &mut self,
         owner: OwnerId,
@@ -478,6 +578,51 @@ pub trait StoreTx {
         source_id: &str,
         domain: &str,
     ) -> Result<std::collections::BTreeMap<String, String>, AppError>;
+
+    /// The last complete payment schedule no later than `knowledge_as_of`,
+    /// read inside the caller's transaction.
+    fn schedule_at_or_before(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<StoredSnapshot>, AppError>;
+
+    /// The saved completeness verdict for a schedule snapshot, read inside
+    /// the caller's transaction.
+    fn schedule_completeness(
+        &mut self,
+        snapshot_id: &str,
+    ) -> Result<Option<ScheduleCompletenessRow>, AppError>;
+
+    /// The latest issue terms no later than `knowledge_as_of`, read inside
+    /// the caller's transaction.
+    fn issue_terms_at_or_before(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError>;
+
+    /// The latest non-null face value type no later than `knowledge_as_of`,
+    /// read inside the caller's transaction.
+    fn issue_terms_latest_face_value_type(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<String>, AppError>;
+
+    /// The latest issue terms carrying a current face value effective on or
+    /// before `as_of` and known no later than `knowledge_as_of`, read inside
+    /// the caller's transaction.
+    fn issue_terms_at_or_before_as_of(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        as_of: Option<&str>,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError>;
 
     /// Write the payment schedule snapshot inside the caller's transaction.
     fn record_schedule_snapshot(
@@ -806,7 +951,7 @@ pub struct AccountDetailView {
     /// The credential this account was created under, in
     /// [`iaam_core::event::provenance::Provenance::declared_by`]'s own
     /// vocabulary — not a new word for the same idea. Written once, by
-    /// [`Store::create_account`], from the principal that called it; nothing
+    /// [`StoreTx::create_account`], from the principal that called it; nothing
     /// else ever changes it, the same way nothing but a fact's own creation
     /// sets its provenance.
     ///
@@ -829,7 +974,7 @@ pub struct AccountAliasView {
     pub valid_to: Option<Date>,
 }
 
-/// What [`Store::create_account`] did.
+/// What [`StoreTx::create_account`] did.
 ///
 /// `Existing` is the upsert by external identity working, not a failure: a
 /// create carrying an identity already known returns the account created last
@@ -1371,6 +1516,25 @@ pub struct DeclinedAccountNameView {
     pub reason: String,
 }
 
+/// One reversible-decision audit entry written inside [`Store::transact`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionEntry {
+    pub owner: OwnerId,
+    pub declared_by: Option<PrincipalId>,
+    pub operation: String,
+    pub subject: String,
+    pub decision: serde_json::Value,
+    pub undo: String,
+}
+
+/// Stored response for one `(owner, route, Idempotency-Key)` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestReceipt {
+    pub request_hash: String,
+    pub response_status: u16,
+    pub response_body: String,
+}
+
 /// Store for facts and reference data.
 #[async_trait]
 pub trait Store: Send + Sync {
@@ -1529,18 +1693,6 @@ pub trait Store: Send + Sync {
 
     async fn upsert_account(&self, owner: OwnerId, account: AccountView) -> Result<(), AppError>;
 
-    /// Create an account, upserting by external identity (decision 0004).
-    ///
-    /// A create carrying an identity that already exists returns the account
-    /// created last time and changes nothing about it. An account carrying no
-    /// identity is always created: two accounts that state none are not the
-    /// same account.
-    async fn create_account(
-        &self,
-        owner: OwnerId,
-        account: AccountDetailView,
-    ) -> Result<AccountCreated, AppError>;
-
     /// Every account of the owner, with its identity, aliases and class.
     async fn list_account_details(
         &self,
@@ -1559,7 +1711,7 @@ pub trait Store: Send + Sync {
     /// cash class, and what the owner expects a negative balance on it to mean.
     ///
     /// The three could previously be stated only at creation, and
-    /// [`Store::create_account`] ignores them once the identity is known,
+    /// [`StoreTx::create_account`] ignores them once the identity is known,
     /// because it is an upsert rather than an update. Without this, every
     /// account the owner already had could never acquire any of the three.
     ///
@@ -1851,6 +2003,15 @@ pub trait Store: Send + Sync {
         version: ContourVersion,
         lot_rule: LotRuleVersion,
     ) -> Result<Option<Snapshot>, AppError>;
+
+    /// Read a stored HTTP retry receipt for `(owner, route, key)` without
+    /// opening a write transaction.
+    async fn request_receipt(
+        &self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+    ) -> Result<Option<RequestReceipt>, AppError>;
 
     /// Keep the document the facts were parsed from, and name it.
     ///

@@ -34,7 +34,7 @@ use iaam_core::returns::{
 use iaam_core::rules::{LotRuleVersion, RuleRegistry};
 use iaam_core::valuation::{FxSource, FxTable, PriceCandidate, QuotationBasis, Venue as CoreVenue};
 use iaam_market::{Executability, ObservedAt, PriceKind, PriceObservation, TradeDate, Venue};
-use iaam_store::market::{MarketWindow, PriceRow, PriceVenue};
+use iaam_store::market::{MarketWindow, PriceRow};
 use rust_decimal::Decimal;
 use time::format_description::well_known::{Iso8601, Rfc3339};
 use time::{Date, OffsetDateTime};
@@ -985,6 +985,7 @@ pub async fn asset_snapshot(
             board: state.prices(),
             market: &market_inputs.candidates,
             schedules: &market_inputs.schedules,
+            accrued_observations: &market_inputs.accrued_observations,
             // The same coordinate the returns report states, so the two answers
             // are answers to the same question. `1` is the version both paths
             // carry today; when it becomes a stored decision, both read it.
@@ -1449,22 +1450,17 @@ async fn market_price_candidates(
                 },
             )
             .map_err(|error| AppError::Store(error.to_string()))?;
-        let mut venues = Vec::new();
         for row in rows {
-            let venue = PriceVenue {
-                board: row.board.clone(),
-                session: row.session,
-            };
-            if !venues.contains(&venue) {
-                venues.push(venue);
-            }
             candidates.push(market_candidate_from_row(row)?);
         }
 
         if let Some((schedule, _snapshot_id)) = crate::market_candidate::schedule_from_store(
             &store,
             instrument,
-            &knowledge_as_of,
+            crate::market_candidate::ScheduleCoordinate {
+                knowledge_as_of: &knowledge_as_of,
+                as_of: Some(as_of),
+            },
             &offer_kinds,
             &currencies,
             currency_roles.get(&instrument).copied().flatten(),
@@ -1472,18 +1468,17 @@ async fn market_price_candidates(
             schedules.insert(instrument, schedule);
         }
 
-        for venue in venues {
-            let Some(row) = store
-                .accrued_interest_at_or_before(
-                    &instrument.inner().to_string(),
-                    &venue,
-                    &to_date,
-                    &knowledge_as_of,
-                )
-                .map_err(|error| AppError::Store(error.to_string()))?
-            else {
-                continue;
-            };
+        let accrued_rows = store
+            .accrued_interest_for_instrument_between(
+                &instrument.inner().to_string(),
+                MarketWindow {
+                    from: &from_date,
+                    to: &to_date,
+                    knowledge_as_of: &knowledge_as_of,
+                },
+            )
+            .map_err(|error| AppError::Store(error.to_string()))?;
+        for row in accrued_rows {
             let value = row
                 .per_unit
                 .parse::<Decimal>()
@@ -1500,8 +1495,8 @@ async fn market_price_candidates(
                 (
                     instrument,
                     CoreVenue {
-                        board: venue.board.clone(),
-                        session: venue.session,
+                        board: row.board,
+                        session: row.session,
                     },
                     trade_date,
                 ),

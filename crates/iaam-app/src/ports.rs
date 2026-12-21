@@ -25,7 +25,7 @@ use iaam_ingest::SubmittedOperation;
 use iaam_ingest::classification::{Classification, RuleMatcher};
 use iaam_ingest::dedup::IdentityScope;
 use iaam_ingest::profile::UnresolvedAccountName;
-use iaam_store::documents::BrokerCode;
+pub use iaam_store::documents::{BrokerCode, DocumentStored};
 // Not retyped on this side, unlike [`Recorded`] beside it, and for the reason
 // [`Store::list_import_control_figures`] gives for carrying a core type: a view
 // exists where the store's shape and the port's differ, and here nothing does.
@@ -108,6 +108,14 @@ pub trait StoreTx {
         events: Vec<Event>,
         identity_scope: IdentityScope,
     ) -> Result<Vec<Recorded>, AppError>;
+
+    /// Keep the raw source document inside the caller's transaction, or return
+    /// the identifier already kept for `(owner, document_hash)`.
+    ///
+    /// Runs inside [`Store::transact`] so the document row, its parsed rows,
+    /// its control assertions and its replay receipt commit or roll back
+    /// together (ADR 0042 points 1 and 4).
+    fn keep_document(&mut self, document: DocumentToKeep) -> Result<DocumentStored, AppError>;
 
     /// Create an account inside the caller's transaction, upserting by external
     /// identity (decision 0004).

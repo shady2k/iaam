@@ -7,6 +7,7 @@ use iaam_core::dates::{EffectiveOrder, EventDates};
 use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
 use iaam_core::event::{Confidence, Event, Relation};
 use iaam_core::ids::{AccountId, EventId, OwnerId, PrincipalId, SourceId};
+use iaam_core::reconciliation::claim::AssertionPeriod;
 use iaam_ingest::Verdict;
 use iaam_ingest::csv_source::{Directory, ParsedRow};
 use iaam_ingest::dedup::IdentityScope;
@@ -15,11 +16,16 @@ use iaam_ingest::report::finam::FinamParser;
 use iaam_ingest::report::tinkoff::TinkoffParser;
 use iaam_ingest::report::workbook::Workbook;
 use iaam_ingest::report::{Broker, ParsedReport, ReportFormat as ParsedFormat, ReportParser};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::AppServices;
 use crate::error::AppError;
-use crate::ports::{DocumentToKeep, Principal};
+use crate::ports::{DocumentStored, DocumentToKeep, Principal, RequestReceipt, StoreTx, TxResult};
+
+/// Route key in `request_receipts` shared by document upload and reparse so
+/// both recognise a retry by the document's content hash (ADR 0042 point 4).
+const DOCUMENT_RECEIPT_ROUTE: &str = "POST /v1/documents";
 /// A single upload outcome with the row number from the source sheet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocumentRowVerdict {
@@ -40,6 +46,10 @@ pub struct UploadedDocument {
 }
 
 /// Parses and records a report without rejecting the document because of one bad row.
+///
+/// Workbook parsing runs before the write lock is taken; storing the document,
+/// its parsed rows, its control assertions and the replay receipt then commit
+/// in one transaction (ADR 0042 points 1–4).
 pub async fn upload_report(
     services: &AppServices,
     principal: &Principal,
@@ -59,75 +69,132 @@ pub async fn upload_report(
     let broker = parser.broker();
     let format = parser.format();
     let report = parser.parse(&workbook, directory);
-    if account.is_none() && !report.sections.claims().is_empty() {
-        return Err(AppError::Invalid {
-            field: "account".into(),
-            expected: "account identifier for control sections".into(),
-            actual: "not specified".into(),
-        });
-    }
     let raw_hash = hex_hash(bytes);
-    // The document is kept before its rows become facts, and the identifier it
-    // is kept under is the one the facts carry. Parsing first and storing
-    // afterwards would leave a failed parse with no source to try again from —
-    // which is the whole reason the raw material is stored at all (§10.1).
-    let source = services
+    let request_hash = document_request_hash(broker, format, &parser_version, account)?;
+    let owner = principal.owner;
+    let declared_by = PrincipalId(principal.token_id);
+    let body = bytes.to_vec();
+
+    let result = services
         .store
-        .keep_document(DocumentToKeep {
-            id: SourceId::new_random(),
-            owner: principal.owner,
-            broker: broker.code().to_owned(),
-            format: format.code().to_owned(),
-            parser_version: parser_version.clone(),
-            document_hash: raw_hash.clone(),
-            body: bytes.to_vec(),
-        })
-        .await?;
-    let mut rows = submit_rows(
-        services,
-        principal,
-        source,
-        &parser_version,
-        &raw_hash,
-        &report,
-    )
-    .await?;
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            // Check the natural-key receipt before any validation or state-dependent
+            // refusal so a lost-response retry returns the first answer verbatim
+            // (ADR 0042 point 4), and a mismatched request under the same hash is
+            // refused with 409 rather than 422 or duplicate.
+            if let Some(stored) =
+                tx.request_receipt(owner, DOCUMENT_RECEIPT_ROUTE, raw_hash.as_str())?
+            {
+                if stored.request_hash == request_hash {
+                    let replayed = decode_document_receipt(&stored.response_body)?;
+                    return Ok(Box::new(replayed) as TxResult);
+                }
+                return Err(AppError::Conflict {
+                    what: format!(
+                        "document {} was already recorded under another account or parser version",
+                        raw_hash.as_str()
+                    ),
+                });
+            }
 
-    for unsupported in &report.unsupported {
-        rows.push(DocumentRowVerdict {
-            row: unsupported.locator.row,
-            verdict: Verdict::Unsupported {
-                reason: unsupported.reason.code().to_owned(),
-            },
-        });
-    }
-    rows.sort_by_key(|row| row.row);
+            if account.is_none() && !report.sections.claims().is_empty() {
+                return Err(AppError::Invalid {
+                    field: "account".into(),
+                    expected: "account identifier for control sections".into(),
+                    actual: "not specified".into(),
+                });
+            }
+            let control_target = match account {
+                Some(account) => {
+                    let Some(period) = report.period else {
+                        return Err(AppError::Invalid {
+                            field: "period".into(),
+                            expected: "reporting period".into(),
+                            actual: "not specified".into(),
+                        });
+                    };
+                    Some((account, period))
+                }
+                None => None,
+            };
 
-    if let Some(account) = account {
-        append_control_assertions(
-            services,
-            AssertionOrigin {
-                owner: principal.owner,
-                declared_by: PrincipalId(principal.token_id),
-                account,
-                source,
+            // The document is kept before its rows become facts, inside the same
+            // transaction, so a kill or error leaves neither the document nor any
+            // of its rows or control assertions behind (ADR 0042 point 1).
+            let stored_document = tx.keep_document(DocumentToKeep {
+                id: SourceId::new_random(),
+                owner,
+                broker: broker.code().to_owned(),
+                format: format.code().to_owned(),
                 parser_version: parser_version.clone(),
-            },
-            &raw_hash,
-            &report,
-        )
-        .await?;
-    }
+                document_hash: raw_hash.clone(),
+                body,
+            })?;
+            let (source, inserted) = match stored_document {
+                DocumentStored::Inserted { id } => (id, true),
+                DocumentStored::AlreadyPresent { existing } => (existing, false),
+            };
+            let mut rows =
+                submit_rows_within(tx, owner, source, &parser_version, &raw_hash, &report)?;
 
-    Ok(UploadedDocument {
-        document_hash: raw_hash.as_str().to_owned(),
-        source,
-        broker,
-        format,
-        parser_version,
-        period: report.period,
-        rows,
-    })
+            for unsupported in &report.unsupported {
+                rows.push(DocumentRowVerdict {
+                    row: unsupported.locator.row,
+                    verdict: Verdict::Unsupported {
+                        reason: unsupported.reason.code().to_owned(),
+                    },
+                });
+            }
+            rows.sort_by_key(|row| row.row);
+
+            if let Some((account, period)) = control_target {
+                append_control_assertions_within(
+                    tx,
+                    AssertionOrigin {
+                        owner,
+                        declared_by,
+                        account,
+                        source,
+                        parser_version: parser_version.clone(),
+                    },
+                    period,
+                    &raw_hash,
+                    &report,
+                )?;
+            }
+
+            let uploaded = UploadedDocument {
+                document_hash: raw_hash.as_str().to_owned(),
+                source,
+                broker,
+                format,
+                parser_version,
+                period: report.period,
+                rows,
+            };
+            // Only record a receipt when this call inserted the document row:
+            // a pre-existing document without a receipt must not freeze a later
+            // duplicate or quarantined verdict as the first answer.
+            if inserted {
+                tx.record_request_receipt(
+                    owner,
+                    DOCUMENT_RECEIPT_ROUTE,
+                    raw_hash.as_str(),
+                    &RequestReceipt {
+                        request_hash,
+                        response_status: 200,
+                        response_body: encode_document_receipt(&uploaded)?,
+                    },
+                )?;
+            }
+            Ok(Box::new(uploaded) as TxResult)
+        }))
+        .await?;
+
+    result
+        .downcast::<UploadedDocument>()
+        .map(|uploaded| *uploaded)
+        .map_err(|_| AppError::Store("document upload returned an unexpected result".to_owned()))
 }
 /// Re-parses the document the system kept, or the one the caller supplied.
 ///
@@ -227,9 +294,9 @@ fn detect_parser(workbook: &Workbook) -> Result<&'static dyn ReportParser, AppEr
     })
 }
 
-async fn submit_rows(
-    services: &AppServices,
-    principal: &Principal,
+fn submit_rows_within(
+    tx: &mut dyn StoreTx,
+    owner: OwnerId,
     source: SourceId,
     parser_version: &ParserVersion,
     raw_hash: &RawHash,
@@ -252,7 +319,7 @@ async fn submit_rows(
         let mut normalized = match normalize(
             operation,
             &NormalizationContext {
-                owner: principal.owner,
+                owner,
                 source,
                 // The report parser that recognised this workbook, and the one
                 // place this channel says so. It used to be stamped here a
@@ -284,8 +351,7 @@ async fn submit_rows(
         // Shape, persistence and verdict are the shared ingestion foundation: a local copy here
         // would silently diverge from operations (`scenarios/ingest.rs`).
         let verdict =
-            crate::scenarios::ingest::record_candidate(services, normalized.event, "operation")
-                .await?;
+            crate::scenarios::ingest::record_candidate_within(tx, normalized.event, "operation")?;
         rows.push(DocumentRowVerdict {
             row: located.locator.row,
             verdict,
@@ -307,9 +373,10 @@ struct AssertionOrigin {
     parser_version: ParserVersion,
 }
 
-async fn append_control_assertions(
-    services: &AppServices,
+fn append_control_assertions_within(
+    tx: &mut dyn StoreTx,
     origin: AssertionOrigin,
+    period: AssertionPeriod,
     raw_hash: &RawHash,
     report: &ParsedReport,
 ) -> Result<(), AppError> {
@@ -320,13 +387,6 @@ async fn append_control_assertions(
         source,
         parser_version,
     } = origin;
-    let Some(period) = report.period else {
-        return Err(AppError::Invalid {
-            field: "period".into(),
-            expected: "reporting period".into(),
-            actual: "not specified".into(),
-        });
-    };
     let document_hash = raw_hash.as_str();
     let provenance =
         Provenance::new(source, raw_hash.clone(), parser_version).with_declared_by(declared_by);
@@ -350,10 +410,121 @@ async fn append_control_assertions(
         })
         .collect();
     if !events.is_empty() {
-        let _ = crate::scenarios::ingest::append_checked(services, events, IdentityScope::Source)
-            .await?;
+        let _ = crate::scenarios::ingest::append_checked_within(tx, events, IdentityScope::Source)?;
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+struct DocumentRequestFingerprint<'a> {
+    broker: &'a str,
+    format: &'a str,
+    parser_version: &'a str,
+    account: Option<uuid::Uuid>,
+}
+
+fn document_request_hash(
+    broker: Broker,
+    format: ParsedFormat,
+    parser_version: &ParserVersion,
+    account: Option<AccountId>,
+) -> Result<String, AppError> {
+    let fingerprint = DocumentRequestFingerprint {
+        broker: broker.code(),
+        format: format.code(),
+        parser_version: &parser_version.0,
+        account: account.map(|id| id.inner()),
+    };
+    let encoded = serde_json::to_vec(&fingerprint).map_err(|error| {
+        AppError::Store(format!(
+            "document request fingerprint could not be encoded: {error}"
+        ))
+    })?;
+    let digest = Sha256::digest(&encoded);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredDocumentReceipt {
+    document_hash: String,
+    source: SourceId,
+    broker: String,
+    format: String,
+    parser_version: ParserVersion,
+    period: Option<AssertionPeriod>,
+    rows: Vec<StoredRowVerdict>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredRowVerdict {
+    row: u64,
+    verdict: Verdict,
+}
+
+fn encode_document_receipt(document: &UploadedDocument) -> Result<String, AppError> {
+    let receipt = StoredDocumentReceipt {
+        document_hash: document.document_hash.clone(),
+        source: document.source,
+        broker: document.broker.code().to_owned(),
+        format: document.format.code().to_owned(),
+        parser_version: document.parser_version.clone(),
+        period: document.period,
+        rows: document
+            .rows
+            .iter()
+            .map(|row| StoredRowVerdict {
+                row: row.row,
+                verdict: row.verdict.clone(),
+            })
+            .collect(),
+    };
+    serde_json::to_string(&receipt).map_err(|error| {
+        AppError::Store(format!(
+            "document upload answer could not be recorded: {error}"
+        ))
+    })
+}
+
+fn decode_document_receipt(raw: &str) -> Result<UploadedDocument, AppError> {
+    let receipt: StoredDocumentReceipt = serde_json::from_str(raw).map_err(|error| {
+        AppError::Store(format!(
+            "document upload answer cannot be read by this build: {error}"
+        ))
+    })?;
+    let broker = match receipt.broker.as_str() {
+        "tinkoff" => Broker::Tinkoff,
+        "finam" => Broker::Finam,
+        other => {
+            return Err(AppError::Store(format!(
+                "document upload answer contains unknown broker code: {other}"
+            )));
+        }
+    };
+    let format = match receipt.format.as_str() {
+        "xlsx" => ParsedFormat::Xlsx,
+        "xls" => ParsedFormat::Xls,
+        other => {
+            return Err(AppError::Store(format!(
+                "document upload answer contains unknown report format: {other}"
+            )));
+        }
+    };
+    Ok(UploadedDocument {
+        document_hash: receipt.document_hash,
+        source: receipt.source,
+        broker,
+        format,
+        parser_version: receipt.parser_version,
+        period: receipt.period,
+        rows: receipt
+            .rows
+            .into_iter()
+            .map(|row| DocumentRowVerdict {
+                row: row.row,
+                verdict: row.verdict,
+            })
+            .collect(),
+    })
 }
 
 /// The document's identity.

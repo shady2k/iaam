@@ -711,8 +711,9 @@ pub async fn create_instrument(
     params(DocumentParams),
     request_body(content = String, description = "Binary XLSX/XLS workbook"),
     responses(
-        (status = 200, description = "Outcome for each row", body = DocumentDto),
+        (status = 200, description = "Outcome for each row; an identical retry returns the first answer", body = DocumentDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 409, description = "Document already recorded under another account or parser version", body = ApiError),
         (status = 422, description = "Document unrecognised or invalid", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError)
@@ -755,8 +756,9 @@ pub async fn upload_document(
                        reparse of that document needs no body."
     ),
     responses(
-        (status = 200, description = "Outcome for each row", body = DocumentDto),
+        (status = 200, description = "Outcome for each row; an identical retry returns the first answer", body = DocumentDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 409, description = "Document already recorded under another account or parser version", body = ApiError),
         (status = 422, description = "Hash invalid, document invalid, or no stored document and no body", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError)

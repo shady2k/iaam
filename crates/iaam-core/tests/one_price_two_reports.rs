@@ -265,6 +265,7 @@ fn both_prices(
             market,
             schedules: &schedules,
             accrued_observations: &accrued_observations,
+            fx: &FxTable::new(FxSource::OwnerSupplied),
             coordinate: coordinate(),
         },
     )

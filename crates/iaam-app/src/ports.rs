@@ -648,6 +648,14 @@ pub trait StoreTx {
     /// transaction.
     fn record_issue_terms(&mut self, row: &IssueTermsRow) -> Result<(), AppError>;
 
+    /// Refresh an existing instrument's obligation currency from exchange
+    /// issue terms inside the caller's transaction.
+    fn update_instrument_denomination_currency(
+        &mut self,
+        id: InstrumentId,
+        currency: iaam_core::money::CurrencyCode,
+    ) -> Result<(), AppError>;
+
     /// Write one page of price observations to an unfinished run.
     ///
     /// The methods from here to [`StoreTx::finish_run`] are the steps of

@@ -1319,12 +1319,41 @@ fn accrued_mismatch_issues(
                 .iter()
                 .find(|position| position.assessment.instrument == instrument)
                 .and_then(|position| selected_accrued_observation(&position.assessment, request))?;
-            let material = computed.currency() != observed.currency()
-                || accrued_mismatch_is_material(
+            let material = if computed.currency() == observed.currency() {
+                accrued_mismatch_is_material(
                     computed.value(),
                     observed.value(),
                     observed.currency(),
-                );
+                )
+            } else if let Some(rate) =
+                request
+                    .fx
+                    .rate(computed.currency(), observed.currency(), request.as_of)
+            {
+                match computed.value().checked_mul(rate) {
+                    Ok(converted) => accrued_mismatch_is_material(
+                        converted,
+                        observed.value(),
+                        observed.currency(),
+                    ),
+                    Err(_) => true,
+                }
+            } else if let Some(rate) =
+                request
+                    .fx
+                    .rate(observed.currency(), computed.currency(), request.as_of)
+            {
+                match observed.value().checked_mul(rate) {
+                    Ok(converted) => accrued_mismatch_is_material(
+                        computed.value(),
+                        converted,
+                        computed.currency(),
+                    ),
+                    Err(_) => true,
+                }
+            } else {
+                true
+            };
             if !material {
                 return None;
             }
@@ -4572,6 +4601,135 @@ mod tests {
         assert_eq!(*computed, dec("25.00"));
         assert_eq!(*observed, dec("25.01"));
         assert_eq!(*observed_currency, CurrencyCode::Usd);
+    }
+
+    #[test]
+    fn accrued_mismatch_converts_computed_and_observed_using_fx_before_comparing() {
+        let instrument = InstrumentId::new_random();
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), []);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let venue = Venue {
+            board: "TQCB".to_owned(),
+            session: 3,
+        };
+        // 5 of 10 days of a 126.08 USD coupon = 63.04 USD.
+        let schedules = BTreeMap::from([(
+            instrument,
+            BondSchedule {
+                periods: vec![crate::bond::AccrualPeriod {
+                    period_start: date!(2026 - 12 - 01),
+                    accrual_end: date!(2026 - 12 - 11),
+                    payment_date: date!(2026 - 12 - 11),
+                    record_date: None,
+                    coupon_per_unit: Some(PerUnitAmount::new(dec("126.08"), CurrencyCode::Usd)),
+                }],
+                principal_returns: vec![],
+                ..Default::default()
+            },
+        )]);
+        let assessment = || {
+            selected_market_position_assessment(
+                AccountId::new_random(),
+                instrument,
+                Quantity(dec("2")),
+                venue.clone(),
+                date!(2026 - 12 - 06),
+            )
+        };
+
+        // Case 1: TQCB reports ACCINT in RUB matching 63.04 USD * 83.4458 = 5260.423232 RUB.
+        let fx_usd_rub = FxTable::new(FxSource::CbrOfficial).with_rate(
+            CurrencyCode::Usd,
+            CurrencyCode::Rub,
+            date!(2026 - 12 - 06),
+            dec("83.4458"),
+        );
+        let matching_rub = BTreeMap::from([(
+            (instrument, venue.clone(), date!(2026 - 12 - 06)),
+            PerUnitAmount::new(dec("5260.423232"), CurrencyCode::Rub),
+        )]);
+        let request = ReturnsRequest {
+            contour: &contour,
+            as_of: date!(2026 - 12 - 06),
+            report_currency: CurrencyCode::Rub,
+            fx: &fx_usd_rub,
+            solver_policy: SolverPolicy::returns_default(),
+            coordinate: KnowledgeCoordinate::default(),
+            ledger: &ledger,
+            perimeter: &perimeter,
+            market_prices: &[],
+            bond_schedules: &schedules,
+            accrued_observations: &matching_rub,
+        };
+        assert!(
+            accrued_mismatch_issues(
+                &position_values_for_tests(vec![assessment()]),
+                &request,
+                &AccruedInterestV1,
+            )
+            .is_empty(),
+            "matching USD schedule accrued and RUB TQCB ACCINT must not emit a mismatch"
+        );
+
+        // Case 2: real discrepancy after FX conversion still reports original totals and currencies.
+        let differing_rub = BTreeMap::from([(
+            (instrument, venue.clone(), date!(2026 - 12 - 06)),
+            PerUnitAmount::new(dec("5261.00"), CurrencyCode::Rub),
+        )]);
+        let request = ReturnsRequest {
+            accrued_observations: &differing_rub,
+            ..request
+        };
+        let issues = accrued_mismatch_issues(
+            &position_values_for_tests(vec![assessment()]),
+            &request,
+            &AccruedInterestV1,
+        );
+        assert_eq!(issues.len(), 1);
+        let MaterialIssue::AccruedInterestMismatch {
+            computed,
+            computed_currency,
+            observed,
+            observed_currency,
+            quantity,
+            ..
+        } = &issues[0]
+        else {
+            panic!("expected an accrued-interest discrepancy");
+        };
+        assert_eq!(*computed, dec("126.08"));
+        assert_eq!(*computed_currency, CurrencyCode::Usd);
+        assert_eq!(*observed, dec("10522.00"));
+        assert_eq!(*observed_currency, CurrencyCode::Rub);
+        assert_eq!(*quantity, Quantity(dec("2")));
+
+        // Case 3: only reverse rate (RUB -> USD) is present (e.g. USD report currency).
+        let fx_rub_usd = FxTable::new(FxSource::CbrOfficial).with_rate(
+            CurrencyCode::Rub,
+            CurrencyCode::Usd,
+            date!(2026 - 12 - 06),
+            dec("0.0125"),
+        );
+        let matching_reverse = BTreeMap::from([(
+            (instrument, venue.clone(), date!(2026 - 12 - 06)),
+            PerUnitAmount::new(dec("5043.20"), CurrencyCode::Rub),
+        )]);
+        let request = ReturnsRequest {
+            report_currency: CurrencyCode::Usd,
+            fx: &fx_rub_usd,
+            accrued_observations: &matching_reverse,
+            ..request
+        };
+        assert!(
+            accrued_mismatch_issues(
+                &position_values_for_tests(vec![assessment()]),
+                &request,
+                &AccruedInterestV1,
+            )
+            .is_empty(),
+            "reverse FX rate (RUB -> USD) converts observed into computed currency"
+        );
     }
     #[test]
     fn an_older_trade_date_does_not_supply_the_current_day_observation() {

@@ -14,7 +14,7 @@ use crate::ports::{
 use crate::scenarios::coverage_gap;
 use crate::scenarios::schedule::{
     ParsedSchedule, ParsedTerms, SOURCE_ID as SCHEDULE_SOURCE_ID, ScheduleDictionaries,
-    read_schedule, read_terms, schedule_rows, terms_row,
+    face_currency, read_schedule, read_terms, schedule_rows, terms_row,
 };
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
 use iaam_core::event::correction::{Supersession, resolve_supersession};
@@ -4020,7 +4020,18 @@ async fn publish(
             }
             if let Some(terms) = &bond.terms {
                 match terms_row(terms, instrument, &currencies) {
-                    Ok(row) => tx.record_issue_terms(&row)?,
+                    Ok(row) => {
+                        tx.record_issue_terms(&row)?;
+                        // The catalogue row may predate the exchange terms
+                        // (broker registration records the settlement
+                        // currency), so every recorded observation refreshes
+                        // the obligation currency from FACEUNIT. A currency
+                        // code the dictionary cannot translate is left as the
+                        // catalogue holds it rather than guessed.
+                        if let Some(currency) = face_currency(&row, &currencies) {
+                            tx.update_instrument_denomination_currency(instrument, currency)?;
+                        }
+                    }
                     Err(error @ AppError::Invalid { .. }) => tracing::warn!(
                         instrument = %instrument.inner(),
                         error = %error,

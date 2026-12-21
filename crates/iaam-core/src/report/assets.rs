@@ -55,7 +55,7 @@ use crate::rules::quotation::{QuotationRule, QuotationV1};
 use crate::rules::valuation::SourcePriorityVersion;
 use crate::rules::{AccruedInterestError, AccruedInterestRule, AccruedInterestV1};
 use crate::valuation::{
-    PriceBoard, PriceCandidate, PriceDecision, PriceInputs, PriceOrigin, PriceQuery,
+    FxTable, PriceBoard, PriceCandidate, PriceDecision, PriceInputs, PriceOrigin, PriceQuery,
     QuotationBasis, Venue, decide_price_in_units,
 };
 
@@ -384,6 +384,12 @@ pub struct SnapshotPrices<'a> {
     /// and the selected quote is a clean MOEX bond quote at that exact venue
     /// and trade date.
     pub accrued_observations: &'a BTreeMap<(InstrumentId, Venue, Date), PerUnitAmount>,
+    /// Official rates for the currencies a bond's face must be converted
+    /// from when its settlement currency differs from its obligation
+    /// currency. Only percentage-of-face quotes use it: the dimensionless
+    /// percentage times a USD face gives USD money, while the holding settles
+    /// and is reported in roubles. Cash is never converted here.
+    pub fx: &'a FxTable,
     /// The coordinate the selection was made at. Shared with the returns
     /// report, which is what makes the two answers comparable.
     pub coordinate: KnowledgeCoordinate,
@@ -673,19 +679,28 @@ fn quoted(decision: &PriceDecision) -> Option<(Dec, CurrencyCode, QuotationBasis
 /// includes accrued coupon income for a proven clean MOEX bond quote; returns
 /// retains its separate accrued-interest field. A failure leaves the holding
 /// out of the total instead of inventing a figure.
+struct PerUnitMarket<'a> {
+    schedules: &'a BTreeMap<InstrumentId, BondSchedule>,
+    accrued_observations: &'a BTreeMap<(InstrumentId, Venue, Date), PerUnitAmount>,
+    fx: &'a FxTable,
+}
+
 fn money_per_unit(
     quote: (Dec, CurrencyCode, QuotationBasis, Date),
     decision: &PriceDecision,
-    schedules: &BTreeMap<InstrumentId, BondSchedule>,
-    accrued_observations: &BTreeMap<(InstrumentId, Venue, Date), PerUnitAmount>,
+    market: PerUnitMarket<'_>,
     instrument: InstrumentId,
     as_of: Date,
 ) -> Option<(Dec, CurrencyCode)> {
+    let PerUnitMarket {
+        schedules,
+        accrued_observations,
+        fx,
+    } = market;
     let (price, currency, basis, _) = quote;
+    let schedule = schedules.get(&instrument);
     let remaining_face: Option<PerUnitAmount> = match basis {
-        QuotationBasis::PercentOfRemainingFace => {
-            Some(remaining_principal(schedules.get(&instrument)?, as_of).ok()?)
-        }
+        QuotationBasis::PercentOfRemainingFace => Some(remaining_principal(schedule?, as_of).ok()?),
         QuotationBasis::MoneyPerUnit | QuotationBasis::Unknown => None,
     };
     let (clean, currency) = QuotationV1
@@ -694,13 +709,27 @@ fn money_per_unit(
     if basis != QuotationBasis::PercentOfRemainingFace {
         return Some((clean, currency));
     }
+    let schedule = schedule?;
     let PriceDecision::Selected(selected) = decision else {
         return None;
     };
     if selected.candidate.basis_evidence != "iss:engines/stock/markets/bonds" {
         return None;
     }
-    let periods = &schedules.get(&instrument)?.periods;
+    // A percentage is dimensionless, so the clean part is money in the face
+    // currency. The holding settles in the instrument's settlement currency:
+    // a substituted USD bond on TQCB quotes a percentage of its USD face but
+    // settles in roubles, so the face component is converted at the official
+    // rate. Uniform-currency bonds take the identity rate.
+    let target = schedule
+        .currency_roles
+        .map_or(currency, |roles| roles.settlement);
+    let convert = |amount: Dec, from: CurrencyCode| -> Option<Dec> {
+        let rate = fx.rate(from, target, as_of)?;
+        amount.checked_mul(rate).ok()
+    };
+    let clean = convert(clean, currency)?;
+    let periods = &schedule.periods;
     let accrued = match AccruedInterestV1.accrued_per_unit(periods, as_of) {
         Ok(accrued) => accrued,
         Err(AccruedInterestError::CouponUndetermined) => {
@@ -715,10 +744,12 @@ fn money_per_unit(
         }
         Err(_) => return None,
     };
-    if accrued.currency() != currency {
-        return None;
-    }
-    Some((clean.checked_add(accrued.value()).ok()?, currency))
+    // Convert the accrued coupon from the currency its own source stated it
+    // in, never from the face currency assumed for the clean part: TQCB
+    // already states ACCINT in roubles while TQOD states it in dollars. Each
+    // part is converted exactly once.
+    let accrued = convert(accrued.value(), accrued.currency())?;
+    Some((clean.checked_add(accrued).ok()?, target))
 }
 
 /// Whether `trade_date` belongs to the same half-open accrual period
@@ -798,8 +829,11 @@ fn fold_positions(
             money_per_unit(
                 quote,
                 &price,
-                prices.schedules,
-                prices.accrued_observations,
+                PerUnitMarket {
+                    schedules: prices.schedules,
+                    accrued_observations: prices.accrued_observations,
+                    fx: prices.fx,
+                },
                 instrument,
                 as_of,
             )
@@ -945,9 +979,10 @@ mod tests {
     use crate::report::population::{AccountStanding, PopulationAccount};
     use crate::retirement::RetirementRevision;
     use crate::valuation::{
-        InstrumentPrice, PriceKind, PriceOrigin, PriceQuality, SourceExecutability,
+        FxSource, InstrumentPrice, PriceKind, PriceOrigin, PriceQuality, SourceExecutability,
         UncoveredReason, Venue,
     };
+    use std::sync::LazyLock;
     use time::macros::{date, datetime};
     use uuid::Uuid;
 
@@ -957,6 +992,7 @@ mod tests {
     /// and a helper cannot lend out a local.
     static NO_SCHEDULES: BTreeMap<InstrumentId, BondSchedule> = BTreeMap::new();
     static NO_ACCRUED: BTreeMap<(InstrumentId, Venue, Date), PerUnitAmount> = BTreeMap::new();
+    static NO_FX: LazyLock<FxTable> = LazyLock::new(|| FxTable::new(FxSource::OwnerSupplied));
 
     /// The inputs as they stand for an owner who has synced no market data:
     /// the journal's board and nothing else. What this report saw before the
@@ -967,6 +1003,7 @@ mod tests {
             market: &[],
             schedules: &NO_SCHEDULES,
             accrued_observations: &NO_ACCRUED,
+            fx: &NO_FX,
             coordinate: KnowledgeCoordinate::default(),
         }
     }
@@ -1039,10 +1076,13 @@ mod tests {
             money_per_unit(
                 quote,
                 &decision,
-                &schedules,
-                &BTreeMap::new(),
+                PerUnitMarket {
+                    schedules: &schedules,
+                    accrued_observations: &BTreeMap::new(),
+                    fx: &NO_FX,
+                },
                 id,
-                date!(2026 - 01 - 20)
+                date!(2026 - 01 - 20),
             ),
             Some((number(740), CurrencyCode::Rub))
         );
@@ -1052,10 +1092,13 @@ mod tests {
             money_per_unit(
                 quote,
                 &decision,
-                &schedules,
-                &BTreeMap::new(),
+                PerUnitMarket {
+                    schedules: &schedules,
+                    accrued_observations: &BTreeMap::new(),
+                    fx: &NO_FX,
+                },
                 id,
-                date!(2026 - 01 - 20)
+                date!(2026 - 01 - 20),
             ),
             None
         );
@@ -1969,6 +2012,7 @@ mod tests {
                 market: &market,
                 schedules: &NO_SCHEDULES,
                 accrued_observations: &NO_ACCRUED,
+                fx: &NO_FX,
                 coordinate: KnowledgeCoordinate {
                     knowledge_as_of: datetime!(2026 - 02 - 01 12:00 UTC),
                     source_priority_version: 1,
@@ -2050,6 +2094,7 @@ mod tests {
                 market: &market,
                 schedules: &NO_SCHEDULES,
                 accrued_observations: &NO_ACCRUED,
+                fx: &NO_FX,
                 coordinate: KnowledgeCoordinate {
                     knowledge_as_of: datetime!(2026 - 02 - 01 12:00 UTC),
                     source_priority_version: 1,
@@ -2284,6 +2329,7 @@ mod tests {
                 market: &market,
                 schedules: &schedules,
                 accrued_observations: &NO_ACCRUED,
+                fx: &NO_FX,
                 coordinate,
             },
         )
@@ -2305,6 +2351,7 @@ mod tests {
                 market: &market,
                 schedules: &schedules,
                 accrued_observations: &accrued_observations,
+                fx: &NO_FX,
                 coordinate,
             },
         )
@@ -2359,6 +2406,7 @@ mod tests {
                 market: &market,
                 schedules: &boundary_schedules,
                 accrued_observations: &accrued_observations,
+                fx: &NO_FX,
                 coordinate,
             },
         )
@@ -2418,6 +2466,7 @@ mod tests {
                 market: &market,
                 schedules: &schedules,
                 accrued_observations: &NO_ACCRUED,
+                fx: &NO_FX,
                 coordinate: KnowledgeCoordinate {
                     knowledge_as_of: datetime!(2026 - 02 - 01 12:00 UTC),
                     source_priority_version: 1,
@@ -2434,5 +2483,96 @@ mod tests {
         // Clean per unit = 93.057% * 1784.9 = 1660.974393, > 16000 for 10 units
         // (well above unindexed 9305.7 for 10 units).
         assert!(value.value().inner() > rust_decimal::Decimal::from(16_600));
+    }
+
+    #[test]
+    fn usd_face_bond_converts_clean_and_ruble_accrued_each_exactly_once() {
+        use crate::bond::{AccrualPeriod, offer::ScheduleCompleteness};
+        use crate::instrument::CurrencyRoles;
+        use rust_decimal::Decimal;
+
+        let dec = |text: &str| Dec::new(Decimal::from_str_exact(text).unwrap());
+        let id = instrument(1);
+        let venue = Venue {
+            board: "TQCB".to_owned(),
+            session: 3,
+        };
+        let candidate = PriceCandidate {
+            instrument: id,
+            price: dec("90"),
+            // TQCB states its percentage quote in roubles (CURRENCYID=SUR);
+            // the percentage is dimensionless and multiplies the USD face.
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::PercentOfRemainingFace,
+            basis_evidence: "iss:engines/stock/markets/bonds".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: date!(2026 - 01 - 20),
+            observed_at: None,
+            origin: PriceOrigin::Market {
+                venue: venue.clone(),
+                kind: PriceKind::Close,
+            },
+            executability: SourceExecutability::Executable,
+        };
+        let board = PriceBoard::new();
+        let market = [candidate];
+        let decision = crate::valuation::decide_price(
+            PriceInputs {
+                board: &board,
+                market: &market,
+                source_priority: SourcePriorityVersion(1),
+            },
+            &PriceQuery {
+                instrument: id,
+                as_of: date!(2026 - 01 - 20),
+                knowledge_as_of: datetime!(2026-02-01 0:00 UTC),
+            },
+        );
+        let quote = quoted(&decision).expect("selected price");
+        let fx = FxTable::new(FxSource::CbrOfficial).with_rate(
+            CurrencyCode::Usd,
+            CurrencyCode::Rub,
+            date!(2026 - 01 - 20),
+            dec("80"),
+        );
+        let schedule = BondSchedule {
+            initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Usd)),
+            periods: vec![AccrualPeriod {
+                period_start: date!(2026 - 01 - 10),
+                accrual_end: date!(2026 - 01 - 30),
+                payment_date: date!(2026 - 01 - 30),
+                record_date: None,
+                coupon_per_unit: None,
+            }],
+            currency_roles: Some(CurrencyRoles {
+                denomination: CurrencyCode::Usd,
+                settlement: CurrencyCode::Rub,
+                quote: CurrencyCode::Rub,
+            }),
+            completeness: ScheduleCompleteness::Validated,
+            ..BondSchedule::default()
+        };
+        let schedules = BTreeMap::from([(id, schedule)]);
+        let observed = BTreeMap::from([(
+            (id, venue, date!(2026 - 01 - 20)),
+            PerUnitAmount::new(dec("5260.423232"), CurrencyCode::Rub),
+        )]);
+        // 90% of 1000 USD = 900 USD -> 72,000 RUB at 80, plus the 5,260.423232
+        // RUB ACCINT exactly once. Treating ACCINT as USD would convert it
+        // again and add 420,833.86 RUB instead.
+        assert_eq!(
+            money_per_unit(
+                quote,
+                &decision,
+                PerUnitMarket {
+                    schedules: &schedules,
+                    accrued_observations: &observed,
+                    fx: &fx,
+                },
+                id,
+                date!(2026 - 01 - 20),
+            ),
+            Some((dec("77260.423232"), CurrencyCode::Rub))
+        );
     }
 }

@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 
 use iaam_core::ids::InstrumentId;
+use iaam_core::money::CurrencyCode;
 use iaam_market::moex::bondization::{
     INDEXED_FACE_VALUE_TYPE, parse_bondization_page_with_indexing,
 };
@@ -425,6 +426,18 @@ pub(crate) fn terms_row(
     })
 }
 
+/// The obligation currency named by issue terms, translated through the
+/// source dictionary. Unknown codes yield `None` rather than a guess.
+pub(crate) fn face_currency(
+    row: &IssueTermsRow,
+    currencies: &BTreeMap<String, String>,
+) -> Option<CurrencyCode> {
+    row.face_currency_code
+        .as_deref()
+        .and_then(|code| currencies.get(code))
+        .and_then(|meaning| CurrencyCode::from_code(meaning))
+}
+
 /// Synchronise issue terms.
 ///
 /// A separate scenario rather than a schedule synchronisation step: issue terms have their own
@@ -438,14 +451,39 @@ pub async fn sync_issue_terms(
     secid: &str,
 ) -> Result<(), AppError> {
     let parsed = read_terms(transport, instrument, secid).await?;
-    let row = terms_row(&parsed, instrument, &source_codes(store, "currency")?)?;
-    store.record_issue_terms(&row).map_err(|error| {
-        invalid(
-            "issue_terms",
-            "issue terms to be recorded",
-            &error.to_string(),
-        )
-    })?;
+    let currencies = source_codes(store, "currency")?;
+    let row = terms_row(&parsed, instrument, &currencies)?;
+    let updated_currency = face_currency(&row, &currencies);
+    store.with_immediate_transaction(
+        |error| {
+            invalid(
+                "issue_terms",
+                "issue terms to be recorded",
+                &error.to_string(),
+            )
+        },
+        |store| {
+            store.record_issue_terms_within(&row).map_err(|error| {
+                invalid(
+                    "issue_terms",
+                    "issue terms to be recorded",
+                    &error.to_string(),
+                )
+            })?;
+            if let Some(currency) = updated_currency {
+                store
+                    .update_instrument_denomination_currency_within(instrument, currency)
+                    .map_err(|error| {
+                        invalid(
+                            "instrument",
+                            "instrument denomination currency to be refreshed",
+                            &error.to_string(),
+                        )
+                    })?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 

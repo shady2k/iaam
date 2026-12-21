@@ -1254,8 +1254,7 @@ The import, document and import-retraction routes recognise a repeat by a natura
 |---|---|---|---|
 | `POST /v1/import-sessions/{session}/rows` | the row's own key (the source document and row, or the caller's idempotency key) | `200` with the first answer | `409` `already_exists` — the key is held by another payload |
 | `POST /v1/import-sessions/{session}/document` | the session and SHA-256 of the document | `200` with the first answer, including unreadable records | `409` `already_exists` — the document was read under another profile or account declaration |
-| `POST /v1/documents` | the owner and SHA-256 of the document | `200` with the first answer (document, rows, control assertions and receipt commit in one transaction), even after directory changes or later corrections | `409` `already_exists` — the document was already recorded under another account or parser version |
-| `POST /v1/documents/{id}/reparse` | the owner and SHA-256 of the document | `200` with the first answer when broker, format, parser version and `account` match | `409` `already_exists` — the document was already recorded under another account or parser version |
+| `POST /v1/documents` | the owner and SHA-256 of the document | `200` with the first answer (checked before reading the directory or parsing the workbook; document, rows, control assertions and receipt commit in one transaction), even after directory changes or later corrections | `409` `already_exists` — the document was already recorded under another account or parser version, or the directory changed while parsing |
 | `POST /v1/import-sessions/{session}/questions/{question}/answer` | the session and the question | `200` with the first answer | `409` `already_exists` — «answered by another request» |
 | `POST /v1/import-sessions/{session}/answers` | the session and each question in the batch | `200`, with the first answer in that question's own element | `200` — the whole batch has one status, so a conflict is reported in the element it belongs to, as `already_exists` |
 | `POST /v1/import-sessions/{session}/commit` | the session and the command: the revision the caller stated (`null` for a blind commit) and whether it accepted a control mismatch | `200` with the first answer | falls through to the session's state, which a committed session answers `404` `not_found` for |
@@ -1289,6 +1288,15 @@ neither leaves the row without one. Feeding that row twice is two rows, and a
 row that only *looks* like a recorded fact stays a refusal for the owner to
 settle rather than a guessed duplicate (§10 above is the same rule for a
 series' lease). Do not read the keyed cases as the general guarantee.
+
+**Explicit reparse keeps no receipt.** `POST /v1/documents/{id}/reparse`
+bypasses the `POST /v1/documents` upload receipt so a stored document can be
+re-read after fixing the directory (for example adding a missing instrument
+alias) or upgrading the parser. It still runs inside one transaction, rechecks
+directory freshness before committing (`409` `already_exists` if the directory
+changed while parsing), writes newly resolvable rows, and deduplicates the
+existing document, rows (`report:{hash}:row:{row}`) and control assertions
+(`report:{hash}:control:{sequence}`) so repeating it writes no duplicates.
 
 **A broker sync is not in this table.** It keeps no receipt: a repeat is a new
 run of its interval, and it answers what that run did. Its facts cannot be

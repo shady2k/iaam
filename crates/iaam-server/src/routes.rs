@@ -713,7 +713,7 @@ pub async fn create_instrument(
     responses(
         (status = 200, description = "Outcome for each row; an identical retry returns the first answer", body = DocumentDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
-        (status = 409, description = "Document already recorded under another account or parser version", body = ApiError),
+        (status = 409, description = "Document already recorded under another account or parser version, or directory changed while parsing", body = ApiError),
         (status = 422, description = "Document unrecognised or invalid", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError)
@@ -726,12 +726,10 @@ pub async fn upload_document(
     ApiQuery(params): ApiQuery<DocumentParams>,
     ApiBytes(body): ApiBytes,
 ) -> Result<Json<DocumentDto>, ApiFailure> {
-    let directory = build_directory(&state.services, &principal).await?;
     let result = upload_report(
         &state.services,
         &principal,
         &body,
-        &directory,
         params.account.map(AccountId),
     )
     .await?;
@@ -756,9 +754,9 @@ pub async fn upload_document(
                        reparse of that document needs no body."
     ),
     responses(
-        (status = 200, description = "Outcome for each row; an identical retry returns the first answer", body = DocumentDto),
+        (status = 200, description = "Outcome for each row from re-parsing with the current directory and parser; existing rows and control assertions are deduplicated so repeating it writes no duplicates", body = DocumentDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
-        (status = 409, description = "Document already recorded under another account or parser version", body = ApiError),
+        (status = 409, description = "Directory changed while parsing, or a row/control assertion key conflicts with an existing event", body = ApiError),
         (status = 422, description = "Hash invalid, document invalid, or no stored document and no body", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError)
@@ -772,7 +770,6 @@ pub async fn reparse_document(
     ApiQuery(params): ApiQuery<DocumentParams>,
     ApiBytes(body): ApiBytes,
 ) -> Result<Json<DocumentDto>, ApiFailure> {
-    let directory = build_directory(&state.services, &principal).await?;
     // An empty body means «parse what you kept», not «parse an empty workbook»:
     // the second is never a valid report, so nothing legitimate is lost by
     // reading the absence this way, and the founding constraint is served — the
@@ -783,7 +780,6 @@ pub async fn reparse_document(
         &principal,
         &document_hash,
         supplied,
-        &directory,
         params.account.map(AccountId),
     )
     .await?;

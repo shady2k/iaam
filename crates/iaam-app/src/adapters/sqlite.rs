@@ -471,6 +471,16 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(store_error)
     }
 
+    fn list_custody_places(
+        &mut self,
+        owner: OwnerId,
+    ) -> Result<Vec<crate::ports::CustodyView>, AppError> {
+        self.store
+            .list_custody_places(owner)
+            .map(|rows| rows.into_iter().map(custody_view).collect())
+            .map_err(store_error)
+    }
+
     fn record_broker_account_binding(
         &mut self,
         owner: OwnerId,
@@ -2170,6 +2180,29 @@ impl Store for SqliteAdapter {
         self.blocking(move |store| {
             store
                 .load_snapshot(owner, contour, version, lot_rule)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn request_receipt(
+        &self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+    ) -> Result<Option<RequestReceipt>, AppError> {
+        let route = route.to_owned();
+        let key = key.to_owned();
+        self.blocking(move |store| {
+            store
+                .request_receipt(owner, &route, &key)
+                .map(|found| {
+                    found.map(|receipt| RequestReceipt {
+                        request_hash: receipt.request_hash,
+                        response_status: receipt.response_status,
+                        response_body: receipt.response_body,
+                    })
+                })
                 .map_err(store_error)
         })
         .await

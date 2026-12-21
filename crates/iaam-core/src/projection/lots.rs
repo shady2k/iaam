@@ -24,7 +24,7 @@ use crate::event::corporate_action::{BasisTransferRule, CorporateAction, SplitRa
 use crate::event::kind::{DateCertainty, EventKind, IncomeKind, TradeSide};
 use crate::event::offer::OfferExerciseAction;
 use crate::ids::{AccountId, EventId, InstrumentId, SourceId};
-use crate::money::{Money, MoneyError, MoneyTotals, Quantity};
+use crate::money::{CurrencyCode, Money, MoneyError, MoneyTotals, Quantity};
 use crate::numeric::NumericError;
 use crate::numeric::decimal::Dec;
 use crate::rules::amortisation::{AmortisationError, AmortisationRuleVersion};
@@ -580,14 +580,23 @@ impl InstrumentLots {
     }
 
     /// Add to the realised result if it is still computable.
+    ///
+    /// When the accumulated result is in one currency and the new amount in
+    /// another, neither fact is rejected: the total has no single currency
+    /// without an exchange rate, so the realised result becomes uncomputable
+    /// and is disclosed (iaam-1rr51.11).
     fn add_realised(&mut self, amount: Money) -> Result<(), MoneyError> {
         if self.gap.is_some() {
             return Ok(());
         }
-        self.realized = Some(match self.realized {
-            Some(previous) => previous.try_add(amount)?,
-            None => amount,
-        });
+        self.realized = match self.realized {
+            Some(previous) if previous.currency() != amount.currency() => {
+                self.mark_basis_gap(BasisGap::CrossCurrencyProceeds);
+                None
+            }
+            Some(previous) => Some(previous.try_add(amount)?),
+            None => Some(amount),
+        };
         Ok(())
     }
 
@@ -690,6 +699,24 @@ impl InstrumentLots {
         for lot in self.lots_mut() {
             lot.received_to_date = None;
         }
+    }
+
+    /// Whether the receipts still held on the position span more than one currency.
+    fn has_mixed_received_currencies(&self) -> bool {
+        let mut seen: Option<CurrencyCode> = None;
+        let slots = self
+            .lots
+            .iter()
+            .map(|lot| lot.received_to_date)
+            .chain([self.unpriced_income, self.unallocated_income]);
+        for amount in slots.flatten() {
+            match seen {
+                Some(currency) if currency != amount.currency() => return true,
+                Some(_) => {}
+                None => seen = Some(amount.currency()),
+            }
+        }
+        false
     }
 
     /// Groups the remaining lots by acquisition date.
@@ -1581,6 +1608,7 @@ impl LotBook {
         }
 
         let mut source = source;
+        let source_received_mixed = source.received_currency_mixed;
         source.lots.clear();
         source.add_released_basis_totals(&carried_total)?;
         source.ownership.observe(quantity_in_delta, settlement);
@@ -1591,6 +1619,7 @@ impl LotBook {
             instrument: facts.successor,
         };
         let target = self.entries.entry(to).or_default();
+        let received_mixed = source_received_mixed || target.received_currency_mixed;
         target.add_acquired_basis_totals(&carried_total)?;
         target.ownership.observe(facts.quantity_out, settlement);
         for lot in moved {
@@ -1598,6 +1627,13 @@ impl LotBook {
             // AcquisitionHistory is retained separately from the ownership delta.
             target.acquisitions.observe(lot.acquired);
             target.lots.push(lot);
+        }
+        // An unknown receipt history stays unknown across a substitution: if
+        // either position already had receipts in more than one currency, or
+        // the moved and existing lots disagree on the currency received, the
+        // combined totals have no single amount.
+        if received_mixed || target.has_mixed_received_currencies() {
+            target.clear_received_totals();
         }
         Ok(())
     }
@@ -1807,10 +1843,7 @@ impl LotBook {
             match released.single() {
                 Some(released_cost) if proceeds.currency() == released_cost.currency() => {
                     let realized = proceeds.try_sub(released_cost)?;
-                    entry.realized = Some(match entry.realized {
-                        Some(previous) => previous.try_add(realized)?,
-                        None => realized,
-                    });
+                    entry.add_realised(realized)?;
                 }
                 Some(_) | None => {
                     // The units were acquired in one currency and paid out in
@@ -1833,7 +1866,9 @@ impl LotBook {
 fn released_basis_totals(result: &DisposalResult) -> Result<MoneyTotals, MoneyError> {
     let mut totals = MoneyTotals::default();
     for part in &result.disposed {
-        totals.add(part.basis_released)?;
+        if !part.basis_released.is_zero() {
+            totals.add(part.basis_released)?;
+        }
     }
     Ok(totals)
 }
@@ -2389,6 +2424,194 @@ mod tests {
         assert_eq!(entry.remaining_basis().unwrap(), Some(rub(50_000)));
         assert_eq!(entry.realized(), None);
         assert_eq!(entry.gap(), Some(BasisGap::CrossCurrencyProceeds));
+    }
+
+    #[test]
+    fn separate_sales_in_two_currencies_mark_the_realised_result_uncomputable() {
+        // Two sales of the same instrument on one account, one in dollars and
+        // one in roubles: each sale's proceeds match the currency of the lot
+        // it disposes of, but their realised results cannot be added without
+        // an exchange rate. Neither fact is rejected.
+        let bond = Bond::new();
+        let rules = RuleRegistry::with_defaults();
+        let usd = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Usd);
+        let trade = |day: Date, sequence: u32, side: TradeSide, gross: Money| {
+            let quantity = qty(10);
+            event_with(
+                bond.account,
+                day,
+                sequence,
+                EventKind::Trade {
+                    side,
+                    instrument: bond.instrument,
+                    quantity,
+                    gross,
+                    fee: None,
+                    accrued_interest: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                },
+                vec![
+                    Leg::cash(
+                        bond.account,
+                        match side {
+                            TradeSide::Buy => gross.checked_negate().unwrap(),
+                            TradeSide::Sell => gross,
+                        },
+                    ),
+                    Leg::security(
+                        bond.account,
+                        bond.custody,
+                        bond.instrument,
+                        match side {
+                            TradeSide::Buy => quantity,
+                            TradeSide::Sell => qty(-10),
+                        },
+                    ),
+                ],
+            )
+        };
+        let mut book = LotBook::new(LotRuleVersion(1));
+        book.apply(
+            &trade(date!(2025 - 03 - 01), 1, TradeSide::Buy, usd(100_000)),
+            &rules,
+        )
+        .unwrap();
+        book.apply(
+            &trade(date!(2025 - 04 - 01), 2, TradeSide::Sell, usd(120_000)),
+            &rules,
+        )
+        .unwrap();
+        let entry = book.entry(&bond.key()).unwrap();
+        assert_eq!(entry.realized(), Some(usd(20_000)));
+        assert_eq!(entry.gap(), None);
+
+        book.apply(
+            &trade(date!(2025 - 05 - 01), 3, TradeSide::Buy, rub(100_000)),
+            &rules,
+        )
+        .unwrap();
+        book.apply(
+            &trade(date!(2025 - 06 - 01), 4, TradeSide::Sell, rub(130_000)),
+            &rules,
+        )
+        .expect("a second sale in another currency is a fact, not a failure");
+
+        let entry = book.entry(&bond.key()).unwrap();
+        assert_eq!(entry.realized(), None);
+        assert_eq!(entry.gap(), Some(BasisGap::CrossCurrencyProceeds));
+    }
+
+    #[test]
+    fn a_later_amortisation_in_another_currency_keeps_an_earlier_realised_result_uncomputable() {
+        // A realised result already booked in dollars, then an amortisation
+        // paid in roubles: the accumulated amount cannot gain a second currency.
+        let bond = Bond::new();
+        let rules = RuleRegistry::with_defaults();
+        let usd = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Usd);
+        let mut book = book_with_lots(
+            &bond,
+            vec![Lot {
+                id: LotId::new_random(),
+                instrument: bond.instrument,
+                acquired: Some(crate::dates::TradeDate(date!(2024 - 03 - 01))),
+                quantity: qty(10),
+                cost_basis: rub(1_000_000),
+                acquisition_basis: Some(rub(1_000_000)),
+                accrued_interest_paid: None,
+                received_to_date: None,
+            }],
+        );
+        {
+            let entry = book.entries.get_mut(&bond.key()).unwrap();
+            entry.add_realised(usd(5_000)).unwrap();
+        }
+        book.apply(&bond.amortisation(10, "200", 200_000), &rules)
+            .expect("an amortisation in another currency is a fact, not a failure");
+        let entry = book.entry(&bond.key()).unwrap();
+        assert_eq!(entry.realized(), None);
+        assert_eq!(entry.gap(), Some(BasisGap::CrossCurrencyProceeds));
+    }
+
+    #[test]
+    fn a_conversion_keeps_an_unknown_receipt_history_unknown() {
+        // Receipts on the predecessor arrived in two currencies, so their total
+        // is unknown. After a conversion the successor must not treat a later
+        // payment as the complete receipt history.
+        let account = AccountId::new_random();
+        let predecessor = InstrumentId::new_random();
+        let successor = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let usd = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Usd);
+        let rules = RuleRegistry::with_defaults();
+        let mut book = LotBook::new(LotRuleVersion(1));
+        let buy = event_with(
+            account,
+            date!(2025 - 03 - 01),
+            1,
+            EventKind::Trade {
+                side: TradeSide::Buy,
+                instrument: predecessor,
+                quantity: qty(10),
+                gross: usd(100_000),
+                fee: None,
+                accrued_interest: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+            },
+            vec![
+                Leg::cash(account, usd(-100_000)),
+                Leg::security(account, custody, predecessor, qty(10)),
+            ],
+        );
+        book.apply_for_returns(&buy, &rules).unwrap();
+        let income = |day: Date, sequence: u32, instrument: InstrumentId, amount: Money| {
+            event_with(
+                account,
+                day,
+                sequence,
+                EventKind::Income {
+                    instrument: Some(instrument),
+                    gross: amount,
+                    kind: Some(IncomeKind::Coupon),
+                },
+                vec![Leg::cash(account, amount)],
+            )
+        };
+        book.apply_for_returns(
+            &income(date!(2025 - 04 - 01), 2, predecessor, rub(10_000)),
+            &rules,
+        )
+        .unwrap();
+        book.apply_for_returns(
+            &income(date!(2025 - 05 - 01), 3, predecessor, usd(200)),
+            &rules,
+        )
+        .unwrap();
+        let conversion = conversion_event(
+            account,
+            date!(2025 - 06 - 01),
+            4,
+            predecessor,
+            successor,
+            10,
+        );
+        book.apply_for_returns(&conversion, &rules).unwrap();
+        book.apply_for_returns(
+            &income(date!(2025 - 07 - 01), 5, successor, rub(1_000)),
+            &rules,
+        )
+        .unwrap();
+
+        let entry = book
+            .entry(&LotKey {
+                account,
+                instrument: successor,
+            })
+            .expect("the successor holds the lot");
+        assert_eq!(entry.lots()[0].received_to_date, None);
+        assert_eq!(entry.unpriced_income(), None);
+        assert_eq!(entry.unallocated_income(), None);
     }
 
     #[test]

@@ -526,6 +526,132 @@ mod tests {
         assert_eq!(violation.code(), "lots_do_not_match_position");
     }
 
+    fn two_currency_projection() -> crate::projection::Projection {
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let usd = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Usd);
+        let events = vec![
+            event_with(
+                account,
+                date!(2025 - 03 - 01),
+                1,
+                EventKind::Trade {
+                    side: TradeSide::Buy,
+                    instrument,
+                    quantity: qty(10),
+                    gross: usd(100_000),
+                    fee: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                    accrued_interest: None,
+                },
+                vec![
+                    Leg::cash(account, usd(-100_000)),
+                    Leg::security(account, custody, instrument, qty(10)),
+                ],
+            ),
+            event_with(
+                account,
+                date!(2025 - 04 - 01),
+                2,
+                EventKind::Trade {
+                    side: TradeSide::Buy,
+                    instrument,
+                    quantity: qty(10),
+                    gross: rub(100_000),
+                    fee: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                    accrued_interest: None,
+                },
+                vec![
+                    Leg::cash(account, rub(-100_000)),
+                    Leg::security(account, custody, instrument, qty(10)),
+                ],
+            ),
+            event_with(
+                account,
+                date!(2025 - 05 - 01),
+                3,
+                EventKind::Trade {
+                    side: TradeSide::Sell,
+                    instrument,
+                    quantity: qty(15),
+                    gross: usd(150_000),
+                    fee: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                    accrued_interest: None,
+                },
+                vec![
+                    Leg::cash(account, usd(150_000)),
+                    Leg::security(account, custody, instrument, qty(-15)),
+                ],
+            ),
+        ];
+        project(&events, &ctx).expect("a multi-currency position projects")
+    }
+
+    #[test]
+    fn basis_is_conserved_per_currency_for_a_multi_currency_position() {
+        let projection = two_currency_projection();
+        assert!(
+            projection
+                .invariants()
+                .checked()
+                .contains(&CheckedInvariant::BasisConserved { pairs: 1 })
+        );
+    }
+
+    #[test]
+    fn a_discrepancy_in_one_of_two_currencies_is_caught() {
+        let projection = two_currency_projection();
+        let mut value = ciborium::Value::serialized(projection.snapshot.state()).unwrap();
+
+        fn tamper(value: &mut ciborium::Value) -> bool {
+            match value {
+                ciborium::Value::Map(entries) => {
+                    for (key, entry) in entries.iter_mut() {
+                        if key == &ciborium::Value::Text("released_basis".into())
+                            && let ciborium::Value::Array(items) = entry
+                            && items.len() == 2
+                            && let Some(ciborium::Value::Map(fields)) = items.first_mut()
+                            && let Some((_, amount)) = fields
+                                .iter_mut()
+                                .find(|(k, _)| k == &ciborium::Value::Text("amount".into()))
+                        {
+                            let old = i64::try_from(amount.as_integer().unwrap()).unwrap();
+                            *amount = ciborium::Value::Integer((old + 1).into());
+                            return true;
+                        }
+                    }
+                    entries.iter_mut().any(|(_, entry)| tamper(entry))
+                }
+                ciborium::Value::Array(items) => items.iter_mut().any(tamper),
+                _ => false,
+            }
+        }
+        assert!(
+            tamper(&mut value),
+            "the state carries two released currencies"
+        );
+        let state: LedgerState = value.deserialized().unwrap();
+        let violation = check(&state, &[]).expect_err("one currency must not go unchecked");
+        assert!(matches!(
+            violation,
+            InvariantViolation::BasisNotConserved { .. }
+        ));
+        assert_eq!(violation.code(), "basis_not_conserved");
+    }
+
     #[test]
     fn every_violation_has_a_machine_readable_code() {
         let key = super::LotKey {

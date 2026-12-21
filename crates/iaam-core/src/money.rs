@@ -148,12 +148,6 @@ pub enum MoneyError {
 pub struct MoneyTotals(BTreeMap<CurrencyCode, Money>);
 
 impl MoneyTotals {
-    /// Totals holding exactly one amount.
-    #[must_use]
-    pub fn from_money(money: Money) -> Self {
-        Self(BTreeMap::from([(money.currency(), money)]))
-    }
-
     /// Add an amount to its own currency's total.
     pub fn add(&mut self, amount: Money) -> Result<(), MoneyError> {
         let current = self
@@ -601,6 +595,142 @@ mod tests {
 
     fn dec(text: &str) -> Dec {
         Dec::new(Decimal::from_str_exact(text).unwrap())
+    }
+
+    // --- Per-currency totals ---
+
+    #[test]
+    fn money_totals_sums_each_currency_separately() {
+        let mut totals = MoneyTotals::default();
+        assert!(totals.is_empty());
+        totals
+            .add(Money::new(PostedMinor::new(100), CurrencyCode::Rub))
+            .unwrap();
+        totals
+            .add(Money::new(PostedMinor::new(50), CurrencyCode::Usd))
+            .unwrap();
+        totals
+            .add(Money::new(PostedMinor::new(25), CurrencyCode::Rub))
+            .unwrap();
+        assert!(!totals.is_empty());
+        assert_eq!(
+            totals.get(CurrencyCode::Rub),
+            Some(Money::new(PostedMinor::new(125), CurrencyCode::Rub))
+        );
+        assert_eq!(
+            totals.get(CurrencyCode::Usd),
+            Some(Money::new(PostedMinor::new(50), CurrencyCode::Usd))
+        );
+        assert_eq!(totals.get(CurrencyCode::Eur), None);
+        assert_eq!(totals.single(), None);
+        assert_eq!(
+            totals.iter().collect::<Vec<_>>(),
+            vec![
+                Money::new(PostedMinor::new(125), CurrencyCode::Rub),
+                Money::new(PostedMinor::new(50), CurrencyCode::Usd),
+            ]
+        );
+
+        let mut other = MoneyTotals::default();
+        other
+            .add(Money::new(PostedMinor::new(5), CurrencyCode::Usd))
+            .unwrap();
+        totals.add_totals(&other).unwrap();
+        assert_eq!(
+            totals.get(CurrencyCode::Usd),
+            Some(Money::new(PostedMinor::new(55), CurrencyCode::Usd))
+        );
+    }
+
+    #[test]
+    fn money_totals_single_returns_the_only_amount() {
+        let mut totals = MoneyTotals::default();
+        totals
+            .add(Money::new(PostedMinor::new(7), CurrencyCode::Eur))
+            .unwrap();
+        assert_eq!(
+            totals.single(),
+            Some(Money::new(PostedMinor::new(7), CurrencyCode::Eur))
+        );
+        assert_eq!(MoneyTotals::default().single(), None);
+    }
+
+    #[test]
+    fn money_totals_reports_overflow_instead_of_wrapping() {
+        let mut totals = MoneyTotals::default();
+        totals
+            .add(Money::new(PostedMinor::new(i64::MAX), CurrencyCode::Rub))
+            .unwrap();
+        assert_eq!(
+            totals.add(Money::new(PostedMinor::new(1), CurrencyCode::Rub)),
+            Err(MoneyError::Overflow)
+        );
+        let mut overflowing = MoneyTotals::default();
+        overflowing
+            .add(Money::new(PostedMinor::new(i64::MAX), CurrencyCode::Rub))
+            .unwrap();
+        let mut one = MoneyTotals::default();
+        one.add(Money::new(PostedMinor::new(1), CurrencyCode::Rub))
+            .unwrap();
+        assert_eq!(overflowing.add_totals(&one), Err(MoneyError::Overflow));
+    }
+
+    #[test]
+    fn money_totals_json_round_trips_for_zero_one_and_many_currencies() {
+        let empty = MoneyTotals::default();
+        let json = serde_json::to_string(&empty).unwrap();
+        assert_eq!(json, "null");
+        assert_eq!(serde_json::from_str::<MoneyTotals>(&json).unwrap(), empty);
+
+        let mut one = MoneyTotals::default();
+        let rub = Money::new(PostedMinor::new(42), CurrencyCode::Rub);
+        one.add(rub).unwrap();
+        let json = serde_json::to_string(&one).unwrap();
+        assert_eq!(json, serde_json::to_string(&rub).unwrap());
+        assert_eq!(serde_json::from_str::<MoneyTotals>(&json).unwrap(), one);
+        assert_eq!(
+            serde_json::from_str::<MoneyTotals>("null").unwrap(),
+            MoneyTotals::default()
+        );
+
+        let mut many = one.clone();
+        let usd = Money::new(PostedMinor::new(9), CurrencyCode::Usd);
+        many.add(usd).unwrap();
+        let json = serde_json::to_string(&many).unwrap();
+        assert_eq!(serde_json::from_str::<MoneyTotals>(&json).unwrap(), many);
+        // A many-currency document is an array, not a single object.
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(value.is_array());
+        assert!(
+            serde_json::from_str::<MoneyTotals>("[1, 2]").is_err(),
+            "an invalid amount must be rejected"
+        );
+    }
+
+    #[test]
+    fn money_totals_cbor_round_trips_for_zero_one_and_many_currencies() {
+        for totals in [
+            MoneyTotals::default(),
+            {
+                let mut t = MoneyTotals::default();
+                t.add(Money::new(PostedMinor::new(5), CurrencyCode::Rub))
+                    .unwrap();
+                t
+            },
+            {
+                let mut t = MoneyTotals::default();
+                t.add(Money::new(PostedMinor::new(5), CurrencyCode::Rub))
+                    .unwrap();
+                t.add(Money::new(PostedMinor::new(7), CurrencyCode::Usd))
+                    .unwrap();
+                t
+            },
+        ] {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&totals, &mut bytes).unwrap();
+            let decoded: MoneyTotals = ciborium::from_reader(bytes.as_slice()).unwrap();
+            assert_eq!(decoded, totals);
+        }
     }
 
     // --- Calculated monetary value ---

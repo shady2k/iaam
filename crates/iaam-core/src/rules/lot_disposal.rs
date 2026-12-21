@@ -103,8 +103,6 @@ pub enum DisposalError {
         requested: String,
         available: String,
     },
-    #[error("lots in different currencies are not supported in one disposal")]
-    MixedCurrencies,
     #[error("lot list is empty")]
     NoLots,
     #[error(transparent)]

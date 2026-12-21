@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use iaam_core::dates::EffectiveOrder;
 use iaam_core::event::correction::{CorrectionError, resolve};
-use iaam_core::event::kind::EventKind;
+use iaam_core::event::kind::{EventKind, FeeOrigin, IncomeKind};
 use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
 use iaam_core::event::{Event, Relation};
 use iaam_core::ids::{AccountId, ClassificationRuleId, EventId, ImportId, PrincipalId, SourceId};
@@ -56,6 +56,10 @@ pub const CORRECTION_PARSER_VERSION: &str = "correction/1";
 /// set that [`correct_import`] sweeps, so correcting an import twice would
 /// retract the corrections made the first time.
 pub const CORRECTION_CHANNEL: &str = "correction";
+
+/// Route key prefix for natural-key receipts on event correction batches
+/// (ADR 0042 point 4).
+pub const CORRECT_EVENTS_NATURAL_ROUTE: &str = "POST /v1/corrections#natural";
 
 /// Route key for `request_receipts` on import retractions (client-supplied `Idempotency-Key`).
 pub const CORRECT_IMPORT_ROUTE: &str = "POST /v1/corrections/imports";
@@ -182,7 +186,7 @@ impl ImportTarget {
 /// moment he has just said a fact was wrong is the moment the standing decision
 /// behind it is worth naming, and a caller that must make a second call to learn
 /// it will not make one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CorrectionOutcome {
     pub verdict: Verdict,
     /// The rule that filed the corrected row, where the fact names one.
@@ -206,7 +210,7 @@ pub struct CorrectionOutcome {
 /// It is a statement, never an offer: retiring a rule or rewriting it is the
 /// owner's own act under his own credential, and nothing in a correction
 /// performs it or asks to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StandingRule {
     /// The rule that filed the row. The identifier is what the act of retiring
     /// it takes, so it is what a caller needs in order to offer him that act.
@@ -426,15 +430,31 @@ fn correct_events_inside(
         }
     }
 
+    // A retry is recognised before `resolve` can refuse the state the first
+    // call left behind (ADR 0042 point 4). Its key is the correction's own,
+    // derived from the target, and the payload must be the same command.
+    // Running this check before replaying a stored receipt also preserves
+    // conflict refusals when a held key's fact was later removed or reused
+    // for a different command.
+    let answers = recorded_corrections(&events, &candidate_sets)?;
+
+    let natural_route = receipt_route_for(CORRECT_EVENTS_NATURAL_ROUTE, principal);
+    let natural_key = natural_corrections_key(corrections)?;
+    if let Some(replayed) = tx.request_receipt(principal.owner, &natural_route, &natural_key)? {
+        let outcomes: Vec<CorrectionOutcome> = serde_json::from_str(&replayed.response_body)
+            .map_err(|error| AppError::Store(format!("decode correction receipt: {error}")))?;
+        if outcomes
+            .iter()
+            .all(|outcome| !outcome_was_removed(&events, outcome))
+        {
+            return Ok(outcomes);
+        }
+    }
+
     // Read off the journal as it stands, before the candidates join it: the
     // question is what the owner's rules have already decided, and a reversal
     // this request is about to write is not part of that.
     let standing = standing_rules(&events, corrections)?;
-
-    // A retry is recognised before `resolve` can refuse the state the first
-    // call left behind (ADR 0042 point 4). Its key is the correction's own,
-    // derived from the target, and the payload must be the same command.
-    let answers = recorded_corrections(&events, &candidate_sets)?;
 
     let mut to_write = Vec::new();
     for (candidates, answers) in candidate_sets.iter().zip(&answers) {
@@ -457,7 +477,7 @@ fn correct_events_inside(
     };
 
     let mut recorded = recorded.into_iter();
-    Ok(standing
+    let outcomes: Vec<CorrectionOutcome> = standing
         .into_iter()
         .zip(answers)
         .map(|(standing_rule, answers)| {
@@ -487,7 +507,112 @@ fn correct_events_inside(
                 standing_rule,
             }
         })
-        .collect())
+        .collect();
+
+    let response_body = serde_json::to_string(&outcomes)
+        .map_err(|error| AppError::Store(format!("encode correction receipt: {error}")))?;
+    tx.record_request_receipt(
+        principal.owner,
+        &natural_route,
+        &natural_key,
+        &RequestReceipt {
+            request_hash: natural_key.clone(),
+            response_status: 200,
+            response_body,
+        },
+    )?;
+
+    Ok(outcomes)
+}
+
+/// Natural retry key for an event correction batch: a deterministic digest of
+/// the ordered correction requests so an identical retry replays the exact
+/// first answer (ADR 0042 point 4), including when the batch names the same
+/// correction twice or writes no new facts.
+fn natural_corrections_key(corrections: &[CorrectionRequest]) -> Result<String, AppError> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"corrections-v1\0");
+    hasher.update((corrections.len() as u64).to_be_bytes());
+    for correction in corrections {
+        match correction {
+            CorrectionRequest::Reversal { target } => {
+                hasher.update(b"reversal\0");
+                hasher.update(target.inner().as_bytes());
+            }
+            CorrectionRequest::Replacement { target, operation } => {
+                hasher.update(b"replacement\0");
+                hasher.update(target.inner().as_bytes());
+                let payload = serde_json::to_vec(operation).map_err(|error| {
+                    AppError::Store(format!("encode replacement operation for receipt: {error}"))
+                })?;
+                hasher.update((payload.len() as u64).to_be_bytes());
+                hasher.update(&payload);
+            }
+            CorrectionRequest::Reclassification {
+                target,
+                classification,
+            } => {
+                hasher.update(b"reclassification\0");
+                hasher.update(target.inner().as_bytes());
+                hash_classification(&mut hasher, *classification);
+            }
+        }
+        hasher.update(b"\0");
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("batch:{hex}"))
+}
+
+fn hash_classification(hasher: &mut Sha256, classification: Classification) {
+    match classification {
+        Classification::InternalTransfer { to } => {
+            hasher.update(b"internal_transfer\0");
+            hasher.update(to.inner().as_bytes());
+        }
+        Classification::ExternalFlow => {
+            hasher.update(b"external_flow");
+        }
+        Classification::Fee { origin } => {
+            hasher.update(b"fee\0");
+            let tag: &[u8] = match origin {
+                FeeOrigin::Brokerage => b"brokerage",
+                FeeOrigin::Depositary => b"depositary",
+                FeeOrigin::AccountMaintenance => b"account_maintenance",
+                FeeOrigin::MarginInterest => b"margin_interest",
+                FeeOrigin::Other => b"other",
+            };
+            hasher.update(tag);
+        }
+        Classification::Refund => {
+            hasher.update(b"refund");
+        }
+        Classification::Income { kind } => {
+            hasher.update(b"income\0");
+            let tag: &[u8] = match kind {
+                None => b"none",
+                Some(IncomeKind::Coupon) => b"coupon",
+                Some(IncomeKind::Dividend) => b"dividend",
+                Some(IncomeKind::DepositInterest) => b"deposit_interest",
+                Some(IncomeKind::SecuritiesLendingIncome) => b"securities_lending_income",
+            };
+            hasher.update(tag);
+        }
+        Classification::OwnAccountMovement => {
+            hasher.update(b"own_account_movement");
+        }
+    }
+}
+
+fn outcome_was_removed(journal: &[Event], outcome: &CorrectionOutcome) -> bool {
+    let event_id = match outcome.verdict {
+        Verdict::Provisional { event } | Verdict::Duplicate { existing: event } => Some(event),
+        _ => None,
+    };
+    event_id.is_some_and(|id| removal_disposition(journal, id).is_some())
 }
 
 /// What the journal already answers for each candidate, wherever it answers.

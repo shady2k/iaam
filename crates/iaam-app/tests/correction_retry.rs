@@ -538,8 +538,11 @@ async fn a_retried_batch_naming_an_already_held_correction_twice_returns_the_fir
     };
 
     // First call of a batch naming the same already-held correction twice:
-    // writes no new journal facts, yet must still persist its receipt in the
-    // same transaction so a retry replays the exact first answer.
+    // on 3f9ea793 `recorded_corrections` already tracks `claimed` and writes no
+    // new facts, so both calls produce `[Provisional, Duplicate]` on their own.
+    // The stored receipt is still required so this zero-write batch replays the
+    // exact first `CorrectionOutcome` (verdicts, ids, and standing-rule notice)
+    // rather than recomputing a drifted answer from the later journal.
     let batch = [
         CorrectionRequest::Reversal { target },
         CorrectionRequest::Reversal { target },
@@ -590,24 +593,71 @@ async fn a_retried_unkeyed_replacement_batch_returns_the_first_calls_answer() {
     let (account, _, target) = seed(&services, owner).await;
     let owner_principal = principal(owner, Uuid::new_v4());
 
+    // On 3f9ea793 an unkeyed replacement cannot be reconstructed from the
+    // journal: the first call returns `Provisional { event: first_id }`, while
+    // the retry fails in `resolve` instead of returning that verdict and id.
     let batch = [replace_unkeyed(target, account, time!(10:00))];
     let first = correct_events(&services, &owner_principal, true, &batch)
         .await
         .expect("unkeyed replacement commits");
-    assert!(
-        matches!(first[0].verdict, Verdict::Provisional { .. }),
-        "{first:?}"
-    );
+    let first_id = match first[0].verdict {
+        Verdict::Provisional { event } => event,
+        ref other => panic!("expected provisional verdict, got {other:?}"),
+    };
     let written = journal(&services, owner).await.len();
 
     let retried = correct_events(&services, &owner_principal, true, &batch)
         .await
         .expect("identical retry of unkeyed replacement replays its stored receipt");
+    assert_eq!(retried[0].verdict, Verdict::Provisional { event: first_id });
     assert_eq!(retried, first);
     assert_eq!(
         journal(&services, owner).await.len(),
         written,
         "retry writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_retried_unkeyed_replacement_whose_fact_was_reversed_does_not_replay_a_stale_receipt() {
+    let directory = TempDirectory::new("unkeyed-replacement-reversed");
+    let services = services(&directory.database());
+    let owner = OwnerId::new_random();
+    let (account, _, target) = seed(&services, owner).await;
+    let owner_principal = principal(owner, Uuid::new_v4());
+
+    let batch = [replace_unkeyed(target, account, time!(10:00))];
+    let first = correct_events(&services, &owner_principal, true, &batch)
+        .await
+        .expect("unkeyed replacement commits");
+    let replacement = match first[0].verdict {
+        Verdict::Provisional { event } => event,
+        ref other => panic!("expected provisional verdict, got {other:?}"),
+    };
+
+    correct_events(
+        &services,
+        &owner_principal,
+        true,
+        &[CorrectionRequest::Reversal {
+            target: replacement,
+        }],
+    )
+    .await
+    .expect("replacement reversal commits");
+    let written = journal(&services, owner).await.len();
+
+    let refused = correct_events(&services, &owner_principal, true, &batch)
+        .await
+        .expect_err("a receipt naming a withdrawn fact must not be replayed as provisional");
+    assert!(
+        matches!(refused, AppError::Invalid { .. }),
+        "expected resolve refusal after withdrawing the recorded replacement, got {refused:?}"
+    );
+    assert_eq!(
+        journal(&services, owner).await.len(),
+        written,
+        "the refusal writes nothing"
     );
 }
 

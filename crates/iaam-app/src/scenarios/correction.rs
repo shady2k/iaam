@@ -430,13 +430,15 @@ fn correct_events_inside(
         }
     }
 
+    let removals = RemovalIndex::from_journal(&events);
+
     // A retry is recognised before `resolve` can refuse the state the first
     // call left behind (ADR 0042 point 4). Its key is the correction's own,
     // derived from the target, and the payload must be the same command.
     // Running this check before replaying a stored receipt also preserves
     // conflict refusals when a held key's fact was later removed or reused
     // for a different command.
-    let answers = recorded_corrections(&events, &candidate_sets)?;
+    let answers = recorded_corrections(&events, &removals, &candidate_sets)?;
 
     let natural_route = receipt_route_for(CORRECT_EVENTS_NATURAL_ROUTE, principal);
     let natural_key = natural_corrections_key(corrections)?;
@@ -445,7 +447,7 @@ fn correct_events_inside(
             .map_err(|error| AppError::Store(format!("decode correction receipt: {error}")))?;
         if outcomes
             .iter()
-            .all(|outcome| !outcome_was_removed(&events, outcome))
+            .all(|outcome| !outcome_was_removed(&removals, outcome))
         {
             return Ok(outcomes);
         }
@@ -607,12 +609,12 @@ fn hash_classification(hasher: &mut Sha256, classification: Classification) {
     }
 }
 
-fn outcome_was_removed(journal: &[Event], outcome: &CorrectionOutcome) -> bool {
+fn outcome_was_removed(removals: &RemovalIndex, outcome: &CorrectionOutcome) -> bool {
     let event_id = match outcome.verdict {
         Verdict::Provisional { event } | Verdict::Duplicate { existing: event } => Some(event),
         _ => None,
     };
-    event_id.is_some_and(|id| removal_disposition(journal, id).is_some())
+    event_id.is_some_and(|id| removals.is_removed(id))
 }
 
 /// What the journal already answers for each candidate, wherever it answers.
@@ -639,6 +641,7 @@ fn outcome_was_removed(journal: &[Event], outcome: &CorrectionOutcome) -> bool {
 /// first call declined.
 fn recorded_corrections(
     journal: &[Event],
+    removals: &RemovalIndex,
     candidates: &[Vec<Event>],
 ) -> Result<Vec<Vec<Option<Verdict>>>, AppError> {
     let by_key: BTreeMap<&str, &Event> = journal
@@ -678,7 +681,7 @@ fn recorded_corrections(
                     ),
                 });
             }
-            if let Some(disposition) = removal_disposition(journal, existing.id) {
+            if let Some(disposition) = removals.disposition(existing.id) {
                 return Err(occupied_key_refusal(key, existing, disposition));
             }
             row.push(Some(if repeated {
@@ -1500,6 +1503,7 @@ fn refuse_occupied_keys(journal: &[Event], candidates: &[Event]) -> Result<(), A
         .iter()
         .filter_map(|event| Some((event.idempotency_key.as_deref()?, event)))
         .collect();
+    let mut removals: Option<RemovalIndex> = None;
     for candidate in candidates {
         let Some(key) = candidate.idempotency_key.as_deref() else {
             continue;
@@ -1507,7 +1511,8 @@ fn refuse_occupied_keys(journal: &[Event], candidates: &[Event]) -> Result<(), A
         let Some(existing) = occupied.get(key) else {
             continue;
         };
-        if let Some(disposition) = removal_disposition(journal, existing.id) {
+        let removals = removals.get_or_insert_with(|| RemovalIndex::from_journal(journal));
+        if let Some(disposition) = removals.disposition(existing.id) {
             return Err(occupied_key_refusal(key, existing, disposition));
         }
         if existing.relation != candidate.relation {
@@ -1541,26 +1546,48 @@ fn occupied_key_refusal(key: &str, existing: &Event, disposition: &str) -> AppEr
     }
 }
 
-/// Why an event with an occupied key is no longer effective, if a correction
-/// removed it from the journal's effective set.
-pub(crate) fn removal_disposition(journal: &[Event], event: EventId) -> Option<&'static str> {
-    let withdrawn = journal.iter().any(|candidate| {
-        matches!(
-            candidate.relation,
-            Relation::Reversal { target } if target == event
-        )
-    });
-    let superseded = journal.iter().any(|candidate| {
-        matches!(
-            candidate.relation,
-            Relation::Replacement { target } if target == event
-        )
-    });
-    match (withdrawn, superseded) {
-        (true, true) => Some("withdrawn and superseded"),
-        (true, false) => Some("withdrawn"),
-        (false, true) => Some("superseded"),
-        (false, false) => None,
+/// Single-pass index of events that a later reversal or replacement removed
+/// from the journal's effective set.
+struct RemovalIndex {
+    withdrawn: BTreeSet<EventId>,
+    superseded: BTreeSet<EventId>,
+}
+
+impl RemovalIndex {
+    fn from_journal(journal: &[Event]) -> Self {
+        let mut withdrawn = BTreeSet::new();
+        let mut superseded = BTreeSet::new();
+        for event in journal {
+            match event.relation {
+                Relation::Reversal { target } => {
+                    withdrawn.insert(target);
+                }
+                Relation::Replacement { target } => {
+                    superseded.insert(target);
+                }
+                Relation::None => {}
+            }
+        }
+        Self {
+            withdrawn,
+            superseded,
+        }
+    }
+
+    fn disposition(&self, event: EventId) -> Option<&'static str> {
+        match (
+            self.withdrawn.contains(&event),
+            self.superseded.contains(&event),
+        ) {
+            (true, true) => Some("withdrawn and superseded"),
+            (true, false) => Some("withdrawn"),
+            (false, true) => Some("superseded"),
+            (false, false) => None,
+        }
+    }
+
+    fn is_removed(&self, event: EventId) -> bool {
+        self.withdrawn.contains(&event) || self.superseded.contains(&event)
     }
 }
 

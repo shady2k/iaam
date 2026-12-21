@@ -645,6 +645,42 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(store_error)
     }
 
+    fn create_category_rule(
+        &mut self,
+        owner: OwnerId,
+        rule: CategoryRuleUpsert,
+        replaces: Option<CategoryRuleId>,
+    ) -> Result<CategoryRuleView, AppError> {
+        let store_rule = NewCategoryRule {
+            matcher: rule.matcher,
+            category: rule.category.inner(),
+            valid_from: rule.valid_from,
+            valid_to: rule.valid_to,
+        };
+        let row = match replaces {
+            Some(previous) => self
+                .store
+                .amend_category_rule_within(owner, previous, store_rule),
+            None => self
+                .store
+                .insert_category_rule_within(owner, store_rule, None),
+        }
+        .map_err(category_store_error)?;
+        Ok(category_rule_view(row))
+    }
+
+    fn retire_category_rule(&mut self, owner: OwnerId, id: CategoryRuleId) -> Result<(), AppError> {
+        self.store
+            .retire_category_rule_within(owner, id)
+            .map_err(category_store_error)
+    }
+
+    fn rebuild_category_index(&mut self, owner: OwnerId) -> Result<u32, AppError> {
+        self.store
+            .rebuild_category_index_within(owner)
+            .map_err(category_store_error)
+    }
+
     fn list_classification_rules(
         &mut self,
         owner: OwnerId,

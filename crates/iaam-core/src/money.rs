@@ -5,6 +5,8 @@
 //!   the source; these are facts and must not be recalculated;
 //! - **calculated values**—[`crate::numeric::decimal::Dec`].
 
+use std::collections::BTreeMap;
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -135,6 +137,124 @@ pub enum MoneyError {
     Overflow,
     #[error(transparent)]
     Numeric(#[from] NumericError),
+}
+
+/// Monetary totals that never mix currencies: every currency is summed on its own.
+///
+/// A position can collect facts denominated in more than one currency. Neither
+/// fact is rejected and no conversion is invented: each currency keeps its own
+/// total, and a caller that needs one amount asks for [`Self::single`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MoneyTotals(BTreeMap<CurrencyCode, Money>);
+
+impl MoneyTotals {
+    /// Totals holding exactly one amount.
+    #[must_use]
+    pub fn from_money(money: Money) -> Self {
+        Self(BTreeMap::from([(money.currency(), money)]))
+    }
+
+    /// Add an amount to its own currency's total.
+    pub fn add(&mut self, amount: Money) -> Result<(), MoneyError> {
+        let current = self
+            .0
+            .get(&amount.currency())
+            .copied()
+            .unwrap_or_else(|| Money::zero(amount.currency()));
+        let sum = current.try_add(amount)?;
+        self.0.insert(amount.currency(), sum);
+        Ok(())
+    }
+
+    /// Add every currency total of another set.
+    pub fn add_totals(&mut self, other: &Self) -> Result<(), MoneyError> {
+        for amount in other.iter() {
+            self.add(amount)?;
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The total when it is expressed in one currency.
+    ///
+    /// `None` when there are no amounts or when amounts span currencies: one
+    /// number would hide the missing exchange rate.
+    #[must_use]
+    pub fn single(&self) -> Option<Money> {
+        if self.0.len() == 1 {
+            self.0.values().next().copied()
+        } else {
+            None
+        }
+    }
+
+    /// The total in one currency, if any amount was recorded in it.
+    #[must_use]
+    pub fn get(&self, currency: CurrencyCode) -> Option<Money> {
+        self.0.get(&currency).copied()
+    }
+
+    /// Every currency total, in currency declaration order.
+    pub fn iter(&self) -> impl Iterator<Item = Money> + '_ {
+        self.0.values().copied()
+    }
+}
+
+impl Serialize for MoneyTotals {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self.0.len() {
+            // Snapshots written while a position had a single currency keep
+            // their old shape: `null`, or one `Money` object.
+            0 => serializer.serialize_none(),
+            1 => {
+                if let Some(amount) = self.0.values().next() {
+                    amount.serialize(serializer)
+                } else {
+                    serializer.serialize_none()
+                }
+            }
+            _ => {
+                let amounts: Vec<Money> = self.0.values().copied().collect();
+                amounts.serialize(serializer)
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MoneyTotalsRepr {
+    Single(Money),
+    Many(Vec<Money>),
+}
+
+impl<'de> Deserialize<'de> for MoneyTotals {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let repr = Option::<MoneyTotalsRepr>::deserialize(deserializer)?;
+        let mut totals = Self::default();
+        match repr {
+            None => {}
+            Some(MoneyTotalsRepr::Single(amount)) => {
+                totals.add(amount).map_err(serde::de::Error::custom)?;
+            }
+            Some(MoneyTotalsRepr::Many(amounts)) => {
+                for amount in amounts {
+                    totals.add(amount).map_err(serde::de::Error::custom)?;
+                }
+            }
+        }
+        Ok(totals)
+    }
 }
 
 /// Monetary amount with a currency.

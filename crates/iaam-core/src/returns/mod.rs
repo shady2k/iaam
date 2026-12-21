@@ -2637,6 +2637,138 @@ mod tests {
     }
 
     #[test]
+    fn an_amortisation_paid_in_another_currency_is_disclosed_not_refused() {
+        // A synthetic bond bought in dollars and amortised in roubles: the
+        // bond keeps its quantity, the money is recorded, and the realised
+        // result is disclosed as uncomputable instead of aborting projection.
+        use crate::event::allocation::{
+            AllocationAlgorithmVersion, AllocationEvidence, AllocationInputsHash, BasisAllocation,
+        };
+        use crate::event::corporate_action::CorporateAction;
+        use crate::rules::ReturnedShare;
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let custody = CustodyId::new_random();
+        let bought = date!(2026 - 03 - 01);
+        let amortised = date!(2026 - 06 - 15);
+        let units = Quantity(dec("10"));
+        let usd = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Usd);
+        let rub = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Rub);
+        let allocation = BasisAllocation::Known {
+            share: ReturnedShare::new(dec("0.2")).expect("share is within the invariant"),
+            evidence: AllocationEvidence {
+                inputs_hash: AllocationInputsHash::new("b".repeat(64))
+                    .expect("test hash is 64 hex digits"),
+                knowledge_as_of: time::OffsetDateTime::UNIX_EPOCH,
+                algorithm_version: AllocationAlgorithmVersion(1),
+            },
+        };
+        let events = [
+            event_with(
+                account,
+                bought,
+                1,
+                EventKind::Trade {
+                    side: crate::event::kind::TradeSide::Buy,
+                    instrument,
+                    quantity: units,
+                    gross: usd(100_000),
+                    fee: None,
+                    accrued_interest: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                },
+                vec![
+                    Leg::cash(account, usd(-100_000)),
+                    Leg::security(account, custody, instrument, units),
+                ],
+            ),
+            event_with(
+                account,
+                amortised,
+                2,
+                EventKind::CorporateAction {
+                    action: CorporateAction::PartialRedemption {
+                        instrument,
+                        custody: Some(custody),
+                        quantity: units,
+                        principal_returned_per_unit: PerUnitAmount::new(
+                            dec("200"),
+                            CurrencyCode::Rub,
+                        ),
+                        compensation: rub(200_000),
+                        effective_date: amortised,
+                        record_date: None,
+                        grounds: None,
+                        basis_allocation: allocation,
+                    },
+                },
+                vec![Leg::principal(account, instrument, rub(200_000))],
+            ),
+        ];
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let request = ReturnsRequest {
+            contour: &contour,
+            as_of: amortised,
+            report_currency: CurrencyCode::Rub,
+            fx: &fx,
+            solver_policy: SolverPolicy::returns_default(),
+            coordinate: KnowledgeCoordinate::default(),
+            ledger: &ledger,
+            perimeter: &perimeter,
+            market_prices: &[],
+            bond_schedules: &EMPTY_BOND_SCHEDULES,
+            accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+        };
+        let rules = RuleRegistry::with_defaults();
+        let ctx = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let state = project(&events, &ctx)
+            .expect("a cross-currency amortisation is a fact and must project");
+        let entry = state
+            .state()
+            .book()
+            .entry(&crate::projection::lots::LotKey {
+                account,
+                instrument,
+            })
+            .expect("the bond lot exists");
+        assert_eq!(entry.quantity().expect("quantity"), units);
+        assert_eq!(
+            entry.released_basis_totals().get(CurrencyCode::Usd),
+            Some(usd(20_000))
+        );
+        assert_eq!(
+            entry.lots()[0].cost_basis,
+            usd(80_000),
+            "the returned cost stays in the acquisition currency"
+        );
+        assert_eq!(entry.realized(), None);
+        assert_eq!(entry.gap(), Some(BasisGap::CrossCurrencyProceeds));
+        assert_eq!(
+            state.state().balances().cash(account, CurrencyCode::Rub),
+            Some(rub(200_000)),
+            "the amortisation money is recorded"
+        );
+        let report = returns_report(state.state(), &request);
+        assert!(
+            report
+                .data_quality
+                .material_issues
+                .iter()
+                .any(|issue| matches!(issue, MaterialIssue::CrossCurrencyProceeds { .. })),
+            "the report names the uncomputable realised result: {:?}",
+            report.data_quality.material_issues
+        );
+    }
+
+    #[test]
     fn another_contour_does_not_inherit_a_cross_currency_gap() {
         // The live instance runs four contours. A gap on the account of one
         // must not make an independent contour uncomputable: the status of a

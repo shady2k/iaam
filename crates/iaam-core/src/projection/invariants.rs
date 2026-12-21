@@ -153,27 +153,45 @@ pub fn check(
         pairs += 1;
 
         if let Some(entry) = entry {
-            if let Some(acquired) = entry.acquired_basis() {
-                let remaining = entry
-                    .remaining_basis()
-                    .map_err(|_| InvariantViolation::BasisNotConserved {
+            let acquired = entry.acquired_basis_totals();
+            if !acquired.is_empty() {
+                let remaining = entry.remaining_basis_totals().map_err(|_| {
+                    let first = acquired.iter().next();
+                    InvariantViolation::BasisNotConserved {
                         key,
-                        acquired: acquired.amount().raw(),
+                        acquired: first.map_or(0, |money| money.amount().raw()),
                         remaining: 0,
                         released: 0,
-                    })?
-                    .unwrap_or_else(|| Money::zero(acquired.currency()));
-                let released = entry
-                    .released_basis()
-                    .unwrap_or_else(|| Money::zero(acquired.currency()));
-                let sum = remaining.amount().raw() + released.amount().raw();
-                if sum != acquired.amount().raw() {
-                    return Err(InvariantViolation::BasisNotConserved {
-                        key,
-                        acquired: acquired.amount().raw(),
-                        remaining: remaining.amount().raw(),
-                        released: released.amount().raw(),
-                    });
+                    }
+                })?;
+                let released = entry.released_basis_totals();
+                let mut currencies = BTreeSet::new();
+                for amount in acquired
+                    .iter()
+                    .chain(remaining.iter())
+                    .chain(released.iter())
+                {
+                    currencies.insert(amount.currency());
+                }
+                for currency in currencies {
+                    let acquired_amount = acquired
+                        .get(currency)
+                        .unwrap_or_else(|| Money::zero(currency));
+                    let remaining_amount = remaining
+                        .get(currency)
+                        .unwrap_or_else(|| Money::zero(currency));
+                    let released_amount = released
+                        .get(currency)
+                        .unwrap_or_else(|| Money::zero(currency));
+                    let sum = remaining_amount.amount().raw() + released_amount.amount().raw();
+                    if sum != acquired_amount.amount().raw() {
+                        return Err(InvariantViolation::BasisNotConserved {
+                            key,
+                            acquired: acquired_amount.amount().raw(),
+                            remaining: remaining_amount.amount().raw(),
+                            released: released_amount.amount().raw(),
+                        });
+                    }
                 }
                 basis_pairs += 1;
             }

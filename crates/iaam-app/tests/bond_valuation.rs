@@ -380,14 +380,14 @@ async fn one_market_sync_makes_a_bond_worth_money_in_assets_and_returns() {
         .expect("the bond is in the snapshot");
     // 53.199% of the remaining 500 = 265.995, plus the coupon accrued over
     // 11 of the period's 184 days (35 × 11/184 = 2.09), for 10 bonds.
+    let expected = iaam_core::money::CalcMoney::new(dec("2680.85"), CurrencyCode::Rub);
     assert_eq!(
         holding.value,
-        Some(iaam_core::money::CalcMoney::new(
-            dec("2680.85"),
-            CurrencyCode::Rub
-        )),
+        Some(expected),
         "the bond is worth money, principal plus accrued coupon: {holding:?}"
     );
+    assert_eq!(assets.positions.totals, vec![expected]);
+    assert_eq!(assets.total, vec![expected]);
 
     let report = returns(
         &fixture.services,
@@ -543,6 +543,8 @@ async fn an_incomplete_schedule_is_evidence_and_does_not_withhold_the_prices() {
         holding.value, None,
         "no principal is invented for a schedule that does not prove one: {holding:?}"
     );
+    assert!(assets.positions.totals.is_empty());
+    assert!(assets.total.is_empty());
 }
 
 /// The same issue, with two codes this build's dictionary has never seen: an
@@ -696,6 +698,8 @@ async fn an_unknown_source_code_skips_only_its_own_evidence_and_keeps_the_prices
         holding.value, None,
         "no principal is invented from a code the dictionary cannot read: {holding:?}"
     );
+    assert!(assets.positions.totals.is_empty());
+    assert!(assets.total.is_empty());
 }
 
 #[tokio::test]
@@ -956,6 +960,8 @@ async fn indexed_bond_sync_values_assets_and_returns_without_schedule_missing() 
         "expected indexed valuation > 16600 RUB, got {:?}",
         value
     );
+    assert_eq!(assets.positions.totals, vec![value]);
+    assert_eq!(assets.total, vec![value]);
 
     let report = returns(
         &fixture.services,
@@ -1241,14 +1247,14 @@ async fn assert_usd_bond_value(fixture: &Fixture, board: &str) {
     // 61.66 USD accrued coupon rounded to the kopeck) at 83.4458 RUB/USD.
     // Both parts are converted once, in roubles; the TQCB ACCINT observation
     // (already roubles) is never treated as USD and converted again.
+    let expected = iaam_core::money::CalcMoney::new(dec("189487.3875072000"), CurrencyCode::Rub);
     assert_eq!(
         holding.value,
-        Some(iaam_core::money::CalcMoney::new(
-            dec("189487.3875072000"),
-            CurrencyCode::Rub
-        )),
+        Some(expected),
         "the USD face is converted at the CBR rate and accrued coupon is added once: {holding:?}"
     );
+    assert_eq!(assets.positions.totals, vec![expected]);
+    assert_eq!(assets.total, vec![expected]);
 }
 
 #[tokio::test]
@@ -1261,4 +1267,113 @@ async fn substituted_usd_bond_tqcb_is_valued_in_rubles_without_double_converting
 async fn substituted_usd_bond_tqod_is_valued_in_rubles_without_double_converting_accrued() {
     let fixture = usd_fixture().await;
     assert_usd_bond_value(&fixture, "TQOD").await;
+}
+
+/// Same substituted USD bond, except the current coupon amount is unknown
+/// (`value: null`, `valueprc: null`), forcing valuation down the real
+/// `CouponUndetermined` -> `accrued_observations` branch.
+const USD_BONDIZATION_UNDETERMINED_COUPON: &str = r#"{
+  "amortizations": {
+    "columns": ["isin", "amortdate", "facevalue", "initialfacevalue", "faceunit",
+                "valueprc", "value", "data_source", "secid", "primary_boardid"],
+    "data": [
+      ["RU000TEST0001", "2026-12-24", 1000, 1000, "USD", 100, 1000, "maturity",
+       "SU0000TEST01", "TQCB"]
+    ]
+  },
+  "coupons": {
+    "columns": ["isin", "coupondate", "recorddate", "startdate", "value",
+                "valueprc", "faceunit", "secid", "primary_boardid"],
+    "data": [
+      ["RU000TEST0001", "2026-06-24", "2026-06-22", "2025-12-24", 63.75, 6.375, "USD",
+       "SU0000TEST01", "TQCB"],
+      ["RU000TEST0001", "2026-12-24", "2026-12-22", "2026-06-24", null, null, "USD",
+       "SU0000TEST01", "TQCB"]
+    ]
+  },
+  "offers": {
+    "columns": ["offerdate", "offertype"],
+    "data": []
+  }
+}"#;
+
+struct UsdUndeterminedCouponSource;
+
+#[async_trait]
+impl OutboundHttp for UsdUndeterminedCouponSource {
+    async fn send(&self, request: HttpRequest) -> Result<OutboundResponse, AppError> {
+        let url = request.url();
+        let body = if url.contains("/bondization.json") {
+            if url.contains("start=0") {
+                USD_BONDIZATION_UNDETERMINED_COUPON
+            } else {
+                EMPTY_BONDIZATION
+            }
+        } else if url.contains("iss.only=description") {
+            USD_DESCRIPTION
+        } else if url.contains("/boards/TQCB/securities/") {
+            USD_HISTORY_TQCB
+        } else if url.contains("/boards/TQOD/securities/") {
+            USD_HISTORY_TQOD
+        } else {
+            panic!("unexpected request: {url}");
+        };
+        Ok(OutboundResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            raw_hash: format!("{:064x}", body.len()),
+        })
+    }
+}
+
+async fn assert_usd_bond_accint_branch(board: &str) {
+    let mut fixture = usd_fixture().await;
+    fixture.services.http = Arc::new(UsdUndeterminedCouponSource);
+    let result = sync_market(
+        fixture.services.store.as_ref(),
+        fixture.services.http.as_ref(),
+        usd_sync_request(fixture.instrument, board),
+    )
+    .await
+    .expect("market sync");
+    assert!(result.published(), "{result:?}");
+
+    let assets = asset_snapshot(
+        &fixture.services,
+        &principal(fixture.owner),
+        fixture.contour.id(),
+        Some(fixture.contour.version()),
+        date!(2026 - 12 - 18),
+        &HeldScope::None,
+    )
+    .await
+    .expect("assets")
+    .snapshot;
+    let holding = assets
+        .positions
+        .holdings
+        .iter()
+        .find(|holding| holding.instrument == fixture.instrument)
+        .expect("the bond is in the snapshot");
+    // 2 * (107.3732% * 1000 USD * 83.4458 + ACCINT_in_RUB), where:
+    // - TQCB states ACCINT directly as 5260.423232 RUB (not converted again),
+    // - TQOD states ACCINT as 63.04 USD, converted once: 63.04 * 83.4458 = 5260.423232 RUB.
+    let expected = iaam_core::money::CalcMoney::new(dec("189717.6979152"), CurrencyCode::Rub);
+    assert_eq!(
+        holding.value,
+        Some(expected),
+        "ACCINT branch on {board} must convert USD face once and accrued coupon to RUB once: {holding:?}"
+    );
+    assert_eq!(assets.positions.totals, vec![expected]);
+    assert_eq!(assets.total, vec![expected]);
+}
+
+#[tokio::test]
+async fn substituted_usd_bond_tqcb_uses_ruble_accint_without_reconverting_when_coupon_is_null() {
+    assert_usd_bond_accint_branch("TQCB").await;
+}
+
+#[tokio::test]
+async fn substituted_usd_bond_tqod_converts_usd_accint_once_when_coupon_is_null() {
+    assert_usd_bond_accint_branch("TQOD").await;
 }

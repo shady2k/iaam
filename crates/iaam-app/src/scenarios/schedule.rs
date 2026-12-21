@@ -453,24 +453,37 @@ pub async fn sync_issue_terms(
     let parsed = read_terms(transport, instrument, secid).await?;
     let currencies = source_codes(store, "currency")?;
     let row = terms_row(&parsed, instrument, &currencies)?;
-    store.record_issue_terms(&row).map_err(|error| {
-        invalid(
-            "issue_terms",
-            "issue terms to be recorded",
-            &error.to_string(),
-        )
-    })?;
-    if let Some(currency) = face_currency(&row, &currencies) {
-        store
-            .update_instrument_denomination_currency(instrument, currency)
-            .map_err(|error| {
+    let updated_currency = face_currency(&row, &currencies);
+    store.with_immediate_transaction(
+        |error| {
+            invalid(
+                "issue_terms",
+                "issue terms to be recorded",
+                &error.to_string(),
+            )
+        },
+        |store| {
+            store.record_issue_terms_within(&row).map_err(|error| {
                 invalid(
-                    "instrument",
-                    "instrument denomination currency to be refreshed",
+                    "issue_terms",
+                    "issue terms to be recorded",
                     &error.to_string(),
                 )
             })?;
-    }
+            if let Some(currency) = updated_currency {
+                store
+                    .update_instrument_denomination_currency_within(instrument, currency)
+                    .map_err(|error| {
+                        invalid(
+                            "instrument",
+                            "instrument denomination currency to be refreshed",
+                            &error.to_string(),
+                        )
+                    })?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 

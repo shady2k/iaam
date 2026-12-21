@@ -225,6 +225,10 @@ fn a_market_write_outside_a_transaction_is_refused_by_name() {
                 default_technical: false,
             }),
         ),
+        (
+            "update_instrument_denomination_currency_within",
+            store.update_instrument_denomination_currency_within(instrument, CurrencyCode::Usd),
+        ),
     ];
     for (method, outcome) in refusals {
         match outcome {

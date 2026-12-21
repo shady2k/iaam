@@ -977,16 +977,15 @@ pub async fn asset_snapshot(
         .collect();
     let market_inputs =
         market_price_candidates(services, instruments, as_of, knowledge_as_of).await?;
-    // Percentage-of-face quotes on a bond whose face and settlement currencies
-    // differ need the official rate for the representation date. The set is
-    // derived from the schedules the report actually reads, so a uniform
-    // rouble portfolio asks the FX store nothing at all.
-    let target_currencies: BTreeSet<CurrencyCode> = market_inputs
-        .schedules
-        .values()
-        .filter_map(|schedule| schedule.currency_roles)
-        .map(|roles| roles.settlement)
-        .collect();
+    // Percentage-of-face quotes need the official FX table for a bond's
+    // settlement currency only when a conversion can actually happen: the
+    // denomination currency, the schedule principal base, or an observed
+    // accrued coupon differs from settlement. A uniform rouble portfolio asks
+    // the FX store nothing at all.
+    let target_currencies = asset_fx_target_currencies(
+        &market_inputs.schedules,
+        &market_inputs.accrued_observations,
+    );
     let fx_dates = BTreeSet::from([as_of]);
     let fx = if target_currencies.is_empty() {
         FxTable::new(FxSource::CbrOfficial)
@@ -1592,6 +1591,29 @@ fn market_candidate_from_row(row: PriceRow) -> Result<PriceCandidate, AppError> 
             executability,
         },
     ))
+}
+
+fn asset_fx_target_currencies(
+    schedules: &BTreeMap<InstrumentId, BondSchedule>,
+    accrued_observations: &BTreeMap<(InstrumentId, CoreVenue, Date), PerUnitAmount>,
+) -> BTreeSet<CurrencyCode> {
+    schedules
+        .iter()
+        .filter_map(|(&instrument, schedule)| {
+            let roles = schedule.currency_roles?;
+            let principal_differs = schedule
+                .principal_base()
+                .is_some_and(|principal| principal.currency() != roles.settlement);
+            let accrued_differs =
+                accrued_observations
+                    .iter()
+                    .any(|((obs_instrument, _, _), amount)| {
+                        *obs_instrument == instrument && amount.currency() != roles.settlement
+                    });
+            (roles.denomination != roles.settlement || principal_differs || accrued_differs)
+                .then_some(roles.settlement)
+        })
+        .collect()
 }
 
 async fn official_fx_table(
@@ -2395,5 +2417,93 @@ mod tests {
         assert!(recompute_is_worth_it(&ProjectionError::Lot(
             LotError::Money(MoneyError::Overflow)
         )));
+    }
+
+    #[test]
+    fn asset_fx_target_currencies_skips_uniform_ruble_bonds_and_catches_each_mismatch() {
+        use iaam_core::instrument::CurrencyRoles;
+        use iaam_core::numeric::decimal::Dec;
+        use rust_decimal::Decimal;
+
+        let dec = |s: &str| Dec::new(Decimal::from_str_exact(s).unwrap());
+        let rub_bond = InstrumentId::new_random();
+        let other_bond = InstrumentId::new_random();
+        let venue = CoreVenue {
+            board: "TQCB".to_owned(),
+            session: 3,
+        };
+        let uniform_rub = BondSchedule {
+            initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Rub)),
+            currency_roles: Some(CurrencyRoles::uniform(CurrencyCode::Rub)),
+            ..BondSchedule::default()
+        };
+        let rub_accrued = BTreeMap::from([(
+            (rub_bond, venue.clone(), date!(2026 - 12 - 18)),
+            PerUnitAmount::new(dec("15.17"), CurrencyCode::Rub),
+        )]);
+        assert!(
+            asset_fx_target_currencies(
+                &BTreeMap::from([(rub_bond, uniform_rub.clone())]),
+                &rub_accrued,
+            )
+            .is_empty(),
+            "uniform rouble bond must not trigger any FX scan"
+        );
+
+        // An observation in USD for a different instrument must not trigger FX for rub_bond.
+        let other_usd_accrued = BTreeMap::from([(
+            (other_bond, venue.clone(), date!(2026 - 12 - 18)),
+            PerUnitAmount::new(dec("63.04"), CurrencyCode::Usd),
+        )]);
+        assert!(
+            asset_fx_target_currencies(
+                &BTreeMap::from([(rub_bond, uniform_rub.clone())]),
+                &other_usd_accrued,
+            )
+            .is_empty()
+        );
+
+        // 1) denomination != settlement
+        let denom_mismatch = BondSchedule {
+            currency_roles: Some(CurrencyRoles {
+                denomination: CurrencyCode::Usd,
+                settlement: CurrencyCode::Rub,
+                quote: CurrencyCode::Rub,
+            }),
+            ..uniform_rub.clone()
+        };
+        assert_eq!(
+            asset_fx_target_currencies(
+                &BTreeMap::from([(rub_bond, denom_mismatch)]),
+                &BTreeMap::new(),
+            ),
+            BTreeSet::from([CurrencyCode::Rub])
+        );
+
+        // 2) principal_base currency != settlement (even if roles look uniform)
+        let principal_mismatch = BondSchedule {
+            initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Usd)),
+            ..uniform_rub.clone()
+        };
+        assert_eq!(
+            asset_fx_target_currencies(
+                &BTreeMap::from([(rub_bond, principal_mismatch)]),
+                &BTreeMap::new(),
+            ),
+            BTreeSet::from([CurrencyCode::Rub])
+        );
+
+        // 3) observed accrued currency for that instrument != settlement
+        let same_bond_usd_accrued = BTreeMap::from([(
+            (rub_bond, venue, date!(2026 - 12 - 18)),
+            PerUnitAmount::new(dec("63.04"), CurrencyCode::Usd),
+        )]);
+        assert_eq!(
+            asset_fx_target_currencies(
+                &BTreeMap::from([(rub_bond, uniform_rub)]),
+                &same_bond_usd_accrued,
+            ),
+            BTreeSet::from([CurrencyCode::Rub])
+        );
     }
 }

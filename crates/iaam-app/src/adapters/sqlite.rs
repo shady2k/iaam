@@ -992,7 +992,7 @@ impl StoreTx for TransactionHandle<'_> {
         currency: iaam_core::money::CurrencyCode,
     ) -> Result<(), AppError> {
         self.store
-            .update_instrument_denomination_currency(id, currency)
+            .update_instrument_denomination_currency_within(id, currency)
             .map_err(store_error)
     }
 

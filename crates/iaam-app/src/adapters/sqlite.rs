@@ -986,6 +986,16 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(store_error)
     }
 
+    fn update_instrument_denomination_currency(
+        &mut self,
+        id: InstrumentId,
+        currency: iaam_core::money::CurrencyCode,
+    ) -> Result<(), AppError> {
+        self.store
+            .update_instrument_denomination_currency(id, currency)
+            .map_err(store_error)
+    }
+
     fn record_prices(
         &mut self,
         run: &RunHandle,

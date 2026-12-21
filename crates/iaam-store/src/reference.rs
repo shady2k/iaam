@@ -917,6 +917,25 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Refresh the obligation currency of an existing instrument.
+    ///
+    /// The liability currency is the exchange's `FACEUNIT`, which can differ
+    /// from the settlement and quotation currencies the catalogue was
+    /// registered with: a substituted USD bond trades and settles in roubles
+    /// on TQCB while its face remains USD. Only the denomination column is
+    /// changed — settlement, quotation, title and aliases stay what they are.
+    pub fn update_instrument_denomination_currency(
+        &self,
+        id: InstrumentId,
+        currency: CurrencyCode,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE instruments SET denomination_currency = ?2 WHERE id = ?1",
+            params![id.inner().to_string(), currency.code()],
+        )?;
+        Ok(())
+    }
+
     /// Broker-namespaced handles currently reporting a block, sorted by handle.
     pub fn blocked_instrument_handles(&self, id: InstrumentId) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(

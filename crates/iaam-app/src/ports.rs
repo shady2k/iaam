@@ -378,6 +378,28 @@ pub trait StoreTx {
         owner: OwnerId,
     ) -> Result<Vec<AccountTransferStatementView>, AppError>;
 
+    /// Create or amend a category rule inside the caller's transaction
+    /// (ADR 0042 point 1).
+    ///
+    /// When `replaces` is `Some(previous)`, retiring `previous` and inserting
+    /// the replacement run on the caller's transaction; paired with
+    /// [`Self::rebuild_category_index`] inside [`Store::transact`], a kill
+    /// leaves either both the rule change and the rebuilt projection or
+    /// neither.
+    fn create_category_rule(
+        &mut self,
+        owner: OwnerId,
+        rule: CategoryRuleUpsert,
+        replaces: Option<CategoryRuleId>,
+    ) -> Result<CategoryRuleView, AppError>;
+
+    /// Retire a category rule inside the caller's transaction (ADR 0042 point 1).
+    fn retire_category_rule(&mut self, owner: OwnerId, id: CategoryRuleId) -> Result<(), AppError>;
+
+    /// Recompute the owner's `event_category_assignments` projection inside
+    /// the caller's transaction (ADR 0042 point 1).
+    fn rebuild_category_index(&mut self, owner: OwnerId) -> Result<u32, AppError>;
+
     /// The owner's classification rules, retired ones included, read inside the
     /// caller's transaction.
     ///

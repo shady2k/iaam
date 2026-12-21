@@ -555,3 +555,63 @@ fn malformed_category_rule_storage_is_rejected_with_the_bad_field() {
         } if id == "not-a-uuid"
     ));
 }
+
+#[test]
+fn category_rule_and_rebuild_within_methods_require_a_caller_transaction() {
+    let mut store = SqliteStore::open_in_memory().expect("in-memory store");
+    let owner = OwnerId::new_random();
+    let group = store
+        .insert_category_group(owner, "Usual Expenses")
+        .expect("group");
+    let category = store
+        .insert_category(owner, group, "Food")
+        .expect("category");
+    let rule = store
+        .insert_category_rule(
+            owner,
+            NewCategoryRule {
+                matcher: CategoryMatcher::Row {
+                    key: "row-tx".to_owned(),
+                },
+                category,
+                valid_from: None,
+                valid_to: None,
+            },
+            None,
+        )
+        .expect("seed rule");
+
+    let sample = || NewCategoryRule {
+        matcher: CategoryMatcher::Row {
+            key: "row-tx-2".to_owned(),
+        },
+        category,
+        valid_from: None,
+        valid_to: None,
+    };
+
+    assert!(matches!(
+        store.insert_category_rule_within(owner, sample(), None),
+        Err(iaam_store::StoreError::NoTransaction {
+            method: "insert_category_rule_within"
+        })
+    ));
+    assert!(matches!(
+        store.amend_category_rule_within(owner, rule.id, sample()),
+        Err(iaam_store::StoreError::NoTransaction {
+            method: "amend_category_rule_within"
+        })
+    ));
+    assert!(matches!(
+        store.retire_category_rule_within(owner, rule.id),
+        Err(iaam_store::StoreError::NoTransaction {
+            method: "retire_category_rule_within"
+        })
+    ));
+    assert!(matches!(
+        store.rebuild_category_index_within(owner),
+        Err(iaam_store::StoreError::NoTransaction {
+            method: "rebuild_category_index_within"
+        })
+    ));
+}

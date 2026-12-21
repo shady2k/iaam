@@ -178,11 +178,25 @@ impl SqliteStore {
         rule: NewCategoryRule,
         replaces: Option<CategoryRuleId>,
     ) -> Result<CategoryRuleRow, StoreError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let stored = write_category_rule(&transaction, owner, rule, replaces)?;
-        transaction.commit()?;
+        self.with_immediate_transaction(std::convert::identity, |store| {
+            store.insert_category_rule_within(owner, rule, replaces)
+        })
+    }
+
+    /// Create a category rule inside the caller's transaction (ADR 0042 point 1).
+    ///
+    /// Refuses to run outside `with_immediate_transaction`, so the rule row
+    /// cannot commit separately from the projection rebuild that follows it.
+    pub fn insert_category_rule_within(
+        &mut self,
+        owner: OwnerId,
+        rule: NewCategoryRule,
+        replaces: Option<CategoryRuleId>,
+    ) -> Result<CategoryRuleRow, StoreError> {
+        self.require_transaction("insert_category_rule_within")?;
+        let stored = write_category_rule(&self.conn, owner, rule, replaces)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::write_completed();
         Ok(stored)
     }
 
@@ -197,12 +211,29 @@ impl SqliteStore {
         previous: CategoryRuleId,
         rule: NewCategoryRule,
     ) -> Result<CategoryRuleRow, StoreError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        retire_category_rule_row(&transaction, owner, previous)?;
-        let stored = write_category_rule(&transaction, owner, rule, Some(previous))?;
-        transaction.commit()?;
+        self.with_immediate_transaction(std::convert::identity, |store| {
+            store.amend_category_rule_within(owner, previous, rule)
+        })
+    }
+
+    /// Edit a rule inside the caller's transaction (ADR 0042 point 1).
+    ///
+    /// Retiring `previous` and inserting the replacement both run on the
+    /// caller's connection so the rule transition and the projection rebuild
+    /// commit or roll back as one.
+    pub fn amend_category_rule_within(
+        &mut self,
+        owner: OwnerId,
+        previous: CategoryRuleId,
+        rule: NewCategoryRule,
+    ) -> Result<CategoryRuleRow, StoreError> {
+        self.require_transaction("amend_category_rule_within")?;
+        retire_category_rule_row(&self.conn, owner, previous)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::write_completed();
+        let stored = write_category_rule(&self.conn, owner, rule, Some(previous))?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::write_completed();
         Ok(stored)
     }
 
@@ -281,11 +312,24 @@ impl SqliteStore {
         owner: OwnerId,
         id: CategoryRuleId,
     ) -> Result<(), StoreError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        retire_category_rule_row(&transaction, owner, id)?;
-        transaction.commit()?;
+        self.with_immediate_transaction(std::convert::identity, |store| {
+            store.retire_category_rule_within(owner, id)
+        })
+    }
+
+    /// Retire a category rule inside the caller's transaction (ADR 0042 point 1).
+    ///
+    /// Refuses to run outside `with_immediate_transaction`, so the retirement
+    /// cannot commit separately from the projection rebuild that follows it.
+    pub fn retire_category_rule_within(
+        &mut self,
+        owner: OwnerId,
+        id: CategoryRuleId,
+    ) -> Result<(), StoreError> {
+        self.require_transaction("retire_category_rule_within")?;
+        retire_category_rule_row(&self.conn, owner, id)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::write_completed();
         Ok(())
     }
 

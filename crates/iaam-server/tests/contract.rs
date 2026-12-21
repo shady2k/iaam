@@ -13849,9 +13849,39 @@ async fn a_conflicting_replacement_is_refused_and_leaves_the_journal_untouched()
     assert_eq!(body[0]["verdict"], "provisional", "{body}");
 
     let before = journal_of(&path, harness.owner).len();
-    let (status, body) = call(
+    let (status, retried) = call(
         &harness.router,
         post("/v1/corrections", &harness.owner_token, &replacement),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(
+        retried, body,
+        "an identical retry must replay the stored first answer"
+    );
+    assert_eq!(
+        journal_of(&path, harness.owner).len(),
+        before,
+        "an identical retry must write nothing"
+    );
+
+    let conflicting = json!({
+        "acknowledge_retraction": true,
+        "corrections": [{
+            "relation": "replacement",
+            "target": event,
+            "operation": {
+                "account": harness.account.inner(),
+                "type": "deposit",
+                "amount": "130.00",
+                "currency": "RUB",
+                "dates": { "cash_posted": "2026-08-05" }
+            }
+        }]
+    });
+    let (status, body) = call(
+        &harness.router,
+        post("/v1/corrections", &harness.owner_token, &conflicting),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use iaam_core::dates::EffectiveOrder;
 use iaam_core::event::correction::{CorrectionError, resolve};
-use iaam_core::event::kind::EventKind;
+use iaam_core::event::kind::{EventKind, FeeOrigin, IncomeKind};
 use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
 use iaam_core::event::{Event, Relation};
 use iaam_core::ids::{AccountId, ClassificationRuleId, EventId, ImportId, PrincipalId, SourceId};
@@ -56,6 +56,10 @@ pub const CORRECTION_PARSER_VERSION: &str = "correction/1";
 /// set that [`correct_import`] sweeps, so correcting an import twice would
 /// retract the corrections made the first time.
 pub const CORRECTION_CHANNEL: &str = "correction";
+
+/// Route key prefix for natural-key receipts on event correction batches
+/// (ADR 0042 point 4).
+pub const CORRECT_EVENTS_NATURAL_ROUTE: &str = "POST /v1/corrections#natural";
 
 /// Route key for `request_receipts` on import retractions (client-supplied `Idempotency-Key`).
 pub const CORRECT_IMPORT_ROUTE: &str = "POST /v1/corrections/imports";
@@ -182,7 +186,7 @@ impl ImportTarget {
 /// moment he has just said a fact was wrong is the moment the standing decision
 /// behind it is worth naming, and a caller that must make a second call to learn
 /// it will not make one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CorrectionOutcome {
     pub verdict: Verdict,
     /// The rule that filed the corrected row, where the fact names one.
@@ -206,7 +210,7 @@ pub struct CorrectionOutcome {
 /// It is a statement, never an offer: retiring a rule or rewriting it is the
 /// owner's own act under his own credential, and nothing in a correction
 /// performs it or asks to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StandingRule {
     /// The rule that filed the row. The identifier is what the act of retiring
     /// it takes, so it is what a caller needs in order to offer him that act.
@@ -426,15 +430,33 @@ fn correct_events_inside(
         }
     }
 
-    // Read off the journal as it stands, before the candidates join it: the
-    // question is what the owner's rules have already decided, and a reversal
-    // this request is about to write is not part of that.
-    let standing = standing_rules(&events, corrections)?;
+    let removals = RemovalIndex::from_journal(&events);
 
     // A retry is recognised before `resolve` can refuse the state the first
     // call left behind (ADR 0042 point 4). Its key is the correction's own,
     // derived from the target, and the payload must be the same command.
-    let answers = recorded_corrections(&events, &candidate_sets)?;
+    // Running this check before replaying a stored receipt also preserves
+    // conflict refusals when a held key's fact was later removed or reused
+    // for a different command.
+    let answers = recorded_corrections(&events, &removals, &candidate_sets)?;
+
+    let natural_route = receipt_route_for(CORRECT_EVENTS_NATURAL_ROUTE, principal);
+    let natural_key = natural_corrections_key(corrections);
+    if let Some(replayed) = tx.request_receipt(principal.owner, &natural_route, &natural_key)? {
+        let outcomes: Vec<CorrectionOutcome> = serde_json::from_str(&replayed.response_body)
+            .map_err(|error| AppError::Store(format!("decode correction receipt: {error}")))?;
+        if outcomes
+            .iter()
+            .all(|outcome| !outcome_was_removed(&removals, outcome))
+        {
+            return Ok(outcomes);
+        }
+    }
+
+    // Read off the journal as it stands, before the candidates join it: the
+    // question is what the owner's rules have already decided, and a reversal
+    // this request is about to write is not part of that.
+    let standing = standing_rules(&events, corrections)?;
 
     let mut to_write = Vec::new();
     for (candidates, answers) in candidate_sets.iter().zip(&answers) {
@@ -457,7 +479,7 @@ fn correct_events_inside(
     };
 
     let mut recorded = recorded.into_iter();
-    Ok(standing
+    let outcomes: Vec<CorrectionOutcome> = standing
         .into_iter()
         .zip(answers)
         .map(|(standing_rule, answers)| {
@@ -487,7 +509,111 @@ fn correct_events_inside(
                 standing_rule,
             }
         })
-        .collect())
+        .collect();
+
+    let response_body = serde_json::to_string(&outcomes)
+        .map_err(|error| AppError::Store(format!("encode correction receipt: {error}")))?;
+    tx.record_request_receipt(
+        principal.owner,
+        &natural_route,
+        &natural_key,
+        &RequestReceipt {
+            request_hash: natural_key.clone(),
+            response_status: 200,
+            response_body,
+        },
+    )?;
+
+    Ok(outcomes)
+}
+
+/// Natural retry key for an event correction batch: a deterministic digest of
+/// the ordered correction requests so an identical retry replays the exact
+/// first answer (ADR 0042 point 4), including when the batch names the same
+/// correction twice or writes no new facts.
+fn natural_corrections_key(corrections: &[CorrectionRequest]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"corrections-v1\0");
+    hasher.update((corrections.len() as u64).to_be_bytes());
+    for correction in corrections {
+        match correction {
+            CorrectionRequest::Reversal { target } => {
+                hasher.update(b"reversal\0");
+                hasher.update(target.inner().as_bytes());
+            }
+            CorrectionRequest::Replacement { target, operation } => {
+                hasher.update(b"replacement\0");
+                hasher.update(target.inner().as_bytes());
+                let payload = serde_json::to_vec(operation)
+                    .expect("replacement operation serializes to JSON");
+                hasher.update((payload.len() as u64).to_be_bytes());
+                hasher.update(&payload);
+            }
+            CorrectionRequest::Reclassification {
+                target,
+                classification,
+            } => {
+                hasher.update(b"reclassification\0");
+                hasher.update(target.inner().as_bytes());
+                hash_classification(&mut hasher, *classification);
+            }
+        }
+        hasher.update(b"\0");
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("batch:{hex}")
+}
+
+fn hash_classification(hasher: &mut Sha256, classification: Classification) {
+    match classification {
+        Classification::InternalTransfer { to } => {
+            hasher.update(b"internal_transfer\0");
+            hasher.update(to.inner().as_bytes());
+        }
+        Classification::ExternalFlow => {
+            hasher.update(b"external_flow");
+        }
+        Classification::Fee { origin } => {
+            hasher.update(b"fee\0");
+            let tag: &[u8] = match origin {
+                FeeOrigin::Brokerage => b"brokerage",
+                FeeOrigin::Depositary => b"depositary",
+                FeeOrigin::AccountMaintenance => b"account_maintenance",
+                FeeOrigin::MarginInterest => b"margin_interest",
+                FeeOrigin::Other => b"other",
+            };
+            hasher.update(tag);
+        }
+        Classification::Refund => {
+            hasher.update(b"refund");
+        }
+        Classification::Income { kind } => {
+            hasher.update(b"income\0");
+            let tag: &[u8] = match kind {
+                None => b"none",
+                Some(IncomeKind::Coupon) => b"coupon",
+                Some(IncomeKind::Dividend) => b"dividend",
+                Some(IncomeKind::DepositInterest) => b"deposit_interest",
+                Some(IncomeKind::SecuritiesLendingIncome) => b"securities_lending_income",
+            };
+            hasher.update(tag);
+        }
+        Classification::OwnAccountMovement => {
+            hasher.update(b"own_account_movement");
+        }
+    }
+}
+
+fn outcome_was_removed(removals: &RemovalIndex, outcome: &CorrectionOutcome) -> bool {
+    let event_id = match outcome.verdict {
+        Verdict::Provisional { event } | Verdict::Duplicate { existing: event } => Some(event),
+        _ => None,
+    };
+    event_id.is_some_and(|id| removals.is_removed(id))
 }
 
 /// What the journal already answers for each candidate, wherever it answers.
@@ -514,6 +640,7 @@ fn correct_events_inside(
 /// first call declined.
 fn recorded_corrections(
     journal: &[Event],
+    removals: &RemovalIndex,
     candidates: &[Vec<Event>],
 ) -> Result<Vec<Vec<Option<Verdict>>>, AppError> {
     let by_key: BTreeMap<&str, &Event> = journal
@@ -553,7 +680,7 @@ fn recorded_corrections(
                     ),
                 });
             }
-            if let Some(disposition) = removal_disposition(journal, existing.id) {
+            if let Some(disposition) = removals.disposition(existing.id) {
                 return Err(occupied_key_refusal(key, existing, disposition));
             }
             row.push(Some(if repeated {
@@ -1375,6 +1502,7 @@ fn refuse_occupied_keys(journal: &[Event], candidates: &[Event]) -> Result<(), A
         .iter()
         .filter_map(|event| Some((event.idempotency_key.as_deref()?, event)))
         .collect();
+    let mut removals: Option<RemovalIndex> = None;
     for candidate in candidates {
         let Some(key) = candidate.idempotency_key.as_deref() else {
             continue;
@@ -1382,7 +1510,8 @@ fn refuse_occupied_keys(journal: &[Event], candidates: &[Event]) -> Result<(), A
         let Some(existing) = occupied.get(key) else {
             continue;
         };
-        if let Some(disposition) = removal_disposition(journal, existing.id) {
+        let removals = removals.get_or_insert_with(|| RemovalIndex::from_journal(journal));
+        if let Some(disposition) = removals.disposition(existing.id) {
             return Err(occupied_key_refusal(key, existing, disposition));
         }
         if existing.relation != candidate.relation {
@@ -1416,26 +1545,48 @@ fn occupied_key_refusal(key: &str, existing: &Event, disposition: &str) -> AppEr
     }
 }
 
-/// Why an event with an occupied key is no longer effective, if a correction
-/// removed it from the journal's effective set.
-pub(crate) fn removal_disposition(journal: &[Event], event: EventId) -> Option<&'static str> {
-    let withdrawn = journal.iter().any(|candidate| {
-        matches!(
-            candidate.relation,
-            Relation::Reversal { target } if target == event
-        )
-    });
-    let superseded = journal.iter().any(|candidate| {
-        matches!(
-            candidate.relation,
-            Relation::Replacement { target } if target == event
-        )
-    });
-    match (withdrawn, superseded) {
-        (true, true) => Some("withdrawn and superseded"),
-        (true, false) => Some("withdrawn"),
-        (false, true) => Some("superseded"),
-        (false, false) => None,
+/// Single-pass index of events that a later reversal or replacement removed
+/// from the journal's effective set.
+struct RemovalIndex {
+    withdrawn: BTreeSet<EventId>,
+    superseded: BTreeSet<EventId>,
+}
+
+impl RemovalIndex {
+    fn from_journal(journal: &[Event]) -> Self {
+        let mut withdrawn = BTreeSet::new();
+        let mut superseded = BTreeSet::new();
+        for event in journal {
+            match event.relation {
+                Relation::Reversal { target } => {
+                    withdrawn.insert(target);
+                }
+                Relation::Replacement { target } => {
+                    superseded.insert(target);
+                }
+                Relation::None => {}
+            }
+        }
+        Self {
+            withdrawn,
+            superseded,
+        }
+    }
+
+    fn disposition(&self, event: EventId) -> Option<&'static str> {
+        match (
+            self.withdrawn.contains(&event),
+            self.superseded.contains(&event),
+        ) {
+            (true, true) => Some("withdrawn and superseded"),
+            (true, false) => Some("withdrawn"),
+            (false, true) => Some("superseded"),
+            (false, false) => None,
+        }
+    }
+
+    fn is_removed(&self, event: EventId) -> bool {
+        self.withdrawn.contains(&event) || self.superseded.contains(&event)
     }
 }
 
@@ -2638,5 +2789,215 @@ mod tests {
             overlapping_assertions(&[&self_journal[0], &self_journal[1]], &self_eff);
         assert!(self_overlaps.is_empty());
         assert!(check_no_blocking_assertion(&self_overlaps, &BTreeMap::new()).is_ok());
+    }
+
+    #[test]
+    fn natural_corrections_key_distinguishes_all_request_and_classification_variants() {
+        let target = EventId(uuid::Uuid::from_u128(101));
+        let other_account = AccountId(uuid::Uuid::from_u128(202));
+        let replacement_op = SubmittedOperation {
+            account: account(),
+            kind: iaam_ingest::operation::OperationKind::Deposit {
+                amount_minor: 2_000,
+                currency: CurrencyCode::Rub,
+            },
+            dates: iaam_ingest::operation::OperationDates {
+                cash_posted: Some(date!(2026 - 03 - 01)),
+                ..iaam_ingest::operation::OperationDates::default()
+            },
+            source_time: None,
+            idempotency_key: None,
+            source_operation_id: None,
+            source_position_id: None,
+            source_category: None,
+            owner_category: None,
+            source_code: None,
+            source_kind: None,
+            description: None,
+            counterparty: None,
+        };
+
+        let requests = vec![
+            CorrectionRequest::Reversal { target },
+            CorrectionRequest::Replacement {
+                target,
+                operation: Box::new(replacement_op),
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::InternalTransfer { to: other_account },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::ExternalFlow,
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Fee {
+                    origin: FeeOrigin::Brokerage,
+                },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Fee {
+                    origin: FeeOrigin::Depositary,
+                },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Fee {
+                    origin: FeeOrigin::AccountMaintenance,
+                },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Fee {
+                    origin: FeeOrigin::MarginInterest,
+                },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Fee {
+                    origin: FeeOrigin::Other,
+                },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Refund,
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Income { kind: None },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Income {
+                    kind: Some(IncomeKind::Coupon),
+                },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Income {
+                    kind: Some(IncomeKind::Dividend),
+                },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Income {
+                    kind: Some(IncomeKind::DepositInterest),
+                },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::Income {
+                    kind: Some(IncomeKind::SecuritiesLendingIncome),
+                },
+            },
+            CorrectionRequest::Reclassification {
+                target,
+                classification: Classification::OwnAccountMovement,
+            },
+        ];
+
+        let mut seen = BTreeSet::new();
+        for request in &requests {
+            let key = natural_corrections_key(std::slice::from_ref(request));
+            assert_eq!(
+                key,
+                natural_corrections_key(std::slice::from_ref(request)),
+                "natural key must be deterministic"
+            );
+            assert!(
+                seen.insert(key),
+                "every request and classification variant must hash to a distinct natural key"
+            );
+        }
+        assert_eq!(seen.len(), requests.len());
+    }
+
+    #[test]
+    fn outcome_was_removed_handles_provisional_duplicate_and_other_verdicts() {
+        let source = SourceId::new_random();
+        let target = deposit(301, source);
+        let mut reversal = deposit(302, source);
+        reversal.relation = Relation::Reversal { target: target.id };
+        let untouched = EventId(uuid::Uuid::from_u128(303));
+        let removals = RemovalIndex::from_journal(&[target.clone(), reversal]);
+
+        let provisional_removed = CorrectionOutcome {
+            verdict: Verdict::Provisional { event: target.id },
+            standing_rule: None,
+        };
+        let provisional_standing = CorrectionOutcome {
+            verdict: Verdict::Provisional { event: untouched },
+            standing_rule: None,
+        };
+        let duplicate_removed = CorrectionOutcome {
+            verdict: Verdict::Duplicate {
+                existing: target.id,
+            },
+            standing_rule: None,
+        };
+        let duplicate_standing = CorrectionOutcome {
+            verdict: Verdict::Duplicate {
+                existing: untouched,
+            },
+            standing_rule: None,
+        };
+        let other_verdict = CorrectionOutcome {
+            verdict: Verdict::Accepted { event: target.id },
+            standing_rule: None,
+        };
+
+        assert!(outcome_was_removed(&removals, &provisional_removed));
+        assert!(!outcome_was_removed(&removals, &provisional_standing));
+        assert!(outcome_was_removed(&removals, &duplicate_removed));
+        assert!(!outcome_was_removed(&removals, &duplicate_standing));
+        assert!(!outcome_was_removed(&removals, &other_verdict));
+    }
+
+    #[test]
+    fn removal_index_disposition_distinguishes_withdrawn_superseded_and_both() {
+        let source = SourceId::new_random();
+        let standing = deposit(401, source);
+        let withdrawn_only = deposit(402, source);
+        let superseded_only = deposit(403, source);
+        let both = deposit(404, source);
+
+        let mut rev_withdrawn = deposit(412, source);
+        rev_withdrawn.relation = Relation::Reversal {
+            target: withdrawn_only.id,
+        };
+        let mut rep_superseded = deposit(413, source);
+        rep_superseded.relation = Relation::Replacement {
+            target: superseded_only.id,
+        };
+        let mut rev_both = deposit(414, source);
+        rev_both.relation = Relation::Reversal { target: both.id };
+        let mut rep_both = deposit(415, source);
+        rep_both.relation = Relation::Replacement { target: both.id };
+
+        let index = RemovalIndex::from_journal(&[
+            standing.clone(),
+            withdrawn_only.clone(),
+            superseded_only.clone(),
+            both.clone(),
+            rev_withdrawn,
+            rep_superseded,
+            rev_both,
+            rep_both,
+        ]);
+
+        assert_eq!(index.disposition(standing.id), None);
+        assert!(!index.is_removed(standing.id));
+
+        assert_eq!(index.disposition(withdrawn_only.id), Some("withdrawn"));
+        assert!(index.is_removed(withdrawn_only.id));
+
+        assert_eq!(index.disposition(superseded_only.id), Some("superseded"));
+        assert!(index.is_removed(superseded_only.id));
+
+        assert_eq!(index.disposition(both.id), Some("withdrawn and superseded"));
+        assert!(index.is_removed(both.id));
     }
 }

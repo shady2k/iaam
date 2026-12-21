@@ -273,6 +273,13 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(store_error)
     }
 
+    fn keep_document(&mut self, document: DocumentToKeep) -> Result<DocumentStored, AppError> {
+        let stored = stored_new_document(document)?;
+        self.store
+            .insert_document_within(&stored)
+            .map_err(store_error)
+    }
+
     fn create_account(
         &mut self,
         owner: OwnerId,
@@ -461,6 +468,16 @@ impl StoreTx for TransactionHandle<'_> {
         self.store
             .list_aliases()
             .map(|rows| rows.into_iter().map(alias_view).collect())
+            .map_err(store_error)
+    }
+
+    fn list_custody_places(
+        &mut self,
+        owner: OwnerId,
+    ) -> Result<Vec<crate::ports::CustodyView>, AppError> {
+        self.store
+            .list_custody_places(owner)
+            .map(|rows| rows.into_iter().map(custody_view).collect())
             .map_err(store_error)
     }
 
@@ -1271,6 +1288,28 @@ fn iso(date: Date) -> String {
     // two ports (the refused-row write and the report read) from ever
     // disagreeing about the shape of an interval endpoint.
     date.to_string()
+}
+
+fn stored_new_document(document: DocumentToKeep) -> Result<StoredNewDocument, AppError> {
+    let broker = BrokerCode::parse(&document.broker).ok_or_else(|| AppError::Invalid {
+        field: "broker".to_owned(),
+        expected: "the code the parser registry identifies the broker by".to_owned(),
+        actual: document.broker.clone(),
+    })?;
+    let format = StoredReportFormat::parse(&document.format).ok_or_else(|| AppError::Invalid {
+        field: "format".to_owned(),
+        expected: "the code the parser registry identifies the format by".to_owned(),
+        actual: document.format.clone(),
+    })?;
+    Ok(StoredNewDocument {
+        id: document.id,
+        owner: document.owner,
+        broker,
+        format,
+        parser_version: document.parser_version,
+        document_hash: document.document_hash,
+        body: document.body,
+    })
 }
 
 fn store_error(error: iaam_store::StoreError) -> AppError {
@@ -2146,27 +2185,31 @@ impl Store for SqliteAdapter {
         .await
     }
 
+    async fn request_receipt(
+        &self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+    ) -> Result<Option<RequestReceipt>, AppError> {
+        let route = route.to_owned();
+        let key = key.to_owned();
+        self.blocking(move |store| {
+            store
+                .request_receipt(owner, &route, &key)
+                .map(|found| {
+                    found.map(|receipt| RequestReceipt {
+                        request_hash: receipt.request_hash,
+                        response_status: receipt.response_status,
+                        response_body: receipt.response_body,
+                    })
+                })
+                .map_err(store_error)
+        })
+        .await
+    }
+
     async fn keep_document(&self, document: DocumentToKeep) -> Result<SourceId, AppError> {
-        let broker = BrokerCode::parse(&document.broker).ok_or_else(|| AppError::Invalid {
-            field: "broker".to_owned(),
-            expected: "the code the parser registry identifies the broker by".to_owned(),
-            actual: document.broker.clone(),
-        })?;
-        let format =
-            StoredReportFormat::parse(&document.format).ok_or_else(|| AppError::Invalid {
-                field: "format".to_owned(),
-                expected: "the code the parser registry identifies the format by".to_owned(),
-                actual: document.format.clone(),
-            })?;
-        let stored = StoredNewDocument {
-            id: document.id,
-            owner: document.owner,
-            broker,
-            format,
-            parser_version: document.parser_version,
-            document_hash: document.document_hash,
-            body: document.body,
-        };
+        let stored = stored_new_document(document)?;
         self.blocking(move |store| {
             store
                 .insert_document(&stored)

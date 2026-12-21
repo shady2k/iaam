@@ -1248,12 +1248,13 @@ the first call was — or refused because it is a different request.** Nothing i
 written twice, and a changed command does not inherit another call's success
 (ADR 0042 point 4).
 
-The import routes recognise a repeat by a natural key rather than by a header:
+The import, document and import-retraction routes recognise a repeat by a natural key rather than by a header:
 
 | Route | The key | Same request | Different request |
 |---|---|---|---|
 | `POST /v1/import-sessions/{session}/rows` | the row's own key (the source document and row, or the caller's idempotency key) | `200` with the first answer | `409` `already_exists` — the key is held by another payload |
 | `POST /v1/import-sessions/{session}/document` | the session and SHA-256 of the document | `200` with the first answer, including unreadable records | `409` `already_exists` — the document was read under another profile or account declaration |
+| `POST /v1/documents` | the owner and SHA-256 of the document | `200` with the first answer (checked before reading the directory or parsing the workbook; document, rows, control assertions and receipt commit in one transaction), even after directory changes or later corrections | `409` `already_exists` — the document was already recorded under another account or parser version, or the directory changed while parsing |
 | `POST /v1/import-sessions/{session}/questions/{question}/answer` | the session and the question | `200` with the first answer | `409` `already_exists` — «answered by another request» |
 | `POST /v1/import-sessions/{session}/answers` | the session and each question in the batch | `200`, with the first answer in that question's own element | `200` — the whole batch has one status, so a conflict is reported in the element it belongs to, as `already_exists` |
 | `POST /v1/import-sessions/{session}/commit` | the session and the command: the revision the caller stated (`null` for a blind commit) and whether it accepted a control mismatch | `200` with the first answer | falls through to the session's state, which a committed session answers `404` `not_found` for |
@@ -1267,9 +1268,12 @@ retry for a field the retry never sent.
 
 The first answer to a keyed row or document survives a change to the account
 directory, including reuse of a printed account name. A fresh row resolves
-that reference against the current directory. To read the same document
-again after correcting the directory or selecting another profile, use a
-new session.
+that reference against the current directory. For an import session, to read
+the same document again after correcting the directory or selecting another
+profile, use a new session. A document stored before receipts were recorded
+has no first answer to replay; uploading or reparsing it still runs in one
+transaction and deduplicates existing rows and control assertions without
+freezing a `duplicate` answer into a receipt.
 
 **A closed session is not itself a `409`.** A request with no stored answer for
 it — one this build never ran, or a revision that names another reading —
@@ -1284,6 +1288,15 @@ neither leaves the row without one. Feeding that row twice is two rows, and a
 row that only *looks* like a recorded fact stays a refusal for the owner to
 settle rather than a guessed duplicate (§10 above is the same rule for a
 series' lease). Do not read the keyed cases as the general guarantee.
+
+**Explicit reparse keeps no receipt.** `POST /v1/documents/{id}/reparse`
+bypasses the `POST /v1/documents` upload receipt so a stored document can be
+re-read after fixing the directory (for example adding a missing instrument
+alias) or upgrading the parser. It still runs inside one transaction, rechecks
+directory freshness before committing (`409` `already_exists` if the directory
+changed while parsing), writes newly resolvable rows, and deduplicates the
+existing document, rows (`report:{hash}:row:{row}`) and control assertions
+(`report:{hash}:control:{sequence}`) so repeating it writes no duplicates.
 
 **A broker sync is not in this table.** It keeps no receipt: a repeat is a new
 run of its interval, and it answers what that run did. Its facts cannot be

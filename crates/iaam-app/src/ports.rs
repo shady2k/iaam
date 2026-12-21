@@ -25,7 +25,7 @@ use iaam_ingest::SubmittedOperation;
 use iaam_ingest::classification::{Classification, RuleMatcher};
 use iaam_ingest::dedup::IdentityScope;
 use iaam_ingest::profile::UnresolvedAccountName;
-use iaam_store::documents::BrokerCode;
+pub use iaam_store::documents::{BrokerCode, DocumentStored};
 // Not retyped on this side, unlike [`Recorded`] beside it, and for the reason
 // [`Store::list_import_control_figures`] gives for carrying a core type: a view
 // exists where the store's shape and the port's differ, and here nothing does.
@@ -108,6 +108,14 @@ pub trait StoreTx {
         events: Vec<Event>,
         identity_scope: IdentityScope,
     ) -> Result<Vec<Recorded>, AppError>;
+
+    /// Keep the raw source document inside the caller's transaction, or return
+    /// the identifier already kept for `(owner, document_hash)`.
+    ///
+    /// Runs inside [`Store::transact`] so the document row, its parsed rows,
+    /// its control assertions and its replay receipt commit or roll back
+    /// together (ADR 0042 points 1 and 4).
+    fn keep_document(&mut self, document: DocumentToKeep) -> Result<DocumentStored, AppError>;
 
     /// Create an account inside the caller's transaction, upserting by external
     /// identity (decision 0004).
@@ -220,6 +228,11 @@ pub trait StoreTx {
     /// Every alias the catalogue holds, for the one diagnostic that names an
     /// instrument's ISIN beside a refusal.
     fn list_aliases(&mut self) -> Result<Vec<AliasView>, AppError>;
+
+    /// The owner's custody places, read inside the caller's transaction so a
+    /// report parsed against a directory snapshot can recheck it before write
+    /// (ADR 0042 point 2).
+    fn list_custody_places(&mut self, owner: OwnerId) -> Result<Vec<CustodyView>, AppError>;
 
     /// Bind one of the owner's accounts to the broker's own account number
     /// for it, inside the caller's transaction.
@@ -1968,6 +1981,15 @@ pub trait Store: Send + Sync {
         version: ContourVersion,
         lot_rule: LotRuleVersion,
     ) -> Result<Option<Snapshot>, AppError>;
+
+    /// Read a stored HTTP retry receipt for `(owner, route, key)` without
+    /// opening a write transaction.
+    async fn request_receipt(
+        &self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+    ) -> Result<Option<RequestReceipt>, AppError>;
 
     /// Keep the document the facts were parsed from, and name it.
     ///

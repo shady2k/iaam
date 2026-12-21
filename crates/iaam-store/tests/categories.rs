@@ -615,3 +615,75 @@ fn category_rule_and_rebuild_within_methods_require_a_caller_transaction() {
         })
     ));
 }
+
+#[test]
+fn standalone_category_wrappers_reject_nested_transaction_without_side_effects() {
+    let mut store = SqliteStore::open_in_memory().expect("in-memory store");
+    let owner = OwnerId::new_random();
+    let group = store
+        .insert_category_group(owner, "Usual Expenses")
+        .expect("group");
+    let category = store
+        .insert_category(owner, group, "Food")
+        .expect("category");
+
+    let outer_rule = store
+        .with_immediate_transaction(std::convert::identity, |tx| {
+            let outer_rule = tx.insert_category_rule_within(
+                owner,
+                NewCategoryRule {
+                    matcher: CategoryMatcher::Row {
+                        key: "outer-tx-rule".to_owned(),
+                    },
+                    category,
+                    valid_from: None,
+                    valid_to: None,
+                },
+                None,
+            )?;
+
+            let nested_rule = || NewCategoryRule {
+                matcher: CategoryMatcher::Row {
+                    key: "nested-tx-rule".to_owned(),
+                },
+                category,
+                valid_from: None,
+                valid_to: None,
+            };
+
+            assert!(
+                tx.insert_category_rule(owner, nested_rule(), None).is_err(),
+                "standalone insert_category_rule must fail inside an open transaction"
+            );
+            assert!(
+                tx.amend_category_rule(owner, outer_rule.id, nested_rule())
+                    .is_err(),
+                "standalone amend_category_rule must fail inside an open transaction"
+            );
+            assert!(
+                tx.retire_category_rule(owner, outer_rule.id).is_err(),
+                "standalone retire_category_rule must fail inside an open transaction"
+            );
+            assert!(
+                tx.rebuild_category_index(owner).is_err(),
+                "standalone rebuild_category_index must fail inside an open transaction"
+            );
+
+            Ok(outer_rule)
+        })
+        .expect("outer transaction must commit intact after rejected nested calls");
+
+    let rules = store
+        .list_category_rules(owner)
+        .expect("list rules after outer commit");
+    assert_eq!(
+        rules.len(),
+        1,
+        "rejected nested calls must neither roll back outer writes nor commit their own"
+    );
+    assert_eq!(rules[0].id, outer_rule.id);
+    assert!(
+        rules[0].retired_at.is_none(),
+        "outer rule must remain active after rejected nested amend/retire"
+    );
+}

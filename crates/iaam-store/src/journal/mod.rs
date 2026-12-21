@@ -401,9 +401,12 @@ impl SqliteStore {
     /// the journal decomposes to, not just a newly appended one. Returns how
     /// many of the owner's events came out decomposed.
     pub fn rebuild_category_index(&mut self, owner: OwnerId) -> Result<u32, StoreError> {
-        self.with_immediate_transaction(std::convert::identity, |store| {
-            store.rebuild_category_index_within(owner)
-        })
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let decomposed = category_index::rebuild(&transaction, owner)?;
+        transaction.commit()?;
+        Ok(decomposed)
     }
 
     /// Recomputes the owner's `event_category_assignments` projection inside

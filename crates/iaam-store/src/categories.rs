@@ -178,9 +178,12 @@ impl SqliteStore {
         rule: NewCategoryRule,
         replaces: Option<CategoryRuleId>,
     ) -> Result<CategoryRuleRow, StoreError> {
-        self.with_immediate_transaction(std::convert::identity, |store| {
-            store.insert_category_rule_within(owner, rule, replaces)
-        })
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored = write_category_rule(&transaction, owner, rule, replaces)?;
+        transaction.commit()?;
+        Ok(stored)
     }
 
     /// Create a category rule inside the caller's transaction (ADR 0042 point 1).
@@ -211,9 +214,13 @@ impl SqliteStore {
         previous: CategoryRuleId,
         rule: NewCategoryRule,
     ) -> Result<CategoryRuleRow, StoreError> {
-        self.with_immediate_transaction(std::convert::identity, |store| {
-            store.amend_category_rule_within(owner, previous, rule)
-        })
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        retire_category_rule_row(&transaction, owner, previous)?;
+        let stored = write_category_rule(&transaction, owner, rule, Some(previous))?;
+        transaction.commit()?;
+        Ok(stored)
     }
 
     /// Edit a rule inside the caller's transaction (ADR 0042 point 1).
@@ -312,9 +319,12 @@ impl SqliteStore {
         owner: OwnerId,
         id: CategoryRuleId,
     ) -> Result<(), StoreError> {
-        self.with_immediate_transaction(std::convert::identity, |store| {
-            store.retire_category_rule_within(owner, id)
-        })
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        retire_category_rule_row(&transaction, owner, id)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Retire a category rule inside the caller's transaction (ADR 0042 point 1).

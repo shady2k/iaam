@@ -394,17 +394,17 @@ async fn killed_between_create_rule_and_rebuild_leaves_neither_and_retry_converg
     assert_eq!(created.version, 1);
     assert_eq!(created.category, fixture.food);
     assert!(created.retired_at.is_none());
-
-    // Repeated rebuild is idempotent.
-    let decomposed = services
-        .categories
-        .rebuild_category_index(fixture.owner)
-        .await
-        .expect("idempotent rebuild");
-    assert_eq!(decomposed, 1);
     drop(services);
 
-    let store = SqliteStore::open_existing(&database).expect("reopen store");
+    let expected_assignment = vec![AssignmentRow {
+        event: fixture.event_id.inner().to_string(),
+        category: fixture.food.inner().to_string(),
+        rule: created.id.inner().to_string(),
+        rules_revision: 1,
+    }];
+
+    // Verify full rule and assignment row immediately after retry, before any explicit rebuild.
+    let store = SqliteStore::open_existing(&database).expect("reopen store after retry");
     let rules = store
         .list_category_rules(fixture.owner)
         .expect("list rules after retry");
@@ -413,12 +413,32 @@ async fn killed_between_create_rule_and_rebuild_leaves_neither_and_retry_converg
     assert!(rules[0].retired_at.is_none());
     assert_eq!(
         assignments_for(&store, fixture.owner),
-        vec![AssignmentRow {
-            event: fixture.event_id.inner().to_string(),
-            category: fixture.food.inner().to_string(),
-            rule: created.id.inner().to_string(),
-            rules_revision: 1,
-        }]
+        expected_assignment,
+        "retry itself must populate event_category_assignments without a manual rebuild"
+    );
+    drop(store);
+
+    // Repeated explicit rebuild is idempotent and preserves the exact assignment row.
+    let services = services_at(&database, false);
+    let decomposed = services
+        .categories
+        .rebuild_category_index(fixture.owner)
+        .await
+        .expect("idempotent rebuild");
+    assert_eq!(decomposed, 1);
+    drop(services);
+
+    let store = SqliteStore::open_existing(&database).expect("reopen store after explicit rebuild");
+    let rules = store
+        .list_category_rules(fixture.owner)
+        .expect("list rules after explicit rebuild");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, created.id);
+    assert!(rules[0].retired_at.is_none());
+    assert_eq!(
+        assignments_for(&store, fixture.owner),
+        expected_assignment,
+        "explicit rebuild must leave the exact assignment row unchanged"
     );
 }
 
@@ -689,4 +709,193 @@ async fn killed_after_commit_leaves_both_rule_and_projection_visible() {
     assert_eq!(rules.len(), 2);
     assert!(rules[1].retired_at.is_some());
     assert!(assignments_for(&killed_retire.store, fixture.owner).is_empty());
+}
+
+fn install_projection_failure_triggers(database: &Path) {
+    let store = SqliteStore::open_existing(database).expect("open database for triggers");
+    store
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER fail_projection_insert
+             BEFORE INSERT ON event_category_assignments
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated projection insert failure');
+             END;
+             CREATE TRIGGER fail_projection_delete
+             BEFORE DELETE ON event_category_assignments
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated projection delete failure');
+             END;",
+        )
+        .expect("install projection failure triggers");
+}
+
+fn drop_projection_failure_triggers(database: &Path) {
+    let store = SqliteStore::open_existing(database).expect("open database to drop triggers");
+    store
+        .connection()
+        .execute_batch(
+            "DROP TRIGGER IF EXISTS fail_projection_insert;
+             DROP TRIGGER IF EXISTS fail_projection_delete;",
+        )
+        .expect("drop projection failure triggers");
+}
+
+/// Regression scenario that hits the exact same SQLite failure point on both
+/// the pre-fix baseline (where rule write and projection rebuild used separate
+/// transactions) and the fixed implementation: aborting writes to
+/// `event_category_assignments` must roll back the rule change as well.
+#[tokio::test]
+async fn projection_write_failure_rolls_back_create_amend_and_retire() {
+    let directory = TempDirectory::new("projection-write-failure");
+    let database = directory.file("iaam.db");
+    let fixture = seed_fixture(&database).await;
+    let owner_principal = principal(fixture.owner, fixture.token_id);
+
+    // 1. Create: failing projection insert must roll back the rule insert too.
+    install_projection_failure_triggers(&database);
+    let services = services_at(&database, false);
+    let create_err = create_category_rule(
+        &services,
+        &owner_principal,
+        groceries_rule_input(fixture.food, None),
+    )
+    .await
+    .expect_err("create_category_rule must fail when projection write aborts");
+    assert!(matches!(create_err, AppError::Store(_)));
+    drop(services);
+
+    let store = SqliteStore::open_existing(&database).expect("reopen after failed create");
+    assert!(
+        store
+            .list_category_rules(fixture.owner)
+            .expect("list rules after failed create")
+            .is_empty(),
+        "failed projection rebuild must roll back the newly created rule"
+    );
+    assert!(
+        assignments_for(&store, fixture.owner).is_empty(),
+        "projection must remain empty after failed create"
+    );
+    drop(store);
+
+    // Clear triggers and create the initial rule cleanly.
+    drop_projection_failure_triggers(&database);
+    let services = services_at(&database, false);
+    let initial = create_category_rule(
+        &services,
+        &owner_principal,
+        groceries_rule_input(fixture.food, None),
+    )
+    .await
+    .expect("initial create succeeds once projection writes work");
+    drop(services);
+
+    let initial_assignment = vec![AssignmentRow {
+        event: fixture.event_id.inner().to_string(),
+        category: fixture.food.inner().to_string(),
+        rule: initial.id.inner().to_string(),
+        rules_revision: 1,
+    }];
+    let store = SqliteStore::open_existing(&database).expect("reopen after initial create");
+    assert_eq!(assignments_for(&store, fixture.owner), initial_assignment);
+    drop(store);
+
+    // 2. Amend (`replaces`): failing projection rebuild must leave initial rule active and no replacement.
+    install_projection_failure_triggers(&database);
+    let services = services_at(&database, false);
+    let amend_err = create_category_rule(
+        &services,
+        &owner_principal,
+        groceries_rule_input(fixture.household, Some(initial.id)),
+    )
+    .await
+    .expect_err("amend must fail when projection write aborts");
+    assert!(matches!(amend_err, AppError::Store(_)));
+    drop(services);
+
+    let store = SqliteStore::open_existing(&database).expect("reopen after failed amend");
+    let rules = store
+        .list_category_rules(fixture.owner)
+        .expect("list rules after failed amend");
+    assert_eq!(
+        rules.len(),
+        1,
+        "failed projection rebuild must roll back replacement rule insert"
+    );
+    assert_eq!(rules[0].id, initial.id);
+    assert!(
+        rules[0].retired_at.is_none(),
+        "failed projection rebuild must roll back retirement of replaced rule"
+    );
+    assert_eq!(
+        assignments_for(&store, fixture.owner),
+        initial_assignment,
+        "projection must remain unchanged after failed amend"
+    );
+    drop(store);
+
+    // 3. Retire: failing projection delete must leave the rule active and projection intact.
+    let services = services_at(&database, false);
+    let retire_err = retire_category_rule(&services, &owner_principal, initial.id)
+        .await
+        .expect_err("retire must fail when projection delete aborts");
+    assert!(matches!(retire_err, AppError::Store(_)));
+    drop(services);
+
+    let store = SqliteStore::open_existing(&database).expect("reopen after failed retire");
+    let rules = store
+        .list_category_rules(fixture.owner)
+        .expect("list rules after failed retire");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, initial.id);
+    assert!(
+        rules[0].retired_at.is_none(),
+        "failed projection rebuild must roll back rule retirement"
+    );
+    assert_eq!(
+        assignments_for(&store, fixture.owner),
+        initial_assignment,
+        "projection must remain unchanged after failed retire"
+    );
+    drop(store);
+
+    // Clear triggers and verify amend + retire both succeed and converge.
+    drop_projection_failure_triggers(&database);
+    let services = services_at(&database, false);
+    let amended = create_category_rule(
+        &services,
+        &owner_principal,
+        groceries_rule_input(fixture.household, Some(initial.id)),
+    )
+    .await
+    .expect("amend succeeds once triggers are removed");
+    drop(services);
+
+    let store = SqliteStore::open_existing(&database).expect("reopen after amend");
+    assert_eq!(
+        assignments_for(&store, fixture.owner),
+        vec![AssignmentRow {
+            event: fixture.event_id.inner().to_string(),
+            category: fixture.household.inner().to_string(),
+            rule: amended.id.inner().to_string(),
+            rules_revision: 2,
+        }]
+    );
+    drop(store);
+
+    let services = services_at(&database, false);
+    retire_category_rule(&services, &owner_principal, amended.id)
+        .await
+        .expect("retire succeeds once triggers are removed");
+    drop(services);
+
+    let store = SqliteStore::open_existing(&database).expect("reopen after retire");
+    let rules = store
+        .list_category_rules(fixture.owner)
+        .expect("list rules after final retire");
+    assert_eq!(rules.len(), 2);
+    assert!(rules[0].retired_at.is_some());
+    assert!(rules[1].retired_at.is_some());
+    assert!(assignments_for(&store, fixture.owner).is_empty());
 }

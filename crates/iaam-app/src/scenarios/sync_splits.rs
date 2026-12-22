@@ -731,10 +731,12 @@ pub(super) fn plan_and_write(tx: &mut dyn StoreTx, batch: Batch) -> Result<Batch
     });
     let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
     let rules = RuleRegistry::with_defaults();
+    let instrument_kinds = BTreeMap::new();
     let ctx = ProjectionContext {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &instrument_kinds,
     };
     let mut fold = QuantityFold::new(&ctx);
     let mut rejected_units = BTreeSet::new();

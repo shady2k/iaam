@@ -127,6 +127,7 @@ pub enum NotComparable {
     /// start of the recorded history, or the import of the history before it.
     OpeningNotAsserted,
     PositionNotProjected(crate::projection::lots::PositionFailure),
+    CashNotProjected(crate::projection::balances::CashFailure),
 }
 
 impl NotComparable {
@@ -137,6 +138,7 @@ impl NotComparable {
             Self::TaxFactsNotRecorded => "tax_facts_not_recorded",
             Self::OpeningNotAsserted => "opening_not_asserted",
             Self::PositionNotProjected(reason) => reason.code(),
+            Self::CashNotProjected(reason) => reason.code(),
         }
     }
 }
@@ -404,31 +406,38 @@ pub fn check_claim(claim: &ControlClaim, observed: &ObservedTotals) -> ClaimOutc
             currency,
             amount,
             at,
-        } => match observed.cash_at(at, currency) {
-            // The level rests on an invented start. The change since an earlier
-            // stated balance does not — the same unknown start is in both folds
-            // and cancels out of their difference — so where a source has
-            // stated one, that is compared instead of nothing (`iaam-c6f0`).
-            Some(seen) if observed.cash_anchor(currency) == Some(OpeningAnchor::Unasserted) => {
-                cash_baseline_for(observed, at, currency).map_or(
-                    ClaimOutcome::NotComparable {
-                        reason: NotComparable::OpeningNotAsserted,
-                    },
-                    |baseline| compare_change(currency, amount, seen, baseline),
-                )
+        } => {
+            if let Some(reason) = observed.cash_refusal(at, currency) {
+                return ClaimOutcome::NotComparable {
+                    reason: NotComparable::CashNotProjected(reason),
+                };
             }
-            seen => name_cash_boundary_reason(
-                compare_money(
-                    "amount",
+            match observed.cash_at(at, currency) {
+                // The level rests on an invented start. The change since an earlier
+                // stated balance does not — the same unknown start is in both folds
+                // and cancels out of their difference — so where a source has
+                // stated one, that is compared instead of nothing (`iaam-c6f0`).
+                Some(seen) if observed.cash_anchor(currency) == Some(OpeningAnchor::Unasserted) => {
+                    cash_baseline_for(observed, at, currency).map_or(
+                        ClaimOutcome::NotComparable {
+                            reason: NotComparable::OpeningNotAsserted,
+                        },
+                        |baseline| compare_change(currency, amount, seen, baseline),
+                    )
+                }
+                seen => name_cash_boundary_reason(
+                    compare_money(
+                        "amount",
+                        currency,
+                        amount,
+                        seen.unwrap_or(PostedMinor::new(0)),
+                    ),
+                    at,
                     currency,
-                    amount,
-                    seen.unwrap_or(PostedMinor::new(0)),
+                    observed,
                 ),
-                at,
-                currency,
-                observed,
-            ),
-        },
+            }
+        }
         // The same, for the same reason. A quantity summed from an unasserted
         // start is the net of the trades that were imported, and a source
         // stating the holding is not contradicting it — there is nothing for it
@@ -481,6 +490,11 @@ pub fn check_claim(claim: &ControlClaim, observed: &ObservedTotals) -> ClaimOutc
             debit,
             credit,
         } => {
+            if let Some(reason) = observed.turnover_refusal(currency) {
+                return ClaimOutcome::NotComparable {
+                    reason: NotComparable::CashNotProjected(reason),
+                };
+            }
             let Turnover {
                 debit: seen_debit,
                 credit: seen_credit,
@@ -1720,6 +1734,146 @@ mod tests {
             ReconciliationException::UnsupportedFinancingPresent.code(),
             "unsupported_financing_present"
         );
+    }
+
+    #[test]
+    fn bond_trade_without_accrued_interest_makes_cash_balance_and_turnover_not_comparable() {
+        use crate::event::kind::TradeSide;
+        use crate::event::leg::LegKind;
+        use crate::instrument::InstrumentKind;
+        use crate::projection::balances::CashFailure;
+        use crate::reconciliation::observed::observe_with_kinds;
+
+        let account = AccountId::new_random();
+        let bond = InstrumentId::new_random();
+        let share = InstrumentId::new_random();
+        let kinds = std::collections::BTreeMap::from([
+            (bond, InstrumentKind::Bond),
+            (share, InstrumentKind::Share),
+        ]);
+        let bond_buy = event_with(
+            account,
+            date!(2026 - 03 - 10),
+            2,
+            EventKind::Trade {
+                side: TradeSide::Buy,
+                instrument: bond,
+                quantity: Quantity(Dec::one()),
+                gross: rub(10_000),
+                fee: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+                accrued_interest: None,
+            },
+            vec![
+                Leg::cash(account, rub(-10_000)),
+                Leg {
+                    kind: LegKind::SecurityQuantity,
+                    account,
+                    custody: None,
+                    instrument: Some(bond),
+                    money: None,
+                    quantity: Some(Quantity(Dec::one())),
+                },
+            ],
+        );
+        let events = [
+            opening_anchor(account, date!(2026 - 03 - 01)),
+            event_with(
+                account,
+                date!(2026 - 03 - 05),
+                1,
+                EventKind::CashIn {
+                    amount: rub(100_000),
+                },
+                vec![Leg::cash(account, rub(100_000))],
+            ),
+            bond_buy,
+        ];
+        let effective: Vec<&Event> = events.iter().collect();
+        let observed = observe_with_kinds(&effective, account, march(), &kinds).unwrap();
+
+        let closing_claim = ControlClaim::CashBalance {
+            currency: CurrencyCode::Rub,
+            amount: PostedMinor::new(89_500),
+            at: BalancePoint::Closing,
+        };
+        assert_eq!(
+            check_claim(&closing_claim, &observed),
+            ClaimOutcome::NotComparable {
+                reason: NotComparable::CashNotProjected(CashFailure::AccruedInterestUnknown),
+            }
+        );
+
+        let turnover_claim = ControlClaim::CashTurnover {
+            currency: CurrencyCode::Rub,
+            debit: PostedMinor::new(100_000),
+            credit: PostedMinor::new(10_500),
+        };
+        assert_eq!(
+            check_claim(&turnover_claim, &observed),
+            ClaimOutcome::NotComparable {
+                reason: NotComparable::CashNotProjected(CashFailure::AccruedInterestUnknown),
+            }
+        );
+
+        // An opening balance before the bond trade remains comparable.
+        let opening_claim = ControlClaim::CashBalance {
+            currency: CurrencyCode::Rub,
+            amount: PostedMinor::new(0),
+            at: BalancePoint::Opening,
+        };
+        assert_eq!(
+            check_claim(&opening_claim, &observed),
+            ClaimOutcome::Matched
+        );
+
+        // A share trade with absent accrued interest stays comparable.
+        let share_events = [
+            opening_anchor(account, date!(2026 - 03 - 01)),
+            event_with(
+                account,
+                date!(2026 - 03 - 05),
+                1,
+                EventKind::CashIn {
+                    amount: rub(100_000),
+                },
+                vec![Leg::cash(account, rub(100_000))],
+            ),
+            event_with(
+                account,
+                date!(2026 - 03 - 10),
+                2,
+                EventKind::Trade {
+                    side: TradeSide::Buy,
+                    instrument: share,
+                    quantity: Quantity(Dec::one()),
+                    gross: rub(10_000),
+                    fee: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                    accrued_interest: None,
+                },
+                vec![
+                    Leg::cash(account, rub(-10_000)),
+                    Leg {
+                        kind: LegKind::SecurityQuantity,
+                        account,
+                        custody: None,
+                        instrument: Some(share),
+                        money: None,
+                        quantity: Some(Quantity(Dec::one())),
+                    },
+                ],
+            ),
+        ];
+        let share_effective: Vec<&Event> = share_events.iter().collect();
+        let share_observed =
+            observe_with_kinds(&share_effective, account, march(), &kinds).unwrap();
+        assert!(matches!(
+            check_claim(&closing_claim, &share_observed),
+            ClaimOutcome::Discrepant(_)
+        ));
     }
 
     #[test]

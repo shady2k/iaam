@@ -47,7 +47,7 @@ pub fn remaining_principal(
     }
 
     let initial = schedule
-        .initial_principal
+        .principal_base()
         .ok_or(RemainingPrincipalError::Unknown)?;
 
     let mut repaid = Dec::zero();
@@ -179,6 +179,20 @@ mod tests {
         assert_eq!(
             remaining_principal(&schedule, date!(2026 - 07 - 01)).unwrap_err(),
             RemainingPrincipalError::PrefixAboveHundred
+        );
+    }
+
+    #[test]
+    fn an_indexed_issue_uses_its_indexed_principal_and_reaches_zero_at_maturity() {
+        let mut schedule = schedule(&[("2028-02-02", "100")]);
+        schedule.indexed_principal = Some(rub("1784.9"));
+        assert_eq!(
+            remaining_principal(&schedule, date!(2026 - 12 - 19)).unwrap(),
+            rub("1784.9")
+        );
+        assert_eq!(
+            remaining_principal(&schedule, date!(2028 - 02 - 02)).unwrap(),
+            rub("0")
         );
     }
 }

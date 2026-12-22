@@ -1102,6 +1102,269 @@ fn a_historical_fingerprint_requires_proof_from_the_recorded_fact() {
 }
 
 #[test]
+fn a_legacy_cash_movement_with_only_trade_date_matches_when_cash_posted_matches_trade() {
+    use iaam_core::dates::TaxPeriod;
+    use iaam_core::event::kind::TaxOrigin;
+    use iaam_core::event::provenance::ParserVersion;
+    use iaam_core::ids::OwnerId;
+    use iaam_ingest::classification::Movement;
+    use iaam_ingest::dedup::{DedupRule, RecordedFact, assess_operation};
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+
+    let account = AccountId::new_random();
+    let other_account = AccountId::new_random();
+    let context = from_stream(account);
+    let normalization = NormalizationContext {
+        owner: OwnerId::new_random(),
+        source: context.broker_api_source.unwrap(),
+        parser_version: ParserVersion("invented/1".to_owned()),
+    };
+    let day = date!(2026 - 03 - 15);
+    let next_day = date!(2026 - 03 - 16);
+    let trade_only = OperationDates {
+        trade: Some(day),
+        ..OperationDates::default()
+    };
+    let trade_and_posted = |trade, posted| OperationDates {
+        trade: Some(trade),
+        cash_posted: Some(posted),
+        ..OperationDates::default()
+    };
+    let deposit_op = |amount_minor, currency| OperationKind::Deposit {
+        amount_minor,
+        currency,
+    };
+    let withdrawal_op = |amount_minor, currency| OperationKind::Withdrawal {
+        amount_minor,
+        currency,
+    };
+
+    let cases = [
+        (
+            "deposit fills matching cash_posted",
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_only,
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_and_posted(day, day),
+            None,
+            account,
+            DedupRule::KeyMatchRecordedFact,
+        ),
+        (
+            "withdrawal fills matching cash_posted",
+            withdrawal_op(40_000, CurrencyCode::Rub),
+            trade_only,
+            withdrawal_op(40_000, CurrencyCode::Rub),
+            trade_and_posted(day, day),
+            None,
+            account,
+            DedupRule::KeyMatchRecordedFact,
+        ),
+        (
+            "changed trade and cash_posted date conflicts",
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_only,
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_and_posted(next_day, next_day),
+            None,
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "cash_posted differing from trade conflicts",
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_only,
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_and_posted(day, next_day),
+            None,
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "changed amount conflicts",
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_only,
+            deposit_op(100_100, CurrencyCode::Rub),
+            trade_and_posted(day, day),
+            None,
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "changed currency conflicts",
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_only,
+            deposit_op(100_000, CurrencyCode::Usd),
+            trade_and_posted(day, day),
+            None,
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "changed kind conflicts",
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_only,
+            withdrawal_op(100_000, CurrencyCode::Rub),
+            trade_and_posted(day, day),
+            None,
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "dropping recorded cash_posted conflicts",
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_and_posted(day, day),
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_only,
+            None,
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "legacy row with settled date conflicts",
+            deposit_op(100_000, CurrencyCode::Rub),
+            OperationDates {
+                trade: Some(day),
+                settled: Some(next_day),
+                ..OperationDates::default()
+            },
+            deposit_op(100_000, CurrencyCode::Rub),
+            OperationDates {
+                trade: Some(day),
+                settled: Some(next_day),
+                cash_posted: Some(day),
+                ..OperationDates::default()
+            },
+            None,
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "legacy row with tax_period_override conflicts",
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_only,
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_and_posted(day, day),
+            Some(TaxPeriod(2026)),
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "different account conflicts",
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_only,
+            deposit_op(100_000, CurrencyCode::Rub),
+            trade_and_posted(day, day),
+            None,
+            other_account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "fee adding cash_posted conflicts",
+            OperationKind::Fee {
+                amount_minor: 1_500,
+                currency: CurrencyCode::Rub,
+                origin: iaam_core::event::kind::FeeOrigin::Brokerage,
+            },
+            trade_only,
+            OperationKind::Fee {
+                amount_minor: 1_500,
+                currency: CurrencyCode::Rub,
+                origin: iaam_core::event::kind::FeeOrigin::Brokerage,
+            },
+            trade_and_posted(day, day),
+            None,
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "tax adding cash_posted conflicts",
+            OperationKind::Tax {
+                amount_minor: 1_300,
+                currency: CurrencyCode::Rub,
+                origin: TaxOrigin::WithheldAtSource,
+                instrument: None,
+            },
+            trade_only,
+            OperationKind::Tax {
+                amount_minor: 1_300,
+                currency: CurrencyCode::Rub,
+                origin: TaxOrigin::WithheldAtSource,
+                instrument: None,
+            },
+            trade_and_posted(day, day),
+            None,
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+        (
+            "own account movement adding cash_posted conflicts",
+            OperationKind::OwnAccountMovement {
+                movement: Some(Movement::In),
+                amount_minor: 100_000,
+                currency: CurrencyCode::Rub,
+            },
+            trade_only,
+            OperationKind::OwnAccountMovement {
+                movement: Some(Movement::In),
+                amount_minor: 100_000,
+                currency: CurrencyCode::Rub,
+            },
+            trade_and_posted(day, day),
+            None,
+            account,
+            DedupRule::SameIdentityChangedContent,
+        ),
+    ];
+
+    for (
+        label,
+        prior_kind,
+        prior_dates,
+        fresh_kind,
+        fresh_dates,
+        tax_override,
+        fresh_account,
+        expected,
+    ) in cases
+    {
+        let mut operation = deposit(account, 100_000);
+        operation.source_operation_id = Some(format!("legacy-cash-{label}"));
+        operation.kind = prior_kind;
+        operation.dates = prior_dates;
+        let mut original = normalize(&operation, &normalization).unwrap().event;
+        original.dates.tax_period_override = tax_override;
+        let mut known = recorded(&operation, &context);
+        known.fingerprint = hash("a");
+
+        operation.account = fresh_account;
+        operation.kind = fresh_kind;
+        operation.dates = fresh_dates;
+        let event = normalize(&operation, &normalization).unwrap().event;
+        assert_eq!(
+            assess_operation(
+                &operation,
+                &context,
+                std::slice::from_ref(&known),
+                Some(&event),
+            )
+            .1,
+            DedupRule::SameIdentityChangedContent,
+            "{label}: incomparable fingerprint must conflict without recorded fact"
+        );
+
+        known.fact = Some(RecordedFact::of(&original));
+        let (decision, rule) = assess_operation(&operation, &context, &[known], Some(&event));
+        assert_eq!(rule, expected, "{label}");
+        assert_eq!(
+            matches!(decision, DedupDecision::Duplicate { .. }),
+            expected == DedupRule::KeyMatchRecordedFact,
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn a_recorded_fill_states_its_commission_apart_from_the_order_split() {
     use iaam_core::event::provenance::ParserVersion;
     use iaam_core::ids::OwnerId;
@@ -1207,4 +1470,154 @@ fn a_recorded_fill_states_its_commission_apart_from_the_order_split() {
         currency: CurrencyCode::Rub,
     };
     assert_eq!(compare(&recorded, &buy), None);
+}
+
+#[test]
+fn a_legacy_trade_without_accrued_interest_matches_when_repeat_states_explicit_zero() {
+    use iaam_core::event::provenance::ParserVersion;
+    use iaam_core::ids::{InstrumentId, OwnerId};
+    use iaam_core::numeric::decimal::Dec;
+    use iaam_ingest::dedup::{DedupRule, RecordedFact, assess_operation};
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let other_instrument = InstrumentId::new_random();
+    let context = from_stream(account);
+    let normalization = NormalizationContext {
+        owner: OwnerId::new_random(),
+        source: context.broker_api_source.unwrap(),
+        parser_version: ParserVersion("finam-api/1".to_owned()),
+    };
+    let day = date!(2026 - 03 - 15);
+    let trade = |instrument, gross_minor, accrued_interest_minor, currency| SubmittedOperation {
+        account,
+        kind: OperationKind::Buy {
+            instrument,
+            custody: None,
+            quantity: Dec::new(rust_decimal::Decimal::from(1)),
+            gross_minor,
+            fee_minor: None,
+            basis_fee: None,
+            accrued_interest_minor,
+            currency,
+        },
+        dates: OperationDates {
+            trade: Some(day),
+            ..OperationDates::default()
+        },
+        source_time: None,
+        idempotency_key: Some("trade:finam-1".to_owned()),
+        source_operation_id: Some("trade:finam-1".to_owned()),
+        source_position_id: None,
+        source_category: None,
+        owner_category: None,
+        source_code: None,
+        source_kind: Some("BUY".to_owned()),
+        description: None,
+        counterparty: None,
+    };
+
+    let recorded_none = normalize(
+        &trade(instrument, 10_000, None, CurrencyCode::Rub),
+        &normalization,
+    )
+    .unwrap()
+    .event;
+    let recorded_zero = normalize(
+        &trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
+        &normalization,
+    )
+    .unwrap()
+    .event;
+    let known_from = |event: &iaam_core::event::Event,
+                      kind: Option<iaam_core::instrument::InstrumentKind>| {
+        KnownRecord {
+            event: event.id,
+            source: event.provenance.source(),
+            account: event.account,
+            source_operation_id: event.provenance.source_operation_id().map(str::to_owned),
+            idempotency_key: event.idempotency_key.clone(),
+            fingerprint: event.provenance.raw_hash().clone(),
+            fact: Some(RecordedFact::of_with_instrument_kind(event, kind)),
+            document: None,
+            sheet: None,
+            row: None,
+        }
+    };
+
+    let cases = [
+        (
+            "none recorded for untyped instrument, explicit zero repeat matches recorded fact",
+            &recorded_none,
+            None,
+            trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
+            DedupRule::KeyMatchRecordedFact,
+            false,
+        ),
+        (
+            "none recorded for share, explicit zero repeat matches recorded fact",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
+            DedupRule::KeyMatchRecordedFact,
+            false,
+        ),
+        (
+            "none recorded for bond, explicit zero repeat conflicts so unknown NKD can be refined",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Bond),
+            trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+        (
+            "none recorded, non-zero accrued repeat conflicts",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(instrument, 10_000, Some(500), CurrencyCode::Rub),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+        (
+            "none recorded, changed instrument with zero accrued conflicts",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(other_instrument, 10_000, Some(0), CurrencyCode::Rub),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+        (
+            "none recorded, changed currency with zero accrued conflicts",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(instrument, 10_000, Some(0), CurrencyCode::Usd),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+        (
+            "explicit zero recorded, absent repeat conflicts",
+            &recorded_zero,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(instrument, 10_000, None, CurrencyCode::Rub),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+    ];
+
+    for (label, recorded, kind, fresh_op, expected_rule, expect_conflict) in cases {
+        let fresh_event = normalize(&fresh_op, &normalization).unwrap().event;
+        let (decision, rule) = assess_operation(
+            &fresh_op,
+            &context,
+            &[known_from(recorded, kind)],
+            Some(&fresh_event),
+        );
+        assert_eq!(rule, expected_rule, "{label}");
+        assert_eq!(
+            matches!(decision, DedupDecision::Conflict { .. }),
+            expect_conflict,
+            "{label}: {decision:?}"
+        );
+    }
 }

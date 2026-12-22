@@ -215,6 +215,8 @@ fn a_market_write_outside_a_transaction_is_refused_by_name() {
                 effective_from: None,
                 maturity_date: None,
                 initial_face_value: None,
+                current_face_value: None,
+                face_value_type: None,
                 face_currency_code: None,
                 coupon_periods_per_year: None,
                 day_count: None,
@@ -222,6 +224,10 @@ fn a_market_write_outside_a_transaction_is_refused_by_name() {
                 default_declared: false,
                 default_technical: false,
             }),
+        ),
+        (
+            "update_instrument_denomination_currency_within",
+            store.update_instrument_denomination_currency_within(instrument, CurrencyCode::Usd),
         ),
     ];
     for (method, outcome) in refusals {

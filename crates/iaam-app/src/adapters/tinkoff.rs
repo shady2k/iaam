@@ -2367,11 +2367,23 @@ fn operation_to_submitted(
         })
         .map(|at| at.to_offset(time::UtcOffset::UTC))
         .filter(|at| Some(at.date()) == operation.date);
+    // For deposits and withdrawals the gateway's operation timestamp dates
+    // the cash movement itself; other operation kinds keep `cash_posted` empty
+    // until a contract field states their posting day.
+    let cash_posted = if matches!(
+        kind,
+        OperationKind::Deposit { .. } | OperationKind::Withdrawal { .. }
+    ) {
+        operation.date
+    } else {
+        None
+    };
     Ok(SubmittedOperation {
         account,
         kind,
         dates: OperationDates {
             trade: operation.date,
+            cash_posted,
             ..OperationDates::default()
         },
         source_time: transfer_at
@@ -3306,6 +3318,7 @@ mod tests {
                     contour: &contour,
                     rules: &rules,
                     lot_rule: LotRuleVersion(1),
+                    instrument_kinds: &std::collections::BTreeMap::new(),
                 },
             )
             .expect("project");
@@ -5360,6 +5373,7 @@ mod tests {
             parsed.accepted[0].dates.trade,
             Some(time::macros::date!(2026 - 08 - 20))
         );
+        assert_eq!(parsed.accepted[0].dates.cash_posted, None);
         assert!(parsed.accepted[0].source_operation_id.is_some());
     }
 
@@ -5555,6 +5569,65 @@ mod tests {
             &parsed.accepted[0].kind,
             OperationKind::Deposit { .. }
         ));
+        assert_eq!(
+            parsed.accepted[0].dates.trade,
+            Some(time::macros::date!(2026 - 08 - 20))
+        );
+        assert_eq!(
+            parsed.accepted[0].dates.cash_posted,
+            Some(time::macros::date!(2026 - 08 - 20))
+        );
+    }
+
+    #[test]
+    fn deposit_and_withdrawal_populate_cash_posted_while_other_kinds_leave_it_empty() {
+        let deposit = parse_operations(&income_operation("OPERATION_TYPE_INPUT"))
+            .expect("deposit parsing")
+            .pop()
+            .expect("one deposit");
+        let withdrawal = parse_operations(&income_operation("OPERATION_TYPE_OUTPUT"))
+            .expect("withdrawal parsing")
+            .pop()
+            .expect("one withdrawal");
+        let coupon = parse_operations(&income_operation("OPERATION_TYPE_COUPON"))
+            .expect("coupon parsing")
+            .pop()
+            .expect("one coupon");
+        let dividend = parse_operations(&income_operation("OPERATION_TYPE_DIVIDEND"))
+            .expect("dividend parsing")
+            .pop()
+            .expect("one dividend");
+        let fee = parse_operations(&income_operation("OPERATION_TYPE_BROKER_FEE"))
+            .expect("fee parsing")
+            .pop()
+            .expect("one fee");
+
+        let parsed = adapt_operations(
+            trading_account(),
+            vec![deposit, withdrawal, coupon, dividend, fee],
+            &dictionary(),
+        )
+        .expect("adaptation");
+
+        assert!(parsed.quarantined.is_empty(), "{:?}", parsed.quarantined);
+        assert_eq!(parsed.accepted.len(), 5);
+        let expected_day = Some(time::macros::date!(2026 - 08 - 20));
+        for row in &parsed.accepted[..2] {
+            assert!(
+                matches!(
+                    row.kind,
+                    OperationKind::Deposit { .. } | OperationKind::Withdrawal { .. }
+                ),
+                "{:?}",
+                row.kind
+            );
+            assert_eq!(row.dates.trade, expected_day);
+            assert_eq!(row.dates.cash_posted, expected_day);
+        }
+        for row in &parsed.accepted[2..] {
+            assert_eq!(row.dates.trade, expected_day);
+            assert_eq!(row.dates.cash_posted, None, "{:?}", row.kind);
+        }
     }
 
     #[test]
@@ -5917,6 +5990,7 @@ mod tests {
                     contour: &contour,
                     rules: &rules,
                     lot_rule: LotRuleVersion(1),
+                    instrument_kinds: &std::collections::BTreeMap::new(),
                 },
             )
             .expect("projection");

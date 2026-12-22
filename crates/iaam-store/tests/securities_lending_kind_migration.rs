@@ -4,7 +4,7 @@ use iaam_store::schema::{MIGRATIONS, SCHEMA_VERSION, migrate};
 use rusqlite::Connection;
 
 #[test]
-fn migration_twenty_seven_preserves_dictionary_rows_and_accepts_lending_income() {
+fn migration_twenty_nine_preserves_dictionary_rows_and_accepts_lending_income() {
     let conn = Connection::open_in_memory().unwrap();
     for (version, sql) in MIGRATIONS {
         if version <= 26 {

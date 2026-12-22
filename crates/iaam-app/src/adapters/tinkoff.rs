@@ -779,6 +779,7 @@ impl BrokerChannel for TinkoffChannel {
                         | ChannelOperationKind::Commission
                         | ChannelOperationKind::Dividend
                         | ChannelOperationKind::Coupon
+                        | ChannelOperationKind::SecuritiesLendingIncome
                 )
                 && operation.rejection.is_none()
             {
@@ -1929,7 +1930,9 @@ fn cash_positions() -> BTreeSet<Dimension> {
 fn dimensions_for_kind(kind: &ChannelOperationKind) -> BTreeSet<Dimension> {
     match kind {
         ChannelOperationKind::Buy | ChannelOperationKind::Sell => cash_positions(),
-        ChannelOperationKind::Dividend | ChannelOperationKind::Coupon => {
+        ChannelOperationKind::Dividend
+        | ChannelOperationKind::Coupon
+        | ChannelOperationKind::SecuritiesLendingIncome => {
             [Dimension::Cash, Dimension::Income].into_iter().collect()
         }
         ChannelOperationKind::Commission
@@ -2236,11 +2239,16 @@ fn operation_to_submitted(
         // A coupon and a dividend must not be collapsed into a single receipt: the journal
         // stores the kind, and losing it here means losing it forever —
         // the event is immutable.
-        kind @ (ChannelOperationKind::Dividend | ChannelOperationKind::Coupon) => {
+        kind @ (ChannelOperationKind::Dividend
+        | ChannelOperationKind::Coupon
+        | ChannelOperationKind::SecuritiesLendingIncome) => {
             let (gross_minor, currency) = required_money(operation.payment, "payment")?;
             let income_kind = match kind {
                 ChannelOperationKind::Coupon => IncomeKind::Coupon,
                 ChannelOperationKind::Dividend => IncomeKind::Dividend,
+                ChannelOperationKind::SecuritiesLendingIncome => {
+                    IncomeKind::SecuritiesLendingIncome
+                }
                 // The outer pattern has already narrowed the possibilities. This branch is unreachable
                 // and must fail loudly, rather than substitute a dividend.
                 other => {
@@ -2250,7 +2258,10 @@ fn operation_to_submitted(
                 }
             };
             OperationKind::Income {
-                instrument: optional_instrument(&operation)?,
+                instrument: match income_kind {
+                    IncomeKind::SecuritiesLendingIncome => None,
+                    _ => optional_instrument(&operation)?,
+                },
                 gross_minor,
                 currency,
                 kind: Some(income_kind),
@@ -5059,6 +5070,7 @@ mod tests {
             ("OPERATION_TYPE_SELL", "sell"),
             ("OPERATION_TYPE_COUPON", "coupon"),
             ("OPERATION_TYPE_DIVIDEND", "dividend"),
+            ("OPERATION_TYPE_LENDING_INCOME", "securities_lending_income"),
             ("OPERATION_TYPE_DIV_EXT", "dividend"),
             ("OPERATION_TYPE_BROKER_FEE", "commission"),
             ("OPERATION_TYPE_INPUT", "deposit"),
@@ -7484,6 +7496,52 @@ mod tests {
             let error = super::tinkoff_error(super::TinkoffError::Transport(fault));
             assert!(matches!(error, BrokerError::Adapter { .. }), "{error:?}");
         }
+    }
+    #[test]
+    fn a_securities_lending_income_operation_becomes_income_without_instrument() {
+        let operations =
+            parse_operations(&income_operation("OPERATION_TYPE_LENDING_INCOME")).expect("parsing");
+        let operation = operations.into_iter().next().expect("one operation");
+        let account = AccountId(Uuid::from_u128(1));
+        let kind = dictionary().kind_of(&operation.source_kind);
+        assert_eq!(
+            kind,
+            iaam_broker::operation_kind::ChannelOperationKind::SecuritiesLendingIncome
+        );
+        let submitted = operation_to_submitted(account, operation, kind).expect("accepted");
+        assert!(matches!(
+            submitted.kind,
+            OperationKind::Income {
+                instrument: None,
+                kind: Some(IncomeKind::SecuritiesLendingIncome),
+                ..
+            }
+        ));
+        assert_eq!(
+            super::dimensions_for_kind(
+                &iaam_broker::operation_kind::ChannelOperationKind::SecuritiesLendingIncome
+            ),
+            [Dimension::Cash, Dimension::Income].into_iter().collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_securities_lending_income_row_on_the_padded_day_is_skipped() {
+        let body = income_operation("OPERATION_TYPE_LENDING_INCOME");
+        let (gateway, _, _) = fake::gateway(vec![Answer::status(200, &body)], None);
+        let channel = channel(gateway);
+        let parsed = channel
+            .fetch_operations(
+                AccountId(Uuid::from_u128(1)),
+                "00000000-0000-0000-0000-000000000001",
+                time::macros::date!(2026 - 8 - 21),
+                time::macros::date!(2026 - 8 - 31),
+                broker_context(None),
+            )
+            .await
+            .expect("padded day fetch");
+        assert!(parsed.accepted.is_empty(), "{:?}", parsed.accepted);
+        assert!(parsed.quarantined.is_empty(), "{:?}", parsed.quarantined);
     }
 }
 

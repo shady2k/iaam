@@ -3351,15 +3351,7 @@ mod tests {
             None,
             true,
         );
-        let writer = InstrumentLog::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _log = crate::test_log::Log::capture(tracing::Level::DEBUG);
         let parsed = fetch(&channel(gateway))
             .await
             .expect("fetch sign disagreement");
@@ -3370,7 +3362,7 @@ mod tests {
                 .reason
                 .contains("payment sign disagrees")
         );
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let log = _log.text();
         for evidence in [
             "sign-proof",
             "INVENTED-USD",
@@ -3471,23 +3463,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct InstrumentLog(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for InstrumentLog {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .expect("instrument log")
-                .extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     fn report_operation() -> iaam_broker::tinkoff::ChannelOperation {
         let body = serde_json::json!({"hasNext": false, "items": [{
             "cursor":"c", "brokerAccountId":"account", "id":"operation", "figi":"FIGI1",
@@ -3503,15 +3478,7 @@ mod tests {
     async fn position_refusal_diagnostics_skip_near_and_elapsed_deadlines_without_requests() {
         let (gateway, requests, _) = fake::gateway(Vec::new(), None);
         let channel = channel(gateway);
-        let writer = InstrumentLog::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _log = crate::test_log::Log::capture(tracing::Level::DEBUG);
         let started = tokio::time::Instant::now();
         for deadline in [
             started.into_std() - std::time::Duration::from_secs(1),
@@ -3532,7 +3499,7 @@ mod tests {
         }
         assert!(requests.lock().unwrap().is_empty());
         assert_eq!(tokio::time::Instant::now(), started);
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let log = _log.text();
         assert_eq!(log.matches("status=\"skipped\"").count(), 3, "{log}");
         assert!(log.contains("phase=\"position_refusal_history\""), "{log}");
         assert!(
@@ -3557,15 +3524,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let writer = InstrumentLog::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _log = crate::test_log::Log::capture(tracing::Level::DEBUG);
         let _held = channel.diagnostic_operations.lock().await;
         let started = tokio::time::Instant::now();
         let bound = std::time::Duration::from_secs(5);
@@ -3590,7 +3549,7 @@ mod tests {
             "diagnostic outlived its deadline: {elapsed:?}"
         );
         assert_eq!(requests.lock().unwrap().len(), 1);
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let log = _log.text();
         assert!(log.contains("phase=\"position_refusal_history\""), "{log}");
         assert!(log.contains("status=\"deadline_elapsed\""), "{log}");
     }
@@ -3636,15 +3595,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let writer = InstrumentLog::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _log = crate::test_log::Log::capture(tracing::Level::DEBUG);
         channel
             .trace_instrument_history(
                 &[InstrumentId::new_random()],
@@ -3657,7 +3608,7 @@ mod tests {
             )
             .await;
         assert_eq!(requests.lock().unwrap().len(), 1);
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let log = _log.text();
         assert!(log.contains("low_rate_capacity_or_host_pause"), "{log}");
     }
 
@@ -3695,15 +3646,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let writer = InstrumentLog::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _log = crate::test_log::Log::capture(tracing::Level::DEBUG);
         let affected = InstrumentId::new_random();
         let mut operation = report_operation();
         operation.raw = serde_json::json!({"id":"invented-withdrawal", "figi":"NEW_FIGI", "isin":"INVENTED_TWIN_ISIN", "date":"2026-08-20T00:00:00Z"});
@@ -3754,7 +3697,7 @@ mod tests {
             );
             assert_eq!(request["generateBrokerReportRequest"]["to"], legacy["to"]);
         }
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let log = _log.text();
         assert!(log.contains("invented-arrival"), "{log}");
         assert!(log.contains("invented historical fund"), "{log}");
         assert!(!log.contains("unrelated-legacy"), "{log}");
@@ -3784,15 +3727,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let writer = InstrumentLog::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _log = crate::test_log::Log::capture(tracing::Level::DEBUG);
         let mut operation = report_operation();
         operation.raw = serde_json::json!({"id":"invented-unrelated-input", "type":"OPERATION_TYPE_INPUT_SECURITIES", "figi":"UNRELATED_FIGI", "date":"2023-11-01T00:00:00Z", "quantity":"3"});
         *channel.diagnostic_operations.lock().await = super::diagnostics::capture(&[operation]);
@@ -3808,7 +3743,7 @@ mod tests {
             )
             .await;
         assert_eq!(requests.lock().unwrap().len(), 1);
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let log = _log.text();
         assert!(log.contains("low_rate_capacity_or_host_pause"), "{log}");
         assert!(log.contains("invented-unrelated-input"), "{log}");
         assert!(log.contains("cursor_received"), "{log}");
@@ -3845,15 +3780,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let writer = InstrumentLog::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _log = crate::test_log::Log::capture(tracing::Level::DEBUG);
         let mut operation = report_operation();
         operation.raw = serde_json::json!({"id":"source-proof", "date":"2026-08-20T10:00:00Z", "figi":"FIGI1", "description":"invented-history", "payment":{"units":"-1","nano":0}, "brokerAccountId":"hidden-account"});
         let mut rows = super::diagnostics::capture(&[operation]);
@@ -3888,7 +3815,7 @@ mod tests {
         assert!(from.date() <= time::macros::date!(2026 - 08 - 20));
         assert!(to.date() >= time::macros::date!(2026 - 08 - 20));
         drop(sent);
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let log = _log.text();
         assert!(log.contains("invented-history"));
         assert!(log.contains("FIGI1"));
         assert!(log.contains("matching_rows=1"));
@@ -4015,14 +3942,7 @@ mod tests {
             }
             answers.push(Answer::status(200, &description));
             let (gateway, requests, _) = fake::gateway_with_instruments(answers, None, true);
-            let writer = InstrumentLog::default();
-            let captured = writer.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish();
-            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let _log = crate::test_log::Log::capture(tracing::Level::INFO);
             let parsed = fetch(&channel(gateway))
                 .await
                 .expect("currency fallback fetch");
@@ -4047,7 +3967,7 @@ mod tests {
                 assert_eq!(call["id"], id);
                 assert_eq!(call["idType"], id_type);
             }
-            let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+            let logs = _log.text();
             if missing > 0 {
                 let miss = logs
                     .lines()
@@ -4360,7 +4280,6 @@ mod tests {
 
     #[tokio::test]
     async fn commission_candidates_in_one_window_share_one_report() {
-        use tracing::instrument::WithSubscriber;
         let money = |units: &str| serde_json::json!({"units":units,"nano":0,"currency":"rub"});
         let orders: Vec<_> = ["order-a", "order-b"].into_iter().map(|id| {
             serde_json::json!({
@@ -4403,14 +4322,7 @@ mod tests {
             .await
             .unwrap();
         requests.lock().unwrap().clear();
-        let writer = InstrumentLog::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
+        let _log = crate::test_log::Log::capture(tracing::Level::DEBUG);
         channel
             .trace_question_reports(
                 &operations,
@@ -4419,21 +4331,15 @@ mod tests {
                 time::macros::date!(2026 - 08 - 31),
                 broker_context(None),
             )
-            .with_subscriber(subscriber)
             .await;
         let requests = requests.lock().unwrap();
-        assert_eq!(
-            requests.len(),
-            2,
-            "{}",
-            String::from_utf8_lossy(&captured.0.lock().unwrap())
-        );
+        assert_eq!(requests.len(), 2, "{}", _log.text());
         let generate: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
         let get: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
         assert!(generate.get("generateBrokerReportRequest").is_some());
         assert_eq!(get["getBrokerReportRequest"]["taskId"], "shared-task");
         assert_eq!(get["getBrokerReportRequest"]["page"], 0);
-        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let logs = _log.text();
         assert!(
             logs.contains("question=\"commission_allocation\""),
             "{logs}"
@@ -4466,15 +4372,7 @@ mod tests {
                 .unwrap()
                 .operations;
             let allowance = iaam_http::RequestAllowance::new(if expired { 50 } else { 5 });
-            let writer = InstrumentLog::default();
-            let captured = writer.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_max_level(tracing::Level::DEBUG)
-                .with_writer(move || writer.clone())
-                .finish();
-            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let _log = crate::test_log::Log::capture(tracing::Level::DEBUG);
             channel
                 .trace_question_reports(
                     &operations,
@@ -4489,7 +4387,7 @@ mod tests {
                 )
                 .await;
             assert!(requests.lock().unwrap().is_empty());
-            let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+            let log = _log.text();
             assert!(log.contains("T-Invest question report skipped"), "{log}");
             assert!(
                 log.contains(if expired {
@@ -4651,14 +4549,7 @@ mod tests {
                 "id":"invented-operation", "instrumentUid":"invented-uid",
                 "positionUid":"invented-position", "figi":"TESTFIGI"
             });
-            let writer = InstrumentLog::default();
-            let captured = writer.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish();
-            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let _log = crate::test_log::Log::capture(tracing::Level::INFO);
             for _ in 0..2 {
                 let resolved = channel
                     .resolve_instrument(
@@ -4692,7 +4583,7 @@ mod tests {
                 assert_eq!(calls[2]["idType"], "INSTRUMENT_ID_TYPE_FIGI");
                 assert_eq!(calls[2]["id"], "TESTFIGI");
             }
-            let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+            let log = _log.text();
             assert!(log.contains("broker instrument fallback answered"), "{log}");
             assert!(
                 log.contains(if position_found {
@@ -4848,14 +4739,7 @@ mod tests {
             true,
         );
         let channel = channel(gateway);
-        let writer = InstrumentLog::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _log = crate::test_log::Log::capture(tracing::Level::INFO);
         let row = serde_json::json!({"id":"no-isin-operation", "instrumentUid":"no-isin-uid", "quantity":"123456789"});
         let result = channel
             .resolve_instrument(
@@ -4872,7 +4756,7 @@ mod tests {
             1,
             "no FIGI probe for no-ISIN descriptions"
         );
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let log = _log.text();
         for expected in [
             "no_isin",
             "NOISIN",

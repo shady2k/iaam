@@ -227,9 +227,7 @@ impl SqliteAdapter {
     {
         let store = Arc::clone(&self.store);
         let span = tracing::Span::current();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         tokio::task::spawn_blocking(move || {
-            let _dispatch = tracing::dispatcher::set_default(&dispatch);
             let _entered = span.enter();
             let mut guard = match store.lock() {
                 Ok(guard) => guard,

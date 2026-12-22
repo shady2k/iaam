@@ -13306,11 +13306,12 @@ pub struct ControlCheckDto {
     /// rows do. Absent for `not_checked`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta: Option<String>,
-    /// Why nothing was compared, for `not_checked`. Currently only
-    /// `opening_balance_not_stated`: a closing balance is checked as the opening
-    /// balance plus what the rows move, and the journal's own balance is
-    /// deliberately not substituted — the batch would then be checked against
-    /// facts that are not in it.
+    /// Why nothing was compared, for `not_checked`: `opening_balance_not_stated`
+    /// (a closing balance is checked as the opening balance plus what the rows
+    /// move, and the journal's own balance is deliberately not substituted) or
+    /// `accrued_interest_unknown` (a bond trade in this account and currency
+    /// omitted accrued coupon interest, so cash movements cannot be compared
+    /// reliably).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

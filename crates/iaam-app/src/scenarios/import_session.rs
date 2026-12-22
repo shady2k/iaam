@@ -29,6 +29,7 @@ use iaam_core::batch::{
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
 use iaam_core::event::correction::resolve;
 use iaam_core::event::kind::EventKind;
+use iaam_core::event::leg::LegKind;
 use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash, RuleSettlement};
 use iaam_core::event::source_row::{RefusedRow, RowName, SourceRowKey};
 use iaam_core::event::{Confidence, Event, Relation};
@@ -37,6 +38,7 @@ use iaam_core::ids::{
     PrincipalId, SourceId,
 };
 use iaam_core::money::{CurrencyCode, Money, PostedMinor};
+use iaam_core::projection::balances::unprojected_bond_accrued_interest;
 use iaam_core::reconciliation::Dimension;
 use iaam_core::reconciliation::claim::{AssertionPeriod, BalancePoint, ControlClaim};
 use iaam_ingest::classification::{
@@ -4975,6 +4977,7 @@ fn assemble_plan_inner(
         transfer_statements,
         classification_rules,
         journal,
+        instrument_kinds,
     } = reads;
     let contents = SessionContents {
         session: session_view,
@@ -5089,6 +5092,8 @@ fn assemble_plan_inner(
 
     let mut facts = Vec::new();
     let mut duplicates = Vec::new();
+    let mut unprojected_cash: BTreeSet<(AccountId, CurrencyCode)> = BTreeSet::new();
+    let mut unprojected_rows: BTreeSet<u32> = BTreeSet::new();
     // Rows the journal holds no key for and whose shape it already holds. They
     // are in `facts` as well, because the commit appends them; this list is
     // what the owner reads before deciding whether it should. See
@@ -5132,6 +5137,16 @@ fn assemble_plan_inner(
         };
         match candidate {
             Ok(event) => {
+                if unprojected_bond_accrued_interest(event, &instrument_kinds).is_some() {
+                    unprojected_rows.insert(read.row);
+                    for leg in &event.legs {
+                        if leg.kind == LegKind::Cash
+                            && let Some(money) = leg.cash_effect()
+                        {
+                            unprojected_cash.insert((leg.account, money.currency()));
+                        }
+                    }
+                }
                 let fact = planned_fact(read, event);
                 if recorded.holds(event) {
                     reconciliation.push(RowReconciliation {
@@ -5260,10 +5275,17 @@ fn assemble_plan_inner(
         .collect();
     let cross_source_matching = transfer_pairing::propose(&legs);
 
+    let fact_movements = movements_excluding(&facts, &unprojected_rows);
+    let duplicate_movements = movements_excluding(&duplicates, &unprojected_rows);
+    let compared_movements: Vec<BatchMovement> = fact_movements
+        .iter()
+        .chain(duplicate_movements.iter())
+        .copied()
+        .collect();
     let commit_delta = CommitDelta {
         fact_origins: fact_origins(principal.owner, &contents.session, &facts),
-        fact_totals: batch_totals(&facts)?,
-        duplicate_totals: batch_totals(&duplicates)?,
+        fact_totals: batch::total(&fact_movements).map_err(AppError::BatchTotal)?,
+        duplicate_totals: batch::total(&duplicate_movements).map_err(AppError::BatchTotal)?,
         facts,
         reconciliation,
         duplicates,
@@ -5278,16 +5300,10 @@ fn assemble_plan_inner(
     // ordinary shape of a monthly export.
     let stated: Vec<ControlSection> = contents.control_figures.clone();
     let control_reconciliation = ControlReconciliation {
-        comparisons: batch::compare(
+        comparisons: batch::compare_with_unprojected(
             &stated,
-            &movements(
-                &commit_delta
-                    .facts
-                    .iter()
-                    .chain(commit_delta.duplicates.iter())
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            ),
+            &compared_movements,
+            &unprojected_cash,
         )
         .map_err(AppError::BatchTotal)?,
     };
@@ -5903,22 +5919,6 @@ fn fact_origins(
         .collect()
 }
 
-/// What a list of planned facts comes to, per account and currency.
-///
-/// The fold itself is [`iaam_core::batch::total`]: summing money is arithmetic,
-/// and the architecture guard refuses it here (§3.1, §13). What this function
-/// decides is what counts as a movement, which the core deliberately leaves to
-/// its caller.
-///
-/// A fact whose cash effect on its own account is zero is left out. Its
-/// `currency` is a placeholder — [`planned_fact`] labels a zero `RUB` where the
-/// event moves no cash on that account, because the published shape has no room
-/// for «no cash» — and folding it would open a rouble total on an account that
-/// has never held roubles, and count a row against a currency it never named.
-fn batch_totals(facts: &[PlannedFact]) -> Result<Vec<BatchTotal>, AppError> {
-    batch::total(&movements(facts)).map_err(AppError::BatchTotal)
-}
-
 /// The cash movements a list of planned facts is, in the core's own vocabulary.
 ///
 /// Written once and used by both the totals and the control comparison, because
@@ -5926,15 +5926,22 @@ fn batch_totals(facts: &[PlannedFact]) -> Result<Vec<BatchTotal>, AppError> {
 /// from exactly what is passed here, and a second selection beside this one
 /// could come to fold a row this one drops.
 ///
+/// A fact whose cash effect on its own account is zero is left out. Its
+/// `currency` is a placeholder — [`planned_fact`] labels a zero `RUB` where the
+/// event moves no cash on that account, because the published shape has no room
+/// for «no cash» — and folding it would open a rouble total on an account that
+/// has never held roubles, and count a row against a currency it never named.
+///
 /// The date travels with the movement, and that is iaam-mnv0: it is what lets
-/// [`batch::compare`] ask whether the rows it folded are the rows the source's
-/// figures are about. It is [`PlannedFact::date`], the day the fact will be
-/// posted on, because that is the day a statement's period is printed in terms
-/// of; `None` where the row states none, which no interval places either way.
-fn movements(facts: &[PlannedFact]) -> Vec<BatchMovement> {
+/// [`batch::compare_with_unprojected`] ask whether the rows it folded are the
+/// rows the source's figures are about. It is [`PlannedFact::date`], the day the
+/// fact will be posted on, because that is the day a statement's period is
+/// printed in terms of; `None` where the row states none, which no interval
+/// places either way.
+fn movements_excluding(facts: &[PlannedFact], excluded_rows: &BTreeSet<u32>) -> Vec<BatchMovement> {
     facts
         .iter()
-        .filter(|fact| fact.amount_minor != 0)
+        .filter(|fact| fact.amount_minor != 0 && !excluded_rows.contains(&fact.row))
         .map(|fact| BatchMovement {
             account: fact.account,
             amount: Money::new(PostedMinor::new(fact.amount_minor), fact.currency),

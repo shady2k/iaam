@@ -453,6 +453,25 @@ pub fn structural_rejection(event: &Event, field: &'static str) -> Option<Reject
     })
 }
 
+pub(crate) fn load_instrument_kind(
+    tx: &mut dyn StoreTx,
+    instrument: iaam_core::ids::InstrumentId,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        iaam_core::ids::InstrumentId,
+        Option<InstrumentKind>,
+    >,
+) -> Result<Option<InstrumentKind>, AppError> {
+    match instrument_kinds.entry(instrument) {
+        std::collections::btree_map::Entry::Occupied(entry) => Ok(*entry.get()),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let loaded = tx
+                .instrument(instrument)?
+                .and_then(|view| view.kind.as_deref().and_then(InstrumentKind::from_code));
+            Ok(*entry.insert(loaded))
+        }
+    }
+}
+
 /// Quarantine new non-authoritative bond trades whose accrued interest is unknown.
 ///
 /// T-Invest API orders carry an authoritative broker `payment` (which already
@@ -484,15 +503,7 @@ pub(crate) fn missing_bond_accrued_interest_quarantine(
     else {
         return Ok(None);
     };
-    let kind = match instrument_kinds.entry(instrument) {
-        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            let loaded = tx
-                .instrument(instrument)?
-                .and_then(|view| view.kind.as_deref().and_then(InstrumentKind::from_code));
-            *entry.insert(loaded)
-        }
-    };
+    let kind = load_instrument_kind(tx, instrument, instrument_kinds)?;
     if kind != Some(InstrumentKind::Bond) {
         return Ok(None);
     }

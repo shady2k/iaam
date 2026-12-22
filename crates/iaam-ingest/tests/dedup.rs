@@ -1530,30 +1530,51 @@ fn a_legacy_trade_without_accrued_interest_matches_when_repeat_states_explicit_z
     )
     .unwrap()
     .event;
-    let known_from = |event: &iaam_core::event::Event| KnownRecord {
-        event: event.id,
-        source: event.provenance.source(),
-        account: event.account,
-        source_operation_id: event.provenance.source_operation_id().map(str::to_owned),
-        idempotency_key: event.idempotency_key.clone(),
-        fingerprint: event.provenance.raw_hash().clone(),
-        fact: Some(RecordedFact::of(event)),
-        document: None,
-        sheet: None,
-        row: None,
+    let known_from = |event: &iaam_core::event::Event,
+                      kind: Option<iaam_core::instrument::InstrumentKind>| {
+        KnownRecord {
+            event: event.id,
+            source: event.provenance.source(),
+            account: event.account,
+            source_operation_id: event.provenance.source_operation_id().map(str::to_owned),
+            idempotency_key: event.idempotency_key.clone(),
+            fingerprint: event.provenance.raw_hash().clone(),
+            fact: Some(RecordedFact::of_with_instrument_kind(event, kind)),
+            document: None,
+            sheet: None,
+            row: None,
+        }
     };
 
     let cases = [
         (
-            "none recorded, explicit zero repeat matches recorded fact",
+            "none recorded for untyped instrument, explicit zero repeat matches recorded fact",
             &recorded_none,
+            None,
             trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
             DedupRule::KeyMatchRecordedFact,
             false,
         ),
         (
+            "none recorded for share, explicit zero repeat matches recorded fact",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
+            DedupRule::KeyMatchRecordedFact,
+            false,
+        ),
+        (
+            "none recorded for bond, explicit zero repeat conflicts so unknown NKD can be refined",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Bond),
+            trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+        (
             "none recorded, non-zero accrued repeat conflicts",
             &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
             trade(instrument, 10_000, Some(500), CurrencyCode::Rub),
             DedupRule::SameIdentityChangedContent,
             true,
@@ -1561,6 +1582,7 @@ fn a_legacy_trade_without_accrued_interest_matches_when_repeat_states_explicit_z
         (
             "none recorded, changed instrument with zero accrued conflicts",
             &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
             trade(other_instrument, 10_000, Some(0), CurrencyCode::Rub),
             DedupRule::SameIdentityChangedContent,
             true,
@@ -1568,6 +1590,7 @@ fn a_legacy_trade_without_accrued_interest_matches_when_repeat_states_explicit_z
         (
             "none recorded, changed currency with zero accrued conflicts",
             &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
             trade(instrument, 10_000, Some(0), CurrencyCode::Usd),
             DedupRule::SameIdentityChangedContent,
             true,
@@ -1575,18 +1598,19 @@ fn a_legacy_trade_without_accrued_interest_matches_when_repeat_states_explicit_z
         (
             "explicit zero recorded, absent repeat conflicts",
             &recorded_zero,
+            Some(iaam_core::instrument::InstrumentKind::Share),
             trade(instrument, 10_000, None, CurrencyCode::Rub),
             DedupRule::SameIdentityChangedContent,
             true,
         ),
     ];
 
-    for (label, recorded, fresh_op, expected_rule, expect_conflict) in cases {
+    for (label, recorded, kind, fresh_op, expected_rule, expect_conflict) in cases {
         let fresh_event = normalize(&fresh_op, &normalization).unwrap().event;
         let (decision, rule) = assess_operation(
             &fresh_op,
             &context,
-            &[known_from(recorded)],
+            &[known_from(recorded, kind)],
             Some(&fresh_event),
         );
         assert_eq!(rule, expected_rule, "{label}");

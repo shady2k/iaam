@@ -753,8 +753,13 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         .chain(std::iter::once(to))
         .max()
         .unwrap_or(to);
+    let mut instrument_kinds = std::collections::BTreeMap::new();
     let mut journal_read = SyncJournal::new(tx.load_events_through(owner, journal_bound)?);
-    let mut known = known_records(journal_read.through(journal_bound));
+    let mut known = known_records_with_kinds(
+        tx,
+        journal_read.through(journal_bound),
+        &mut instrument_kinds,
+    )?;
     let (mut operation_ids, mut idempotency_keys) = (BTreeSet::new(), BTreeSet::new());
     let mut repeated_keys = HashSet::new();
     let keys = accepted
@@ -826,21 +831,23 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             )?
         };
     // Extra hits for order membership do not participate in ordinary dedup.
-    known.extend(
-        later
-            .iter()
-            .filter(|event| {
-                event.provenance.source_operation_id().is_some_and(|key| {
-                    event.provenance.source() == channel.source
-                        && (identity_scope != IdentityScope::Account || event.account == account)
-                        && operation_ids.contains(key)
-                }) || event
-                    .idempotency_key
-                    .as_deref()
-                    .is_some_and(|key| idempotency_keys.contains(key))
-            })
-            .map(|event| known_record(event, event.id)),
-    );
+    for event in later.iter().filter(|event| {
+        event.provenance.source_operation_id().is_some_and(|key| {
+            event.provenance.source() == channel.source
+                && (identity_scope != IdentityScope::Account || event.account == account)
+                && operation_ids.contains(key)
+        }) || event
+            .idempotency_key
+            .as_deref()
+            .is_some_and(|key| idempotency_keys.contains(key))
+    }) {
+        known.push(known_record_with_kinds(
+            tx,
+            event,
+            event.id,
+            &mut instrument_kinds,
+        )?);
+    }
 
     // The binding is rechecked for the same reason. A number another request
     // bound while this sync was on the network is not the number this sync
@@ -984,7 +991,6 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         Vec::new()
     };
     let mut deferred = Vec::new();
-    let mut instrument_kinds = std::collections::BTreeMap::new();
     for (row_index, operation) in accepted.into_iter().enumerate() {
         let context = DocumentContext {
             account: operation.account,
@@ -1199,7 +1205,12 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                 event.kind,
                 iaam_core::event::kind::EventKind::SecuritiesTransferOut { .. }
             ) {
-                assessments.push(known_record(&event, event.id));
+                assessments.push(known_record_with_kinds(
+                    tx,
+                    &event,
+                    event.id,
+                    &mut instrument_kinds,
+                )?);
             }
             deferred.push((row_index, operation, event, possible_duplicate, rule));
             continue;
@@ -1284,7 +1295,12 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             &mut possible_duplicates,
         );
         if let Some(event_id) = event_id_from_verdict(&verdict) {
-            known.push(known_record(&event, event_id));
+            known.push(known_record_with_kinds(
+                tx,
+                &event,
+                event_id,
+                &mut instrument_kinds,
+            )?);
         }
         recorded.push(verdict);
     }
@@ -1405,10 +1421,12 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                         broker_api_source: Some(channel.source),
                         identity_scope,
                     };
+                    let prior_record =
+                        known_record_with_kinds(tx, prior, *existing, &mut instrument_kinds)?;
                     let (decision, rule) = dedup::assess_operation(
                         &operation,
                         &context,
-                        &[known_record(prior, *existing)],
+                        &[prior_record],
                         Some(&event),
                     );
                     trace_dedup_decision(
@@ -1457,7 +1475,12 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                 &mut possible_duplicates,
             );
             if let Some(event_id) = event_id_from_verdict(&verdict) {
-                known.push(known_record(&event, event_id));
+                known.push(known_record_with_kinds(
+                    tx,
+                    &event,
+                    event_id,
+                    &mut instrument_kinds,
+                )?);
             }
             recorded.push(verdict);
         }
@@ -1799,7 +1822,12 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             _ => verdict,
         };
         if let Some(event_id) = event_id_from_verdict(&verdict) {
-            known.push(known_record(&event, event_id));
+            known.push(known_record_with_kinds(
+                tx,
+                &event,
+                event_id,
+                &mut instrument_kinds,
+            )?);
         }
         recorded.push(verdict);
     }
@@ -2052,7 +2080,12 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             assertions += 1;
         }
         if let Some(event_id) = event_id_from_verdict(&verdict) {
-            known.push(known_record(&event, event_id));
+            known.push(known_record_with_kinds(
+                tx,
+                &event,
+                event_id,
+                &mut instrument_kinds,
+            )?);
         }
         recorded.push(verdict);
     }
@@ -3123,6 +3156,46 @@ fn known_records(events: &[Event]) -> Vec<KnownRecord> {
         .map(|event| known_record(event, event.id))
         .collect()
 }
+
+fn known_records_with_kinds(
+    tx: &mut dyn StoreTx,
+    events: &[Event],
+    instrument_kinds: &mut std::collections::BTreeMap<
+        InstrumentId,
+        Option<iaam_core::instrument::InstrumentKind>,
+    >,
+) -> Result<Vec<KnownRecord>, AppError> {
+    events
+        .iter()
+        .map(|event| known_record_with_kinds(tx, event, event.id, instrument_kinds))
+        .collect()
+}
+
+fn known_record_with_kinds(
+    tx: &mut dyn StoreTx,
+    event: &Event,
+    event_id: EventId,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        InstrumentId,
+        Option<iaam_core::instrument::InstrumentKind>,
+    >,
+) -> Result<KnownRecord, AppError> {
+    let instrument_kind = match event.kind {
+        iaam_core::event::kind::EventKind::Trade {
+            instrument,
+            accrued_interest: None,
+            ..
+        } => crate::scenarios::ingest::load_instrument_kind(tx, instrument, instrument_kinds)?,
+        _ => None,
+    };
+    let mut record = known_record(event, event_id);
+    record.fact = Some(RecordedFact::of_with_instrument_kind(
+        event,
+        instrument_kind,
+    ));
+    Ok(record)
+}
+
 fn known_record(event: &Event, event_id: EventId) -> KnownRecord {
     let row = event.provenance.row();
     KnownRecord {

@@ -23,7 +23,7 @@
 //! independent confirmation of anything; it is the arithmetic check that a
 //! transcription is faithful, and no more.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use time::Date;
 
@@ -253,6 +253,10 @@ pub enum NoCounterpart {
     /// against facts that are not in it, and this check exists to say whether
     /// the batch is a faithful reading of its document.
     OpeningBalanceNotStated,
+    /// A bond trade in this account and currency omitted accrued coupon
+    /// interest, so the batch cannot derive a reliable cash movement for
+    /// comparison against the source's control figures.
+    AccruedInterestUnknown,
 }
 
 impl NoCounterpart {
@@ -260,6 +264,7 @@ impl NoCounterpart {
     pub const fn code(self) -> &'static str {
         match self {
             Self::OpeningBalanceNotStated => "opening_balance_not_stated",
+            Self::AccruedInterestUnknown => "accrued_interest_unknown",
         }
     }
 }
@@ -443,6 +448,17 @@ pub fn compare(
     sections: &[ControlSection],
     movements: &[BatchMovement],
 ) -> Result<Vec<ControlComparison>, MoneyError> {
+    compare_with_unprojected(sections, movements, &BTreeSet::new())
+}
+
+/// Check every stated control section against the batch's totals, refusing
+/// comparisons on `(account, currency)` pairs whose cash movements cannot be
+/// reconstructed reliably (for example a bond trade with absent accrued interest).
+pub fn compare_with_unprojected(
+    sections: &[ControlSection],
+    movements: &[BatchMovement],
+    unprojected_cash: &BTreeSet<(AccountId, CurrencyCode)>,
+) -> Result<Vec<ControlComparison>, MoneyError> {
     let totals = total(movements)?;
     let mut keys: BTreeMap<(AccountId, CurrencyCode), ()> = BTreeMap::new();
     for total in &totals {
@@ -470,7 +486,7 @@ pub fn compare(
                     net: PostedMinor::new(0),
                 });
             let checks = match stated {
-                Some(section) => checks_for(&section, &observed)?,
+                Some(section) => checks_for(&section, &observed, unprojected_cash)?,
                 None => Vec::new(),
             };
             Ok(ControlComparison {
@@ -520,7 +536,25 @@ fn fit_of(section: &ControlSection, movements: &[BatchMovement]) -> IntervalFit 
 fn checks_for(
     section: &ControlSection,
     observed: &BatchTotal,
+    unprojected_cash: &BTreeSet<(AccountId, CurrencyCode)>,
 ) -> Result<Vec<ControlCheck>, MoneyError> {
+    if unprojected_cash.contains(&(section.account, section.currency)) {
+        let mut checks = Vec::new();
+        for (figure, claimed) in [
+            (ControlFigure::DebitTurnover, section.debit_turnover),
+            (ControlFigure::CreditTurnover, section.credit_turnover),
+            (ControlFigure::ClosingBalance, section.closing),
+        ] {
+            if let Some(claimed) = claimed {
+                checks.push(ControlCheck::NotChecked {
+                    figure,
+                    claimed,
+                    reason: NoCounterpart::AccruedInterestUnknown,
+                });
+            }
+        }
+        return Ok(checks);
+    }
     let currency = section.currency;
     let mut checks = Vec::new();
     if let Some(claimed) = section.debit_turnover {
@@ -1098,5 +1132,64 @@ mod tests {
         };
         let compared = compare(&[stated], &[moved(main, rub(1_000))]).unwrap();
         assert!(compared[0].checks[0].is_mismatch());
+    }
+
+    #[test]
+    fn unprojected_cash_marks_only_the_affected_account_and_currency_not_checked() {
+        let main = account(1);
+        let rub_section = ControlSection {
+            opening: Some(minor(0)),
+            closing: Some(minor(399_500)),
+            debit_turnover: Some(minor(500_000)),
+            credit_turnover: Some(minor(100_500)),
+            ..section(main)
+        };
+        let usd_section = ControlSection {
+            currency: CurrencyCode::Usd,
+            opening: Some(minor(0)),
+            closing: Some(minor(10_000)),
+            debit_turnover: Some(minor(10_000)),
+            credit_turnover: Some(minor(0)),
+            ..section(main)
+        };
+        let unprojected = BTreeSet::from([(main, CurrencyCode::Rub)]);
+        let compared = compare_with_unprojected(
+            &[rub_section, usd_section],
+            &[moved(main, rub(500_000)), moved(main, usd(10_000))],
+            &unprojected,
+        )
+        .unwrap();
+
+        let rub_cmp = compared
+            .iter()
+            .find(|cmp| cmp.currency == CurrencyCode::Rub)
+            .unwrap();
+        assert_eq!(rub_cmp.checks.len(), 3);
+        for check in &rub_cmp.checks {
+            assert_eq!(
+                check,
+                &ControlCheck::NotChecked {
+                    figure: check.figure(),
+                    claimed: match check.figure() {
+                        ControlFigure::DebitTurnover => minor(500_000),
+                        ControlFigure::CreditTurnover => minor(100_500),
+                        ControlFigure::ClosingBalance => minor(399_500),
+                    },
+                    reason: NoCounterpart::AccruedInterestUnknown,
+                }
+            );
+            assert!(!check.is_mismatch());
+        }
+
+        let usd_cmp = compared
+            .iter()
+            .find(|cmp| cmp.currency == CurrencyCode::Usd)
+            .unwrap();
+        assert!(
+            usd_cmp
+                .checks
+                .iter()
+                .all(|check| matches!(check, ControlCheck::Matched { .. }))
+        );
     }
 }

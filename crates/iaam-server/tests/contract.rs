@@ -41529,9 +41529,9 @@ async fn import_session_quarantining_bond_trade_without_accrued_interest_records
                 "account": account.inner(),
                 "currency": "RUB",
                 "opening": "0.00",
-                "closing": "4000.00",
+                "closing": "3995.00",
                 "debit_turnover": "5000.00",
-                "credit_turnover": "1000.00",
+                "credit_turnover": "1005.00",
             }],
         }),
     )
@@ -41539,6 +41539,27 @@ async fn import_session_quarantining_bond_trade_without_accrued_interest_records
 
     let plan = assessment_of(&harness, &session).await;
     assert_eq!(plan["readiness"], "ready", "{plan}");
+    assert_eq!(
+        plan["control_reconciliation"]["mismatched_figures"], 0,
+        "{plan}"
+    );
+    assert_eq!(
+        plan["control_reconciliation"]["rows_outside_interval"], 0,
+        "{plan}"
+    );
+    let comparison = &plan["control_reconciliation"]["comparisons"][0];
+    assert_eq!(comparison["observed"]["row_count"], 1, "{plan}");
+    assert_eq!(comparison["observed"]["debit"], "5000.00", "{plan}");
+    assert_eq!(comparison["observed"]["credit"], "0.00", "{plan}");
+    assert_eq!(comparison["observed"]["net"], "5000.00", "{plan}");
+    let checks = comparison["checks"].as_array().expect("control checks");
+    assert_eq!(checks.len(), 3, "{plan}");
+    for check in checks {
+        assert_eq!(check["outcome"], "not_checked", "{check}");
+        assert_eq!(check["reason"], "accrued_interest_unknown", "{check}");
+        assert!(check.get("observed").is_none(), "{check}");
+        assert!(check.get("delta").is_none(), "{check}");
+    }
 
     let (status, committed) = call(
         &harness.router,

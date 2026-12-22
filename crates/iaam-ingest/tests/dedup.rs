@@ -1471,3 +1471,153 @@ fn a_recorded_fill_states_its_commission_apart_from_the_order_split() {
     };
     assert_eq!(compare(&recorded, &buy), None);
 }
+
+#[test]
+fn a_legacy_trade_without_accrued_interest_matches_when_repeat_states_explicit_zero() {
+    use iaam_core::event::provenance::ParserVersion;
+    use iaam_core::ids::{InstrumentId, OwnerId};
+    use iaam_core::numeric::decimal::Dec;
+    use iaam_ingest::dedup::{DedupRule, RecordedFact, assess_operation};
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let other_instrument = InstrumentId::new_random();
+    let context = from_stream(account);
+    let normalization = NormalizationContext {
+        owner: OwnerId::new_random(),
+        source: context.broker_api_source.unwrap(),
+        parser_version: ParserVersion("finam-api/1".to_owned()),
+    };
+    let day = date!(2026 - 03 - 15);
+    let trade = |instrument, gross_minor, accrued_interest_minor, currency| SubmittedOperation {
+        account,
+        kind: OperationKind::Buy {
+            instrument,
+            custody: None,
+            quantity: Dec::new(rust_decimal::Decimal::from(1)),
+            gross_minor,
+            fee_minor: None,
+            basis_fee: None,
+            accrued_interest_minor,
+            currency,
+        },
+        dates: OperationDates {
+            trade: Some(day),
+            ..OperationDates::default()
+        },
+        source_time: None,
+        idempotency_key: Some("trade:finam-1".to_owned()),
+        source_operation_id: Some("trade:finam-1".to_owned()),
+        source_position_id: None,
+        source_category: None,
+        owner_category: None,
+        source_code: None,
+        source_kind: Some("BUY".to_owned()),
+        description: None,
+        counterparty: None,
+    };
+
+    let recorded_none = normalize(
+        &trade(instrument, 10_000, None, CurrencyCode::Rub),
+        &normalization,
+    )
+    .unwrap()
+    .event;
+    let recorded_zero = normalize(
+        &trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
+        &normalization,
+    )
+    .unwrap()
+    .event;
+    let known_from = |event: &iaam_core::event::Event,
+                      kind: Option<iaam_core::instrument::InstrumentKind>| {
+        KnownRecord {
+            event: event.id,
+            source: event.provenance.source(),
+            account: event.account,
+            source_operation_id: event.provenance.source_operation_id().map(str::to_owned),
+            idempotency_key: event.idempotency_key.clone(),
+            fingerprint: event.provenance.raw_hash().clone(),
+            fact: Some(RecordedFact::of_with_instrument_kind(event, kind)),
+            document: None,
+            sheet: None,
+            row: None,
+        }
+    };
+
+    let cases = [
+        (
+            "none recorded for untyped instrument, explicit zero repeat matches recorded fact",
+            &recorded_none,
+            None,
+            trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
+            DedupRule::KeyMatchRecordedFact,
+            false,
+        ),
+        (
+            "none recorded for share, explicit zero repeat matches recorded fact",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
+            DedupRule::KeyMatchRecordedFact,
+            false,
+        ),
+        (
+            "none recorded for bond, explicit zero repeat conflicts so unknown NKD can be refined",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Bond),
+            trade(instrument, 10_000, Some(0), CurrencyCode::Rub),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+        (
+            "none recorded, non-zero accrued repeat conflicts",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(instrument, 10_000, Some(500), CurrencyCode::Rub),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+        (
+            "none recorded, changed instrument with zero accrued conflicts",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(other_instrument, 10_000, Some(0), CurrencyCode::Rub),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+        (
+            "none recorded, changed currency with zero accrued conflicts",
+            &recorded_none,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(instrument, 10_000, Some(0), CurrencyCode::Usd),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+        (
+            "explicit zero recorded, absent repeat conflicts",
+            &recorded_zero,
+            Some(iaam_core::instrument::InstrumentKind::Share),
+            trade(instrument, 10_000, None, CurrencyCode::Rub),
+            DedupRule::SameIdentityChangedContent,
+            true,
+        ),
+    ];
+
+    for (label, recorded, kind, fresh_op, expected_rule, expect_conflict) in cases {
+        let fresh_event = normalize(&fresh_op, &normalization).unwrap().event;
+        let (decision, rule) = assess_operation(
+            &fresh_op,
+            &context,
+            &[known_from(recorded, kind)],
+            Some(&fresh_event),
+        );
+        assert_eq!(rule, expected_rule, "{label}");
+        assert_eq!(
+            matches!(decision, DedupDecision::Conflict { .. }),
+            expect_conflict,
+            "{label}: {decision:?}"
+        );
+    }
+}

@@ -1283,6 +1283,12 @@ fn import_plan_reads_of(
         journal: store
             .load_events_through(owner, time::Date::MAX)
             .map_err(store_error)?,
+        instrument_kinds: store
+            .list_instruments()
+            .map_err(store_error)?
+            .into_iter()
+            .filter_map(|record| record.kind.map(|kind| (record.id, kind)))
+            .collect(),
     }))
 }
 

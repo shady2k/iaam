@@ -1119,7 +1119,9 @@ async fn execution_to_submitted(
     }
     // ALX-2965: the published `accrued_interest` is the trade's whole interest.
     // It is posted as one amount, never multiplied by the size.
-    let accrued_interest_minor = match trade.accrued_interest.filter(|accrued| !accrued.is_zero()) {
+    // Explicit zero stays `Some(0)` (docs/irreversible-core.md); only absence is `None`.
+    let accrued_interest_minor = match trade.accrued_interest {
+        Some(accrued) if accrued.is_zero() => Some(0),
         Some(accrued) if accrued.is_positive() => Some(
             CalcMoney::new(accrued, currency)
                 .rounded_minor()
@@ -1213,20 +1215,21 @@ async fn trade_operation(
     // recorded settlement is built as the gross plus the accrued
     // interest. Keeping both would guess the equation between them, so
     // the trade waits in quarantine until the relationship is
-    // established. A zero interest carries nothing to relate, and a trade
-    // without the field never did.
-    if let Some(accrued) = operation
-        .accrued_interest
-        .filter(|accrued| !accrued.is_zero())
-    {
-        return Err(row_unparsable(format!(
-            "trade carries accrued interest {}: whether Finam's change_original already \
-             contains it is an unestablished relationship, and recording both could count \
-             it twice — establish the relationship between change_original and accrued \
-             interest before importing this trade",
-            accrued.inner()
-        )));
-    }
+    // established. Explicit zero stays `Some(0)` (docs/irreversible-core.md),
+    // and an absent field stays `None`.
+    let accrued_interest_minor = match operation.accrued_interest {
+        Some(accrued) if accrued.is_zero() => Some(0),
+        Some(accrued) => {
+            return Err(row_unparsable(format!(
+                "trade carries accrued interest {}: whether Finam's change_original already \
+                 contains it is an unestablished relationship, and recording both could count \
+                 it twice — establish the relationship between change_original and accrued \
+                 interest before importing this trade",
+                accrued.inner()
+            )));
+        }
+        None => None,
+    };
     // The gross is the money Finam itself states for the trade:
     // `change_original`, the change in the instrument's own currency.
     // Computing a gross from the price would have to assume the price's
@@ -1244,9 +1247,8 @@ async fn trade_operation(
     // this channel could not record anyway spends no asset read.
     let instrument = symbols.required(&operation).await?;
     // The commission arrives as its own COMMISSION/FEE row and becomes a Fee;
-    // a fee inside the trade as well would charge the account twice. The
-    // interest-bearing trades were refused above, so the recorded fact
-    // carries no accrued interest of its own.
+    // a fee inside the trade as well would charge the account twice. Non-zero
+    // accrued interest was refused above; explicit zero stays `Some(0)`.
     let operation_kind = if buy {
         OperationKind::Buy {
             instrument,
@@ -1256,7 +1258,7 @@ async fn trade_operation(
             gross_minor,
             fee_minor: None,
             basis_fee: None,
-            accrued_interest_minor: None,
+            accrued_interest_minor,
             currency,
         }
     } else {
@@ -1267,7 +1269,7 @@ async fn trade_operation(
             gross_minor,
             fee_minor: None,
             basis_fee: None,
-            accrued_interest_minor: None,
+            accrued_interest_minor,
             currency,
         }
     };
@@ -2548,8 +2550,9 @@ mod tests {
         };
         assert_eq!(*gross_minor, 985_000, "9_850.00 RUB in minor units");
         assert_eq!(
-            *accrued_interest_minor, None,
-            "zero interest is no interest to record"
+            *accrued_interest_minor,
+            Some(0),
+            "explicit zero interest is preserved as Some(0)"
         );
     }
 
@@ -2783,6 +2786,78 @@ mod tests {
         assert_eq!(*gross_minor, 20_200);
         assert_eq!(*accrued_interest_minor, None);
         assert_eq!(parsed.accepted[1].source_kind.as_deref(), Some("SELL"));
+    }
+
+    #[tokio::test]
+    async fn executions_from_trades_preserve_explicit_zero_accrued_interest() {
+        const SELL_ID: &str = "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e";
+        let trades = json!({
+            "trades": [
+                {
+                    "tradeId": BUY_ID,
+                    "timestamp": "2025-06-12T10:00:00Z",
+                    "symbol": SYMBOL,
+                    "side": "SIDE_BUY",
+                    "size": { "value": "1" },
+                    "price": { "value": "100.00" },
+                    "accruedInterest": { "value": "0" },
+                    "currency": "RUB",
+                },
+                {
+                    "tradeId": SELL_ID,
+                    "timestamp": "2025-06-13T10:00:00Z",
+                    "symbol": SYMBOL,
+                    "side": "SIDE_SELL",
+                    "size": { "value": "1" },
+                    "price": { "value": "101.00" },
+                    "currency": "RUB",
+                },
+            ],
+        })
+        .to_string();
+        let channel = channel(
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(r#"{"transactions":[]}"#),
+                    page(&trades),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
+            directory(&[ISIN]).await.0,
+        );
+
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                account().inner().to_string().as_str(),
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("the trades are parsed");
+
+        assert!(parsed.quarantined.is_empty(), "{:?}", parsed.quarantined);
+        assert_eq!(parsed.accepted.len(), 2, "{:?}", parsed.accepted);
+        let OperationKind::Buy {
+            accrued_interest_minor: buy_accrued,
+            ..
+        } = &parsed.accepted[0].kind
+        else {
+            panic!("expected buy");
+        };
+        let OperationKind::Sell {
+            accrued_interest_minor: sell_accrued,
+            ..
+        } = &parsed.accepted[1].kind
+        else {
+            panic!("expected sell");
+        };
+        assert_eq!(*buy_accrued, Some(0), "explicit zero stays Some(0)");
+        assert_eq!(*sell_accrued, None, "absent field stays None");
     }
 
     /// Finam omits `trade_id` on some executions. Such a row must still become

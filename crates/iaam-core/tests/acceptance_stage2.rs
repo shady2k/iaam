@@ -281,6 +281,7 @@ fn the_stage_two_question_is_answered_step_by_step() {
         contour: &scene.contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection = project(&events, &ctx).expect("projection");
     let perimeter = assess(&events, PerimeterPolicy::default()).expect("scope assessment");
@@ -337,6 +338,7 @@ fn a_wrong_figure_in_one_document_is_reported_as_a_discrepancy() {
         contour: &scene.contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection = project(&events, &ctx).expect("projection");
     let perimeter = assess(&events, PerimeterPolicy::default()).expect("scope assessment");

@@ -320,6 +320,7 @@ fn build_report(scenario: &Scenario<'_>) -> ReturnsReport {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let state = project(scenario.events, &context)
         .expect("bond log projection")
@@ -987,6 +988,7 @@ fn a_fund_without_a_bond_schedule_reports_payment_date_unknown() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let state = project(&events, &context)
         .expect("fund log projection")

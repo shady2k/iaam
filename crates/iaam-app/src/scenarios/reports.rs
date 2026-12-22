@@ -9,7 +9,7 @@ use iaam_core::event::correction::resolve;
 use iaam_core::event::kind::EventKind;
 use iaam_core::event::quantity::{self, QuantityCut};
 use iaam_core::ids::{AccountId, CategoryId, ImportSessionId, InstrumentId};
-use iaam_core::instrument::CurrencyRoles;
+use iaam_core::instrument::{CurrencyRoles, InstrumentKind};
 use iaam_core::money::{CurrencyCode, PerUnitAmount};
 use iaam_core::numeric::approx::SolverPolicy;
 use iaam_core::numeric::decimal::Dec;
@@ -823,9 +823,10 @@ pub async fn money_flow(
     // one `projection::project` folds — so there is no second answer here to
     // what the journal currently says (§4.8).
     let effective = resolve(&events).map_err(AppError::Correction)?;
+    let instrument_kinds = load_instrument_kinds(services).await?;
     let mut flow = MoneyFlow::new();
     for event in effective {
-        flow.apply(event, &definition, window, &categories)?;
+        flow.apply_with_kinds(event, &definition, window, &categories, &instrument_kinds)?;
     }
     // Paired here, from the same read that produced the rules the fold decided
     // with, and from what the fold actually referenced. The transport copies
@@ -1027,6 +1028,23 @@ pub async fn asset_snapshot(
     })
 }
 
+pub(super) async fn load_instrument_kinds(
+    services: &AppServices,
+) -> Result<BTreeMap<InstrumentId, InstrumentKind>, AppError> {
+    Ok(services
+        .directory
+        .list_instruments()
+        .await?
+        .into_iter()
+        .filter_map(|view| {
+            view.kind
+                .as_deref()
+                .and_then(InstrumentKind::from_code)
+                .map(|kind| (view.id, kind))
+        })
+        .collect())
+}
+
 /// The balances answer and its projection, from one set of facts.
 /// The core takes both quantity and accounting slices from these candidates;
 /// the accounting-only readers below take their own effective prefix.
@@ -1046,10 +1064,12 @@ async fn balances_with_prices(
         .load_events_through(principal.owner, Date::MAX)
         .await?;
     events.extend(held.through(Date::MAX));
+    let instrument_kinds = load_instrument_kinds(services).await?;
     let context = ProjectionContext {
         contour: &definition,
         rules: &RuleRegistry::with_defaults(),
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &instrument_kinds,
     };
     let state =
         project_for_returns_through(&events, &context, as_of).map_err(AppError::from_projection)?;
@@ -1072,7 +1092,11 @@ async fn balances_with_prices(
     // explains becomes `Excepted` rather than something the owner is sent to
     // fix. Plain `build` here would have told him to reconcile financing the
     // system deliberately does not reconstruct.
-    let ledger = ReconciliationLedger::build_with(&events, &perimeter.exceptions())?;
+    let ledger = ReconciliationLedger::build_with_kinds(
+        &events,
+        &perimeter.exceptions(),
+        &instrument_kinds,
+    )?;
     let period = AssertionPeriod::between(as_of, as_of).ok_or_else(|| AppError::Invalid {
         field: "period".into(),
         expected: "from no later than to".into(),
@@ -1164,10 +1188,16 @@ async fn balances_with_prices(
             expectation: expectations.get(&account).copied(),
         })
         .collect();
+    let unprojected_cash = balances
+        .unprojected_cash()
+        .filter(|failure| definition.contains(failure.account))
+        .copied()
+        .collect();
     Ok((
         BalancesReport {
             accounts: rows,
             negative_cash,
+            unprojected_cash,
             population,
         },
         state,
@@ -1204,6 +1234,7 @@ struct ReportInputs<'a> {
     schedules: &'a BTreeMap<InstrumentId, BondSchedule>,
     /// Observed accrued coupon interest per security, tied to the venue and trade date.
     accrued_observations: &'a BTreeMap<(InstrumentId, CoreVenue, Date), PerUnitAmount>,
+    instrument_kinds: &'a BTreeMap<InstrumentId, InstrumentKind>,
     knowledge_as_of: OffsetDateTime,
 }
 
@@ -1256,10 +1287,12 @@ pub async fn returns(
     projection_events.extend(held.through(Date::MAX));
 
     let rules = RuleRegistry::with_defaults();
+    let instrument_kinds = load_instrument_kinds(services).await?;
     let context = ProjectionContext {
         contour: &definition,
         rules: &rules,
         lot_rule: query.lot_rule,
+        instrument_kinds: &instrument_kinds,
     };
 
     let complete;
@@ -1366,6 +1399,7 @@ pub async fn returns(
             market_prices: &market_inputs.candidates,
             schedules: &market_inputs.schedules,
             accrued_observations: &market_inputs.accrued_observations,
+            instrument_kinds: &instrument_kinds,
             knowledge_as_of,
         },
         &definition,
@@ -1794,7 +1828,11 @@ fn report_from_state(
     reconciliation_events: &[iaam_core::event::Event],
 ) -> Result<ReturnsReport, AppError> {
     let perimeter = assess(reconciliation_events, PerimeterPolicy::default())?;
-    let ledger = ReconciliationLedger::build_with(reconciliation_events, &perimeter.exceptions())?;
+    let ledger = ReconciliationLedger::build_with_kinds(
+        reconciliation_events,
+        &perimeter.exceptions(),
+        inputs.instrument_kinds,
+    )?;
     let offer_book = offer_book_through(reconciliation_events, as_of)?;
 
     Ok(returns_report_with_bond_inputs(
@@ -2010,6 +2048,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let projection = project(&projection_events, &context)
             .unwrap_or_else(|error| panic!("projection: {error}"));
@@ -2022,6 +2061,7 @@ mod tests {
             lot_rule: LotRuleVersion(1),
             held: HeldScope::None,
         };
+        let empty_kinds = BTreeMap::new();
         let report = report_from_state(
             projection.state(),
             &query,
@@ -2030,6 +2070,7 @@ mod tests {
                 market_prices: &[],
                 schedules: &BTreeMap::new(),
                 accrued_observations: &BTreeMap::new(),
+                instrument_kinds: &empty_kinds,
                 knowledge_as_of: OffsetDateTime::UNIX_EPOCH,
             },
             &contour,

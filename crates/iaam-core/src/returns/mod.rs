@@ -35,6 +35,7 @@ use crate::numeric::approx::SolverPolicy;
 use crate::numeric::decimal::Dec;
 use crate::numeric::xirr::{DayCount, RateOutcome, SolverRefusal};
 use crate::perimeter::{PerimeterAssessment, PerimeterPolicy};
+use crate::projection::balances::UnprojectedCash;
 use crate::projection::lots::{BasisGap, LotKey, UnprojectedPosition};
 use crate::projection::offers::{OfferBook, unresolved_submissions};
 use crate::projection::ownership::Ownership;
@@ -88,6 +89,13 @@ pub enum NotComputable {
     /// The journal could not reconstruct a position's lot history.
     PositionNotProjected {
         account: AccountId,
+        instrument: InstrumentId,
+    },
+    /// Accrued coupon interest on a bond trade is unknown, so cash in this
+    /// account and currency cannot be computed.
+    AccruedInterestUnknown {
+        account: AccountId,
+        currency: CurrencyCode,
         instrument: InstrumentId,
     },
     /// No instrument price: the position value is unknown.
@@ -185,6 +193,8 @@ macro_rules! not_computable_vocabulary {
         $receiver! {
             PositionNotProjected => "position_not_projected":
                 "The position's lot history could not be reconstructed from the journal.",
+            AccruedInterestUnknown => "accrued_interest_unknown":
+                "Accrued coupon interest was not reported for a bond trade, so the cash movement and balance in that account and currency cannot be computed.",
             MissingPrice => "missing_price":
                 "There is no price for the instrument, so the position cannot be valued: a valuation as of the report date is needed.",
             MissingFxRate => "missing_fx_rate":
@@ -325,6 +335,12 @@ pub enum MaterialIssue {
         account: AccountId,
         instrument: InstrumentId,
     },
+    /// A bond trade omitted accrued interest, so cash in this account and currency is omitted.
+    CashNotProjected {
+        account: AccountId,
+        currency: CurrencyCode,
+        instrument: InstrumentId,
+    },
     /// The position was reconstructed without documented cost (§10.7).
     RestoredWithoutBasis { account: AccountId },
     /// The amortization allocation share was not derived, so the returned
@@ -447,6 +463,7 @@ impl MaterialIssue {
                 !matches!(reason, UnverifiableReason::HistoryStartsAfterSchedule)
             }
             Self::PositionNotProjected { .. }
+            | Self::CashNotProjected { .. }
             | Self::AccruedInterestMismatch { .. }
             | Self::RestoredWithoutBasis { .. }
             | Self::AmortisationAllocationUnknown { .. }
@@ -734,6 +751,8 @@ pub struct ReturnsReport {
     pub partial_terminal_value: Option<Computed<Dec>>,
     /// Positions whose lots could not be reconstructed from the journal.
     pub unprojected_positions: Vec<UnprojectedPosition>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    pub unprojected_cash: Vec<UnprojectedCash>,
     /// Received income grouped by economic kind and native currency over the
     /// account history. Unknown kinds remain explicit; no FX conversion is made.
     pub income_by_kind:
@@ -939,6 +958,8 @@ struct SelectedInputs<'a> {
     positions: Vec<SelectedPosition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unprojected_positions: Vec<&'a UnprojectedPosition>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unprojected_cash: Vec<&'a UnprojectedCash>,
     fx: SelectedFx<'a>,
     bond_schedules: &'a BTreeMap<InstrumentId, BondSchedule>,
     accrued_observations: &'a BTreeMap<(InstrumentId, Venue, Date), PerUnitAmount>,
@@ -1064,6 +1085,7 @@ fn inputs_hash_with_bond_inputs(
         cash,
         positions,
         unprojected_positions: unprojected_in_contour(state, request.contour).collect(),
+        unprojected_cash: unprojected_cash_in_contour(state, request.contour).collect(),
         fx: SelectedFx {
             source: request.fx.source(),
             rates,
@@ -1436,6 +1458,9 @@ pub fn returns_report_with_bond_inputs(
     let unprojected_positions: Vec<_> = unprojected_in_contour(state, request.contour)
         .copied()
         .collect();
+    let unprojected_cash: Vec<_> = unprojected_cash_in_contour(state, request.contour)
+        .copied()
+        .collect();
     let series = xirr::flow_series(state, request);
     let terminal = xirr::terminal_value_from_position_values(state, request, &positions);
     let (contributed, withdrawn) = match &series {
@@ -1514,6 +1539,7 @@ pub fn returns_report_with_bond_inputs(
         terminal_value,
         partial_terminal_value,
         unprojected_positions,
+        unprojected_cash,
         income_by_kind: match state.income().income_by_kind(request.contour) {
             Ok(rows) => Computed::Value(rows),
             Err(_) => Computed::NotComputable {
@@ -1559,6 +1585,16 @@ fn unprojected_in_contour<'a>(
         .book()
         .unprojected()
         .filter(|failure| contour.contains(failure.key.account))
+}
+
+pub(super) fn unprojected_cash_in_contour<'a>(
+    state: &'a LedgerState,
+    contour: &'a ContourDefinition,
+) -> impl Iterator<Item = &'a UnprojectedCash> {
+    state
+        .balances()
+        .unprojected_cash()
+        .filter(|failure| contour.contains(failure.account))
 }
 
 fn cashflow_reason(error: crate::rules::CashflowError, instrument: InstrumentId) -> NotComputable {
@@ -2331,6 +2367,15 @@ fn data_quality(
             account: failure.key.account,
             instrument: failure.key.instrument,
         })
+        .chain(
+            unprojected_cash_in_contour(state, request.contour).map(|failure| {
+                MaterialIssue::CashNotProjected {
+                    account: failure.account,
+                    currency: failure.currency,
+                    instrument: failure.instrument,
+                }
+            }),
+        )
         .collect();
     for account in state.coverage().restored_accounts() {
         issues.push(MaterialIssue::RestoredWithoutBasis { account: *account });
@@ -2682,6 +2727,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let state = project(&events, &ctx).expect("a cross-currency payment projects");
         let report = returns_report(state.state(), &request);
@@ -2788,6 +2834,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let state = project(&events, &ctx)
             .expect("a cross-currency amortisation is a fact and must project");
@@ -2917,6 +2964,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let state = project(&events, &ctx).expect("both accounts project");
         let report = returns_report(state.state(), &request);
@@ -3002,6 +3050,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let state = crate::projection::project_through(&events, &ctx, before).unwrap();
         assert_eq!(
@@ -3248,6 +3297,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let quantity = Quantity(dec("10"));
         let opening = event_with(
@@ -3321,6 +3371,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let mut events = Vec::new();
         for (sequence, (owner, kind, amount, currency)) in (1_u32..).zip([
@@ -3823,6 +3874,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let state = project(
             &[
@@ -4273,6 +4325,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let opening = event_with(
             account,
@@ -4343,6 +4396,7 @@ mod tests {
             contour: &foreign_contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let amount = Money::new(PostedMinor::new(10_000), CurrencyCode::Rub);
         let future_event = event_with(
@@ -4419,6 +4473,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let amount = Money::new(PostedMinor::new(10_000), CurrencyCode::Rub);
         let events = vec![
@@ -5011,6 +5066,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let state = project(&events, &context)
             .unwrap()
@@ -5219,6 +5275,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let state = project(&events, &context)
             .expect("purchase projection")
@@ -5293,6 +5350,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let state = project(&events, &context)
             .expect("mixed-position projection")
@@ -5344,6 +5402,7 @@ mod tests {
             contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         project(std::slice::from_ref(event), &context)
             .expect("test event projection")
@@ -5551,6 +5610,7 @@ mod tests {
             contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         project(&[opening, valuation], &context)
             .expect("position projection with inherited valuation")
@@ -5830,6 +5890,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let quantity = Quantity(dec("10"));
         let first_opening = event_with(
@@ -6266,6 +6327,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let state = project(events, &context)
             .expect("bond journal projection")
@@ -6814,6 +6876,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let state = project(&events, &context)
             .expect("income-only projection")
@@ -7427,6 +7490,7 @@ mod tests {
             cash: Vec::new(),
             positions: Vec::new(),
             unprojected_positions: Vec::new(),
+            unprojected_cash: Vec::new(),
             fx: SelectedFx {
                 source: &fx_source,
                 rates: Vec::new(),
@@ -7599,6 +7663,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let as_of = date!(2026 - 08 - 26);
         let cash_in = event_with(
@@ -7742,6 +7807,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let as_of = date!(2026 - 08 - 26);
         let opening = event_with(
@@ -7829,6 +7895,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let as_of = date!(2026 - 08 - 26);
         let open_stock = event_with(
@@ -7949,6 +8016,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let as_of = date!(2026 - 08 - 26);
         let open_stock = event_with(
@@ -8079,5 +8147,159 @@ mod tests {
                         )
                 })
         );
+    }
+
+    #[test]
+    fn bond_trade_without_accrued_interest_refuses_terminal_value_and_xirr_but_keeps_flows() {
+        use crate::event::kind::TradeSide;
+        use crate::event::leg::{Leg, LegKind};
+        use crate::instrument::InstrumentKind;
+        use crate::projection::ProjectionContext;
+        use crate::rules::RuleRegistry;
+
+        let account = AccountId::new_random();
+        let bond = InstrumentId::new_random();
+        let rub = |minor| Money::new(PostedMinor::new(minor), CurrencyCode::Rub);
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let rules = RuleRegistry::with_defaults();
+        let as_of = date!(2026 - 08 - 26);
+        let events = vec![
+            event_with(
+                account,
+                date!(2026 - 08 - 01),
+                1,
+                EventKind::CashIn {
+                    amount: rub(50_000),
+                },
+                vec![Leg::cash(account, rub(50_000))],
+            ),
+            event_with(
+                account,
+                date!(2026 - 08 - 02),
+                1,
+                EventKind::Trade {
+                    side: TradeSide::Buy,
+                    instrument: bond,
+                    quantity: Quantity(dec("1")),
+                    gross: rub(10_000),
+                    fee: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                    accrued_interest: None,
+                },
+                vec![
+                    Leg::cash(account, rub(-10_000)),
+                    Leg {
+                        kind: LegKind::SecurityQuantity,
+                        account,
+                        custody: None,
+                        instrument: Some(bond),
+                        money: None,
+                        quantity: Some(Quantity(dec("1"))),
+                    },
+                ],
+            ),
+        ];
+        let bond_kinds = BTreeMap::from([(bond, InstrumentKind::Bond)]);
+        let untyped_kinds = BTreeMap::new();
+        let bond_state = crate::projection::project(
+            &events,
+            &ProjectionContext {
+                contour: &contour,
+                rules: &rules,
+                lot_rule: LotRuleVersion(1),
+                instrument_kinds: &bond_kinds,
+            },
+        )
+        .expect("bond projection succeeds with unprojected cash")
+        .into_snapshot()
+        .into_parts()
+        .state;
+        let untyped_state = crate::projection::project(
+            &events,
+            &ProjectionContext {
+                contour: &contour,
+                rules: &rules,
+                lot_rule: LotRuleVersion(1),
+                instrument_kinds: &untyped_kinds,
+            },
+        )
+        .expect("untyped projection succeeds")
+        .into_snapshot()
+        .into_parts()
+        .state;
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let coordinate = KnowledgeCoordinate {
+            knowledge_as_of: time::macros::datetime!(2026-08-26 18:00 UTC),
+            source_priority_version: 1,
+            valuation_policy_version: 1,
+        };
+        let request = ReturnsRequest {
+            contour: &contour,
+            as_of,
+            report_currency: CurrencyCode::Rub,
+            fx: &fx,
+            solver_policy: SolverPolicy::returns_default(),
+            coordinate,
+            ledger: &ledger,
+            perimeter: &perimeter,
+            market_prices: &[],
+            bond_schedules: &BTreeMap::new(),
+            accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+        };
+        let bond_report = returns_report(&bond_state, &request);
+        let untyped_report = returns_report(&untyped_state, &request);
+
+        assert_eq!(bond_report.contributed, Computed::Value(dec("500.00")));
+        assert_eq!(bond_report.withdrawn, Computed::Value(dec("0")));
+        assert!(matches!(
+            bond_report.terminal_value,
+            Computed::NotComputable {
+                reason: NotComputable::AccruedInterestUnknown {
+                    account: found_account,
+                    currency: CurrencyCode::Rub,
+                    instrument,
+                }
+            } if found_account == account && instrument == bond
+        ));
+        assert!(matches!(
+            bond_report.xirr,
+            Computed::NotComputable {
+                reason: NotComputable::AccruedInterestUnknown { .. }
+            }
+        ));
+        assert!(matches!(
+            bond_report
+                .liquidation_value_before_exit_costs_and_tax
+                .value_before_exit_costs_and_tax,
+            Computed::NotComputable {
+                reason: NotComputable::AccruedInterestUnknown { .. }
+            }
+        ));
+        assert_eq!(bond_report.unprojected_cash.len(), 1);
+        assert_eq!(
+            bond_report.data_quality.status,
+            DataQualityStatus::Incomplete
+        );
+        assert!(
+            bond_report
+                .data_quality
+                .material_issues
+                .iter()
+                .any(|issue| {
+                    matches!(
+                        issue,
+                        MaterialIssue::CashNotProjected {
+                            account: found_account,
+                            currency: CurrencyCode::Rub,
+                            instrument,
+                        } if *found_account == account && *instrument == bond
+                    )
+                })
+        );
+        assert_ne!(bond_report.inputs_hash, untyped_report.inputs_hash);
+        assert!(untyped_report.unprojected_cash.is_empty());
     }
 }

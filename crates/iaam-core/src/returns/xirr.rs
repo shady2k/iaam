@@ -127,6 +127,13 @@ fn position_account_values(
     omit_uncovered: bool,
 ) -> Result<BTreeMap<AccountId, AccountValue>, NotComputable> {
     guard_state_not_newer(state, request.as_of)?;
+    if let Some(failure) = super::unprojected_cash_in_contour(state, request.contour).next() {
+        return Err(NotComputable::AccruedInterestUnknown {
+            account: failure.account,
+            currency: failure.currency,
+            instrument: failure.instrument,
+        });
+    }
     if let Some(failure) = super::unprojected_in_contour(state, request.contour)
         .find(|failure| !omit_uncovered || failure.reason.split_boundary().is_none())
     {
@@ -295,6 +302,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let quantity = qty(10);
         let opening = event_with(
@@ -381,6 +389,7 @@ mod tests {
             contour: &projection_contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let events = vec![
             event_with(

@@ -1273,8 +1273,8 @@ async fn health_is_public_and_reports_the_projection_version() {
     let (status, body) = call(&harness.router, get("/v1/health", None)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
-    // Version 12 replays quantities on the Moscow axis and preserves split units.
-    assert_eq!(body["projection_version"], 12);
+    // Version 13 marks cash for confirmed bond trades without accrued interest unprojected.
+    assert_eq!(body["projection_version"], 13);
 }
 
 #[tokio::test]
@@ -3122,6 +3122,7 @@ async fn the_openapi_document_enumerates_and_explains_every_refusal() {
         published_vocabulary(&spec, "NotComputableCodeDto"),
         vec![
             "position_not_projected",
+            "accrued_interest_unknown",
             "missing_price",
             "missing_fx_rate",
             "quotation_basis_contradicts_evidence",
@@ -9130,6 +9131,7 @@ fn issue_texts(issues: Vec<MaterialIssue>) -> Vec<String> {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection = project(&events, &context).expect("projection of the empty journal");
     let perimeter = assess(&events, PerimeterPolicy::default()).expect("perimeter");
@@ -19323,6 +19325,7 @@ fn remedy_coverage(kind: CaveatKind) -> RemedyCoverage {
         // holding is not valued by accepting a number for it, and the two
         // refused figures are absent because something they are derived from is.
         CaveatKind::PeriodReportsRefused
+        | CaveatKind::CashNotProjected
         | CaveatKind::UnexplainedCashChange
         | CaveatKind::UnpricedPosition
         | CaveatKind::HoldingNotValued
@@ -41139,6 +41142,782 @@ async fn journal_ingest_route_refuses_a_reused_key_with_a_different_body() {
             .as_str()
             .is_some_and(|message| message.contains("POST /v1/ingest/journal-events")),
         "{conflict}"
+    );
+
+    drop(harness);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn bond_trade_without_accrued_interest_quarantines_on_ingress_and_reports_unprojected_cash() {
+    let (harness, path) = harness_on_disk().await;
+    seed_custody(&path, &harness).await;
+    let account = harness.account;
+    let custody = harness.custody;
+    let bond = harness.instrument;
+    let share = InstrumentId::new_random();
+    let untyped = InstrumentId::new_random();
+
+    {
+        let store = SqliteStore::open(&path).expect("second connection");
+        for (id, kind, symbol) in [
+            (bond, Some(InstrumentKind::Bond), "BOND"),
+            (share, Some(InstrumentKind::Share), "SHARE"),
+            (untyped, None, "UNTYPED"),
+        ] {
+            store
+                .upsert_instrument(&InstrumentRecord {
+                    id,
+                    kind,
+                    symbol: symbol.into(),
+                    title: symbol.into(),
+                    currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                    lineage: None,
+                    metadata: None,
+                    blocked_tca_flag: false,
+                })
+                .expect("instrument");
+        }
+    }
+    let (status, contour_body) = call(
+        &harness.router,
+        post(
+            "/v1/contours",
+            &harness.owner_token,
+            &json!({ "title": "Bond NKD", "accounts": [account.inner()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{contour_body}");
+    let contour =
+        ContourId(Uuid::parse_str(contour_body["contour"].as_str().expect("contour id")).unwrap());
+
+    // Manual ingest: bond without accrued_interest is quarantined; explicit zero, share, and untyped are accepted.
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source_label": "manual",
+                "operations": [
+                    {
+                        "account": account.inner(), "type": "deposit", "amount": "5000.00", "currency": "RUB",
+                        "dates": { "cash_posted": "2025-12-01" }
+                    },
+                    {
+                        "account": account.inner(), "type": "buy", "amount": "1000.00", "currency": "RUB",
+                        "instrument": bond.inner(), "custody": custody.inner(), "quantity": "1",
+                        "dates": { "trade": "2025-12-02", "cash_posted": "2025-12-02" }
+                    },
+                    {
+                        "account": account.inner(), "type": "buy", "amount": "1000.00", "currency": "RUB",
+                        "instrument": bond.inner(), "custody": custody.inner(), "quantity": "1",
+                        "accrued_interest": "0",
+                        "dates": { "trade": "2025-12-03", "cash_posted": "2025-12-03" }
+                    },
+                    {
+                        "account": account.inner(), "type": "buy", "amount": "500.00", "currency": "RUB",
+                        "instrument": share.inner(), "custody": custody.inner(), "quantity": "1",
+                        "dates": { "trade": "2025-12-04", "cash_posted": "2025-12-04" }
+                    },
+                    {
+                        "account": account.inner(), "type": "buy", "amount": "500.00", "currency": "RUB",
+                        "instrument": untyped.inner(), "custody": custody.inner(), "quantity": "1",
+                        "dates": { "trade": "2025-12-05", "cash_posted": "2025-12-05" }
+                    }
+                ]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+    let rows = verdicts.as_array().expect("verdicts");
+    assert_eq!(rows[0]["verdict"], "provisional", "{rows:?}");
+    assert_eq!(rows[1]["verdict"], "quarantined", "{rows:?}");
+    assert!(
+        rows[1]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("accrued interest")),
+        "{rows:?}"
+    );
+    assert_eq!(rows[2]["verdict"], "provisional", "{rows:?}");
+    assert_eq!(rows[3]["verdict"], "provisional", "{rows:?}");
+    assert_eq!(rows[4]["verdict"], "provisional", "{rows:?}");
+
+    // Seed an already-stored bond trade with accrued_interest: None (e.g., historical or T-Invest API order).
+    let mut raw_store = SqliteStore::open(&path).expect("store");
+    let source = SourceId::new_random();
+    let one = iaam_core::money::Quantity(iaam_core::numeric::decimal::Dec::new(1.into()));
+    let stored_event = iaam_core::event::Event {
+        id: iaam_core::ids::EventId::new_random(),
+        owner: harness.owner,
+        account,
+        order: EffectiveOrder::new(date!(2025 - 12 - 06), 1),
+        dates: EventDates::for_trade(
+            iaam_core::dates::TradeDate(date!(2025 - 12 - 06)),
+            Some(iaam_core::dates::SettledDate(date!(2025 - 12 - 06))),
+        ),
+        kind: iaam_core::event::kind::EventKind::Trade {
+            side: iaam_core::event::kind::TradeSide::Buy,
+            instrument: bond,
+            quantity: one,
+            gross: iaam_core::money::Money::new(
+                iaam_core::money::PostedMinor::new(100_000),
+                CurrencyCode::Rub,
+            ),
+            fee: None,
+            basis_fee: None,
+            basis_fee_exact: None,
+            accrued_interest: None,
+        },
+        legs: vec![
+            iaam_core::event::leg::Leg::cash(
+                account,
+                iaam_core::money::Money::new(
+                    iaam_core::money::PostedMinor::new(-100_000),
+                    CurrencyCode::Rub,
+                ),
+            ),
+            iaam_core::event::leg::Leg::security(account, custody, bond, one),
+        ],
+        relation: iaam_core::event::Relation::None,
+        provenance: iaam_core::event::provenance::Provenance::new(
+            source,
+            iaam_core::event::provenance::RawHash::parse(&"c".repeat(64)).expect("hash"),
+            ParserVersion("tinkoff-api/14".to_owned()),
+        ),
+        idempotency_key: Some("alx-5131-historical-bond".to_owned()),
+        confidence: iaam_core::event::Confidence::Known,
+    };
+    raw_store
+        .append_event(&stored_event, IdentityScope::Source)
+        .expect("append");
+
+    // Post opening (0.00) and closing (1995.00) assertions: because the bond
+    // trade lacks accrued interest, closing cash is not_comparable rather than
+    // discrepant by -5.00 on both /v1/reports/balances and /v1/reconciliation.
+    for (at, amount) in [("opening", "0.00"), ("closing", "1995.00")] {
+        let (status, assertion) = call(
+            &harness.router,
+            post(
+                "/v1/reconciliation/balance",
+                &harness.owner_token,
+                &json!({
+                    "account": account.inner(),
+                    "from": "2025-12-01",
+                    "to": "2025-12-10",
+                    "at": at,
+                    "cash": { "currency": "RUB", "amount": amount },
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{assertion}");
+    }
+
+    // Balances report: 200 OK, RUB omitted from account cash, unprojected_cash & caveat present.
+    let (status, balances) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/reports/balances?contour={}&as_of=2025-12-10",
+                contour.0
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{balances}");
+    assert_eq!(balances["confidence"]["complete"], false, "{balances}");
+    assert!(
+        caveat_kinds(&balances).contains(&"cash_not_projected".to_owned()),
+        "{balances}"
+    );
+    let balance_outcomes = balances["accounts"][0]["reconciliation"][0]["outcomes"]
+        .as_array()
+        .expect("balances reconciliation outcomes");
+    let closing_balance_outcome = balance_outcomes
+        .iter()
+        .find(|item| item["claim"]["at"] == "closing")
+        .expect("closing outcome in balances");
+    assert_eq!(
+        closing_balance_outcome["outcome"]["code"], "not_comparable",
+        "{balances}"
+    );
+    assert_eq!(
+        closing_balance_outcome["outcome"]["reason"], "accrued_interest_unknown",
+        "{balances}"
+    );
+
+    let (status, reconciliation) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/reconciliation?account={}&from=2025-12-01&to=2025-12-10",
+                account.inner()
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reconciliation}");
+    let recon_outcomes = reconciliation["statuses"][0]["outcomes"]
+        .as_array()
+        .expect("reconciliation outcomes");
+    let recon_closing = recon_outcomes
+        .iter()
+        .find(|item| item["claim"]["at"] == "closing")
+        .expect("closing outcome in reconciliation");
+    assert_eq!(
+        recon_closing["outcome"]["code"], "not_comparable",
+        "{reconciliation}"
+    );
+    assert_eq!(
+        recon_closing["outcome"]["reason"], "accrued_interest_unknown",
+        "{reconciliation}"
+    );
+    assert_eq!(
+        balances["unprojected_cash"][0]["code"], "accrued_interest_unknown",
+        "{balances}"
+    );
+    assert_eq!(
+        balances["unprojected_cash"][0]["event"],
+        stored_event.id.inner().to_string(),
+        "{balances}"
+    );
+    assert_eq!(balances["accounts"][0]["cash"], json!([]), "{balances}");
+
+    // Assets report: 200 OK, RUB omitted from total, unprojected_cash & caveat present.
+    let (status, assets) = call(
+        &harness.router,
+        get(
+            &format!("/v1/reports/assets?contour={}&as_of=2025-12-10", contour.0),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assets}");
+    assert_eq!(assets["confidence"]["complete"], false, "{assets}");
+    assert!(
+        caveat_kinds(&assets).contains(&"cash_not_projected".to_owned()),
+        "{assets}"
+    );
+    assert_eq!(assets["total"], json!([]), "{assets}");
+    assert_eq!(
+        assets["unprojected_cash"][0]["code"], "accrued_interest_unknown",
+        "{assets}"
+    );
+
+    // Returns report: 200 OK, terminal_value & xirr refuse with accrued_interest_unknown, contributed stays available.
+    let (status, returns) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/reports/returns?contour={}&currency=RUB&as_of=2025-12-10",
+                contour.0
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{returns}");
+    assert_eq!(returns["confidence"]["complete"], false, "{returns}");
+    assert!(
+        caveat_kinds(&returns).contains(&"cash_not_projected".to_owned()),
+        "{returns}"
+    );
+    assert_eq!(
+        returns["terminal_value"]["not_computable"], "accrued_interest_unknown",
+        "{returns}"
+    );
+    assert_eq!(
+        returns["xirr_pre_tax"]["not_computable"], "accrued_interest_unknown",
+        "{returns}"
+    );
+    assert_eq!(returns["contributed"]["value"], "5000.00", "{returns}");
+    assert_eq!(
+        returns["unprojected_cash"][0]["code"], "accrued_interest_unknown",
+        "{returns}"
+    );
+
+    // Money-flow report: 200 OK, unprojected_cash & caveat present, no bogus unexplained residual.
+    let (status, flow) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/reports/flow?contour={}&from=2025-12-01&to=2025-12-10",
+                contour.0
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{flow}");
+    assert_eq!(flow["confidence"]["complete"], false, "{flow}");
+    assert!(
+        caveat_kinds(&flow).contains(&"cash_not_projected".to_owned()),
+        "{flow}"
+    );
+    assert_eq!(flow["unexplained"], json!([]), "{flow}");
+    assert_eq!(
+        flow["unprojected_cash"][0]["code"], "accrued_interest_unknown",
+        "{flow}"
+    );
+
+    drop(harness);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn import_session_quarantining_bond_trade_without_accrued_interest_records_coverage_gap() {
+    let (harness, path) = harness_on_disk().await;
+    seed_custody(&path, &harness).await;
+    let account = harness.account;
+    let custody = harness.custody;
+    let bond = harness.instrument;
+    {
+        let store = SqliteStore::open(&path).expect("second connection");
+        store
+            .upsert_instrument(&InstrumentRecord {
+                id: bond,
+                kind: Some(InstrumentKind::Bond),
+                symbol: "BOND-GAP".into(),
+                title: "Bond Gap".into(),
+                currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                lineage: None,
+                metadata: None,
+                blocked_tca_flag: false,
+            })
+            .expect("instrument");
+    }
+
+    let session = session_holding(
+        &harness,
+        account.inner(),
+        "bond-missing-nkd",
+        json!([
+            {
+                "account": account.inner(),
+                "type": "deposit",
+                "amount": "5000.00",
+                "currency": "RUB",
+                "dates": { "cash_posted": "2025-12-01" },
+                "idempotency_key": "bond-gap-deposit",
+            },
+            {
+                "account": account.inner(),
+                "type": "buy",
+                "amount": "1000.00",
+                "currency": "RUB",
+                "instrument": bond.inner(),
+                "custody": custody.inner(),
+                "quantity": "1",
+                "dates": { "trade": "2025-12-02", "cash_posted": "2025-12-02" },
+                "idempotency_key": "bond-gap-buy",
+            },
+        ]),
+    )
+    .await;
+    state_control_figures(
+        &harness,
+        &session,
+        &json!({
+            "from": "2025-12-01",
+            "to": "2025-12-31",
+            "figures": [{
+                "account": account.inner(),
+                "currency": "RUB",
+                "opening": "0.00",
+                "closing": "3995.00",
+                "debit_turnover": "5000.00",
+                "credit_turnover": "1005.00",
+            }],
+        }),
+    )
+    .await;
+
+    let plan = assessment_of(&harness, &session).await;
+    let facts = plan["commit_delta"]["facts"].as_array().expect("facts");
+    assert_eq!(facts.len(), 1, "only deposit may appear in facts: {plan}");
+    assert_eq!(facts[0]["records_as"], "cash_in", "{plan}");
+    assert_eq!(facts[0]["amount"], "5000.00", "{plan}");
+    let retained = plan["commit_delta"]["retained_unrecorded"]
+        .as_array()
+        .expect("retained_unrecorded");
+    assert_eq!(retained.len(), 1, "{plan}");
+    assert_eq!(retained[0]["row"], 2, "{plan}");
+    assert_eq!(retained[0]["reason"], "quarantined", "{plan}");
+    assert_eq!(retained[0]["code"], "accrued_interest_unknown", "{plan}");
+    assert_eq!(retained[0]["field"], "accrued_interest", "{plan}");
+    let row_recon = plan["commit_delta"]["reconciliation"]
+        .as_array()
+        .expect("reconciliation");
+    assert_eq!(row_recon[1]["outcome"], "retained", "{plan}");
+    assert_eq!(row_recon[1]["reason"], "quarantined", "{plan}");
+    assert!(
+        row_recon[1]["explanation"]
+            .as_str()
+            .is_some_and(|text| text.contains("accrued_interest_unknown")),
+        "{plan}"
+    );
+    assert_eq!(plan["readiness"], "ready", "{plan}");
+    assert_eq!(
+        plan["control_reconciliation"]["mismatched_figures"], 0,
+        "{plan}"
+    );
+    assert_eq!(
+        plan["control_reconciliation"]["rows_outside_interval"], 0,
+        "{plan}"
+    );
+    let comparison = &plan["control_reconciliation"]["comparisons"][0];
+    assert_eq!(comparison["observed"]["row_count"], 1, "{plan}");
+    assert_eq!(comparison["observed"]["debit"], "5000.00", "{plan}");
+    assert_eq!(comparison["observed"]["credit"], "0.00", "{plan}");
+    assert_eq!(comparison["observed"]["net"], "5000.00", "{plan}");
+    let checks = comparison["checks"].as_array().expect("control checks");
+    assert_eq!(checks.len(), 3, "{plan}");
+    for check in checks {
+        assert_eq!(check["outcome"], "not_checked", "{check}");
+        assert_eq!(check["reason"], "accrued_interest_unknown", "{check}");
+        assert!(check.get("observed").is_none(), "{check}");
+        assert!(check.get("delta").is_none(), "{check}");
+    }
+
+    let (status, committed) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.owner_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    let verdicts = committed["rows"].as_array().expect("rows");
+    assert_eq!(verdicts[0]["verdict"], "provisional", "{committed}");
+    assert_eq!(verdicts[1]["verdict"], "quarantined", "{committed}");
+    assert_eq!(
+        committed["coverage_gaps"]
+            .as_array()
+            .expect("coverage gaps")
+            .len(),
+        1,
+        "quarantined bond trade must produce a coverage gap: {committed}"
+    );
+
+    let (status, page) = call(
+        &harness.router,
+        get(
+            "/v1/journal/events?idempotency_key=bond-gap-buy",
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{page}");
+    assert_eq!(page["code"], "not_found", "{page}");
+
+    let (status, reconciliation) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/reconciliation?account={}&from=2025-12-01&to=2025-12-31",
+                account.inner()
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reconciliation}");
+    let gaps = reconciliation["gaps"].as_array().expect("gaps");
+    assert_eq!(gaps.len(), 1, "{reconciliation}");
+    let dims: std::collections::BTreeSet<&str> = gaps[0]["dimensions"]
+        .as_array()
+        .expect("gap dimensions")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(dims.contains("cash"), "{reconciliation}");
+    assert!(dims.contains("positions"), "{reconciliation}");
+    assert_ne!(
+        reconciliation["statuses"][0]["dimensions"][0]["status"], "accepted_internal",
+        "{reconciliation}"
+    );
+
+    drop(harness);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn import_session_without_control_figures_refuses_bond_trade_without_accrued_interest() {
+    let (harness, path) = harness_on_disk().await;
+    seed_custody(&path, &harness).await;
+    let account = harness.account;
+    let custody = harness.custody;
+    let bond = harness.instrument;
+    {
+        let store = SqliteStore::open(&path).expect("second connection");
+        store
+            .upsert_instrument(&InstrumentRecord {
+                id: bond,
+                kind: Some(InstrumentKind::Bond),
+                symbol: "BOND-NOCTRL".into(),
+                title: "Bond No Control".into(),
+                currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                lineage: None,
+                metadata: None,
+                blocked_tca_flag: false,
+            })
+            .expect("instrument");
+    }
+
+    let session = session_holding(
+        &harness,
+        account.inner(),
+        "bond-missing-nkd-no-control",
+        json!([
+            {
+                "account": account.inner(),
+                "type": "buy",
+                "amount": "1000.00",
+                "currency": "RUB",
+                "instrument": bond.inner(),
+                "custody": custody.inner(),
+                "quantity": "1",
+                "dates": { "trade": "2026-01-10", "cash_posted": "2026-01-10" },
+                "idempotency_key": "bond-noctrl-buy",
+            },
+        ]),
+    )
+    .await;
+
+    let plan = assessment_of(&harness, &session).await;
+    assert_eq!(plan["readiness"], "ready", "{plan}");
+    assert_eq!(plan["commit_delta"]["facts"], json!([]), "{plan}");
+    assert_eq!(plan["commit_delta"]["duplicates"], json!([]), "{plan}");
+    assert_eq!(plan["commit_delta"]["fact_totals"], json!([]), "{plan}");
+    let retained = plan["commit_delta"]["retained_unrecorded"]
+        .as_array()
+        .expect("retained_unrecorded");
+    assert_eq!(retained.len(), 1, "{plan}");
+    assert_eq!(retained[0]["row"], 1, "{plan}");
+    assert_eq!(retained[0]["reason"], "quarantined", "{plan}");
+    assert_eq!(retained[0]["code"], "accrued_interest_unknown", "{plan}");
+    assert_eq!(retained[0]["field"], "accrued_interest", "{plan}");
+    let row_recon = plan["commit_delta"]["reconciliation"]
+        .as_array()
+        .expect("reconciliation");
+    assert_eq!(row_recon.len(), 1, "{plan}");
+    assert_eq!(row_recon[0]["outcome"], "retained", "{plan}");
+    assert_eq!(row_recon[0]["reason"], "quarantined", "{plan}");
+    assert!(
+        row_recon[0]["explanation"]
+            .as_str()
+            .is_some_and(|text| text.contains("accrued_interest_unknown")),
+        "{plan}"
+    );
+
+    let (status, committed) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.owner_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(
+        committed["rows"][0]["verdict"], "quarantined",
+        "{committed}"
+    );
+    // Sessions without a stated control section record no coverage gap (iaam-hj1o).
+    assert_eq!(
+        committed["coverage_gaps"]
+            .as_array()
+            .expect("coverage gaps")
+            .len(),
+        0,
+        "{committed}"
+    );
+    let (status, _) = call(
+        &harness.router,
+        get(
+            "/v1/journal/events?idempotency_key=bond-noctrl-buy",
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    drop(harness);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn import_session_checks_period_for_already_recorded_bond_trade_without_accrued_interest() {
+    let (harness, path) = harness_on_disk().await;
+    seed_custody(&path, &harness).await;
+    let account = harness.account;
+    let custody = harness.custody;
+    let bond = harness.instrument;
+    {
+        let mut store = SqliteStore::open(&path).expect("second connection");
+        store
+            .upsert_instrument(&InstrumentRecord {
+                id: bond,
+                kind: Some(InstrumentKind::Bond),
+                symbol: "BOND-FEB".into(),
+                title: "Bond Feb".into(),
+                currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                lineage: None,
+                metadata: None,
+                blocked_tca_flag: false,
+            })
+            .expect("instrument");
+        let one = iaam_core::money::Quantity(iaam_core::numeric::decimal::Dec::new(1.into()));
+        let mut dates =
+            EventDates::for_trade(iaam_core::dates::TradeDate(date!(2026 - 02 - 01)), None);
+        dates.cash_posted = Some(iaam_core::dates::CashPostedDate(date!(2026 - 02 - 01)));
+        let existing = iaam_core::event::Event {
+            id: iaam_core::ids::EventId::new_random(),
+            owner: harness.owner,
+            account,
+            order: EffectiveOrder::new(date!(2026 - 02 - 01), 1),
+            dates,
+            kind: iaam_core::event::kind::EventKind::Trade {
+                side: iaam_core::event::kind::TradeSide::Buy,
+                instrument: bond,
+                quantity: one,
+                gross: iaam_core::money::Money::new(
+                    iaam_core::money::PostedMinor::new(100_000),
+                    CurrencyCode::Rub,
+                ),
+                fee: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+                accrued_interest: None,
+            },
+            legs: vec![
+                iaam_core::event::leg::Leg::cash(
+                    account,
+                    iaam_core::money::Money::new(
+                        iaam_core::money::PostedMinor::new(-100_000),
+                        CurrencyCode::Rub,
+                    ),
+                ),
+                iaam_core::event::leg::Leg::security(account, custody, bond, one),
+            ],
+            relation: iaam_core::event::Relation::None,
+            provenance: iaam_core::event::provenance::Provenance::new(
+                SourceId::new_random(),
+                iaam_core::event::provenance::RawHash::parse(&"d".repeat(64)).expect("hash"),
+                ParserVersion("ingest/manual/1".to_owned()),
+            ),
+            idempotency_key: Some("legacy-feb-bond".to_owned()),
+            confidence: iaam_core::event::Confidence::Known,
+        };
+        store
+            .append_event(&existing, IdentityScope::Source)
+            .expect("seed legacy bond event");
+    }
+
+    let session = session_holding(
+        &harness,
+        account.inner(),
+        "jan-statement-with-feb-bond",
+        json!([
+            {
+                "account": account.inner(),
+                "type": "buy",
+                "amount": "1000.00",
+                "currency": "RUB",
+                "instrument": bond.inner(),
+                "custody": custody.inner(),
+                "quantity": "1",
+                "dates": { "trade": "2026-02-01", "cash_posted": "2026-02-01" },
+                "idempotency_key": "legacy-feb-bond",
+            },
+        ]),
+    )
+    .await;
+    state_control_figures(
+        &harness,
+        &session,
+        &json!({
+            "from": "2026-01-01",
+            "to": "2026-01-31",
+            "figures": [{
+                "account": account.inner(),
+                "currency": "RUB",
+                "opening": "0.00",
+                "closing": "0.00",
+                "debit_turnover": "0.00",
+                "credit_turnover": "0.00",
+            }],
+        }),
+    )
+    .await;
+
+    let plan = assessment_of(&harness, &session).await;
+    assert_eq!(plan["commit_delta"]["facts"], json!([]), "{plan}");
+    assert_eq!(plan["commit_delta"]["duplicates"], json!([]), "{plan}");
+    let retained = plan["commit_delta"]["retained_unrecorded"]
+        .as_array()
+        .expect("retained_unrecorded");
+    assert_eq!(retained.len(), 1, "{plan}");
+    assert_eq!(retained[0]["reason"], "quarantined", "{plan}");
+    assert_eq!(retained[0]["code"], "accrued_interest_unknown", "{plan}");
+    assert_eq!(
+        plan["control_reconciliation"]["rows_outside_interval"], 1,
+        "{plan}"
+    );
+    assert_eq!(plan["readiness"], "does_not_reconcile", "{plan}");
+    let comparison = &plan["control_reconciliation"]["comparisons"][0];
+    assert_eq!(comparison["fit"]["outside"], 1, "{plan}");
+    assert_eq!(comparison["fit"]["undated"], 0, "{plan}");
+    assert_eq!(comparison["fit"]["outside_from"], "2026-02-01", "{plan}");
+    assert_eq!(comparison["fit"]["outside_to"], "2026-02-01", "{plan}");
+    for check in comparison["checks"].as_array().expect("checks") {
+        assert_eq!(check["outcome"], "not_checked", "{check}");
+        assert_eq!(check["reason"], "accrued_interest_unknown", "{check}");
+    }
+
+    let (status, refused) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.owner_token,
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let detail = refused.to_string();
+    assert!(detail.contains("2026-01-01"), "{refused}");
+    assert!(detail.contains("2026-02-01"), "{refused}");
+
+    let (status, committed) = call(
+        &harness.router,
+        post(
+            &format!("/v1/import-sessions/{session}/commit"),
+            &harness.owner_token,
+            &json!({ "accept_control_mismatch": true }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(
+        committed["rows"][0]["verdict"], "quarantined",
+        "{committed}"
+    );
+    assert_eq!(
+        committed["coverage_gaps"]
+            .as_array()
+            .expect("coverage gaps")
+            .len(),
+        1,
+        "{committed}"
     );
 
     drop(harness);

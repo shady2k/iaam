@@ -1938,6 +1938,16 @@ fn describe(reason: &NotComputable) -> String {
             instrument.inner(),
             account.inner()
         ),
+        NotComputable::AccruedInterestUnknown {
+            account,
+            currency,
+            instrument,
+        } => format!(
+            "accrued interest for bond {} in account {} ({}) is unknown",
+            instrument.inner(),
+            account.inner(),
+            currency.code()
+        ),
         NotComputable::MissingPrice { instrument } => {
             format!("no price for instrument {}", instrument.inner())
         }
@@ -2915,6 +2925,15 @@ fn issue(value: &MaterialIssue) -> String {
             account: *account,
             instrument: *instrument,
         }),
+        MaterialIssue::CashNotProjected {
+            account,
+            currency,
+            instrument,
+        } => describe(&NotComputable::AccruedInterestUnknown {
+            account: *account,
+            currency: *currency,
+            instrument: *instrument,
+        }),
         MaterialIssue::RestoredWithoutBasis { account } => format!(
             "account {} was reconstructed without a documented value",
             account.inner()
@@ -3125,7 +3144,7 @@ impl UndecomposedOutflowShareDto {
 pub struct CaveatDto {
     /// What sort of gap this is — `account_in_no_scope`,
     /// `account_in_another_scope`, `account_ruled_outside`, `running_cash_sum`,
-    /// `period_reports_refused`, `undecomposed_movements`,
+    /// `cash_not_projected`, `period_reports_refused`, `undecomposed_movements`,
     /// `unexplained_cash_change`, `unpriced_position`, `holding_not_valued`,
     /// `position_facts_missing`, `securities_value_asserted`,
     /// `retired_account_not_empty`, `terminal_value_not_computed`,
@@ -3641,6 +3660,9 @@ pub struct MoneyFlowReportDto {
     pub currencies: Vec<MoneyFlowCurrencyDto>,
     /// Accounts whose own cash change the six quantities do not explain.
     pub unexplained: Vec<AccountResidualDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// What this report leaves outstanding. Always present: an empty array says
     /// the report was examined and found nothing, while an absent key would be
     /// indistinguishable from a bug to the agent reading it.
@@ -3923,6 +3945,11 @@ impl MoneyFlowReportDto {
             category_rule_versions: report.category_rule_versions.clone(),
             currencies,
             unexplained,
+            unprojected_cash: report
+                .flow
+                .unprojected_cash()
+                .map(UnprojectedCashDto::from_domain)
+                .collect(),
             actions,
             population: PopulationDto::from_domain(population),
             held_rows: HeldRowsDto::from_domain(&outcome.held_rows),
@@ -3980,6 +4007,9 @@ pub struct BalancesReportDto {
     /// `accounts[].cash[].kind` says `movement_since_unknown_start` for it, and
     /// that is the first thing to read.
     pub negative_cash: Vec<NegativeCashDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// The accounts this report covered, and the known accounts it did not.
     ///
     /// On the answer, beside `negative_cash`, for the same reason: it is a fact
@@ -4257,6 +4287,11 @@ impl BalancesReportDto {
                 .collect(),
             population: PopulationDto::from_domain(&report.population),
             held_rows: HeldRowsDto::from_domain(held_rows),
+            unprojected_cash: report
+                .unprojected_cash
+                .iter()
+                .map(UnprojectedCashDto::from_domain)
+                .collect(),
         }
     }
 }
@@ -4347,6 +4382,9 @@ pub struct AssetSnapshotDto {
     /// `cash.totals` and `positions.totals` state both halves for every
     /// currency, and `confidence` names the accounts that would anchor them.
     pub total: Vec<CalcMoneyDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// The rows every total above was folded from — the balances answer's own
     /// rows. They are here so a total can be checked against them inside one
     /// response rather than against a second request that may have read a
@@ -4740,6 +4778,11 @@ impl AssetSnapshotDto {
                 .iter()
                 .map(CalcMoneyDto::from_domain)
                 .collect(),
+            unprojected_cash: snapshot
+                .unprojected_cash
+                .iter()
+                .map(UnprojectedCashDto::from_domain)
+                .collect(),
             accounts: snapshot
                 .accounts
                 .iter()
@@ -4900,6 +4943,36 @@ impl UnprojectedPositionDto {
     }
 }
 
+/// An account-and-currency cash balance omitted because a bond trade lacked accrued interest.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UnprojectedCashDto {
+    pub account: Uuid,
+    pub currency: CurrencyDto,
+    pub instrument: Uuid,
+    pub event: Uuid,
+    /// Machine-readable refusal reason (`accrued_interest_unknown`).
+    pub code: NotComputableCodeDto,
+    pub detail: String,
+}
+
+impl UnprojectedCashDto {
+    fn from_domain(failure: &iaam_core::projection::balances::UnprojectedCash) -> Self {
+        let reason = NotComputable::AccruedInterestUnknown {
+            account: failure.account,
+            currency: failure.currency,
+            instrument: failure.instrument,
+        };
+        Self {
+            account: failure.account.inner(),
+            currency: CurrencyDto::from_domain(failure.currency),
+            instrument: failure.instrument.inner(),
+            event: failure.event.inner(),
+            code: NotComputableCodeDto::from_domain(&reason),
+            detail: describe(&reason),
+        }
+    }
+}
+
 /// Return report.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReturnsReportDto {
@@ -4932,6 +5005,9 @@ pub struct ReturnsReportDto {
     pub partial_terminal_value: Option<ComputedDto>,
     #[serde(default)]
     pub unprojected_positions: Vec<UnprojectedPositionDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// Recorded income grouped by kind and native currency over the history
     /// through `as_of`. These sums are not converted to `report_currency`.
     pub income_by_kind: ComputedIncomeByKindDto,
@@ -5041,6 +5117,11 @@ impl ReturnsReportDto {
                 .unprojected_positions
                 .iter()
                 .map(UnprojectedPositionDto::from_domain)
+                .collect(),
+            unprojected_cash: report
+                .unprojected_cash
+                .iter()
+                .map(UnprojectedCashDto::from_domain)
                 .collect(),
             income_by_kind: ComputedIncomeByKindDto::from_domain(&report.income_by_kind),
             liquidation_value_before_exit_costs_and_tax: LiquidationEstimateDto::from_domain(
@@ -7792,6 +7873,7 @@ mod tests {
                 UncoveredReason::IncompatibleUnits => "incompatible_units",
                 UncoveredReason::NotComputable { reason } => match reason {
                     NotComputable::PositionNotProjected { .. } => "position_not_projected",
+                    NotComputable::AccruedInterestUnknown { .. } => "accrued_interest_unknown",
                     NotComputable::MissingPrice { .. } => "missing_price",
                     NotComputable::MissingFxRate { .. } => "missing_fx_rate",
                     NotComputable::QuotationBasisUnknown { .. } => "quotation_basis_unknown",
@@ -13224,11 +13306,12 @@ pub struct ControlCheckDto {
     /// rows do. Absent for `not_checked`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta: Option<String>,
-    /// Why nothing was compared, for `not_checked`. Currently only
-    /// `opening_balance_not_stated`: a closing balance is checked as the opening
-    /// balance plus what the rows move, and the journal's own balance is
-    /// deliberately not substituted — the batch would then be checked against
-    /// facts that are not in it.
+    /// Why nothing was compared, for `not_checked`: `opening_balance_not_stated`
+    /// (a closing balance is checked as the opening balance plus what the rows
+    /// move, and the journal's own balance is deliberately not substituted) or
+    /// `accrued_interest_unknown` (a bond trade in this account and currency
+    /// omitted accrued coupon interest, so cash movements cannot be compared
+    /// reliably).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -14168,6 +14251,13 @@ impl RowReconciliationDto {
                     Some(ReconciliationReasonDto::Unanswered),
                     Some("the row is waiting for the owner's answer".to_owned()),
                 ),
+                RetentionReason::Quarantined { code, actual, .. } => (
+                    ReconciliationOutcomeDto::Retained,
+                    None,
+                    None,
+                    Some(ReconciliationReasonDto::Quarantined),
+                    Some(format!("{code}: {actual}")),
+                ),
             },
             ReconciliationOutcome::SettledWithoutFact { reason } => {
                 let (reason, explanation) = match reason {
@@ -14415,8 +14505,10 @@ pub struct SettledRowDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RetainedRowDto {
     pub row: u32,
-    /// `unreadable` or `unanswered`.
+    /// `unreadable`, `unanswered`, or `quarantined`.
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14968,6 +15060,7 @@ impl RetainedRowDto {
             } => Self {
                 row: retained.row,
                 reason: "unreadable".to_owned(),
+                code: None,
                 question: None,
                 field: Some(field.clone()),
                 expected: Some(expected.clone()),
@@ -14976,10 +15069,24 @@ impl RetainedRowDto {
             RetentionReason::Unanswered { question } => Self {
                 row: retained.row,
                 reason: "unanswered".to_owned(),
+                code: None,
                 question: Some(question.inner()),
                 field: None,
                 expected: None,
                 actual: None,
+            },
+            RetentionReason::Quarantined {
+                field,
+                code,
+                actual,
+            } => Self {
+                row: retained.row,
+                reason: "quarantined".to_owned(),
+                code: Some((*code).to_owned()),
+                question: None,
+                field: Some(field.clone()),
+                expected: None,
+                actual: Some(actual.clone()),
             },
         }
     }

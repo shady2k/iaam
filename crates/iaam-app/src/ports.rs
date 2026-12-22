@@ -11,6 +11,7 @@ use iaam_core::ids::{
     AccountId, CategoryGroupId, CategoryId, CategoryRuleId, ClassificationRuleId, CustodyId,
     ImportId, ImportQuestionId, ImportSessionId, InstrumentId, OwnerId, PrincipalId, SourceId,
 };
+use iaam_core::instrument::InstrumentKind;
 use iaam_core::money::CurrencyCode;
 use iaam_core::operation::OperationKey;
 use iaam_core::projection::Snapshot;
@@ -2525,6 +2526,8 @@ pub struct ImportPlanReads {
     pub classification_rules: Vec<ClassificationRuleView>,
     /// The owner's journal through every day, in effective order.
     pub journal: Vec<Event>,
+    /// Known instrument kinds from the directory snapshot read beside the journal.
+    pub instrument_kinds: std::collections::BTreeMap<InstrumentId, InstrumentKind>,
 }
 
 /// One submitted line held in a session.

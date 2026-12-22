@@ -191,6 +191,7 @@ fn report_of(world: &World, events: &[Event], both_accounts: bool, as_of: Date) 
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection = project(events, &ctx).expect("projection succeeds");
     let fx = FxTable::new(FxSource::OwnerSupplied);

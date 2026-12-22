@@ -2,8 +2,10 @@
 
 use iaam_core::event::Event;
 use iaam_core::event::corporate_action::CorporateAction;
+use iaam_core::event::kind::EventKind;
 use iaam_core::event::provenance::ParserVersion;
 use iaam_core::ids::{ImportId, ImportSessionId, PrincipalId, SourceId};
+use iaam_core::instrument::InstrumentKind;
 use iaam_ingest::dedup::IdentityScope;
 use iaam_ingest::operation::NormalizationContext;
 use iaam_ingest::{
@@ -380,6 +382,7 @@ fn record_candidates_within(
     // rows written by another session; a retry of that commit is answered by
     // its stored receipt before it reaches here.
     let recognize_retry = session.is_none();
+    let mut instrument_kinds = std::collections::BTreeMap::new();
     for candidate in stamp_candidates(candidates, declared_by, session) {
         // The sequence number within a day is assigned by the store in the same
         // transaction as the insert: calling «get next» separately is
@@ -403,6 +406,7 @@ fn record_candidates_within(
                         source_declared: route.source_declared,
                         seen_in_batch,
                     },
+                    &mut instrument_kinds,
                 )?;
                 if recognize_retry {
                     keys_accepted.extend(keys);
@@ -447,6 +451,90 @@ pub fn structural_rejection(event: &Event, field: &'static str) -> Option<Reject
         expected: "event shape matching its type".into(),
         actual: error.to_string(),
     })
+}
+
+pub(crate) fn load_instrument_kind(
+    tx: &mut dyn StoreTx,
+    instrument: iaam_core::ids::InstrumentId,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        iaam_core::ids::InstrumentId,
+        Option<InstrumentKind>,
+    >,
+) -> Result<Option<InstrumentKind>, AppError> {
+    match instrument_kinds.entry(instrument) {
+        std::collections::btree_map::Entry::Occupied(entry) => Ok(*entry.get()),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let loaded = tx
+                .instrument(instrument)?
+                .and_then(|view| view.kind.as_deref().and_then(InstrumentKind::from_code));
+            Ok(*entry.insert(loaded))
+        }
+    }
+}
+
+/// Pure quarantine check for non-authoritative bond trades whose accrued interest is unknown.
+///
+/// T-Invest API orders carry an authoritative broker `payment` (which already
+/// includes accrued interest) and are not quarantined at ingress; the cash
+/// projection still refuses them conservatively without broker flags on
+/// `EventKind::Trade`. Only confirmed `InstrumentKind::Bond` trades are
+/// quarantined so shares and untyped instruments are unaffected.
+pub(crate) fn missing_bond_accrued_interest_reason(
+    event: &Event,
+    instrument_kind: Option<InstrumentKind>,
+) -> Option<String> {
+    if event
+        .provenance
+        .parser_version()
+        .0
+        .starts_with("tinkoff-api/")
+    {
+        return None;
+    }
+    let EventKind::Trade {
+        instrument,
+        accrued_interest: None,
+        ..
+    } = event.kind
+    else {
+        return None;
+    };
+    if instrument_kind != Some(InstrumentKind::Bond) {
+        return None;
+    }
+    Some(format!(
+        "bond trade for instrument {} does not report accrued interest; refusing to record a cash leg with zero substituted",
+        instrument.inner()
+    ))
+}
+
+/// Quarantine new non-authoritative bond trades whose accrued interest is unknown.
+pub(crate) fn missing_bond_accrued_interest_quarantine(
+    tx: &mut dyn StoreTx,
+    event: &Event,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        iaam_core::ids::InstrumentId,
+        Option<InstrumentKind>,
+    >,
+) -> Result<Option<String>, AppError> {
+    if event
+        .provenance
+        .parser_version()
+        .0
+        .starts_with("tinkoff-api/")
+    {
+        return Ok(None);
+    }
+    let EventKind::Trade {
+        instrument,
+        accrued_interest: None,
+        ..
+    } = event.kind
+    else {
+        return Ok(None);
+    };
+    let kind = load_instrument_kind(tx, instrument, instrument_kinds)?;
+    Ok(missing_bond_accrued_interest_reason(event, kind))
 }
 
 /// Refuse a batch that holds a structurally malformed fact, naming its place.
@@ -532,6 +620,7 @@ pub fn record_candidate_within(
     event: Event,
     field: &'static str,
 ) -> Result<Verdict, AppError> {
+    let mut instrument_kinds = std::collections::BTreeMap::new();
     record_candidate_within_mode(
         tx,
         event,
@@ -542,6 +631,7 @@ pub fn record_candidate_within(
             source_declared: false,
             seen_in_batch: false,
         },
+        &mut instrument_kinds,
     )
 }
 
@@ -558,9 +648,16 @@ fn record_candidate_within_mode(
     event: Event,
     field: &'static str,
     mode: CandidateMode,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        iaam_core::ids::InstrumentId,
+        Option<InstrumentKind>,
+    >,
 ) -> Result<Verdict, AppError> {
     if let Some(rejection) = structural_rejection(&event, field) {
         return Ok(Verdict::Rejected { rejection });
+    }
+    if let Some(reason) = missing_bond_accrued_interest_quarantine(tx, &event, instrument_kinds)? {
+        return Ok(Verdict::Quarantined { reason });
     }
     let owner = event.owner;
     let idempotency_key = event.idempotency_key.clone();

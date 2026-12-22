@@ -424,6 +424,15 @@ pub struct ControlComparison {
     pub fit: Option<IntervalFit>,
 }
 
+/// Date of a row whose cash movement could not be projected, kept so the
+/// statement period check still inspects every row's date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnprojectedDate {
+    pub account: AccountId,
+    pub currency: CurrencyCode,
+    pub date: Option<Date>,
+}
+
 /// Check every stated control section against the batch's totals.
 ///
 /// One comparison per account and currency named by either side, in the order
@@ -448,16 +457,18 @@ pub fn compare(
     sections: &[ControlSection],
     movements: &[BatchMovement],
 ) -> Result<Vec<ControlComparison>, MoneyError> {
-    compare_with_unprojected(sections, movements, &BTreeSet::new())
+    compare_with_unprojected(sections, movements, &BTreeSet::new(), &[])
 }
 
 /// Check every stated control section against the batch's totals, refusing
 /// comparisons on `(account, currency)` pairs whose cash movements cannot be
-/// reconstructed reliably (for example a bond trade with absent accrued interest).
+/// reconstructed reliably (for example a bond trade with absent accrued interest)
+/// while still checking known dates in `unprojected_dates` against each period.
 pub fn compare_with_unprojected(
     sections: &[ControlSection],
     movements: &[BatchMovement],
     unprojected_cash: &BTreeSet<(AccountId, CurrencyCode)>,
+    unprojected_dates: &[UnprojectedDate],
 ) -> Result<Vec<ControlComparison>, MoneyError> {
     let totals = total(movements)?;
     let mut keys: BTreeMap<(AccountId, CurrencyCode), ()> = BTreeMap::new();
@@ -495,28 +506,43 @@ pub fn compare_with_unprojected(
                 stated,
                 observed,
                 checks,
-                fit: stated.map(|section| fit_of(&section, movements)),
+                fit: stated.map(|section| fit_of(&section, movements, unprojected_dates)),
             })
         })
         .collect()
 }
 
-/// How one section's interval places the movements folded into its total.
+/// How one section's interval places the movements folded into its total, plus
+/// any excluded unprojected rows whose dates are still known.
 ///
 /// The movements are selected again here rather than carried alongside the
 /// total, because a total is a sum and cannot say which rows made it. The
 /// selection is by the same account and currency the total was folded on, which
 /// is what keeps the two about the same rows.
-fn fit_of(section: &ControlSection, movements: &[BatchMovement]) -> IntervalFit {
+fn fit_of(
+    section: &ControlSection,
+    movements: &[BatchMovement],
+    unprojected_dates: &[UnprojectedDate],
+) -> IntervalFit {
     let mut fit = IntervalFit {
         outside: 0,
         undated: 0,
         span: None,
     };
-    for movement in movements.iter().filter(|movement| {
-        movement.account == section.account && movement.amount.currency() == section.currency
-    }) {
-        let Some(date) = movement.date else {
+    let dates = movements
+        .iter()
+        .filter(|movement| {
+            movement.account == section.account && movement.amount.currency() == section.currency
+        })
+        .map(|movement| movement.date)
+        .chain(
+            unprojected_dates
+                .iter()
+                .filter(|row| row.account == section.account && row.currency == section.currency)
+                .map(|row| row.date),
+        );
+    for date in dates {
+        let Some(date) = date else {
             fit.undated += 1;
             continue;
         };
@@ -1157,6 +1183,7 @@ mod tests {
             &[rub_section, usd_section],
             &[moved(main, rub(500_000)), moved(main, usd(10_000))],
             &unprojected,
+            &[],
         )
         .unwrap();
 
@@ -1185,6 +1212,84 @@ mod tests {
             .iter()
             .find(|cmp| cmp.currency == CurrencyCode::Usd)
             .unwrap();
+        assert!(
+            usd_cmp
+                .checks
+                .iter()
+                .all(|check| matches!(check, ControlCheck::Matched { .. }))
+        );
+    }
+
+    #[test]
+    fn unprojected_row_outside_period_is_still_checked_by_fit() {
+        let main = account(1);
+        let rub_section = ControlSection {
+            period: AssertionPeriod {
+                from: date!(2026 - 01 - 01),
+                to: date!(2026 - 01 - 31),
+            },
+            opening: Some(minor(0)),
+            closing: Some(minor(0)),
+            debit_turnover: Some(minor(0)),
+            credit_turnover: Some(minor(0)),
+            ..section(main)
+        };
+        let usd_section = ControlSection {
+            period: rub_section.period,
+            currency: CurrencyCode::Usd,
+            opening: Some(minor(0)),
+            closing: Some(minor(10_000)),
+            debit_turnover: Some(minor(10_000)),
+            credit_turnover: Some(minor(0)),
+            ..section(main)
+        };
+        let unprojected = BTreeSet::from([(main, CurrencyCode::Rub)]);
+        let unprojected_dates = [
+            UnprojectedDate {
+                account: main,
+                currency: CurrencyCode::Rub,
+                date: Some(date!(2026 - 02 - 01)),
+            },
+            UnprojectedDate {
+                account: main,
+                currency: CurrencyCode::Rub,
+                date: None,
+            },
+        ];
+        let compared = compare_with_unprojected(
+            &[rub_section, usd_section],
+            &[moved_on(main, usd(10_000), date!(2026 - 01 - 15))],
+            &unprojected,
+            &unprojected_dates,
+        )
+        .unwrap();
+
+        let rub_cmp = compared
+            .iter()
+            .find(|cmp| cmp.currency == CurrencyCode::Rub)
+            .unwrap();
+        let fit = rub_cmp.fit.expect("stated section has interval fit");
+        assert_eq!(fit.outside, 1);
+        assert_eq!(fit.undated, 1);
+        assert_eq!(
+            fit.span,
+            Some((date!(2026 - 02 - 01), date!(2026 - 02 - 01)))
+        );
+        assert_eq!(fit.misplaced(), 2);
+        assert!(rub_cmp.checks.iter().all(|check| matches!(
+            check,
+            ControlCheck::NotChecked {
+                reason: NoCounterpart::AccruedInterestUnknown,
+                ..
+            }
+        )));
+
+        let usd_cmp = compared
+            .iter()
+            .find(|cmp| cmp.currency == CurrencyCode::Usd)
+            .unwrap();
+        let usd_fit = usd_cmp.fit.expect("usd section has interval fit");
+        assert!(usd_fit.fits());
         assert!(
             usd_cmp
                 .checks

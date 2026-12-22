@@ -11756,3 +11756,133 @@ async fn bond_none_to_explicit_zero_conflicts_while_share_matches_as_duplicate()
         other => panic!("expected trade, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn bond_explicit_zero_repeat_with_legacy_hash_remains_duplicate() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let source = SourceId::new_random();
+    let bond = InstrumentId::new_random();
+    let day = date!(2026 - 03 - 15);
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let services = services_with(to, |store| {
+        seed_account(store, owner, account, "Main");
+        store
+            .upsert_instrument(&iaam_store::reference::InstrumentRecord {
+                id: bond,
+                kind: Some(iaam_core::instrument::InstrumentKind::Bond),
+                symbol: "BOND-Z0".to_owned(),
+                title: "BOND-Z0".to_owned(),
+                blocked_tca_flag: false,
+                currencies: iaam_core::instrument::CurrencyRoles::uniform(CurrencyCode::Rub),
+                lineage: None,
+                metadata: None,
+            })
+            .expect("seed instrument");
+    });
+    let code = iaam_store::documents::BrokerCode::parse("finam").expect("Finam code");
+    services
+        .store
+        .record_broker_account_binding(owner, account, &code, "invented-bond-zero".to_owned())
+        .await
+        .unwrap();
+
+    let op = SubmittedOperation {
+        account,
+        kind: OperationKind::Buy {
+            instrument: bond,
+            custody: None,
+            quantity: iaam_core::numeric::decimal::Dec::new(rust_decimal::Decimal::from(1)),
+            gross_minor: 100_000,
+            fee_minor: None,
+            basis_fee: None,
+            accrued_interest_minor: Some(0),
+            currency: CurrencyCode::Rub,
+        },
+        dates: iaam_ingest::operation::OperationDates {
+            trade: Some(day),
+            ..Default::default()
+        },
+        source_time: None,
+        idempotency_key: Some("bond-zero-legacy-hash".to_owned()),
+        source_operation_id: Some("bond-zero-legacy-hash".to_owned()),
+        source_position_id: None,
+        source_category: None,
+        owner_category: None,
+        source_code: None,
+        source_kind: Some("BUY".to_owned()),
+        description: None,
+        counterparty: None,
+    };
+    let normalization = iaam_ingest::operation::NormalizationContext {
+        owner,
+        source,
+        parser_version: ParserVersion("finam-api/1".to_owned()),
+    };
+    let mut legacy = iaam_ingest::operation::normalize(&op, &normalization)
+        .expect("normalize bond")
+        .event;
+    let legacy_hash =
+        iaam_core::event::provenance::RawHash::parse(&"1".repeat(64)).expect("legacy hash");
+    legacy.provenance = legacy.provenance.with_raw_hash(legacy_hash);
+    let legacy_id = legacy.id;
+    services
+        .store
+        .append_events(vec![legacy], IdentityScope::Source)
+        .await
+        .expect("seed legacy bond event");
+
+    let broker = FakeBroker {
+        same_day_rows_keep_their_order: false,
+        accounts: vec!["invented-bond-zero".to_owned()],
+        requested_numbers: Mutex::new(Vec::new()),
+        accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
+        source: SourceChannel {
+            source,
+            parser_version: ParserVersion("finam-api/1".to_owned()),
+            document: None,
+        },
+        identity_scope: IdentityScope::Source,
+        operations: Ok(ParsedOperations {
+            has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
+            journal: Vec::new(),
+            pending_redemptions: Vec::new(),
+            accepted: vec![op],
+            quarantined: Vec::new(),
+        }),
+        portfolio: Ok(PortfolioSnapshot {
+            as_of: PortfolioAsOf::Current,
+            claims: Vec::new(),
+            refused: Vec::new(),
+            observed_on: None,
+            positions: Vec::new(),
+            observed_at: None,
+            position_time: None,
+        }),
+    };
+
+    let outcome = iaam_app::sync::sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: code,
+            account,
+            from,
+            to,
+        },
+    )
+    .await
+    .expect("sync succeeds");
+
+    assert_eq!(outcome.duplicates, 1, "{outcome:?}");
+    assert_eq!(outcome.set_aside, 0, "{outcome:?}");
+    assert!(matches!(
+        outcome.recorded.as_slice(),
+        [Verdict::Duplicate { existing }] if *existing == legacy_id
+    ));
+}

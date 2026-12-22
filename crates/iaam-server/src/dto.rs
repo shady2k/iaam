@@ -14251,6 +14251,13 @@ impl RowReconciliationDto {
                     Some(ReconciliationReasonDto::Unanswered),
                     Some("the row is waiting for the owner's answer".to_owned()),
                 ),
+                RetentionReason::Quarantined { code, actual, .. } => (
+                    ReconciliationOutcomeDto::Retained,
+                    None,
+                    None,
+                    Some(ReconciliationReasonDto::Quarantined),
+                    Some(format!("{code}: {actual}")),
+                ),
             },
             ReconciliationOutcome::SettledWithoutFact { reason } => {
                 let (reason, explanation) = match reason {
@@ -14498,8 +14505,10 @@ pub struct SettledRowDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RetainedRowDto {
     pub row: u32,
-    /// `unreadable` or `unanswered`.
+    /// `unreadable`, `unanswered`, or `quarantined`.
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -15051,6 +15060,7 @@ impl RetainedRowDto {
             } => Self {
                 row: retained.row,
                 reason: "unreadable".to_owned(),
+                code: None,
                 question: None,
                 field: Some(field.clone()),
                 expected: Some(expected.clone()),
@@ -15059,10 +15069,24 @@ impl RetainedRowDto {
             RetentionReason::Unanswered { question } => Self {
                 row: retained.row,
                 reason: "unanswered".to_owned(),
+                code: None,
                 question: Some(question.inner()),
                 field: None,
                 expected: None,
                 actual: None,
+            },
+            RetentionReason::Quarantined {
+                field,
+                code,
+                actual,
+            } => Self {
+                row: retained.row,
+                reason: "quarantined".to_owned(),
+                code: Some((*code).to_owned()),
+                question: None,
+                field: Some(field.clone()),
+                expected: None,
+                actual: Some(actual.clone()),
             },
         }
     }

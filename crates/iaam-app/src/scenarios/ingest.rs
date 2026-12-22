@@ -472,13 +472,43 @@ pub(crate) fn load_instrument_kind(
     }
 }
 
-/// Quarantine new non-authoritative bond trades whose accrued interest is unknown.
+/// Pure quarantine check for non-authoritative bond trades whose accrued interest is unknown.
 ///
 /// T-Invest API orders carry an authoritative broker `payment` (which already
 /// includes accrued interest) and are not quarantined at ingress; the cash
 /// projection still refuses them conservatively without broker flags on
 /// `EventKind::Trade`. Only confirmed `InstrumentKind::Bond` trades are
 /// quarantined so shares and untyped instruments are unaffected.
+pub(crate) fn missing_bond_accrued_interest_reason(
+    event: &Event,
+    instrument_kind: Option<InstrumentKind>,
+) -> Option<String> {
+    if event
+        .provenance
+        .parser_version()
+        .0
+        .starts_with("tinkoff-api/")
+    {
+        return None;
+    }
+    let EventKind::Trade {
+        instrument,
+        accrued_interest: None,
+        ..
+    } = event.kind
+    else {
+        return None;
+    };
+    if instrument_kind != Some(InstrumentKind::Bond) {
+        return None;
+    }
+    Some(format!(
+        "bond trade for instrument {} does not report accrued interest; refusing to record a cash leg with zero substituted",
+        instrument.inner()
+    ))
+}
+
+/// Quarantine new non-authoritative bond trades whose accrued interest is unknown.
 pub(crate) fn missing_bond_accrued_interest_quarantine(
     tx: &mut dyn StoreTx,
     event: &Event,
@@ -504,13 +534,7 @@ pub(crate) fn missing_bond_accrued_interest_quarantine(
         return Ok(None);
     };
     let kind = load_instrument_kind(tx, instrument, instrument_kinds)?;
-    if kind != Some(InstrumentKind::Bond) {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "bond trade for instrument {} does not report accrued interest; refusing to record a cash leg with zero substituted",
-        instrument.inner()
-    )))
+    Ok(missing_bond_accrued_interest_reason(event, kind))
 }
 
 /// Refuse a batch that holds a structurally malformed fact, naming its place.

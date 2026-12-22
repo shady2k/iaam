@@ -295,6 +295,18 @@ impl RecordedFact {
         }
     }
 
+    /// Whether the recorded fact is a trade whose accrued interest was absent.
+    #[must_use]
+    pub const fn has_trade_without_accrued_interest(&self) -> bool {
+        matches!(
+            self.kind,
+            EventKind::Trade {
+                accrued_interest: None,
+                ..
+            }
+        )
+    }
+
     fn matches(&self, fresh: &Event) -> bool {
         if self.account != fresh.account {
             return false;

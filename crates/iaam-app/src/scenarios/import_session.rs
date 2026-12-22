@@ -37,8 +37,9 @@ use iaam_core::ids::{
     AccountId, ClassificationRuleId, EventId, ImportId, ImportQuestionId, ImportSessionId, OwnerId,
     PrincipalId, SourceId,
 };
+use iaam_core::instrument::InstrumentKind;
 use iaam_core::money::{CurrencyCode, Money, PostedMinor};
-use iaam_core::projection::balances::unprojected_bond_accrued_interest;
+use iaam_core::projection::balances::{CashFailure, unprojected_bond_accrued_interest};
 use iaam_core::reconciliation::Dimension;
 use iaam_core::reconciliation::claim::{AssertionPeriod, BalancePoint, ControlClaim};
 use iaam_ingest::classification::{
@@ -4439,7 +4440,7 @@ pub enum ReconciliationOutcome {
         records_as: &'static str,
         settled_by: FactBasis,
     },
-    /// The row is retained because it is unreadable or unanswered.
+    /// The row is retained because it is unreadable, unanswered, or quarantined.
     Retained { reason: RetentionReason },
     /// The row correctly produces no fact, including when its partner records
     /// the movement.
@@ -4598,6 +4599,13 @@ pub enum RetentionReason {
     },
     /// The row raised a question the owner has not answered.
     Unanswered { question: ImportQuestionId },
+    /// The row was read into a candidate event, and commit will quarantine it
+    /// instead of recording a fact with an unverified cash amount.
+    Quarantined {
+        field: String,
+        code: &'static str,
+        actual: String,
+    },
 }
 
 /// Whether this import can proceed, and on whose word.
@@ -5094,6 +5102,7 @@ fn assemble_plan_inner(
     let mut duplicates = Vec::new();
     let mut unprojected_cash: BTreeSet<(AccountId, CurrencyCode)> = BTreeSet::new();
     let mut unprojected_rows: BTreeSet<u32> = BTreeSet::new();
+    let mut unprojected_dates: Vec<batch::UnprojectedDate> = Vec::new();
     // Rows the journal holds no key for and whose shape it already holds. They
     // are in `facts` as well, because the commit appends them; this list is
     // what the owner reads before deciding whether it should. See
@@ -5138,14 +5147,44 @@ fn assemble_plan_inner(
         match candidate {
             Ok(event) => {
                 if unprojected_bond_accrued_interest(event, &instrument_kinds).is_some() {
-                    unprojected_rows.insert(read.row);
+                    let date = event.dates.cash_posted.map(|posted| posted.0);
                     for leg in &event.legs {
                         if leg.kind == LegKind::Cash
                             && let Some(money) = leg.cash_effect()
                         {
-                            unprojected_cash.insert((leg.account, money.currency()));
+                            let key = (leg.account, money.currency());
+                            unprojected_cash.insert(key);
+                            unprojected_dates.push(batch::UnprojectedDate {
+                                account: key.0,
+                                currency: key.1,
+                                date,
+                            });
                         }
                     }
+                    // Checked before `recorded.holds(event)` because commit runs
+                    // the bond NKD quarantine before duplicate detection.
+                    if let Some(actual) =
+                        crate::scenarios::ingest::missing_bond_accrued_interest_reason(
+                            event,
+                            Some(InstrumentKind::Bond),
+                        )
+                    {
+                        let reason = RetentionReason::Quarantined {
+                            field: "accrued_interest".to_owned(),
+                            code: CashFailure::AccruedInterestUnknown.code(),
+                            actual,
+                        };
+                        retained.push(RetainedRow {
+                            row: read.row,
+                            reason: reason.clone(),
+                        });
+                        reconciliation.push(RowReconciliation {
+                            row: read.row,
+                            outcome: ReconciliationOutcome::Retained { reason },
+                        });
+                        continue;
+                    }
+                    unprojected_rows.insert(read.row);
                 }
                 let fact = planned_fact(read, event);
                 if recorded.holds(event) {
@@ -5304,6 +5343,7 @@ fn assemble_plan_inner(
             &stated,
             &compared_movements,
             &unprojected_cash,
+            &unprojected_dates,
         )
         .map_err(AppError::BatchTotal)?,
     };

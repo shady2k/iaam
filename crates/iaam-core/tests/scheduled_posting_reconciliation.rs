@@ -44,7 +44,7 @@ use iaam_core::perimeter::{PerimeterAssessment, PerimeterPolicy};
 use iaam_core::projection::{ProjectionContext, project};
 use iaam_core::reconciliation::ReconciliationLedger;
 use iaam_core::returns::{
-    Computed, KnowledgeCoordinate, MaterialIssue, ReturnsReport, ReturnsRequest,
+    Computed, DataQualityStatus, KnowledgeCoordinate, MaterialIssue, ReturnsReport, ReturnsRequest,
     UnverifiableReason, returns_report,
 };
 use iaam_core::rules::{LotRuleVersion, PostingKind, RuleRegistry};
@@ -945,5 +945,86 @@ fn a_source_without_settlement_dates_cannot_accuse_anyone() {
         missing_postings(&report).is_empty(),
         "cannot report an omission without proven ownership: {:?}",
         verdict(&report)
+    );
+}
+
+#[test]
+fn a_fund_without_a_bond_schedule_reports_payment_date_unknown() {
+    let compensation = rubles(250_000);
+    let mut unit_redemption = event(
+        date!(2026 - 06 - 15),
+        3,
+        EventKind::CorporateAction {
+            action: CorporateAction::UnitRedemption {
+                instrument: INSTRUMENT,
+                custody: Some(CUSTODY),
+                quantity: Quantity(dec("4")),
+                principal_returned_per_unit: iaam_core::money::ReturnedPrincipal::PerUnit(
+                    per_unit("250"),
+                ),
+                compensation,
+                effective_date: date!(2026 - 06 - 15),
+                record_date: None,
+                grounds: None,
+            },
+        },
+        vec![
+            Leg::principal(ACCOUNT, INSTRUMENT, compensation),
+            Leg::security(ACCOUNT, CUSTODY, INSTRUMENT, Quantity(dec("-4"))),
+        ],
+    );
+    unit_redemption.dates = EventDates::empty();
+    let events = vec![
+        cash_in(date!(2026 - 01 - 05), 1),
+        purchase(CUSTODY, date!(2026 - 01 - 10), 2),
+        unit_redemption,
+    ];
+
+    let contour =
+        ContourDefinition::new(ContourId(Uuid::from_u128(7)), ContourVersion(1), [ACCOUNT]);
+    let rules = RuleRegistry::with_defaults();
+    let context = ProjectionContext {
+        contour: &contour,
+        rules: &rules,
+        lot_rule: LotRuleVersion(1),
+    };
+    let state = project(&events, &context)
+        .expect("fund log projection")
+        .state()
+        .clone();
+    let fx = iaam_core::valuation::FxTable::new(iaam_core::valuation::FxSource::OwnerSupplied);
+    let ledger = ReconciliationLedger::default();
+    let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+    let candidate = price(REPORT_DATE);
+    let empty_schedules = BTreeMap::new();
+    let report = returns_report(
+        &state,
+        &ReturnsRequest {
+            contour: &contour,
+            as_of: REPORT_DATE,
+            report_currency: CurrencyCode::Rub,
+            fx: &fx,
+            solver_policy: SolverPolicy::returns_default(),
+            coordinate: KnowledgeCoordinate::default(),
+            ledger: &ledger,
+            perimeter: &perimeter,
+            market_prices: std::slice::from_ref(&candidate),
+            bond_schedules: &empty_schedules,
+            accrued_observations: &BTreeMap::new(),
+        },
+    );
+
+    assert_eq!(report.data_quality.status, DataQualityStatus::Incomplete);
+    let issues = unverifiable_postings(&report);
+    assert_eq!(issues.len(), 1, "issues: {issues:?}");
+    assert_eq!(
+        issues[0],
+        &MaterialIssue::ScheduledPostingUnverifiable {
+            account: ACCOUNT,
+            instrument: INSTRUMENT,
+            date: REPORT_DATE,
+            kind: PostingKind::Coupon,
+            reason: UnverifiableReason::PaymentDateUnknown,
+        }
     );
 }

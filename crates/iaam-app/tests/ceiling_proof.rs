@@ -828,9 +828,11 @@ struct ScenarioTiming {
     sleep_mode: SleepMode,
     advance_before_handoff: Duration,
     advance_after_handoff: Duration,
-    /// Calls routed through the short-deadline harness, the first ones in
-    /// flight order. Zero uses the roomy harness everywhere.
-    short_deadline_calls: usize,
+    /// Optional short request timeout and how many initial calls in flight
+    /// order receive it; every other call rides the production timeout so a
+    /// loaded machine cannot race a complete reply's body past a short
+    /// deadline.
+    short_deadline: Option<(Duration, usize)>,
 }
 
 struct Scenario {
@@ -851,20 +853,40 @@ impl Scenario {
         label: &str,
         destination: Destination,
         replies: impl IntoIterator<Item = LoopbackReply>,
-        timeout: Duration,
         egress: bool,
     ) -> Self {
         Self::build(
             label,
             destination,
             replies,
-            timeout,
             egress,
             ScenarioTiming {
                 sleep_mode: SleepMode::Logical,
                 advance_before_handoff: Duration::ZERO,
                 advance_after_handoff: Duration::ZERO,
-                short_deadline_calls: 0,
+                short_deadline: None,
+            },
+        )
+    }
+
+    fn new_with_short_timeout(
+        label: &str,
+        destination: Destination,
+        replies: impl IntoIterator<Item = LoopbackReply>,
+        timeout: Duration,
+        short_deadline_calls: usize,
+        egress: bool,
+    ) -> Self {
+        Self::build(
+            label,
+            destination,
+            replies,
+            egress,
+            ScenarioTiming {
+                sleep_mode: SleepMode::Logical,
+                advance_before_handoff: Duration::ZERO,
+                advance_after_handoff: Duration::ZERO,
+                short_deadline: Some((timeout, short_deadline_calls)),
             },
         )
     }
@@ -878,13 +900,12 @@ impl Scenario {
             label,
             destination,
             replies,
-            Duration::from_secs(5),
             true,
             ScenarioTiming {
                 sleep_mode: SleepMode::Wire,
                 advance_before_handoff: Duration::ZERO,
                 advance_after_handoff: Duration::ZERO,
-                short_deadline_calls: 0,
+                short_deadline: None,
             },
         )
     }
@@ -898,13 +919,12 @@ impl Scenario {
             label,
             destination,
             replies,
-            Duration::from_secs(5),
             true,
             ScenarioTiming {
                 sleep_mode: SleepMode::Deadline,
                 advance_before_handoff: Duration::ZERO,
                 advance_after_handoff: Duration::ZERO,
-                short_deadline_calls: 0,
+                short_deadline: None,
             },
         );
         scenario.context.active_sync.store(1, Ordering::SeqCst);
@@ -915,19 +935,18 @@ impl Scenario {
         label: &str,
         destination: Destination,
         replies: impl IntoIterator<Item = LoopbackReply>,
-        timeout: Duration,
+        short_deadline: Option<(Duration, usize)>,
     ) -> Self {
         Self::build(
             label,
             destination,
             replies,
-            timeout,
             true,
             ScenarioTiming {
                 sleep_mode: SleepMode::ShortDeadline,
                 advance_before_handoff: Duration::ZERO,
                 advance_after_handoff: Duration::ZERO,
-                short_deadline_calls: 0,
+                short_deadline,
             },
         )
     }
@@ -941,13 +960,12 @@ impl Scenario {
             label,
             destination,
             replies,
-            Duration::from_secs(5),
             true,
             ScenarioTiming {
                 sleep_mode: SleepMode::ControlledDeadline,
                 advance_before_handoff: Duration::ZERO,
                 advance_after_handoff: Duration::ZERO,
-                short_deadline_calls: 0,
+                short_deadline: None,
             },
         )
     }
@@ -962,13 +980,12 @@ impl Scenario {
             label,
             destination,
             replies,
-            Duration::from_secs(5),
             true,
             ScenarioTiming {
                 sleep_mode: SleepMode::Logical,
                 advance_before_handoff,
                 advance_after_handoff: Duration::ZERO,
-                short_deadline_calls: 0,
+                short_deadline: None,
             },
         )
     }
@@ -984,13 +1001,12 @@ impl Scenario {
             label,
             destination,
             replies,
-            timeout,
             true,
             ScenarioTiming {
                 sleep_mode: SleepMode::Logical,
                 advance_before_handoff: Duration::ZERO,
                 advance_after_handoff,
-                short_deadline_calls: 1,
+                short_deadline: Some((timeout, 1)),
             },
         )
     }
@@ -999,7 +1015,6 @@ impl Scenario {
         label: &str,
         destination: Destination,
         replies: impl IntoIterator<Item = LoopbackReply>,
-        timeout: Duration,
         egress: bool,
         timing: ScenarioTiming,
     ) -> Self {
@@ -1007,7 +1022,7 @@ impl Scenario {
             sleep_mode,
             advance_before_handoff,
             advance_after_handoff,
-            short_deadline_calls,
+            short_deadline,
         } = timing;
         let directory = TempDir::new(label);
         let database = directory.0.join("iaam.sqlite");
@@ -1050,14 +1065,15 @@ impl Scenario {
             observed_context.arrivals.fetch_add(1, Ordering::SeqCst);
         })
         .unwrap_or_else(|error| panic!("start loopback server: {error}"));
-        let timed = HttpClientHarness::new(&server).with_timeout(timeout);
-        let routine = if short_deadline_calls == 0 {
-            HttpClientHarness::new(&server).with_timeout(timeout)
-        } else {
-            // A complete reply's body must survive a loaded machine: the
-            // production timeout, not the scenario's short deadline.
-            HttpClientHarness::new(&server)
+        let (timed, short_deadline_calls) = match short_deadline {
+            Some((timeout, calls)) => {
+                (HttpClientHarness::new(&server).with_timeout(timeout), calls)
+            }
+            None => (HttpClientHarness::new(&server), 0),
         };
+        // A complete reply's body must survive a loaded machine: every routine
+        // call rides the production timeout, never a scenario's short deadline.
+        let routine = HttpClientHarness::new(&server);
         let transport = ProofTransport::new(
             timed,
             routine,
@@ -1234,8 +1250,14 @@ async fn assert_refused_until_boundary(
     direct_send(scenario, destination)
         .await
         .unwrap_or_else(|error| {
+            let received = scenario.server.requests_received();
+            let state = if received == before {
+                "exact boundary stayed closed"
+            } else {
+                "request after the reopened boundary failed in transport"
+            };
             panic!(
-                "{label}: exact boundary stayed closed: {error}; accepted={}; targets={:?}",
+                "{label}: {state}: {error}; received={received}; accepted={}; targets={:?}",
                 scenario.server.connections_accepted(),
                 scenario.server.request_targets()
             )
@@ -1339,7 +1361,6 @@ async fn exercise_permanent_refusal(destination: Destination) -> Scenario {
             LoopbackReply::complete(400, "refused"),
             LoopbackReply::complete(200, "{}"),
         ],
-        Duration::from_secs(2),
         true,
     );
     for _ in 0..3 {
@@ -1374,7 +1395,7 @@ async fn exercise_rate_limit(
         label,
         destination,
         [reply, LoopbackReply::complete(200, "{}")],
-        Duration::from_millis(40),
+        None,
     );
     let request = direct_request(destination, direct_path(destination));
     let refused = scenario
@@ -1398,7 +1419,7 @@ async fn exercise_body_rate_limit(label: &str, reply: LoopbackReply) -> Scenario
         label,
         Destination::FinamApi,
         [reply, LoopbackReply::complete(200, "{}")],
-        Duration::from_millis(40),
+        Some((Duration::from_millis(40), 1)),
     );
     let request = direct_request(Destination::FinamApi, direct_path(Destination::FinamApi));
     let refused = scenario
@@ -1427,7 +1448,6 @@ async fn exercise_rate_limit_closure() -> Scenario {
             LoopbackReply::complete(429, "limited"),
             LoopbackReply::complete(200, "{}"),
         ],
-        Duration::from_secs(2),
         true,
     );
     let first = direct_send(&scenario, destination)
@@ -1458,7 +1478,6 @@ async fn exercise_finam_renewal() -> Scenario {
             LoopbackReply::complete(401, "expired"),
             LoopbackReply::complete(401, "expired"),
         ],
-        Duration::from_secs(2),
         true,
     );
     let client = FinamClient::new(token(), Arc::clone(&scenario.outbound));
@@ -1476,14 +1495,20 @@ async fn exercise_transient(
     label: &str,
     reply: LoopbackReply,
     expected_requests: usize,
+    short_timeout: Option<Duration>,
 ) -> Scenario {
-    let scenario = Scenario::new(
-        label,
-        Destination::TinkoffProd,
-        std::iter::repeat_n(reply, 3),
-        Duration::from_millis(30),
-        true,
-    );
+    let replies = std::iter::repeat_n(reply, 3);
+    let scenario = match short_timeout {
+        Some(timeout) => Scenario::new_with_short_timeout(
+            label,
+            Destination::TinkoffProd,
+            replies,
+            timeout,
+            expected_requests,
+            true,
+        ),
+        None => Scenario::new(label, Destination::TinkoffProd, replies, true),
+    };
     let result = direct_send(&scenario, Destination::TinkoffProd).await;
     assert!(result.is_err(), "transient failure unexpectedly succeeded");
     assert_eq!(scenario.server.requests_received(), expected_requests);
@@ -1499,7 +1524,6 @@ async fn exercise_redirects() -> (Scenario, Scenario) {
             LoopbackReply::redirect(307, direct_path(Destination::TinkoffProd)),
             LoopbackReply::complete(200, "followed"),
         ],
-        Duration::from_secs(2),
         true,
     );
     let _ = direct_send(&same, Destination::TinkoffProd).await;
@@ -1514,7 +1538,6 @@ async fn exercise_redirects() -> (Scenario, Scenario) {
             307,
             &format!("{}/leaked", cross_target.base_url()),
         )],
-        Duration::from_secs(2),
         true,
     );
     let _ = direct_send(&cross, Destination::TinkoffSandbox).await;
@@ -1540,7 +1563,6 @@ async fn exercise_daily_ceiling() -> Scenario {
             spare_server_allowance(LoopbackReply::complete(200, "{}")),
             DAILY_CEILING + 1,
         ),
-        Duration::from_secs(2),
         true,
     );
     for index in 0..DAILY_CEILING {
@@ -1592,7 +1614,6 @@ async fn exercise_instrument_not_found(destination: Destination) -> Scenario {
                     .with_header("x-ratelimit-remaining", "199")
             })
             .chain([LoopbackReply::complete(200, "{}")]),
-        Duration::from_secs(2),
         true,
     );
     let path = "/tinkoff.public.invest.api.contract.v1.InstrumentsService/GetInstrumentBy";
@@ -1816,7 +1837,6 @@ async fn exercise_concurrent_callers() -> Scenario {
             LoopbackReply::held(200, "{}"),
             LoopbackReply::complete(200, "{}"),
         ],
-        Duration::from_secs(5),
         true,
     );
     let first_outbound = Arc::clone(&scenario.outbound);
@@ -1885,7 +1905,6 @@ async fn exercise_cancelled_caller() -> Scenario {
         "caller-cancelled",
         destination,
         [LoopbackReply::held(429, "late")],
-        Duration::from_secs(5),
         true,
     );
     let first_outbound = Arc::clone(&scenario.outbound);
@@ -1994,7 +2013,6 @@ async fn exercise_status_commit_panic() -> Scenario {
             LoopbackReply::held(429, "limited").with_header("Retry-After", "600"),
             LoopbackReply::complete(200, "{}"),
         ],
-        Duration::from_secs(5),
         true,
     );
     let outbound = Arc::clone(&scenario.outbound);
@@ -2078,7 +2096,6 @@ async fn exercise_record_failure_latch() -> Scenario {
             LoopbackReply::held(429, "limited").with_header("Retry-After", "600"),
             LoopbackReply::complete(429, "limited"),
         ],
-        Duration::from_secs(5),
         true,
     );
     let outbound = Arc::clone(&scenario.outbound);
@@ -2140,7 +2157,7 @@ async fn exercise_lost_second_429() -> Scenario {
             LoopbackReply::complete(429, "limited").with_header("Retry-After", "60"),
             LoopbackReply::held(429, "limited").with_header("Retry-After", "600"),
         ],
-        Duration::from_secs(5),
+        None,
     );
     let request = direct_request(destination, direct_path(destination));
     scenario
@@ -2189,7 +2206,7 @@ async fn exercise_lost_second_429() -> Scenario {
 
 async fn exercise_unresolved_boundary() -> Scenario {
     let destination = Destination::TinkoffSandbox;
-    let scenario = Scenario::new(
+    let scenario = Scenario::new_with_short_timeout(
         "unresolved-boundary",
         destination,
         [
@@ -2197,6 +2214,7 @@ async fn exercise_unresolved_boundary() -> Scenario {
             LoopbackReply::complete(200, "{}"),
         ],
         Duration::from_millis(500),
+        1,
         true,
     );
     let closed = direct_send(&scenario, destination)
@@ -2390,7 +2408,6 @@ async fn exercise_post_handoff_day() -> Scenario {
         "post-handoff-day",
         destination,
         std::iter::repeat_n(LoopbackReply::complete(200, "{}"), DAILY_CEILING),
-        Duration::from_secs(5),
         true,
     );
     direct_send(&scenario, destination)
@@ -2418,7 +2435,6 @@ async fn exercise_empty_pair_ceiling() -> Scenario {
         "empty-pair",
         destination,
         [spare_server_allowance(LoopbackReply::complete(200, "{}"))],
-        Duration::from_secs(5),
         true,
     );
     direct_send(&scenario, destination)
@@ -2445,7 +2461,6 @@ async fn exercise_finam_path_aliases() -> Scenario {
         "finam-path-aliases",
         Destination::FinamApi,
         std::iter::empty(),
-        Duration::from_secs(5),
         true,
     );
     let mut paths = [
@@ -2479,7 +2494,6 @@ async fn exercise_tally_truncation() -> Scenario {
         "tally-truncation",
         destination,
         [spare_server_allowance(LoopbackReply::complete(200, "{}"))],
-        Duration::from_secs(5),
         true,
     );
     direct_send(&scenario, destination)
@@ -2504,7 +2518,6 @@ async fn exercise_tally_rollback() -> Scenario {
             LoopbackReply::complete(200, "{}"),
             LoopbackReply::complete(200, "{}"),
         ],
-        Duration::from_secs(5),
         true,
     );
     direct_send(&scenario, destination)
@@ -2537,7 +2550,6 @@ async fn exercise_path_derived_budget() -> Scenario {
         "path-derived-budget",
         destination,
         std::iter::repeat_n(LoopbackReply::complete(200, "{}"), 26),
-        Duration::from_secs(5),
         true,
     );
     let users = direct_request(
@@ -2573,7 +2585,6 @@ async fn exercise_boot_change() -> Scenario {
             spare_server_allowance(LoopbackReply::complete(400, "refused")),
             4,
         ),
-        Duration::from_secs(2),
         true,
     );
     for _ in 0..3 {
@@ -3167,7 +3178,6 @@ async fn concurrent_account_reports_share_the_instance_budget() {
             "account-report-budget",
             destination,
             std::iter::repeat_n(LoopbackReply::complete(200, "{}"), 7),
-            Duration::from_secs(5),
             true,
         );
         let sync_account = |account: &'static str| {
@@ -3292,10 +3302,16 @@ async fn executable_ceiling_proof() {
     stalled_body.verify_and_print("429-stalled-body", Destination::FinamApi, None);
 
     let server_error =
-        exercise_transient("always-500", LoopbackReply::complete(500, "down"), 3).await;
+        exercise_transient("always-500", LoopbackReply::complete(500, "down"), 3, None).await;
     server_error.verify_and_print("always-500", Destination::TinkoffProd, None);
 
-    let timeout = exercise_transient("timeouts", LoopbackReply::held(200, "late"), 1).await;
+    let timeout = exercise_transient(
+        "timeouts",
+        LoopbackReply::held(200, "late"),
+        1,
+        Some(Duration::from_millis(30)),
+    )
+    .await;
     timeout.verify_and_print("timeouts", Destination::TinkoffProd, None);
 
     let (same_redirect, cross_redirect) = exercise_redirects().await;
@@ -3407,7 +3423,6 @@ async fn executable_ceiling_proof() {
         "egress-off",
         Destination::TinkoffProd,
         [LoopbackReply::complete(200, "{}")],
-        Duration::from_secs(2),
         false,
     );
     let _ = direct_send(&egress_off, Destination::TinkoffProd).await;
@@ -3771,7 +3786,6 @@ async fn exhausted_server_allowance_only_delays_wire_departures() {
                     .with_header("x-ratelimit-reset", "120"),
                 spare_server_allowance(LoopbackReply::complete(200, "{}")),
             ],
-            Duration::from_secs(2),
             true,
         );
         direct_send(&scenario, destination)

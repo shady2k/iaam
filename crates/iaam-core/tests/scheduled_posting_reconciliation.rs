@@ -262,6 +262,7 @@ fn schedule(coupon_dates: &[Date], returns: &[(Date, &str)]) -> BondSchedule {
             })
             .collect(),
         initial_principal: None,
+        indexed_principal: None,
         offer_windows: Vec::new(),
         completeness: ScheduleCompleteness::Validated,
         default_flags: Some(DefaultFlags {

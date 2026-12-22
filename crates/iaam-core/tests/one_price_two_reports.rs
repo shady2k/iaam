@@ -254,6 +254,7 @@ fn both_prices(
     let state = projection.state();
 
     let schedules = BTreeMap::new();
+    let accrued_observations = BTreeMap::new();
     let report = balances_from(state, fixture);
     let snapshot = asset_snapshot(
         AS_OF,
@@ -263,6 +264,8 @@ fn both_prices(
             board: state.prices(),
             market,
             schedules: &schedules,
+            accrued_observations: &accrued_observations,
+            fx: &FxTable::new(FxSource::OwnerSupplied),
             coordinate: coordinate(),
         },
     )

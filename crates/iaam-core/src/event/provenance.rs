@@ -476,6 +476,18 @@ impl Provenance {
         self
     }
 
+    /// The same provenance attributed to another source.
+    ///
+    /// Deduplication by an idempotency key is owner-wide, so a request that
+    /// declared no source is minted a fresh [`SourceId`] per attempt. Comparing
+    /// two submissions for «is this the same command again» through this makes
+    /// the source the comparison chose instead of the attempt's own.
+    #[must_use]
+    pub const fn under_source(mut self, source: SourceId) -> Self {
+        self.source = source;
+        self
+    }
+
     /// Stamp the import session this fact is being committed out of.
     ///
     /// Applied after normalisation for the reason the import and the declaring

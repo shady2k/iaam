@@ -21,7 +21,10 @@
 use std::collections::BTreeMap;
 
 use iaam_core::ids::InstrumentId;
-use iaam_market::moex::bondization::parse_bondization_page;
+use iaam_core::money::CurrencyCode;
+use iaam_market::moex::bondization::{
+    INDEXED_FACE_VALUE_TYPE, parse_bondization_page_with_indexing,
+};
 use iaam_market::moex::description::{parse_description, terms_request};
 use iaam_market::moex::{PAGE_LIMIT, ScheduleQuery, schedule_request};
 use iaam_market::observation::ObservedAt;
@@ -147,6 +150,7 @@ pub(crate) fn dictionaries(store: &MarketStore) -> Result<ScheduleDictionaries, 
 pub(crate) async fn read_schedule(
     transport: &dyn OutboundHttp,
     secid: &str,
+    indexed_principal: bool,
 ) -> Result<ParsedSchedule, AppError> {
     let observed_at = ObservedAt(OffsetDateTime::now_utc());
 
@@ -168,8 +172,9 @@ pub(crate) async fn read_schedule(
             ));
         }
         pages_seen.push(start);
-        let page = parse_bondization_page(&response.body, observed_at)
-            .map_err(|error| invalid("body", "parseable schedule", &error.to_string()))?;
+        let page =
+            parse_bondization_page_with_indexing(&response.body, observed_at, indexed_principal)
+                .map_err(|error| invalid("body", "parseable schedule", &error.to_string()))?;
         // The result set ends only when a page is empty in ALL blocks at once.
         // The offset is shared, and amortisations end before coupons.
         if page.total_rows == 0 {
@@ -293,7 +298,19 @@ pub async fn sync_schedule(
     transport: &dyn OutboundHttp,
     request: ScheduleSyncRequest,
 ) -> Result<ScheduleSyncResult, AppError> {
-    let parsed = read_schedule(transport, &request.secid).await?;
+    let now_rfc3339 = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|error| invalid("observed_at", "RFC 3339", &error.to_string()))?;
+    let indexed_principal = store
+        .issue_terms_latest_face_value_type(
+            &request.instrument.inner().to_string(),
+            SOURCE_ID,
+            &now_rfc3339,
+        )
+        .map_err(|error| invalid("issue_terms", "stored issue terms", &error.to_string()))?
+        .as_deref()
+        == Some(INDEXED_FACE_VALUE_TYPE);
+    let parsed = read_schedule(transport, &request.secid, indexed_principal).await?;
     let rows = schedule_rows(&parsed, request.instrument, &dictionaries(store)?)?;
     let outcome = store
         .record_schedule_snapshot(&rows.header, &rows.coupons, &rows.repayments, &rows.windows)
@@ -392,6 +409,11 @@ pub(crate) fn terms_row(
             .initial_face_value
             .known()
             .map(|value| value.inner().to_string()),
+        current_face_value: terms
+            .current_face_value
+            .known()
+            .map(|value| value.inner().to_string()),
+        face_value_type: terms.face_value_type.known().cloned(),
         face_currency_code: terms.face_currency_code.known().cloned(),
         coupon_periods_per_year: terms
             .coupon_periods_per_year
@@ -402,6 +424,18 @@ pub(crate) fn terms_row(
         default_declared: terms.default_flags.declared,
         default_technical: terms.default_flags.technical,
     })
+}
+
+/// The obligation currency named by issue terms, translated through the
+/// source dictionary. Unknown codes yield `None` rather than a guess.
+pub(crate) fn face_currency(
+    row: &IssueTermsRow,
+    currencies: &BTreeMap<String, String>,
+) -> Option<CurrencyCode> {
+    row.face_currency_code
+        .as_deref()
+        .and_then(|code| currencies.get(code))
+        .and_then(|meaning| CurrencyCode::from_code(meaning))
 }
 
 /// Synchronise issue terms.
@@ -417,14 +451,39 @@ pub async fn sync_issue_terms(
     secid: &str,
 ) -> Result<(), AppError> {
     let parsed = read_terms(transport, instrument, secid).await?;
-    let row = terms_row(&parsed, instrument, &source_codes(store, "currency")?)?;
-    store.record_issue_terms(&row).map_err(|error| {
-        invalid(
-            "issue_terms",
-            "issue terms to be recorded",
-            &error.to_string(),
-        )
-    })?;
+    let currencies = source_codes(store, "currency")?;
+    let row = terms_row(&parsed, instrument, &currencies)?;
+    let updated_currency = face_currency(&row, &currencies);
+    store.with_immediate_transaction(
+        |error| {
+            invalid(
+                "issue_terms",
+                "issue terms to be recorded",
+                &error.to_string(),
+            )
+        },
+        |store| {
+            store.record_issue_terms_within(&row).map_err(|error| {
+                invalid(
+                    "issue_terms",
+                    "issue terms to be recorded",
+                    &error.to_string(),
+                )
+            })?;
+            if let Some(currency) = updated_currency {
+                store
+                    .update_instrument_denomination_currency_within(instrument, currency)
+                    .map_err(|error| {
+                        invalid(
+                            "instrument",
+                            "instrument denomination currency to be refreshed",
+                            &error.to_string(),
+                        )
+                    })?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 

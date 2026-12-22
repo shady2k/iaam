@@ -14,7 +14,7 @@ use crate::ports::{
 use crate::scenarios::coverage_gap;
 use crate::scenarios::schedule::{
     ParsedSchedule, ParsedTerms, SOURCE_ID as SCHEDULE_SOURCE_ID, ScheduleDictionaries,
-    read_schedule, read_terms, schedule_rows, terms_row,
+    face_currency, read_schedule, read_terms, schedule_rows, terms_row,
 };
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
 use iaam_core::event::correction::{Supersession, resolve_supersession};
@@ -31,7 +31,7 @@ use iaam_ingest::dedup::{
     self, DedupDecision, DocumentContext, IdentityScope, KnownRecord, RecordedFact,
 };
 use iaam_ingest::operation::NormalizationContext;
-use iaam_ingest::{JournalEventEnrichment, Rejection, Verdict, normalize};
+use iaam_ingest::{Rejection, Verdict, normalize};
 use iaam_market::cbr::key_rate::key_rate_request;
 use iaam_market::cbr::{daily_request, dynamic_request};
 use iaam_market::moex::{HistoryQuery, history_request};
@@ -537,11 +537,8 @@ async fn sync_broker_as(
     // the last network call (ADR 0042 point 1): the binding, every fact, the
     // coverage gap, the assertions and the owner's refusal questions land
     // together or not at all, and a read that depends on this sync's own
-    // earlier writes sees them (point 2). The payment schedule is the one
-    // answer the mapping needs that the transaction does not cover — it lives
-    // on the market connection — so it is taken before the transaction opens.
-    let enrichments =
-        journal_enrichments(services, &parsed.journal, OffsetDateTime::now_utc()).await?;
+    // earlier writes sees them (point 2), including the payment schedule read
+    // for each journal fact.
     // MOEX's public register is a network read, so it is taken before the
     // transaction opens; what it means for the journal is decided inside it.
     let split = if split_aware {
@@ -572,7 +569,7 @@ async fn sync_broker_as(
         report_backed_fills: parsed.report_backed_fills,
         fill_commission_orders: parsed.fill_commission_orders,
         quarantined: parsed.quarantined,
-        journal: journal_rows(parsed.journal, enrichments, parsed.pending_redemptions),
+        journal: journal_rows(parsed.journal, parsed.pending_redemptions),
         snapshot,
         pending_binding,
         broker_account: broker_account.clone(),
@@ -620,10 +617,9 @@ async fn sync_broker_as(
 
 /// One sync's writes, as the value its transaction runs.
 ///
-/// The network is over before this exists: it carries the fetch results, the
-/// binding the access's discovery earned, and the schedule enrichment the
-/// mapping needs — the one read that belongs to the market connection, which
-/// the store's transaction does not cover.
+/// The network is over before this exists: it carries the fetch results and the
+/// binding the access's discovery earned. Its journal facts are enriched from
+/// the payment schedule inside the transaction, where that read belongs.
 struct SyncWrite {
     owner: OwnerId,
     /// What presented these rows: a caller's token, or the daily queue.
@@ -668,11 +664,12 @@ struct SplitWrite {
     instruments: Vec<crate::ports::InstrumentView>,
 }
 
-/// One journal row in the write's order: a fact with the schedule enrichment
-/// taken for it, or a pending redemption resolved as the write reaches it.
+/// One journal row in the write's order: a supplied fact, or a pending
+/// redemption resolved as the write reaches it. Both are enriched from the
+/// schedule inside the transaction.
 type JournalRow = (
     Date,
-    Result<(iaam_ingest::SubmittedJournalEvent, JournalEventEnrichment), PendingFullRedemption>,
+    Result<iaam_ingest::SubmittedJournalEvent, PendingFullRedemption>,
 );
 
 /// What one sync's transaction leaves behind: its answer, and the instruments
@@ -683,40 +680,20 @@ struct SyncWritten {
     missing_fund_units: BTreeSet<InstrumentId>,
 }
 
-/// The schedule enrichment of every journal fact, taken before the transaction
-/// because it reads the payment schedule from the market connection; it
-/// depends on the market's rows alone, never on what this sync writes.
-async fn journal_enrichments(
-    services: &AppServices,
-    facts: &[iaam_ingest::SubmittedJournalEvent],
-    knowledge_as_of: OffsetDateTime,
-) -> Result<Vec<JournalEventEnrichment>, AppError> {
-    let mut enrichments = Vec::with_capacity(facts.len());
-    for submitted in facts {
-        enrichments.push(
-            crate::scenarios::ingest::journal_enrichment(services, submitted, knowledge_as_of)
-                .await?,
-        );
-    }
-    Ok(enrichments)
-}
-
-/// The journal facts, each with the schedule enrichment taken for it, and the
-/// pending redemptions, in the date order the write resolves them.
+/// The journal facts and pending redemptions, in the date order the write
+/// resolves them.
 fn journal_rows(
     facts: Vec<iaam_ingest::SubmittedJournalEvent>,
-    enrichments: Vec<JournalEventEnrichment>,
     pending_redemptions: Vec<PendingFullRedemption>,
 ) -> Vec<JournalRow> {
     let mut rows: Vec<JournalRow> = facts
         .into_iter()
-        .zip(enrichments)
-        .map(|(submitted, enrichment)| {
+        .map(|submitted| {
             let date = match &submitted.fact {
                 iaam_ingest::JournalFact::CorporateAction(action) => action.effective_date(),
                 iaam_ingest::JournalFact::OfferExercise { day, .. } => *day,
             };
-            (date, Ok((submitted, enrichment)))
+            (date, Ok(submitted))
         })
         .chain(
             pending_redemptions
@@ -789,7 +766,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             )
         })
         .chain(journal.iter().map(|(_, row)| match row {
-            Ok((row, _)) => (
+            Ok(row) => (
                 row.source_operation_id.as_deref(),
                 row.idempotency_key.as_deref(),
             ),
@@ -1461,11 +1438,12 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
     // snapshot write below so that the portfolio answer, the arrival history
     // and the facts they describe are one transaction (`iaam-xzz5.11`).
     let mut blocked_arrivals: Vec<BrokerBlockedArrivalRecord> = Vec::new();
+    let knowledge_as_of = OffsetDateTime::now_utc();
     // Resolve repayments in date order, after this sync's position movements
     // have entered the journal. Each lookup is bounded to the repayment date.
     for (row_index, (_, submission)) in journal.into_iter().enumerate() {
-        let (submitted, enrichment) = match submission {
-            Ok(pair) => pair,
+        let submitted = match submission {
+            Ok(submitted) => submitted,
             Err(pending) => {
                 let context = DocumentContext {
                     account: pending.account,
@@ -1598,7 +1576,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                         }
                     }
                 }
-                let submitted = match resolved {
+                match resolved {
                     Ok(submitted) => submitted,
                     Err(refusal) => {
                         if refusal.missing_fund_units {
@@ -1629,10 +1607,11 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                         recorded.push(Verdict::Quarantined { reason });
                         continue;
                     }
-                };
-                (submitted, JournalEventEnrichment::default())
+                }
             }
         };
+        let enrichment =
+            crate::scenarios::ingest::journal_enrichment_within(tx, &submitted, knowledge_as_of)?;
         let context = DocumentContext {
             account: submitted.account,
             document: None,
@@ -3492,7 +3471,24 @@ async fn read_bond_evidence(
     instrument: InstrumentId,
     secid: &str,
 ) -> BondEvidence {
-    let schedule = match read_schedule(transport, secid).await {
+    // Read issue terms first so schedule parsing knows whether the exchange
+    // confirmed inflation-indexed principal (`FACEVALUE_TYPE = 'Индексированный'`).
+    let terms = match read_terms(transport, instrument, secid).await {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            tracing::warn!(
+                secid,
+                error = %error,
+                "bond issue terms not read; the prices are published without them"
+            );
+            None
+        }
+    };
+    let indexed_principal = terms.as_ref().is_some_and(|parsed| {
+        parsed.terms.face_value_type.known().map(String::as_str)
+            == Some(iaam_market::moex::bondization::INDEXED_FACE_VALUE_TYPE)
+    });
+    let schedule = match read_schedule(transport, secid, indexed_principal).await {
         Ok(parsed) => Some(parsed),
         // The run publishes prices, and its range is what it was asked for.
         // A schedule the source did not answer for is absent evidence, not a
@@ -3503,17 +3499,6 @@ async fn read_bond_evidence(
                 secid,
                 error = %error,
                 "bond schedule not read; the prices are published without it"
-            );
-            None
-        }
-    };
-    let terms = match read_terms(transport, instrument, secid).await {
-        Ok(parsed) => Some(parsed),
-        Err(error) => {
-            tracing::warn!(
-                secid,
-                error = %error,
-                "bond issue terms not read; the prices are published without them"
             );
             None
         }
@@ -4035,7 +4020,18 @@ async fn publish(
             }
             if let Some(terms) = &bond.terms {
                 match terms_row(terms, instrument, &currencies) {
-                    Ok(row) => tx.record_issue_terms(&row)?,
+                    Ok(row) => {
+                        tx.record_issue_terms(&row)?;
+                        // The catalogue row may predate the exchange terms
+                        // (broker registration records the settlement
+                        // currency), so every recorded observation refreshes
+                        // the obligation currency from FACEUNIT. A currency
+                        // code the dictionary cannot translate is left as the
+                        // catalogue holds it rather than guessed.
+                        if let Some(currency) = face_currency(&row, &currencies) {
+                            tx.update_instrument_denomination_currency(instrument, currency)?;
+                        }
+                    }
                     Err(error @ AppError::Invalid { .. }) => tracing::warn!(
                         instrument = %instrument.inner(),
                         error = %error,

@@ -1929,7 +1929,9 @@ fn cash_positions() -> BTreeSet<Dimension> {
 fn dimensions_for_kind(kind: &ChannelOperationKind) -> BTreeSet<Dimension> {
     match kind {
         ChannelOperationKind::Buy | ChannelOperationKind::Sell => cash_positions(),
-        ChannelOperationKind::Dividend | ChannelOperationKind::Coupon => {
+        ChannelOperationKind::Dividend
+        | ChannelOperationKind::Coupon
+        | ChannelOperationKind::SecuritiesLendingIncome => {
             [Dimension::Cash, Dimension::Income].into_iter().collect()
         }
         ChannelOperationKind::Commission
@@ -2236,11 +2238,16 @@ fn operation_to_submitted(
         // A coupon and a dividend must not be collapsed into a single receipt: the journal
         // stores the kind, and losing it here means losing it forever —
         // the event is immutable.
-        kind @ (ChannelOperationKind::Dividend | ChannelOperationKind::Coupon) => {
+        kind @ (ChannelOperationKind::Dividend
+        | ChannelOperationKind::Coupon
+        | ChannelOperationKind::SecuritiesLendingIncome) => {
             let (gross_minor, currency) = required_money(operation.payment, "payment")?;
             let income_kind = match kind {
                 ChannelOperationKind::Coupon => IncomeKind::Coupon,
                 ChannelOperationKind::Dividend => IncomeKind::Dividend,
+                ChannelOperationKind::SecuritiesLendingIncome => {
+                    IncomeKind::SecuritiesLendingIncome
+                }
                 // The outer pattern has already narrowed the possibilities. This branch is unreachable
                 // and must fail loudly, rather than substitute a dividend.
                 other => {
@@ -2250,7 +2257,10 @@ fn operation_to_submitted(
                 }
             };
             OperationKind::Income {
-                instrument: optional_instrument(&operation)?,
+                instrument: match income_kind {
+                    IncomeKind::SecuritiesLendingIncome => None,
+                    _ => optional_instrument(&operation)?,
+                },
                 gross_minor,
                 currency,
                 kind: Some(income_kind),

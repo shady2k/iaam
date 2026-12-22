@@ -319,6 +319,43 @@ impl RecordedFact {
             // preserves the recorded tax and its original attribution.
             return amount == fresh_amount && origin == fresh_origin;
         }
+        if let (
+            EventKind::Trade {
+                side,
+                instrument,
+                quantity,
+                gross,
+                fee,
+                basis_fee,
+                basis_fee_exact,
+                accrued_interest: None,
+            },
+            EventKind::Trade {
+                side: fresh_side,
+                instrument: fresh_instrument,
+                quantity: fresh_quantity,
+                gross: fresh_gross,
+                fee: fresh_fee,
+                basis_fee: fresh_basis_fee,
+                basis_fee_exact: fresh_basis_fee_exact,
+                accrued_interest: Some(fresh_accrued),
+            },
+        ) = (&self.kind, &fresh.kind)
+        {
+            // Historical broker syncs (for example Finam) collapsed explicit
+            // zero accrued interest into `None`. A repeat carrying explicit
+            // zero in the trade currency matches the recorded trade instead of
+            // reporting a conflict.
+            return side == fresh_side
+                && instrument == fresh_instrument
+                && quantity == fresh_quantity
+                && gross == fresh_gross
+                && fee == fresh_fee
+                && basis_fee == fresh_basis_fee
+                && basis_fee_exact == fresh_basis_fee_exact
+                && fresh_accrued.amount().raw() == 0
+                && fresh_accrued.currency() == gross.currency();
+        }
         self.kind == fresh.kind
     }
 }

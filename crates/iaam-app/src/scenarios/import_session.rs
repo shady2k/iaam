@@ -2825,6 +2825,7 @@ fn commit_inside(
     // put back at their own positions here: a caller reads this list by
     // position, and a list that renumbered itself around a settled row would
     // report every later row's outcome against the wrong row.
+    let mut declined = planned.declined;
     let written = submit_candidates_within(
         tx,
         PrincipalId(principal.token_id),
@@ -2833,6 +2834,7 @@ fn commit_inside(
         planned.candidates,
     )?;
     let mut written = written.into_iter();
+    let mut candidate_declined = planned.candidate_declined.into_iter();
     let mut verdicts = Vec::with_capacity(planned.dispositions.len());
     for disposition in &planned.dispositions {
         match disposition {
@@ -2845,6 +2847,15 @@ fn commit_inside(
                         "the commit produced fewer verdicts than it had candidates".to_owned(),
                     )
                 })?;
+                let declined_candidate = candidate_declined.next().ok_or_else(|| {
+                    AppError::Store(
+                        "the commit produced fewer candidate descriptors than candidates"
+                            .to_owned(),
+                    )
+                })?;
+                if matches!(verdict, Verdict::Quarantined { .. }) {
+                    declined.push(declined_candidate);
+                }
                 verdicts.push(verdict);
             }
         }
@@ -2869,7 +2880,7 @@ fn commit_inside(
         principal.owner,
         declared_by,
         &planned.plan,
-        &planned.declined,
+        &declined,
     ));
     let mut recorded = if writing.is_empty() {
         Vec::new()
@@ -3292,6 +3303,8 @@ impl ControlReconciliation {
 pub struct PlannedSession {
     pub plan: ImportPlan,
     candidates: Vec<Result<iaam_core::event::Event, Rejection>>,
+    /// Coverage-gap descriptor aligned with `candidates`, used if commit quarantines a row.
+    candidate_declined: Vec<DeclinedRow>,
     /// The rows the commit will decline, named as a coverage gap names them.
     ///
     /// Private for `candidates`' reason and one more of its own. The names
@@ -4995,12 +5008,14 @@ fn assemble_plan_inner(
     } = reading;
 
     let mut candidates = Vec::with_capacity(read_rows.len());
+    let mut candidate_declined = Vec::with_capacity(read_rows.len());
     let mut dispositions = Vec::with_capacity(read_rows.len());
     for read in &read_rows {
         match (read.settled, &read.candidate) {
             (Some(reason), _) => dispositions.push(Disposition::NoFact(reason)),
             (None, Some(candidate)) => {
                 dispositions.push(Disposition::Candidate);
+                candidate_declined.push(declined_row(principal.owner, &contents.session, read));
                 candidates.push(candidate.clone());
             }
             // Unreachable while a row is either settled or a candidate, and
@@ -5357,6 +5372,7 @@ fn assemble_plan_inner(
     Ok((
         PlannedSession {
             declined,
+            candidate_declined,
             dispositions,
             appended,
             answered_transfers,

@@ -382,6 +382,7 @@ fn record_candidates_within(
     // rows written by another session; a retry of that commit is answered by
     // its stored receipt before it reaches here.
     let recognize_retry = session.is_none();
+    let mut instrument_kinds = std::collections::BTreeMap::new();
     for candidate in stamp_candidates(candidates, declared_by, session) {
         // The sequence number within a day is assigned by the store in the same
         // transaction as the insert: calling «get next» separately is
@@ -405,6 +406,7 @@ fn record_candidates_within(
                         source_declared: route.source_declared,
                         seen_in_batch,
                     },
+                    &mut instrument_kinds,
                 )?;
                 if recognize_retry {
                     keys_accepted.extend(keys);
@@ -461,6 +463,10 @@ pub fn structural_rejection(event: &Event, field: &'static str) -> Option<Reject
 pub(crate) fn missing_bond_accrued_interest_quarantine(
     tx: &mut dyn StoreTx,
     event: &Event,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        iaam_core::ids::InstrumentId,
+        Option<InstrumentKind>,
+    >,
 ) -> Result<Option<String>, AppError> {
     if event
         .provenance
@@ -478,11 +484,16 @@ pub(crate) fn missing_bond_accrued_interest_quarantine(
     else {
         return Ok(None);
     };
-    if tx
-        .instrument(instrument)?
-        .and_then(|view| view.kind.as_deref().and_then(InstrumentKind::from_code))
-        != Some(InstrumentKind::Bond)
-    {
+    let kind = match instrument_kinds.entry(instrument) {
+        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let loaded = tx
+                .instrument(instrument)?
+                .and_then(|view| view.kind.as_deref().and_then(InstrumentKind::from_code));
+            *entry.insert(loaded)
+        }
+    };
+    if kind != Some(InstrumentKind::Bond) {
         return Ok(None);
     }
     Ok(Some(format!(
@@ -574,6 +585,7 @@ pub fn record_candidate_within(
     event: Event,
     field: &'static str,
 ) -> Result<Verdict, AppError> {
+    let mut instrument_kinds = std::collections::BTreeMap::new();
     record_candidate_within_mode(
         tx,
         event,
@@ -584,6 +596,7 @@ pub fn record_candidate_within(
             source_declared: false,
             seen_in_batch: false,
         },
+        &mut instrument_kinds,
     )
 }
 
@@ -600,11 +613,15 @@ fn record_candidate_within_mode(
     event: Event,
     field: &'static str,
     mode: CandidateMode,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        iaam_core::ids::InstrumentId,
+        Option<InstrumentKind>,
+    >,
 ) -> Result<Verdict, AppError> {
     if let Some(rejection) = structural_rejection(&event, field) {
         return Ok(Verdict::Rejected { rejection });
     }
-    if let Some(reason) = missing_bond_accrued_interest_quarantine(tx, &event)? {
+    if let Some(reason) = missing_bond_accrued_interest_quarantine(tx, &event, instrument_kinds)? {
         return Ok(Verdict::Quarantined { reason });
     }
     let owner = event.owner;

@@ -1028,7 +1028,7 @@ pub async fn asset_snapshot(
     })
 }
 
-async fn load_instrument_kinds(
+pub(super) async fn load_instrument_kinds(
     services: &AppServices,
 ) -> Result<BTreeMap<InstrumentId, InstrumentKind>, AppError> {
     Ok(services
@@ -1092,7 +1092,11 @@ async fn balances_with_prices(
     // explains becomes `Excepted` rather than something the owner is sent to
     // fix. Plain `build` here would have told him to reconcile financing the
     // system deliberately does not reconstruct.
-    let ledger = ReconciliationLedger::build_with(&events, &perimeter.exceptions())?;
+    let ledger = ReconciliationLedger::build_with_kinds(
+        &events,
+        &perimeter.exceptions(),
+        &instrument_kinds,
+    )?;
     let period = AssertionPeriod::between(as_of, as_of).ok_or_else(|| AppError::Invalid {
         field: "period".into(),
         expected: "from no later than to".into(),
@@ -1230,6 +1234,7 @@ struct ReportInputs<'a> {
     schedules: &'a BTreeMap<InstrumentId, BondSchedule>,
     /// Observed accrued coupon interest per security, tied to the venue and trade date.
     accrued_observations: &'a BTreeMap<(InstrumentId, CoreVenue, Date), PerUnitAmount>,
+    instrument_kinds: &'a BTreeMap<InstrumentId, InstrumentKind>,
     knowledge_as_of: OffsetDateTime,
 }
 
@@ -1394,6 +1399,7 @@ pub async fn returns(
             market_prices: &market_inputs.candidates,
             schedules: &market_inputs.schedules,
             accrued_observations: &market_inputs.accrued_observations,
+            instrument_kinds: &instrument_kinds,
             knowledge_as_of,
         },
         &definition,
@@ -1822,7 +1828,11 @@ fn report_from_state(
     reconciliation_events: &[iaam_core::event::Event],
 ) -> Result<ReturnsReport, AppError> {
     let perimeter = assess(reconciliation_events, PerimeterPolicy::default())?;
-    let ledger = ReconciliationLedger::build_with(reconciliation_events, &perimeter.exceptions())?;
+    let ledger = ReconciliationLedger::build_with_kinds(
+        reconciliation_events,
+        &perimeter.exceptions(),
+        inputs.instrument_kinds,
+    )?;
     let offer_book = offer_book_through(reconciliation_events, as_of)?;
 
     Ok(returns_report_with_bond_inputs(
@@ -2051,6 +2061,7 @@ mod tests {
             lot_rule: LotRuleVersion(1),
             held: HeldScope::None,
         };
+        let empty_kinds = BTreeMap::new();
         let report = report_from_state(
             projection.state(),
             &query,
@@ -2059,6 +2070,7 @@ mod tests {
                 market_prices: &[],
                 schedules: &BTreeMap::new(),
                 accrued_observations: &BTreeMap::new(),
+                instrument_kinds: &empty_kinds,
                 knowledge_as_of: OffsetDateTime::UNIX_EPOCH,
             },
             &contour,

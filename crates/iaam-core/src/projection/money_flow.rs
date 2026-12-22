@@ -296,16 +296,7 @@ impl MoneyFlow {
                 }
                 LegKind::Cash => match &event.kind {
                     EventKind::Trade { .. } => {
-                        if !self.unprojected_cash.contains_key(&key) {
-                            let amount = negated(money, "moved_into_assets", event.id)?;
-                            add(
-                                &mut self.moved_into_assets,
-                                leg.account,
-                                amount,
-                                "moved_into_assets",
-                                event.id,
-                            )?;
-                        }
+                        self.record_moved_into_assets(leg.account, money, event.id)?;
                     }
                     EventKind::Income {
                         instrument, kind, ..
@@ -502,14 +493,7 @@ impl MoneyFlow {
                         // A coverage gap records missing evidence, not a cash flow.
                     }
                     EventKind::CorporateAction { .. } | EventKind::OfferExercise { .. } => {
-                        let amount = negated(money, "moved_into_assets", event.id)?;
-                        add(
-                            &mut self.moved_into_assets,
-                            leg.account,
-                            amount,
-                            "moved_into_assets",
-                            event.id,
-                        )?;
+                        self.record_moved_into_assets(leg.account, money, event.id)?;
                     }
                 },
                 LegKind::SecurityQuantity => {
@@ -517,14 +501,7 @@ impl MoneyFlow {
                 }
                 LegKind::Principal => match &event.kind {
                     EventKind::CorporateAction { .. } | EventKind::OfferExercise { .. } => {
-                        let amount = negated(money, "moved_into_assets", event.id)?;
-                        add(
-                            &mut self.moved_into_assets,
-                            leg.account,
-                            amount,
-                            "moved_into_assets",
-                            event.id,
-                        )?;
+                        self.record_moved_into_assets(leg.account, money, event.id)?;
                     }
                     EventKind::Trade { .. }
                     | EventKind::CashIn { .. }
@@ -550,6 +527,28 @@ impl MoneyFlow {
             }
         }
         Ok(())
+    }
+
+    fn record_moved_into_assets(
+        &mut self,
+        account: AccountId,
+        money: Money,
+        event: EventId,
+    ) -> Result<(), MoneyFlowError> {
+        if self
+            .unprojected_cash
+            .contains_key(&(account, money.currency()))
+        {
+            return Ok(());
+        }
+        let amount = negated(money, "moved_into_assets", event)?;
+        add(
+            &mut self.moved_into_assets,
+            account,
+            amount,
+            "moved_into_assets",
+            event,
+        )
     }
 
     fn event_belongs(
@@ -2223,6 +2222,54 @@ mod tests {
         )
         .expect("applies");
         flow.apply_with_kinds(&bad_bond, &contour, august(), &(), &kinds)
+            .expect("applies");
+        // Subsequent corporate actions and offer exercises on the unprojected
+        // (account, currency) must not write back into moved_into_assets.
+        let redemption = event(
+            EventKind::CorporateAction {
+                action: CorporateAction::PartialRedemption {
+                    instrument: bond,
+                    custody: None,
+                    quantity: Quantity::zero(),
+                    principal_returned_per_unit: PerUnitAmount::new(Dec::one(), CurrencyCode::Rub),
+                    compensation: rub(5_000),
+                    effective_date: date!(2026 - 08 - 12),
+                    record_date: None,
+                    grounds: None,
+                    basis_allocation: Default::default(),
+                },
+            },
+            vec![Leg::principal(affected, bond, rub(5_000))],
+            date!(2026 - 08 - 12),
+        );
+        flow.apply_with_kinds(&redemption, &contour, august(), &(), &kinds)
+            .expect("applies");
+        let offer_cash = event(
+            EventKind::OfferExercise {
+                action: OfferExerciseAction::Settled {
+                    submission: OfferSubmissionId::new_random(),
+                    instrument: bond,
+                    custody: crate::ids::CustodyId::new_random(),
+                    quantity: Quantity(Dec::new(1.into())),
+                    gross: rub(5_000),
+                    fee: None,
+                    accrued_interest: Some(rub(0)),
+                },
+            },
+            vec![
+                Leg::cash(affected, rub(5_000)),
+                Leg {
+                    kind: LegKind::SecurityQuantity,
+                    account: affected,
+                    custody: None,
+                    instrument: Some(bond),
+                    money: None,
+                    quantity: Some(Quantity(Dec::new((-1).into()))),
+                },
+            ],
+            date!(2026 - 08 - 13),
+        );
+        flow.apply_with_kinds(&offer_cash, &contour, august(), &(), &kinds)
             .expect("applies");
         flow.apply_with_kinds(
             &trade(unaffected, share, None),

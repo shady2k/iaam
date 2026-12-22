@@ -397,7 +397,7 @@ pub fn advance(
     };
     let (prefix, suffix) = effective.split_at(split);
 
-    let found = state::prefix_digest(prefix);
+    let found = state::prefix_digest_with_kinds(prefix, ctx.instrument_kinds);
     if found != previous.prefix_digest {
         return Err(ProjectionError::PrefixChanged {
             expected: previous.prefix_digest,
@@ -441,7 +441,7 @@ fn projection_from(
     invariants: InvariantReport,
 ) -> Projection {
     let fingerprint = state.fingerprint();
-    let prefix_digest = state::prefix_digest(accounting);
+    let prefix_digest = state::prefix_digest_with_kinds(accounting, ctx.instrument_kinds);
     Projection {
         snapshot: Snapshot {
             projection_version: PROJECTION_VERSION,
@@ -1166,6 +1166,116 @@ mod tests {
 
         assert!(matches!(
             advance(&snapshot, &with_reversal, &ctx),
+            Err(ProjectionError::PrefixChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn advance_rejects_snapshot_when_missing_accrued_trade_changes_bond_classification() {
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let other = InstrumentId::new_random();
+        let contour = contour_of(account);
+        let rules = RuleRegistry::with_defaults();
+        let trade = event_with(
+            account,
+            date!(2026 - 03 - 10),
+            1,
+            EventKind::Trade {
+                side: TradeSide::Buy,
+                instrument,
+                quantity: Quantity(Dec::one()),
+                gross: Money::new(PostedMinor::new(10_000), CurrencyCode::Rub),
+                fee: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+                accrued_interest: None,
+            },
+            vec![
+                Leg::cash(
+                    account,
+                    Money::new(PostedMinor::new(-10_000), CurrencyCode::Rub),
+                ),
+                Leg {
+                    kind: crate::event::leg::LegKind::SecurityQuantity,
+                    account,
+                    custody: None,
+                    instrument: Some(instrument),
+                    money: None,
+                    quantity: Some(Quantity(Dec::one())),
+                },
+            ],
+        );
+        let events = [trade];
+        let empty = std::collections::BTreeMap::new();
+        let snapshot = project(
+            &events,
+            &ProjectionContext {
+                contour: &contour,
+                rules: &rules,
+                lot_rule: LotRuleVersion(1),
+                instrument_kinds: &empty,
+            },
+        )
+        .unwrap()
+        .into_snapshot();
+
+        // Classifying an unrelated instrument does not invalidate the prefix.
+        let unrelated = std::collections::BTreeMap::from([(other, InstrumentKind::Share)]);
+        assert!(
+            advance(
+                &snapshot,
+                &events,
+                &ProjectionContext {
+                    contour: &contour,
+                    rules: &rules,
+                    lot_rule: LotRuleVersion(1),
+                    instrument_kinds: &unrelated,
+                }
+            )
+            .is_ok()
+        );
+
+        // Classifying the trade's own instrument as a bond invalidates the prefix.
+        let bond_kinds = std::collections::BTreeMap::from([(instrument, InstrumentKind::Bond)]);
+        assert!(matches!(
+            advance(
+                &snapshot,
+                &events,
+                &ProjectionContext {
+                    contour: &contour,
+                    rules: &rules,
+                    lot_rule: LotRuleVersion(1),
+                    instrument_kinds: &bond_kinds,
+                }
+            ),
+            Err(ProjectionError::PrefixChanged { .. })
+        ));
+
+        // And changing a bond snapshot back to share/untyped invalidates it too.
+        let bond_snapshot = project(
+            &events,
+            &ProjectionContext {
+                contour: &contour,
+                rules: &rules,
+                lot_rule: LotRuleVersion(1),
+                instrument_kinds: &bond_kinds,
+            },
+        )
+        .unwrap()
+        .into_snapshot();
+        let share_kinds = std::collections::BTreeMap::from([(instrument, InstrumentKind::Share)]);
+        assert!(matches!(
+            advance(
+                &bond_snapshot,
+                &events,
+                &ProjectionContext {
+                    contour: &contour,
+                    rules: &rules,
+                    lot_rule: LotRuleVersion(1),
+                    instrument_kinds: &share_kinds,
+                }
+            ),
             Err(ProjectionError::PrefixChanged { .. })
         ));
     }

@@ -984,6 +984,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         Vec::new()
     };
     let mut deferred = Vec::new();
+    let mut instrument_kinds = std::collections::BTreeMap::new();
     for (row_index, operation) in accepted.into_iter().enumerate() {
         let context = DocumentContext {
             account: operation.account,
@@ -1043,9 +1044,11 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             recorded.push(Verdict::Rejected { rejection });
             continue;
         }
-        if let Some(reason) =
-            crate::scenarios::ingest::missing_bond_accrued_interest_quarantine(tx, &event)?
-        {
+        if let Some(reason) = crate::scenarios::ingest::missing_bond_accrued_interest_quarantine(
+            tx,
+            &event,
+            &mut instrument_kinds,
+        )? {
             tracing::debug!(
                 phase = "map",
                 row_index,

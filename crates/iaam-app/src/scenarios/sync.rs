@@ -1043,6 +1043,32 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             recorded.push(Verdict::Rejected { rejection });
             continue;
         }
+        if let Some(reason) =
+            crate::scenarios::ingest::missing_bond_accrued_interest_quarantine(tx, &event)?
+        {
+            tracing::debug!(
+                phase = "map",
+                row_index,
+                operation_type = operation_kind_name(&operation.kind),
+                reason = "missing_bond_accrued_interest",
+                "broker sync row quarantined"
+            );
+            let mut row = refused_row(&operation, channel.source);
+            row.dimensions = [Dimension::Cash, Dimension::Positions]
+                .into_iter()
+                .collect();
+            refusals.push(row.clone());
+            refusal_records.push(refusal_record(
+                &refusal_context,
+                &row.key,
+                &row.dimensions,
+                reason.clone(),
+                serde_json::to_string(&operation)
+                    .unwrap_or_else(|_| format!("{:?}", operation.dates)),
+            ));
+            recorded.push(Verdict::Quarantined { reason });
+            continue;
+        }
         let from_report = operation
             .idempotency_key
             .as_ref()

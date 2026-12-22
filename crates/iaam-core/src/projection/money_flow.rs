@@ -25,7 +25,11 @@ use crate::event::kind::{EventKind, IncomeKind};
 use crate::event::leg::LegKind;
 use crate::ids::CategoryId;
 use crate::ids::{AccountId, EventId, InstrumentId};
+use crate::instrument::InstrumentKind;
 use crate::money::{CurrencyCode, Money, PostedMinor};
+use crate::projection::balances::{
+    CashFailure, UnprojectedCash, unprojected_bond_accrued_interest,
+};
 
 /// The interval a report covers, inclusive at both ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +94,8 @@ pub struct MoneyFlow {
     /// it as a gap.
     unstated: Ledger,
     cash_delta: Ledger,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unprojected_cash: BTreeMap<(AccountId, CurrencyCode), UnprojectedCash>,
     went_out_by_category: CategoryLedger,
     earned_by_capital_by_source: EarningLedger,
     /// Per-account count and amount are retained so diagnostics can name the account,
@@ -198,10 +204,24 @@ impl MoneyFlow {
         window: DateWindow,
         categories: &dyn CategoryIndex,
     ) -> Result<(), MoneyFlowError> {
+        self.apply_with_kinds(event, contour, window, categories, &BTreeMap::new())
+    }
+
+    /// Applies one event with known instrument kinds so confirmed bond trades
+    /// with absent accrued interest mark `(account, currency)` cash unprojected.
+    pub fn apply_with_kinds(
+        &mut self,
+        event: &Event,
+        contour: &ContourDefinition,
+        window: DateWindow,
+        categories: &dyn CategoryIndex,
+        instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
+    ) -> Result<(), MoneyFlowError> {
         let flow_class = classify(contour, event);
         if !self.event_belongs(event, contour, window, flow_class)? {
             return Ok(());
         }
+        let missing_bond_accrued = unprojected_bond_accrued_interest(event, instrument_kinds);
         // Every event whose money the report decomposes needs its category, not
         // just spending: a refund is subtracted from the category it was spent
         // in, and an earning is reported under the owner's own income category
@@ -240,13 +260,30 @@ impl MoneyFlow {
             let Some(money) = leg.cash_effect() else {
                 continue;
             };
-            add(
-                &mut self.cash_delta,
-                leg.account,
-                money,
-                "cash_delta",
-                event.id,
-            )?;
+            let key = (leg.account, money.currency());
+            if leg.kind == LegKind::Cash
+                && let Some(instrument) = missing_bond_accrued
+            {
+                self.cash_delta.remove(&key);
+                self.moved_into_assets.remove(&key);
+                self.unprojected_cash.entry(key).or_insert(UnprojectedCash {
+                    account: leg.account,
+                    currency: money.currency(),
+                    event: event.id,
+                    instrument,
+                    reason: CashFailure::AccruedInterestUnknown,
+                });
+                continue;
+            }
+            if !self.unprojected_cash.contains_key(&key) {
+                add(
+                    &mut self.cash_delta,
+                    leg.account,
+                    money,
+                    "cash_delta",
+                    event.id,
+                )?;
+            }
 
             match leg.kind {
                 LegKind::Fee => {
@@ -259,14 +296,16 @@ impl MoneyFlow {
                 }
                 LegKind::Cash => match &event.kind {
                     EventKind::Trade { .. } => {
-                        let amount = negated(money, "moved_into_assets", event.id)?;
-                        add(
-                            &mut self.moved_into_assets,
-                            leg.account,
-                            amount,
-                            "moved_into_assets",
-                            event.id,
-                        )?;
+                        if !self.unprojected_cash.contains_key(&key) {
+                            let amount = negated(money, "moved_into_assets", event.id)?;
+                            add(
+                                &mut self.moved_into_assets,
+                                leg.account,
+                                amount,
+                                "moved_into_assets",
+                                event.id,
+                            )?;
+                        }
                     }
                     EventKind::Income {
                         instrument, kind, ..
@@ -750,6 +789,17 @@ impl MoneyFlow {
         total(&self.cash_delta, currency, "cash_delta")
     }
 
+    /// Account-and-currency cash pairs excluded because a bond trade lacked accrued interest.
+    pub fn unprojected_cash(&self) -> impl Iterator<Item = &UnprojectedCash> {
+        self.unprojected_cash.values()
+    }
+
+    /// Whether an account and currency is excluded from trusted `cash_delta`/`moved_into_assets`.
+    #[must_use]
+    pub fn is_cash_unprojected(&self, account: AccountId, currency: CurrencyCode) -> bool {
+        self.unprojected_cash.contains_key(&(account, currency))
+    }
+
     /// The currencies present in any quantity or cash delta.
     pub fn currencies(&self) -> impl Iterator<Item = CurrencyCode> + '_ {
         let mut currencies = BTreeSet::new();
@@ -766,6 +816,9 @@ impl MoneyFlow {
     /// would open a residual on every account that carries one.
     #[must_use]
     fn residual_of(&self, account: AccountId, currency: CurrencyCode) -> i128 {
+        if self.unprojected_cash.contains_key(&(account, currency)) {
+            return 0;
+        }
         let at = |ledger: &Ledger| {
             ledger
                 .get(&(account, currency))
@@ -2110,5 +2163,97 @@ mod tests {
         assert_eq!(value(flow.came_in(CurrencyCode::Rub)), rub(300_000));
         assert_eq!(value(flow.came_in(CurrencyCode::Usd)), usd);
         assert_eq!(flow.currencies().count(), 2);
+    }
+
+    #[test]
+    fn bond_trade_without_accrued_interest_marks_money_flow_cash_unprojected() {
+        let affected = AccountId::new_random();
+        let unaffected = AccountId::new_random();
+        let bond = InstrumentId::new_random();
+        let share = InstrumentId::new_random();
+        let untyped = InstrumentId::new_random();
+        let kinds = BTreeMap::from([(bond, InstrumentKind::Bond), (share, InstrumentKind::Share)]);
+        let contour = ContourDefinition::new(
+            ContourId::new_random(),
+            ContourVersion(1),
+            vec![affected, unaffected],
+        );
+        let trade = |account, instrument, accrued_interest: Option<Money>| {
+            let gross = rub(10_000);
+            let settlement = rub(10_000 + accrued_interest.map_or(0, |money| money.amount().raw()));
+            event(
+                EventKind::Trade {
+                    side: TradeSide::Buy,
+                    instrument,
+                    quantity: Quantity(Dec::new(1.into())),
+                    gross,
+                    fee: None,
+                    basis_fee: None,
+                    basis_fee_exact: None,
+                    accrued_interest,
+                },
+                vec![
+                    Leg::cash(account, rub(-settlement.amount().raw())),
+                    Leg {
+                        kind: LegKind::SecurityQuantity,
+                        account,
+                        custody: None,
+                        instrument: Some(instrument),
+                        money: None,
+                        quantity: Some(Quantity(Dec::new(1.into()))),
+                    },
+                ],
+                date!(2026 - 08 - 10),
+            )
+        };
+        let bad_bond = trade(affected, bond, None);
+        let mut flow = MoneyFlow::new();
+        flow.apply_with_kinds(
+            &event(
+                EventKind::CashIn {
+                    amount: rub(50_000),
+                },
+                vec![Leg::cash(affected, rub(50_000))],
+                date!(2026 - 08 - 05),
+            ),
+            &contour,
+            august(),
+            &(),
+            &kinds,
+        )
+        .expect("applies");
+        flow.apply_with_kinds(&bad_bond, &contour, august(), &(), &kinds)
+            .expect("applies");
+        flow.apply_with_kinds(
+            &trade(unaffected, share, None),
+            &contour,
+            august(),
+            &(),
+            &kinds,
+        )
+        .expect("applies");
+        flow.apply_with_kinds(
+            &trade(unaffected, untyped, None),
+            &contour,
+            august(),
+            &(),
+            &kinds,
+        )
+        .expect("applies");
+
+        assert!(flow.is_cash_unprojected(affected, CurrencyCode::Rub));
+        assert_eq!(flow.unprojected_cash().count(), 1);
+        assert_eq!(
+            flow.unprojected_cash().next().expect("entry").event,
+            bad_bond.id
+        );
+        // Affected account's cash_delta and moved_into_assets are excluded;
+        // unaffected account's two 10_000 RUB trades remain.
+        assert_eq!(value(flow.cash_delta(CurrencyCode::Rub)), rub(-20_000));
+        assert_eq!(
+            value(flow.moved_into_assets(CurrencyCode::Rub)),
+            rub(20_000)
+        );
+        assert!(flow.residuals_by_account().expect("residuals").is_empty());
     }
 }

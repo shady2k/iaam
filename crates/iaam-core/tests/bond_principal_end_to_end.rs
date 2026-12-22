@@ -203,11 +203,15 @@ fn schedule_with_principal() -> BondSchedule {
     }
 }
 
+static EMPTY_INSTRUMENT_KINDS: BTreeMap<InstrumentId, iaam_core::instrument::InstrumentKind> =
+    BTreeMap::new();
+
 fn context<'a>(contour: &'a ContourDefinition, rules: &'a RuleRegistry) -> ProjectionContext<'a> {
     ProjectionContext {
         contour,
         rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &EMPTY_INSTRUMENT_KINDS,
     }
 }
 

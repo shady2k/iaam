@@ -36,6 +36,8 @@ use crate::event::correction::{CorrectionError, resolve};
 use crate::event::kind::EventKind;
 use crate::event::quantity::{self, QuantityCut};
 use crate::event::source_row::SplitRefusalReason;
+use crate::ids::InstrumentId;
+use crate::instrument::InstrumentKind;
 use crate::money::Quantity;
 use crate::rules::{LotRuleVersion, RuleRegistry};
 use balances::{BalanceError, Balances, PositionKey};
@@ -52,10 +54,12 @@ use time::Date;
 /// Version 7: face value was removed from the lot, and the prefix fingerprint covers
 /// the event contents (`prefix_digest/v2`). Version 8 incorporates source-time
 /// ordering. Version 9 retains received income totals by account and kind.
+/// Version 13: marks cash for confirmed bond trades without accrued interest
+/// as unprojected instead of trusting a zero-substituted cash leg.
 /// Older snapshots are incompatible and trigger a full recomputation.
-pub const PROJECTION_VERSION: u32 = 12;
+pub const PROJECTION_VERSION: u32 = 13;
 
-/// Immutable projection input: scope boundaries and rule versions.
+/// Immutable projection input: scope boundaries, rule versions, and instrument kinds.
 ///
 /// `Debug` is not derived: `RuleRegistry` stores strategy trait objects
 /// that do not and cannot have a debug representation.
@@ -64,6 +68,7 @@ pub struct ProjectionContext<'a> {
     pub contour: &'a ContourDefinition,
     pub rules: &'a RuleRegistry,
     pub lot_rule: LotRuleVersion,
+    pub instrument_kinds: &'a BTreeMap<InstrumentId, InstrumentKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -851,7 +856,8 @@ fn replay_axes<'a>(
         .collect();
     let mut fold = QuantityFold::new(ctx);
     for event in &accounting {
-        fold.balances.apply_cash(event)?;
+        fold.balances
+            .apply_cash_with_kinds(event, ctx.instrument_kinds)?;
         state.parts_mut().2.apply(event, ctx.contour)?;
         state.income_mut().apply(event)?;
         state.prices_mut().observe(event);
@@ -884,7 +890,7 @@ fn apply_events(
 ) -> Result<(), ProjectionError> {
     for event in effective {
         let (balances, book, flows) = state.parts_mut();
-        balances.apply(event)?;
+        balances.apply_with_kinds(event, ctx.instrument_kinds)?;
         apply_lots(book, event, ctx.rules)?;
         flows.apply(event, ctx.contour)?;
         state.income_mut().apply(event)?;
@@ -949,6 +955,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
 
         let empty = project(&[], &ctx).unwrap();
@@ -1017,6 +1024,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let events = deposits(account);
 
@@ -1047,6 +1055,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let events = deposits(account);
         let mut shuffled = events.clone();
@@ -1068,6 +1077,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let events = deposits(account);
         let snapshot = project(&events, &ctx).unwrap().into_snapshot();
@@ -1099,6 +1109,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let events = deposits(account);
         let snapshot = project(&events, &ctx).unwrap().into_snapshot();
@@ -1143,6 +1154,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let events = deposits(account);
         let snapshot = project(&events[..2], &ctx).unwrap().into_snapshot();
@@ -1171,6 +1183,7 @@ mod tests {
                 contour: &first,
                 rules: &rules,
                 lot_rule: LotRuleVersion(1),
+                instrument_kinds: &std::collections::BTreeMap::new(),
             },
         )
         .unwrap()
@@ -1184,6 +1197,7 @@ mod tests {
                     contour: &second,
                     rules: &rules,
                     lot_rule: LotRuleVersion(1),
+                    instrument_kinds: &std::collections::BTreeMap::new(),
                 }
             ),
             Err(ProjectionError::SnapshotContourMismatch { .. })
@@ -1205,6 +1219,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let event = event_with(
             account,
@@ -1254,6 +1269,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let trade = |account, sequence, signed_units: i64, cash_minor| {
             event_with(
@@ -1339,6 +1355,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let sale = event_with(
             account,
@@ -1404,6 +1421,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let transfer = event_with(
             account,
@@ -1445,6 +1463,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
 
         let mut buy = event_with(
@@ -1548,6 +1567,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let before = date!(2025 - 03 - 26);
         let effective_date = date!(2025 - 03 - 27);
@@ -1676,6 +1696,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let unexplained = api_fill(key, datetime!(2025-03-25 10:00), date!(2025 - 03 - 25), -2);
         let buy = api_fill(key, datetime!(2025-03-26 10:00), date!(2025 - 03 - 26), 2);
@@ -1728,6 +1749,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let before = date!(2025 - 03 - 26);
         let boundary = date!(2025 - 03 - 27);
@@ -1846,6 +1868,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let key = |account| PositionKey {
             account,
@@ -1903,6 +1926,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let early = api_fill(key, datetime!(2025-03-26 19:59), date!(2025 - 03 - 28), 1);
         let early_id = early.id;
@@ -1974,6 +1998,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let buy = |key, units| {
             api_fill(
@@ -2070,6 +2095,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let event = deposits(account).remove(0);
         let mut value = serde_json::to_value(&event).unwrap();

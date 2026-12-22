@@ -251,6 +251,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let events = vec![
             event_with(
@@ -314,6 +315,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let custody = CustodyId::new_random();
         let events = vec![
@@ -400,6 +402,7 @@ mod tests {
                 contour: &contour,
                 rules: &rules,
                 lot_rule: LotRuleVersion(1),
+                instrument_kinds: &std::collections::BTreeMap::new(),
             },
         )
         .unwrap();
@@ -536,6 +539,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let usd = |minor: i64| Money::new(PostedMinor::new(minor), CurrencyCode::Usd);
         let events = vec![

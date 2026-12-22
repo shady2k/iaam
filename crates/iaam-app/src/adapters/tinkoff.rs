@@ -3308,6 +3308,7 @@ mod tests {
                     contour: &contour,
                     rules: &rules,
                     lot_rule: LotRuleVersion(1),
+                    instrument_kinds: &std::collections::BTreeMap::new(),
                 },
             )
             .expect("project");
@@ -5979,6 +5980,7 @@ mod tests {
                     contour: &contour,
                     rules: &rules,
                     lot_rule: LotRuleVersion(1),
+                    instrument_kinds: &std::collections::BTreeMap::new(),
                 },
             )
             .expect("projection");

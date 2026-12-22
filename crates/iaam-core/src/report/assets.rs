@@ -45,7 +45,7 @@ use crate::ids::{AccountId, InstrumentId};
 use crate::money::{CalcMoney, CurrencyCode, Money, MoneyError, PerUnitAmount, Quantity};
 use crate::numeric::NumericError;
 use crate::numeric::decimal::Dec;
-use crate::projection::balances::{Balances, PositionKey};
+use crate::projection::balances::{Balances, PositionKey, UnprojectedCash};
 use crate::projection::lots::UnprojectedPosition;
 use crate::projection::state::LedgerState;
 use crate::projection::stated_securities::StatedSecuritiesValue;
@@ -258,6 +258,8 @@ pub struct AssetSnapshot {
     /// addition, and a reader who decides the addition means something can
     /// perform it.
     pub total: Vec<CalcMoney>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    pub unprojected_cash: Vec<UnprojectedCash>,
     /// The rows the totals were folded from, in the balances answer's order.
     pub accounts: Vec<AssetAccount>,
     /// The accounts this answer covered, and the known accounts it did not. A
@@ -352,6 +354,15 @@ impl AssetSnapshot {
                 CaveatSubject::Instrument(instrument),
             ));
         }
+        for failure in &self.unprojected_cash {
+            caveats.push(Caveat::new(
+                CaveatKind::CashNotProjected,
+                CaveatSubject::AccountCurrency {
+                    account: failure.account,
+                    currency: failure.currency,
+                },
+            ));
+        }
         ReportConfidence::new(ReportGoal::AssetSnapshot, caveats)
     }
 }
@@ -443,13 +454,24 @@ fn snapshot(
         })
         .copied()
         .collect();
+    let unprojected_cash: Vec<_> = report
+        .unprojected_cash
+        .iter()
+        .filter(|failure| {
+            report
+                .accounts
+                .iter()
+                .any(|row| row.account == failure.account)
+        })
+        .copied()
+        .collect();
     // One pass over the report's own rows produces the rows this answer
     // publishes; every total below is folded from that same vector, so no
     // figure here can disagree with a figure beside it.
     let accounts: Vec<AssetAccount> = report
         .accounts
         .iter()
-        .filter(|row| !retired_and_empty(&report.population, as_of, row))
+        .filter(|row| !retired_and_empty(&report.population, as_of, row, &report.unprojected_cash))
         .map(|row| AssetAccount {
             account: row.account,
             cash_class: classes.get(&row.account).cloned(),
@@ -471,13 +493,14 @@ fn snapshot(
         projected.map(LedgerState::balances),
         split_refusals,
     )?;
-    let total = fold_total(&cash, &positions)?;
+    let total = fold_total(&cash, &positions, &unprojected_cash)?;
 
     Ok(AssetSnapshot {
         as_of,
         cash,
         positions,
         total,
+        unprojected_cash,
         accounts,
         population: report.population.clone(),
     })
@@ -518,11 +541,19 @@ fn snapshot(
 /// feature almost never fired — a deposit opened and closed inside one imported
 /// month is anchored by nothing — while removing no risk, because the row it
 /// would have kept is a row of zeros.
-fn retired_and_empty(population: &ReportPopulation, as_of: Date, row: &AccountBalanceRow) -> bool {
-    population
-        .accounts
+fn retired_and_empty(
+    population: &ReportPopulation,
+    as_of: Date,
+    row: &AccountBalanceRow,
+    unprojected_cash: &[UnprojectedCash],
+) -> bool {
+    !unprojected_cash
         .iter()
-        .any(|entry| entry.account == row.account && entry.retired_by(as_of))
+        .any(|failure| failure.account == row.account)
+        && population
+            .accounts
+            .iter()
+            .any(|entry| entry.account == row.account && entry.retired_by(as_of))
         && row.cash.iter().all(|cash| cash.money.is_zero())
         && row
             .positions
@@ -924,15 +955,23 @@ fn fold_positions(
 fn fold_total(
     cash: &CashSide,
     positions: &PositionsSide,
+    unprojected_cash: &[UnprojectedCash],
 ) -> Result<Vec<CalcMoney>, AssetSnapshotError> {
     let mut total: BTreeMap<CurrencyCode, CalcMoney> = BTreeMap::new();
-    let mut without_a_whole: BTreeSet<CurrencyCode> = BTreeSet::new();
+    let mut without_a_whole: BTreeSet<CurrencyCode> = unprojected_cash
+        .iter()
+        .map(|failure| failure.currency)
+        .collect();
     for figure in &cash.totals {
         match figure {
-            CashFigure::Balance(money) => add_calc(
-                &mut total,
-                CalcMoney::new(money.to_calc_dec(), money.currency()),
-            )?,
+            CashFigure::Balance(money) => {
+                if !without_a_whole.contains(&money.currency()) {
+                    add_calc(
+                        &mut total,
+                        CalcMoney::new(money.to_calc_dec(), money.currency()),
+                    )?;
+                }
+            }
             CashFigure::Movement(_) | CashFigure::Mixed { .. } => {
                 without_a_whole.insert(figure.currency());
             }
@@ -1144,6 +1183,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let mut board = PriceBoard::new();
         board.record(InstrumentPrice {
@@ -1291,6 +1331,7 @@ mod tests {
         BalancesReport {
             accounts,
             negative_cash: Vec::new(),
+            unprojected_cash: Vec::new(),
             population,
         }
     }
@@ -2574,5 +2615,108 @@ mod tests {
             ),
             Some((dec("77260.423232"), CurrencyCode::Rub))
         );
+    }
+
+    #[test]
+    fn unprojected_cash_omits_its_currency_from_total_keeps_retired_account_and_warns() {
+        use crate::ids::EventId;
+        use crate::projection::balances::{CashFailure, UnprojectedCash};
+        use crate::retirement::RetirementRevision;
+
+        let retired = account(1);
+        let healthy = account(2);
+        let as_of = date!(2026 - 01 - 20);
+        let bond = InstrumentId::new_random();
+        let population = ReportPopulation {
+            contour: ContourId(Uuid::from_u128(1)),
+            version: ContourVersion(1),
+            retirement_revision: RetirementRevision::NONE.successor(),
+            accounts: vec![
+                PopulationAccount {
+                    account: retired,
+                    title: "Retired Bond".to_owned(),
+                    institution: None,
+                    standing: AccountStanding::Covered,
+                    retirement: Some(date!(2026 - 01 - 10)),
+                },
+                PopulationAccount {
+                    account: healthy,
+                    title: "Healthy".to_owned(),
+                    institution: None,
+                    standing: AccountStanding::Covered,
+                    retirement: None,
+                },
+            ],
+        };
+        let balances = BalancesReport {
+            accounts: vec![
+                AccountBalanceRow {
+                    account: retired,
+                    cash: Vec::new(),
+                    reconciliation: Vec::new(),
+                    positions: Vec::new(),
+                    period_reports: PeriodReports::Calculated,
+                    stated_securities: None,
+                },
+                AccountBalanceRow {
+                    account: healthy,
+                    cash: vec![AccountCash {
+                        money: Money::new(PostedMinor::new(50_000), CurrencyCode::Rub),
+                        opening: OpeningIncorporation::Incorporated,
+                    }],
+                    reconciliation: Vec::new(),
+                    positions: Vec::new(),
+                    period_reports: PeriodReports::Calculated,
+                    stated_securities: None,
+                },
+            ],
+            negative_cash: Vec::new(),
+            unprojected_cash: vec![UnprojectedCash {
+                account: retired,
+                currency: CurrencyCode::Rub,
+                event: EventId::new_random(),
+                instrument: bond,
+                reason: CashFailure::AccruedInterestUnknown,
+            }],
+            population,
+        };
+        let board = PriceBoard::new();
+        let schedules = BTreeMap::new();
+        let accrued = BTreeMap::new();
+        let fx = FxTable::new(crate::valuation::FxSource::OwnerSupplied);
+        let snapshot = asset_snapshot(
+            as_of,
+            &balances,
+            &BTreeMap::new(),
+            SnapshotPrices {
+                board: &board,
+                market: &[],
+                schedules: &schedules,
+                accrued_observations: &accrued,
+                fx: &fx,
+                coordinate: KnowledgeCoordinate {
+                    knowledge_as_of: time::macros::datetime!(2026-01-20 12:00 UTC),
+                    source_priority_version: 1,
+                    valuation_policy_version: 1,
+                },
+            },
+        )
+        .expect("snapshot");
+
+        assert!(snapshot.total.is_empty(), "RUB total must be omitted");
+        assert!(
+            snapshot.accounts.iter().any(|row| row.account == retired),
+            "retired account with unprojected cash must not be hidden as empty"
+        );
+        let confidence = snapshot.confidence();
+        assert!(!confidence.complete());
+        assert!(confidence.caveats().iter().any(|caveat| {
+            caveat.kind() == CaveatKind::CashNotProjected
+                && caveat.subject()
+                    == CaveatSubject::AccountCurrency {
+                        account: retired,
+                        currency: CurrencyCode::Rub,
+                    }
+        }));
     }
 }

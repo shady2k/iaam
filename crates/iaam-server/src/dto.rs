@@ -1938,6 +1938,16 @@ fn describe(reason: &NotComputable) -> String {
             instrument.inner(),
             account.inner()
         ),
+        NotComputable::AccruedInterestUnknown {
+            account,
+            currency,
+            instrument,
+        } => format!(
+            "accrued interest for bond {} in account {} ({}) is unknown",
+            instrument.inner(),
+            account.inner(),
+            currency.code()
+        ),
         NotComputable::MissingPrice { instrument } => {
             format!("no price for instrument {}", instrument.inner())
         }
@@ -2915,6 +2925,15 @@ fn issue(value: &MaterialIssue) -> String {
             account: *account,
             instrument: *instrument,
         }),
+        MaterialIssue::CashNotProjected {
+            account,
+            currency,
+            instrument,
+        } => describe(&NotComputable::AccruedInterestUnknown {
+            account: *account,
+            currency: *currency,
+            instrument: *instrument,
+        }),
         MaterialIssue::RestoredWithoutBasis { account } => format!(
             "account {} was reconstructed without a documented value",
             account.inner()
@@ -3125,7 +3144,7 @@ impl UndecomposedOutflowShareDto {
 pub struct CaveatDto {
     /// What sort of gap this is — `account_in_no_scope`,
     /// `account_in_another_scope`, `account_ruled_outside`, `running_cash_sum`,
-    /// `period_reports_refused`, `undecomposed_movements`,
+    /// `cash_not_projected`, `period_reports_refused`, `undecomposed_movements`,
     /// `unexplained_cash_change`, `unpriced_position`, `holding_not_valued`,
     /// `position_facts_missing`, `securities_value_asserted`,
     /// `retired_account_not_empty`, `terminal_value_not_computed`,
@@ -3641,6 +3660,9 @@ pub struct MoneyFlowReportDto {
     pub currencies: Vec<MoneyFlowCurrencyDto>,
     /// Accounts whose own cash change the six quantities do not explain.
     pub unexplained: Vec<AccountResidualDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// What this report leaves outstanding. Always present: an empty array says
     /// the report was examined and found nothing, while an absent key would be
     /// indistinguishable from a bug to the agent reading it.
@@ -3923,6 +3945,11 @@ impl MoneyFlowReportDto {
             category_rule_versions: report.category_rule_versions.clone(),
             currencies,
             unexplained,
+            unprojected_cash: report
+                .flow
+                .unprojected_cash()
+                .map(UnprojectedCashDto::from_domain)
+                .collect(),
             actions,
             population: PopulationDto::from_domain(population),
             held_rows: HeldRowsDto::from_domain(&outcome.held_rows),
@@ -3980,6 +4007,9 @@ pub struct BalancesReportDto {
     /// `accounts[].cash[].kind` says `movement_since_unknown_start` for it, and
     /// that is the first thing to read.
     pub negative_cash: Vec<NegativeCashDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// The accounts this report covered, and the known accounts it did not.
     ///
     /// On the answer, beside `negative_cash`, for the same reason: it is a fact
@@ -4257,6 +4287,11 @@ impl BalancesReportDto {
                 .collect(),
             population: PopulationDto::from_domain(&report.population),
             held_rows: HeldRowsDto::from_domain(held_rows),
+            unprojected_cash: report
+                .unprojected_cash
+                .iter()
+                .map(UnprojectedCashDto::from_domain)
+                .collect(),
         }
     }
 }
@@ -4347,6 +4382,9 @@ pub struct AssetSnapshotDto {
     /// `cash.totals` and `positions.totals` state both halves for every
     /// currency, and `confidence` names the accounts that would anchor them.
     pub total: Vec<CalcMoneyDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// The rows every total above was folded from — the balances answer's own
     /// rows. They are here so a total can be checked against them inside one
     /// response rather than against a second request that may have read a
@@ -4740,6 +4778,11 @@ impl AssetSnapshotDto {
                 .iter()
                 .map(CalcMoneyDto::from_domain)
                 .collect(),
+            unprojected_cash: snapshot
+                .unprojected_cash
+                .iter()
+                .map(UnprojectedCashDto::from_domain)
+                .collect(),
             accounts: snapshot
                 .accounts
                 .iter()
@@ -4900,6 +4943,36 @@ impl UnprojectedPositionDto {
     }
 }
 
+/// An account-and-currency cash balance omitted because a bond trade lacked accrued interest.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UnprojectedCashDto {
+    pub account: Uuid,
+    pub currency: CurrencyDto,
+    pub instrument: Uuid,
+    pub event: Uuid,
+    /// Machine-readable refusal reason (`accrued_interest_unknown`).
+    pub code: NotComputableCodeDto,
+    pub detail: String,
+}
+
+impl UnprojectedCashDto {
+    fn from_domain(failure: &iaam_core::projection::balances::UnprojectedCash) -> Self {
+        let reason = NotComputable::AccruedInterestUnknown {
+            account: failure.account,
+            currency: failure.currency,
+            instrument: failure.instrument,
+        };
+        Self {
+            account: failure.account.inner(),
+            currency: CurrencyDto::from_domain(failure.currency),
+            instrument: failure.instrument.inner(),
+            event: failure.event.inner(),
+            code: NotComputableCodeDto::from_domain(&reason),
+            detail: describe(&reason),
+        }
+    }
+}
+
 /// Return report.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReturnsReportDto {
@@ -4932,6 +5005,9 @@ pub struct ReturnsReportDto {
     pub partial_terminal_value: Option<ComputedDto>,
     #[serde(default)]
     pub unprojected_positions: Vec<UnprojectedPositionDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// Recorded income grouped by kind and native currency over the history
     /// through `as_of`. These sums are not converted to `report_currency`.
     pub income_by_kind: ComputedIncomeByKindDto,
@@ -5041,6 +5117,11 @@ impl ReturnsReportDto {
                 .unprojected_positions
                 .iter()
                 .map(UnprojectedPositionDto::from_domain)
+                .collect(),
+            unprojected_cash: report
+                .unprojected_cash
+                .iter()
+                .map(UnprojectedCashDto::from_domain)
                 .collect(),
             income_by_kind: ComputedIncomeByKindDto::from_domain(&report.income_by_kind),
             liquidation_value_before_exit_costs_and_tax: LiquidationEstimateDto::from_domain(
@@ -7792,6 +7873,7 @@ mod tests {
                 UncoveredReason::IncompatibleUnits => "incompatible_units",
                 UncoveredReason::NotComputable { reason } => match reason {
                     NotComputable::PositionNotProjected { .. } => "position_not_projected",
+                    NotComputable::AccruedInterestUnknown { .. } => "accrued_interest_unknown",
                     NotComputable::MissingPrice { .. } => "missing_price",
                     NotComputable::MissingFxRate { .. } => "missing_fx_rate",
                     NotComputable::QuotationBasisUnknown { .. } => "quotation_basis_unknown",

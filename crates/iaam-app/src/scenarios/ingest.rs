@@ -2,8 +2,10 @@
 
 use iaam_core::event::Event;
 use iaam_core::event::corporate_action::CorporateAction;
+use iaam_core::event::kind::EventKind;
 use iaam_core::event::provenance::ParserVersion;
 use iaam_core::ids::{ImportId, ImportSessionId, PrincipalId, SourceId};
+use iaam_core::instrument::InstrumentKind;
 use iaam_ingest::dedup::IdentityScope;
 use iaam_ingest::operation::NormalizationContext;
 use iaam_ingest::{
@@ -449,6 +451,46 @@ pub fn structural_rejection(event: &Event, field: &'static str) -> Option<Reject
     })
 }
 
+/// Quarantine new non-authoritative bond trades whose accrued interest is unknown.
+///
+/// T-Invest API orders carry an authoritative broker `payment` (which already
+/// includes accrued interest) and are not quarantined at ingress; the cash
+/// projection still refuses them conservatively without broker flags on
+/// `EventKind::Trade`. Only confirmed `InstrumentKind::Bond` trades are
+/// quarantined so shares and untyped instruments are unaffected.
+pub(crate) fn missing_bond_accrued_interest_quarantine(
+    tx: &mut dyn StoreTx,
+    event: &Event,
+) -> Result<Option<String>, AppError> {
+    if event
+        .provenance
+        .parser_version()
+        .0
+        .starts_with("tinkoff-api/")
+    {
+        return Ok(None);
+    }
+    let EventKind::Trade {
+        instrument,
+        accrued_interest: None,
+        ..
+    } = event.kind
+    else {
+        return Ok(None);
+    };
+    if tx
+        .instrument(instrument)?
+        .and_then(|view| view.kind.as_deref().and_then(InstrumentKind::from_code))
+        != Some(InstrumentKind::Bond)
+    {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "bond trade for instrument {} does not report accrued interest; refusing to record a cash leg with zero substituted",
+        instrument.inner()
+    )))
+}
+
 /// Refuse a batch that holds a structurally malformed fact, naming its place.
 ///
 /// The journal is append-only: a malformed event cannot be removed from it once
@@ -561,6 +603,9 @@ fn record_candidate_within_mode(
 ) -> Result<Verdict, AppError> {
     if let Some(rejection) = structural_rejection(&event, field) {
         return Ok(Verdict::Rejected { rejection });
+    }
+    if let Some(reason) = missing_bond_accrued_interest_quarantine(tx, &event)? {
+        return Ok(Verdict::Quarantined { reason });
     }
     let owner = event.owner;
     let idempotency_key = event.idempotency_key.clone();

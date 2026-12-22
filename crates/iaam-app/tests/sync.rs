@@ -1307,6 +1307,7 @@ async fn a_gap_only_sync_does_not_move_the_coverage_dates() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection =
         project(&events, &context).unwrap_or_else(|error| panic!("projection: {error}"));
@@ -1414,6 +1415,7 @@ async fn an_assertion_only_sync_does_not_move_the_coverage_dates() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection =
         project(&events, &context).unwrap_or_else(|error| panic!("projection: {error}"));

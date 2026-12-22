@@ -572,13 +572,15 @@ async fn adapt_operations(
         } else {
             None
         };
-        if let Some(reason) = securities_transfer_reason(&kind) {
-            quarantined.push(Quarantined {
-                raw,
-                reason: reason.to_owned(),
-                dimensions: dimensions_for_kind(&kind),
-            });
-            continue;
+        if named_income.is_none() {
+            if let Some(reason) = securities_transfer_reason(&kind) {
+                quarantined.push(Quarantined {
+                    raw,
+                    reason: reason.to_owned(),
+                    dimensions: dimensions_for_kind(&kind),
+                });
+                continue;
+            }
         }
         let dimensions = if named_income.is_some() {
             [Dimension::Cash, Dimension::Income].into_iter().collect()
@@ -2119,7 +2121,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_income_fixture_maps_every_live_income_name_and_refuses_an_unknown_one() {
-        let body = include_str!("../../../../tests/fixtures/api/finam-income.json");
+        let body = include_str!("../../tests/fixtures/finam-income.json");
         let (instruments, expected) = directory(&[ISIN]).await;
         let channel = channel(
             fake::gateway(
@@ -4189,6 +4191,151 @@ mod tests {
             "symbol FIXT@MISX is not resolved to an instrument: Finam refused its asset \
              description: Finam token is invalid — record the instrument with the ISIN \
              it actually carries, then sync this range again"
+        );
+    }
+
+    #[test]
+    fn named_income_mapped_to_non_income_kind_is_refused() {
+        let (dictionary, unreadable) =
+            OperationKindDictionary::build([("INCOME:Invented deposit", "deposit")]);
+        assert!(unreadable.is_empty());
+        let body = json!({
+            "transactions": [{
+                "id": "invented-income-deposit",
+                "timestamp": "2025-06-10T10:00:00Z",
+                "category": "INCOME",
+                "change": { "units": "10", "nanos": 0, "currencyCode": "rub" },
+                "transaction_name": "Invented deposit"
+            }]
+        })
+        .to_string();
+        let operation = parse_operations(&body)
+            .expect("parses")
+            .into_iter()
+            .next()
+            .expect("one row");
+        let reason =
+            income_kind(&dictionary, &operation).expect_err("non-income mapping is refused");
+        assert_eq!(
+            reason,
+            "unsupported Finam INCOME transaction_name: Invented deposit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_income_ignores_a_bare_income_transfer_override() {
+        let (dictionary, unreadable) = OperationKindDictionary::build([
+            ("INCOME", "securities_transfer_in"),
+            ("INCOME:Купонный доход", "coupon"),
+        ]);
+        assert!(unreadable.is_empty());
+        let row = json!({
+            "id": "invented-named-coupon",
+            "timestamp": "2025-06-10T10:00:00Z",
+            "category": "INCOME",
+            "symbol": SYMBOL,
+            "change": { "units": "17", "nanos": 250_000_000, "currencyCode": "rub" },
+            "transaction_name": "Купонный доход"
+        });
+        let body = json!({"transactions": [row]}).to_string();
+        let (instruments, _) = directory(&[ISIN]).await;
+        let channel = FinamChannel::new(
+            FinamClient::new(
+                token(),
+                fake::gateway(
+                    vec![
+                        session_answer(),
+                        page(&body),
+                        trades_answer(),
+                        asset_answer(),
+                    ],
+                    None,
+                )
+                .0,
+            ),
+            SourceId::new_random(),
+            dictionary,
+            instruments,
+        );
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                "invented-account",
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("named coupon parses");
+        assert!(parsed.quarantined.is_empty(), "{:?}", parsed.quarantined);
+        assert_eq!(parsed.accepted.len(), 1);
+        assert!(matches!(
+            parsed.accepted[0].kind,
+            OperationKind::Income {
+                instrument: Some(_),
+                gross_minor: 1725,
+                currency: CurrencyCode::Rub,
+                kind: Some(IncomeKind::Coupon),
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_non_income_source_mapped_to_lending_income_becomes_cash_income_without_symbol() {
+        let (dictionary, unreadable) =
+            OperationKindDictionary::build([("DEPOSIT", "securities_lending_income")]);
+        assert!(unreadable.is_empty());
+        let body = json!({"transactions": [
+            {
+                "id": "invented-lending-deposit",
+                "timestamp": "2025-06-10T10:00:00Z",
+                "category": "DEPOSIT",
+                "change": { "units": "23", "nanos": 0, "currencyCode": "rub" }
+            },
+            {
+                "id": "invented-lending-zero",
+                "timestamp": "2025-06-11T10:00:00Z",
+                "category": "DEPOSIT",
+                "change": { "units": "0", "nanos": 0, "currencyCode": "rub" }
+            }
+        ]})
+        .to_string();
+        let channel = FinamChannel::new(
+            FinamClient::new(
+                token(),
+                fake::gateway(vec![session_answer(), page(&body), trades_answer()], None).0,
+            ),
+            SourceId::new_random(),
+            dictionary,
+            directory(&[]).await.0,
+        );
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                "invented-account",
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("lending income parses");
+        assert_eq!(parsed.accepted.len(), 1, "{:?}", parsed.quarantined);
+        assert!(matches!(
+            parsed.accepted[0].kind,
+            OperationKind::Income {
+                instrument: None,
+                gross_minor: 2300,
+                currency: CurrencyCode::Rub,
+                kind: Some(IncomeKind::SecuritiesLendingIncome),
+            }
+        ));
+        assert_eq!(parsed.quarantined.len(), 1, "{:?}", parsed.quarantined);
+        assert!(
+            parsed.quarantined[0]
+                .reason
+                .contains("income requires positive change"),
+            "{:?}",
+            parsed.quarantined[0].reason
         );
     }
 }

@@ -253,6 +253,18 @@ mod tests {
     }
 
     #[test]
+    fn securities_lending_income_round_trips_through_dictionary_name() {
+        assert_eq!(
+            ChannelOperationKind::SecuritiesLendingIncome.code(),
+            Some("securities_lending_income")
+        );
+        assert_eq!(
+            ChannelOperationKind::parse("securities_lending_income"),
+            Some(ChannelOperationKind::SecuritiesLendingIncome)
+        );
+    }
+
+    #[test]
     fn securities_transfer_kinds_round_trip_through_dictionary_names() {
         for (kind, name) in [
             (

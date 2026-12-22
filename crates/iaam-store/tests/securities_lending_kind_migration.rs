@@ -7,12 +7,12 @@ use rusqlite::Connection;
 fn migration_twenty_nine_preserves_dictionary_rows_and_accepts_lending_income() {
     let conn = Connection::open_in_memory().unwrap();
     for (version, sql) in MIGRATIONS {
-        if version <= 26 {
+        if version <= 28 {
             conn.execute_batch(sql).unwrap();
         }
     }
     conn.execute_batch(
-        "PRAGMA user_version = 26;
+        "PRAGMA user_version = 28;
          INSERT INTO broker_operation_kinds
              (broker, source_kind, kind, origin, dictionary, recorded_at)
          VALUES

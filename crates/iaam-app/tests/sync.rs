@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -2165,15 +2167,7 @@ async fn a_renumbered_operation_is_recorded_as_a_possible_duplicate() {
         } => [Some(*gross_minor), *fee_minor],
         _ => panic!("fixture must be a trade"),
     };
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = common::Log::capture(tracing::Level::DEBUG);
     let broker = api(account, SourceId::new_random(), operation);
     let outcome = sync_broker(
         &services,
@@ -2204,8 +2198,7 @@ async fn a_renumbered_operation_is_recorded_as_a_possible_duplicate() {
         "possible duplicate event must be recorded"
     );
 
-    let logs = String::from_utf8(captured.0.lock().expect("duplicate log buffer").clone())
-        .expect("UTF-8 logs");
+    let logs = _log.text();
     let line = logs
         .lines()
         .find(|line| {
@@ -3192,15 +3185,7 @@ async fn a_finam_asset_read_and_its_refusal_keep_the_account_out_of_the_log() {
         Arc::clone(&services.directory),
     );
 
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = common::Log::capture(tracing::Level::TRACE);
     let parsed = channel
         .fetch_operations(
             account,
@@ -3215,7 +3200,7 @@ async fn a_finam_asset_read_and_its_refusal_keep_the_account_out_of_the_log() {
         )
         .await
         .expect("the page is read even when one row is set aside");
-    drop(_subscriber);
+    _log.stop();
 
     assert_eq!(
         parsed.quarantined.len(),
@@ -3243,8 +3228,7 @@ async fn a_finam_asset_read_and_its_refusal_keep_the_account_out_of_the_log() {
         "the account number reaches the wire in the asset query: {requests:?}"
     );
 
-    let log = String::from_utf8(captured.0.lock().expect("log buffer").clone())
-        .expect("UTF-8 tracing output");
+    let log = _log.text();
     for spelling in ["INV-42-7", "INV%2D42%2D7", "INV%2d42%2d7", "INV-42"] {
         assert!(
             !log.contains(spelling),
@@ -4389,15 +4373,7 @@ async fn a_refused_full_redemption_logs_identity_and_matching_journal_history() 
         ],
     )
     .await;
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = common::Log::capture(tracing::Level::DEBUG);
     let channel = zero_quantity_repayment_channel(&services);
     let outcome = sync_broker(
         &services,
@@ -4410,7 +4386,7 @@ async fn a_refused_full_redemption_logs_identity_and_matching_journal_history() 
     .await
     .expect("unproven repayment sync");
     assert_eq!(outcome.set_aside, 1);
-    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logs = _log.text();
     let diagnostic = logs
         .lines()
         .find(|line| line.contains("full redemption has no positive journal position"))
@@ -6579,23 +6555,6 @@ impl Transport for AccountingPagesTinvest {
     }
 }
 
-#[derive(Clone, Default)]
-struct AccountingLogWriter(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for AccountingLogWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .expect("accounting log buffer")
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn distinct_t_invest_fee_and_fill_keys_are_not_possible_duplicates_and_resync_is_duplicate() {
     let owner = OwnerId::new_random();
@@ -6637,15 +6596,7 @@ async fn distinct_t_invest_fee_and_fill_keys_are_not_possible_duplicates_and_res
         },
         &services,
     );
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = common::Log::capture(tracing::Level::DEBUG);
     let first = sync_broker(
         &services,
         &principal(owner),
@@ -6704,8 +6655,7 @@ async fn distinct_t_invest_fee_and_fill_keys_are_not_possible_duplicates_and_res
     );
     assert_eq!(load(&services, owner).await.len(), 4);
 
-    let logs = String::from_utf8(captured.0.lock().expect("verdict log buffer").clone())
-        .expect("UTF-8 logs");
+    let logs = _log.text();
     assert!(!logs.contains("verdict=\"possible_duplicate\""), "{logs}");
     let distinct_keys = logs
         .lines()
@@ -6795,15 +6745,7 @@ async fn operation_pages_account_for_source_rows_without_counting_trade_fills_as
         },
         &services,
     );
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = common::Log::capture(tracing::Level::DEBUG);
     let result = channel
         .fetch_operations(
             account,
@@ -6838,8 +6780,7 @@ async fn operation_pages_account_for_source_rows_without_counting_trade_fills_as
             .iter()
             .any(|row| row.raw["id"] == "sub-minor-payment")
     );
-    let logs = String::from_utf8(captured.0.lock().expect("accounting log buffer").clone())
-        .expect("UTF-8 logs");
+    let logs = _log.text();
     // The source-row equation is 6 = 2 accepted + 2 quarantined + 2 reduced.
     // Three emitted operations must not be substituted for the two accepted rows.
     let summary = logs
@@ -7113,15 +7054,7 @@ async fn outbound_transfers_and_redemptions_share_one_transactional_journal_read
             });
     }
 
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = common::Log::capture(tracing::Level::DEBUG);
     let outcome = sync_broker(
         &services,
         &principal(owner),
@@ -7132,8 +7065,7 @@ async fn outbound_transfers_and_redemptions_share_one_transactional_journal_read
     )
     .await
     .expect("sync with transfers and redemptions");
-    let logs =
-        String::from_utf8(captured.0.lock().expect("accounting log buffer").clone()).unwrap();
+    let logs = _log.text();
     assert_eq!(
         logs.matches("the owner's journal read inside the transaction")
             .count(),
@@ -7187,15 +7119,7 @@ async fn repeated_sync_warns_about_existing_invalid_outbound_transfer_without_de
         .await
         .expect("seed old-build fact");
     let broker = api_with_claims(source, operation, vec![]);
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = common::Log::capture(tracing::Level::DEBUG);
     let outcome = sync_broker(
         &services,
         &principal(owner),
@@ -7207,7 +7131,7 @@ async fn repeated_sync_warns_about_existing_invalid_outbound_transfer_without_de
     .await
     .expect("repeat old-build sync");
     assert_eq!(outcome.duplicates, 1);
-    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logs = _log.text();
     let warning = logs
         .lines()
         .find(|line| line.contains("retract this event explicitly"))
@@ -7850,15 +7774,7 @@ async fn both_paired_withdrawals_derive_when_one_handle_makes_the_catalogue_inst
                 .pending_redemptions
                 .reverse();
         }
-        let writer = AccountingLogWriter::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(move || captured.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _log = common::Log::capture(tracing::Level::DEBUG);
         let result = sync_broker(
             &services,
             &principal(owner),
@@ -7889,7 +7805,7 @@ async fn both_paired_withdrawals_derive_when_one_handle_makes_the_catalogue_inst
             arrivals[1].dates.effective_date(),
             Some(date!(2026 - 03 - 20))
         );
-        let log = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+        let log = _log.text();
         assert!(
             log.contains("catalogue instrument blocked by another broker handle"),
             "{log}"

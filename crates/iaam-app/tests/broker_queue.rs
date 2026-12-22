@@ -6,8 +6,9 @@
 //! sleeps past a notified hand-off, reaches the network or needs a real
 //! instance.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -568,20 +569,6 @@ impl OutboundHttp for DailySheetSource {
     }
 }
 
-#[derive(Clone, Default)]
-struct LogWriter(Arc<Mutex<Vec<u8>>>);
-
-impl Write for LogWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().expect("log buffer").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// A market-only plan reads no broker bindings, even where the owner has a
 /// bound account with active access: the broker half is not enabled, so the
 /// store must not be asked for targets it would only discard. A binding
@@ -652,15 +639,7 @@ async fn a_market_only_plan_reads_no_broker_bindings() {
     assert_eq!(read.unreadable, 1, "the corrupted binding is counted");
     assert!(read.targets.is_empty(), "{read:?}");
 
-    let writer = LogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let log = common::Log::capture(tracing::Level::TRACE);
 
     let scheduler = MarketScheduler::new(services);
     scheduler.set_plan(MarketPlan::new(
@@ -668,7 +647,7 @@ async fn a_market_only_plan_reads_no_broker_bindings() {
         MarketSchedule::default().at(default_queue_time()),
     ));
     let tick = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
-    drop(_guard);
+    log.stop();
 
     assert!(
         source.calls.load(Ordering::SeqCst) > 0,
@@ -677,8 +656,7 @@ async fn a_market_only_plan_reads_no_broker_bindings() {
     assert!(tick.broker.is_empty(), "{tick:?}");
     assert_eq!(broker.calls(), 0);
     assert!(factory.opened().is_empty(), "no broker channel was opened");
-    let log = String::from_utf8(captured.0.lock().expect("log buffer").clone())
-        .expect("UTF-8 tracing output");
+    let log = log.text();
     assert!(
         !log.contains("broker queue: stored bindings set aside"),
         "a market-only pass read the broker bindings:\n{log}"
@@ -1453,36 +1431,10 @@ async fn a_late_operation_inside_a_read_range_is_recorded_by_the_next_slot() {
     assert_eq!(journal.len(), 2, "{journal:?}");
 }
 
-/// Collects what the current thread logs, at the level the queue writes:
-/// the answer, the skip, the set-aside binding and the pass's own warning.
-///
-/// A scoped subscriber, not a global one, and the guard is dropped before
-/// the assertions read the buffer. `set_default` re-evaluates the interest
-/// cache when it is installed, so a callsite another test already hit is
-/// enabled again here.
-fn capture_log() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
-    let writer = LogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    (
-        captured.0.clone(),
-        tracing::subscriber::set_default(subscriber),
-    )
-}
-
-fn logged(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
-    String::from_utf8(
-        buffer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone(),
-    )
-    .expect("UTF-8 tracing output")
+/// Collects what this test logs, at the level the queue writes: the answer,
+/// the skip, the set-aside binding and the pass's own warning.
+fn capture_log() -> common::Log {
+    common::Log::capture(tracing::Level::TRACE)
 }
 
 #[tokio::test]
@@ -1534,15 +1486,15 @@ async fn a_target_whose_channel_cannot_open_is_a_failure_and_settles_the_slot() 
 
     let scheduler = MarketScheduler::new(services);
     scheduler.set_plan(plan(date!(2026 - 08 - 01)));
-    let (buffer, guard) = capture_log();
+    let _log = capture_log();
     let tick = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
-    drop(guard);
+    _log.stop();
 
     assert_eq!(tick.broker.len(), 1, "{tick:?}");
     assert_eq!(tick.broker[0].status, BrokerTargetStatus::Failure);
     assert_eq!(tick.broker[0].reason_code, Some("not_configured"));
     assert_eq!(broker.calls(), 0);
-    let log = logged(&buffer);
+    let log = _log.text();
     assert!(log.contains("broker target finished"), "{log}");
 
     let repeat = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
@@ -1561,13 +1513,13 @@ async fn a_configured_start_after_the_channel_day_skips_the_broker_half() {
 
     let scheduler = MarketScheduler::new(services);
     scheduler.set_plan(plan(date!(2026 - 09 - 01)));
-    let (buffer, guard) = capture_log();
+    let _log = capture_log();
     let tick = scheduler.tick_report(slot(date!(2026 - 08 - 20))).await;
-    drop(guard);
+    _log.stop();
 
     assert!(tick.broker.is_empty(), "{tick:?}");
     assert_eq!(broker.calls(), 0);
-    let log = logged(&buffer);
+    let log = _log.text();
     assert!(
         log.contains("configured start is after the channel's day"),
         "{log}"
@@ -1633,13 +1585,13 @@ async fn an_unreadable_binding_is_set_aside_and_the_broker_half_still_answers() 
 
     let scheduler = MarketScheduler::new(services);
     scheduler.set_plan(plan(date!(2026 - 08 - 01)));
-    let (buffer, guard) = capture_log();
+    let _log = capture_log();
     let tick = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
-    drop(guard);
+    _log.stop();
 
     assert!(tick.broker.is_empty(), "{tick:?}");
     assert_eq!(broker.calls(), 0, "a target the read set aside was sent");
-    let log = logged(&buffer);
+    let log = _log.text();
     assert!(
         log.contains("broker queue: stored bindings set aside")
             && log.contains("rows=1")
@@ -1697,15 +1649,15 @@ async fn a_pass_that_cannot_read_its_targets_is_reported_not_swallowed() {
 
     let scheduler = MarketScheduler::new(services);
     scheduler.set_plan(plan(date!(2026 - 08 - 01)));
-    let (buffer, guard) = capture_log();
+    let _log = capture_log();
     let tick = scheduler.tick_report(slot(date!(2026 - 08 - 26))).await;
-    drop(guard);
+    _log.stop();
 
     assert_eq!(tick.market.len(), 1, "{tick:?}");
     assert!(tick.market[0].is_err(), "the pass hid a store failure");
     assert!(tick.broker.is_empty(), "{tick:?}");
     assert_eq!(broker.calls(), 0);
-    let log = logged(&buffer);
+    let log = _log.text();
     assert!(
         log.contains("daily queue: pass could not be prepared"),
         "{log}"

@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::Arc;
 
 use iaam_app::AppServices;
@@ -475,13 +477,7 @@ async fn an_unprojected_position_leaves_the_cash_flows_of_the_report_available()
     // The diagnostic the report writes for each omitted position is part of
     // the answer to the couple: without an enabled level `tracing` never builds
     // its fields, and a test would prove only that a line of source exists.
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .without_time()
-        .with_ansi(false)
-        .with_writer(std::io::sink)
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = common::Log::capture(tracing::Level::WARN);
 
     let report = returns(
         &services,

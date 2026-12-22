@@ -491,9 +491,10 @@ mod tests {
         );
         let channel = report_channel(gateway);
         let log = crate::test_log::Log::capture(tracing::Level::DEBUG);
+        log.stop();
         let allowance = iaam_http::RequestAllowance::new(8);
-        let result = channel
-            .read_settlement_report(
+        let result = log
+            .scope(channel.read_settlement_report(
                 "invented-report-account",
                 time::macros::date!(2025 - 12 - 30),
                 time::macros::date!(2026 - 01 - 02),
@@ -502,16 +503,11 @@ mod tests {
                     allowance: &allowance,
                     known: &[],
                 },
-            )
+            ))
             .await;
         assert!(matches!(result, Err(BrokerError::Refused { .. })));
         assert_eq!(requests.lock().expect("requests").len(), 1);
-        let captured = log.text();
-        let logs = captured
-            .lines()
-            .filter(|line| line.contains("broker settlement report response"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let logs = log.text();
         for field in ["generate", "2025-12-30", "2026-01-02", "400", "30064"] {
             assert!(logs.contains(field), "missing {field}: {logs}");
         }

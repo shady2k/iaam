@@ -6,8 +6,6 @@
 //! sleeps past a notified hand-off, reaches the network or needs a real
 //! instance.
 
-mod common;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -639,7 +637,7 @@ async fn a_market_only_plan_reads_no_broker_bindings() {
     assert_eq!(read.unreadable, 1, "the corrupted binding is counted");
     assert!(read.targets.is_empty(), "{read:?}");
 
-    let log = common::Log::capture(tracing::Level::TRACE);
+    let log = iaam_app::test_log::Log::capture(tracing::Level::TRACE);
 
     let scheduler = MarketScheduler::new(services);
     scheduler.set_plan(MarketPlan::new(
@@ -1433,8 +1431,8 @@ async fn a_late_operation_inside_a_read_range_is_recorded_by_the_next_slot() {
 
 /// Collects what this test logs, at the level the queue writes: the answer,
 /// the skip, the set-aside binding and the pass's own warning.
-fn capture_log() -> common::Log {
-    common::Log::capture(tracing::Level::TRACE)
+fn capture_log() -> iaam_app::test_log::Log {
+    iaam_app::test_log::Log::capture(tracing::Level::TRACE)
 }
 
 #[tokio::test]

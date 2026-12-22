@@ -92,7 +92,8 @@ where
 {
     fn enabled(&self, metadata: &Metadata<'_>, _ctx: &Context<'_, S>) -> bool {
         if metadata.is_span() {
-            return true;
+            return metadata.name() == CAPTURE_SPAN
+                || active().is_some_and(|capture| *metadata.level() <= capture.max_level);
         }
         active().is_some_and(|capture| *metadata.level() <= capture.max_level)
     }
@@ -145,7 +146,8 @@ fn install_global() {
 }
 
 /// A test's capture buffer, entered on its span for the duration of the test.
-pub(crate) struct Log {
+pub struct Log {
+    span: tracing::Span,
     entered: RefCell<Option<tracing::span::EnteredSpan>>,
     buffer: Arc<Mutex<Vec<u8>>>,
 }
@@ -153,8 +155,11 @@ pub(crate) struct Log {
 impl Log {
     /// Starts capturing this thread's events at or above `max_level`, including
     /// work that carries the current span into a blocking worker.
-    pub(crate) fn capture(max_level: Level) -> Self {
+    pub fn capture(max_level: Level) -> Self {
         install_global();
+        // A callsite first hit while the global subscriber installs may have
+        // cached `never` after the one-time rebuild; refresh before each test.
+        tracing::callsite::rebuild_interest_cache();
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let capture = Capture {
             buffer: buffer.clone(),
@@ -166,21 +171,30 @@ impl Log {
             PENDING.with(|pending| pending.borrow_mut().take().is_none()),
             "the global test subscriber did not see the capture span"
         );
-        let entered = span.entered();
+        let entered = span.clone().entered();
         Self {
+            span,
             entered: RefCell::new(Some(entered)),
             buffer,
         }
     }
 
+    /// Polls `future` inside this capture's span without keeping the span
+    /// entered on the thread while the future is suspended. Work the runtime
+    /// polls in the meantime, such as a gateway task, writes outside it.
+    pub fn scope<F: std::future::Future>(&self, future: F) -> tracing::instrument::Instrumented<F> {
+        use tracing::Instrument;
+        future.instrument(self.span.clone())
+    }
+
     /// Everything captured so far.
-    pub(crate) fn text(&self) -> String {
+    pub fn text(&self) -> String {
         String::from_utf8(self.buffer.lock().expect("log buffer").clone())
             .expect("UTF-8 tracing output")
     }
 
     /// Stops capturing further lines; the text already captured stays.
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         self.entered.borrow_mut().take();
     }
 }

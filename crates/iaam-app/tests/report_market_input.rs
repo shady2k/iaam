@@ -1,5 +1,3 @@
-mod common;
-
 use std::sync::Arc;
 
 use iaam_app::AppServices;
@@ -477,7 +475,7 @@ async fn an_unprojected_position_leaves_the_cash_flows_of_the_report_available()
     // The diagnostic the report writes for each omitted position is part of
     // the answer to the couple: without an enabled level `tracing` never builds
     // its fields, and a test would prove only that a line of source exists.
-    let _log = common::Log::capture(tracing::Level::WARN);
+    let log = iaam_app::test_log::Log::capture(tracing::Level::WARN);
 
     let report = returns(
         &services,
@@ -496,6 +494,13 @@ async fn an_unprojected_position_leaves_the_cash_flows_of_the_report_available()
     .unwrap_or_else(|error| panic!("report: {error}"))
     .report;
 
+    log.stop();
+    let logs = log.text();
+    assert!(
+        logs.contains("position lots could not be projected for returns")
+            && logs.contains("insufficient_quantity"),
+        "the diagnostic for the omitted position was not written:\n{logs}"
+    );
     assert_eq!(report.unprojected_positions.len(), 1);
     let failure = &report.unprojected_positions[0];
     assert_eq!(failure.key.account, account);

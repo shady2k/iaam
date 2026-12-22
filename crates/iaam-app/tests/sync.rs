@@ -1,5 +1,3 @@
-mod common;
-
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -2167,7 +2165,7 @@ async fn a_renumbered_operation_is_recorded_as_a_possible_duplicate() {
         } => [Some(*gross_minor), *fee_minor],
         _ => panic!("fixture must be a trade"),
     };
-    let _log = common::Log::capture(tracing::Level::DEBUG);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let broker = api(account, SourceId::new_random(), operation);
     let outcome = sync_broker(
         &services,
@@ -3185,7 +3183,7 @@ async fn a_finam_asset_read_and_its_refusal_keep_the_account_out_of_the_log() {
         Arc::clone(&services.directory),
     );
 
-    let _log = common::Log::capture(tracing::Level::TRACE);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::TRACE);
     let parsed = channel
         .fetch_operations(
             account,
@@ -4373,7 +4371,7 @@ async fn a_refused_full_redemption_logs_identity_and_matching_journal_history() 
         ],
     )
     .await;
-    let _log = common::Log::capture(tracing::Level::DEBUG);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let channel = zero_quantity_repayment_channel(&services);
     let outcome = sync_broker(
         &services,
@@ -6596,7 +6594,7 @@ async fn distinct_t_invest_fee_and_fill_keys_are_not_possible_duplicates_and_res
         },
         &services,
     );
-    let _log = common::Log::capture(tracing::Level::DEBUG);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let first = sync_broker(
         &services,
         &principal(owner),
@@ -6745,7 +6743,7 @@ async fn operation_pages_account_for_source_rows_without_counting_trade_fills_as
         },
         &services,
     );
-    let _log = common::Log::capture(tracing::Level::DEBUG);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let result = channel
         .fetch_operations(
             account,
@@ -7054,7 +7052,7 @@ async fn outbound_transfers_and_redemptions_share_one_transactional_journal_read
             });
     }
 
-    let _log = common::Log::capture(tracing::Level::DEBUG);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let outcome = sync_broker(
         &services,
         &principal(owner),
@@ -7119,7 +7117,7 @@ async fn repeated_sync_warns_about_existing_invalid_outbound_transfer_without_de
         .await
         .expect("seed old-build fact");
     let broker = api_with_claims(source, operation, vec![]);
-    let _log = common::Log::capture(tracing::Level::DEBUG);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let outcome = sync_broker(
         &services,
         &principal(owner),
@@ -7774,7 +7772,7 @@ async fn both_paired_withdrawals_derive_when_one_handle_makes_the_catalogue_inst
                 .pending_redemptions
                 .reverse();
         }
-        let _log = common::Log::capture(tracing::Level::DEBUG);
+        let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
         let result = sync_broker(
             &services,
             &principal(owner),

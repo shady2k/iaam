@@ -21,8 +21,9 @@ pub mod ports;
 pub mod scenarios;
 #[path = "scenarios/sync.rs"]
 pub mod sync;
-#[cfg(test)]
-pub(crate) mod test_log;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_log;
 pub mod tokens;
 
 /// SQLite adapter types needed by the composition root and its integration test harnesses.

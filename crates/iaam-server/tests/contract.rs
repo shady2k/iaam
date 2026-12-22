@@ -8608,6 +8608,112 @@ async fn an_unknown_allocation_is_named_to_the_owner() {
 }
 
 #[tokio::test]
+async fn returns_report_names_payment_date_unknown_for_a_fund_without_a_schedule() {
+    let (harness, path) = harness_on_disk().await;
+    SqliteStore::open(&path)
+        .expect("second connection")
+        .upsert_instrument(&InstrumentRecord {
+            id: harness.instrument,
+            kind: Some(InstrumentKind::Etf),
+            symbol: "FUND".to_owned(),
+            title: "Fund without schedule".to_owned(),
+            currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+            lineage: None,
+            metadata: None,
+            blocked_tca_flag: false,
+        })
+        .expect("fund instrument");
+    seed_custody(&path, &harness).await;
+
+    let contour = json!({
+        "title": "Portfolio with fund redemption",
+        "accounts": [harness.account.inner()],
+    });
+    let (status, contour_response) = call(
+        &harness.router,
+        post("/v1/contours", &harness.owner_token, &contour),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{contour_response}");
+    let contour_id = contour_response["contour"]
+        .as_str()
+        .expect("scope")
+        .to_owned();
+
+    let operations = json!({
+        "source_label": "test",
+        "operations": [{
+            "account": harness.account.inner(),
+            "type": "buy",
+            "instrument": harness.instrument.inner(),
+            "custody": harness.custody.inner(),
+            "quantity": "10",
+            "amount": "1000.00",
+            "currency": "RUB",
+            "dates": { "trade": "2026-05-01", "cash_posted": "2026-05-01" }
+        }]
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/ingest/operations", &harness.owner_token, &operations),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response[0]["verdict"], "provisional", "{response}");
+
+    let journal = json!({
+        "source_label": "test",
+        "events": [{
+            "account": harness.account.inner(),
+            "type": "corporate_action",
+            "action": {
+                "type": "redemption",
+                "instrument": harness.instrument.inner(),
+                "custody": harness.custody.inner(),
+                "quantity": "10",
+                "principal_returned_per_unit": { "amount": "100", "currency": "RUB" },
+                "compensation": { "amount": "1000.00", "currency": "RUB" },
+                "effective_date": "2026-05-20"
+            }
+        }]
+    });
+    let (status, response) = call(
+        &harness.router,
+        post("/v1/ingest/journal-events", &harness.owner_token, &journal),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response[0]["verdict"], "provisional", "{response}");
+
+    let (status, report) = call(
+        &harness.router,
+        get(
+            &format!("/v1/reports/returns?contour={contour_id}&currency=RUB&as_of=2026-05-31"),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["data_quality"]["status"], "incomplete", "{report}");
+    let expected = format!(
+        "payment coupon for instrument {} in account {} for 2026-05-31 cannot be reconciled: payment_date_unknown",
+        harness.instrument.inner(),
+        harness.account.inner()
+    );
+    assert!(
+        report["data_quality"]["material_issues"]
+            .as_array()
+            .expect("material issues")
+            .iter()
+            .any(|issue| issue.as_str() == Some(expected.as_str())),
+        "the report did not name payment_date_unknown: {report}"
+    );
+
+    drop(harness);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
 async fn a_read_only_token_may_not_submit_journal_events() {
     let harness = harness().await;
     let body = json!({

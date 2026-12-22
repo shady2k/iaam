@@ -1844,6 +1844,17 @@ fn collapse_scheduled_posting_unverifiable(issues: Vec<MaterialIssue>) -> Vec<Ma
     collapsed
 }
 
+fn income_gap_reason(gap: crate::projection::income::IncomeGap) -> UnverifiableReason {
+    match gap {
+        crate::projection::income::IncomeGap::IncomeKindUnknown => {
+            UnverifiableReason::IncomeKindUnknown
+        }
+        crate::projection::income::IncomeGap::PaymentDateUnknown => {
+            UnverifiableReason::PaymentDateUnknown
+        }
+    }
+}
+
 /// Historical reconciliation against the lot book, independently of current positions.
 ///
 /// A fully sold security remains in the lot book, but disappears from
@@ -1890,20 +1901,12 @@ fn historical_reconciliation_issues(
             .filter(|posting| posting_match.is_due(posting, request.as_of))
         {
             if let Some(gap) = gap {
-                let reason = match gap {
-                    crate::projection::income::IncomeGap::IncomeKindUnknown => {
-                        UnverifiableReason::IncomeKindUnknown
-                    }
-                    crate::projection::income::IncomeGap::PaymentDateUnknown => {
-                        UnverifiableReason::PaymentDateUnknown
-                    }
-                };
                 issues.push(MaterialIssue::ScheduledPostingUnverifiable {
                     account: key.account,
                     instrument: key.instrument,
                     date: posting.date,
                     kind: posting.kind,
-                    reason,
+                    reason: income_gap_reason(gap),
                 });
                 continue;
             }
@@ -1952,6 +1955,21 @@ fn historical_reconciliation_issues(
                 Verdict::Silent => {}
             }
         }
+    }
+
+    for (key, gap) in state.income().gapped() {
+        if !request.contour.contains(key.account)
+            || request.bond_schedules.contains_key(&key.instrument)
+        {
+            continue;
+        }
+        issues.push(MaterialIssue::ScheduledPostingUnverifiable {
+            account: key.account,
+            instrument: key.instrument,
+            date: request.as_of,
+            kind: PostingKind::Coupon,
+            reason: income_gap_reason(gap),
+        });
     }
 
     collapse_scheduled_posting_unverifiable(issues)
@@ -6756,6 +6774,169 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn an_income_gap_without_a_bond_schedule_or_lot_entry_respects_the_contour() {
+        let in_contour = AccountId::new_random();
+        let out_of_contour = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let as_of = date!(2026 - 08 - 26);
+        let amount = Money::new(PostedMinor::new(50_000), CurrencyCode::Rub);
+        let events = vec![
+            event_with(
+                in_contour,
+                date!(2026 - 03 - 16),
+                1,
+                EventKind::Income {
+                    instrument: Some(instrument),
+                    gross: amount,
+                    kind: None,
+                },
+                vec![Leg::cash(in_contour, amount)],
+            ),
+            event_with(
+                out_of_contour,
+                date!(2026 - 03 - 16),
+                2,
+                EventKind::Income {
+                    instrument: Some(instrument),
+                    gross: amount,
+                    kind: None,
+                },
+                vec![Leg::cash(out_of_contour, amount)],
+            ),
+        ];
+        let contour =
+            ContourDefinition::new(ContourId::new_random(), ContourVersion(1), vec![in_contour]);
+        let rules = RuleRegistry::with_defaults();
+        let context = ProjectionContext {
+            contour: &contour,
+            rules: &rules,
+            lot_rule: LotRuleVersion(1),
+        };
+        let state = project(&events, &context)
+            .expect("income-only projection")
+            .snapshot()
+            .state()
+            .clone();
+        // `LotBook::apply_income` records an entry for every `EventKind::Income`,
+        // so drop the lot book via the snapshot codec to prove the report also
+        // surfaces gaps that exist only in `IncomeLedger`.
+        let mut value = ciborium::Value::serialized(&state).expect("serialize ledger state");
+        let empty_book = ciborium::Value::serialized(&LotBook::new(LotRuleVersion(1)))
+            .expect("serialize empty lot book");
+        let fields = value.as_map_mut().expect("ledger state map");
+        let book_field = fields
+            .iter_mut()
+            .find(|(key, _)| key.as_text() == Some("book"))
+            .expect("book field");
+        book_field.1 = empty_book;
+        let state: LedgerState = value.deserialized().expect("deserialize ledger state");
+        assert!(state.book().iter().next().is_none());
+
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let empty_schedules = BTreeMap::new();
+        let report = returns_report(
+            &state,
+            &ReturnsRequest {
+                contour: &contour,
+                as_of,
+                report_currency: CurrencyCode::Rub,
+                fx: &fx,
+                solver_policy: SolverPolicy::returns_default(),
+                coordinate: KnowledgeCoordinate::default(),
+                ledger: &ledger,
+                perimeter: &perimeter,
+                market_prices: &[],
+                bond_schedules: &empty_schedules,
+                accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+            },
+        );
+
+        assert_eq!(report.data_quality.status, DataQualityStatus::Incomplete);
+        let unverifiable: Vec<_> = report
+            .data_quality
+            .material_issues
+            .iter()
+            .filter(|issue| {
+                matches!(
+                    issue,
+                    MaterialIssue::ScheduledPostingUnverifiable { .. }
+                        | MaterialIssue::ScheduledPostingsUnverifiable { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            unverifiable,
+            vec![&MaterialIssue::ScheduledPostingUnverifiable {
+                account: in_contour,
+                instrument,
+                date: as_of,
+                kind: PostingKind::Coupon,
+                reason: UnverifiableReason::IncomeKindUnknown,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_bond_with_a_schedule_and_an_income_gap_is_not_duplicated_by_the_fallback() {
+        let account = AccountId::new_random();
+        let instrument = InstrumentId::new_random();
+        let as_of = date!(2026 - 08 - 26);
+        let schedule = coupon_schedule(
+            &[date!(2026 - 03 - 15), date!(2026 - 12 - 15)],
+            date!(2026 - 12 - 15),
+        );
+        let amount = Money::new(PostedMinor::new(50_000), CurrencyCode::Rub);
+        let mut undated_coupon = event_with(
+            account,
+            date!(2026 - 03 - 16),
+            3,
+            EventKind::Income {
+                instrument: Some(instrument),
+                gross: amount,
+                kind: Some(crate::event::kind::IncomeKind::Coupon),
+            },
+            vec![Leg::cash(account, amount)],
+        );
+        undated_coupon.dates = crate::dates::EventDates::empty();
+        let events = vec![
+            cash_in(account, date!(2026 - 01 - 05)),
+            bond_purchase(
+                account,
+                instrument,
+                date!(2026 - 01 - 10),
+                Some(date!(2026 - 01 - 10)),
+            ),
+            undated_coupon,
+        ];
+        let report = reconciliation_report_at(&[account], instrument, &events, &schedule, as_of);
+
+        let unverifiable: Vec<_> = report
+            .data_quality
+            .material_issues
+            .iter()
+            .filter(|issue| {
+                matches!(
+                    issue,
+                    MaterialIssue::ScheduledPostingUnverifiable { .. }
+                        | MaterialIssue::ScheduledPostingsUnverifiable { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            unverifiable,
+            vec![&MaterialIssue::ScheduledPostingUnverifiable {
+                account,
+                instrument,
+                date: date!(2026 - 03 - 15),
+                kind: PostingKind::Coupon,
+                reason: UnverifiableReason::PaymentDateUnknown,
+            }]
+        );
     }
 
     #[test]

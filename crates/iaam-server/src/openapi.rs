@@ -94,7 +94,7 @@ use crate::dto::{
 };
 // The reporting default (iaam-14is), in a block of its own for the same
 // reason.
-use crate::dto::{ContourListDto, DeclareReportDefaultContourRequest};
+use crate::dto::{ContourListDto, DeclareReportDefaultContourRequest, UnprojectedCashDto};
 use crate::error::ApiError;
 use crate::routes::{
     MarketSyncOutcomeDto, MarketTargetOutcomeDto, PortfolioMarketSyncOutcomeDto,
@@ -662,6 +662,7 @@ fn frequency_refusal(particular: Option<&str>) -> Response {
         // the sentence that explains it (§13).
         VerdictCodeDto,
         NotComputableCodeDto,
+        UnprojectedCashDto,
         DataQualityStatusDto,
         ProvidedByDto,
     ))

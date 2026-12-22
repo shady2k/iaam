@@ -243,11 +243,15 @@ pub fn parse_accrued_interest(
             .to_string()
             .parse::<Decimal>()
             .map_err(|error| MarketError::Malformed(error.to_string()))?;
-        // Accrued-interest currency is the principal currency (FACEUNIT), not the venue’s
-        // settlement currency (CURRENCYID). They differ in one row.
+        // Accrued interest is stated in the venue's settlement currency
+        // (CURRENCYID), not in the obligation's face currency (FACEUNIT). On a
+        // substituted USD bond TQCB reports the accrued coupon in roubles
+        // (`CURRENCYID=SUR`, `FACEUNIT=USD`) while TQOD reports it in dollars
+        // (`CURRENCYID=USD`). Taking FACEUNIT would relabel a rouble amount as
+        // USD and convert it a second time.
         let currency =
-            currency_of(get("FACEUNIT").and_then(Value::as_str).ok_or_else(|| {
-                MarketError::Malformed("ACCINT row is missing FACEUNIT".to_owned())
+            currency_of(get("CURRENCYID").and_then(Value::as_str).ok_or_else(|| {
+                MarketError::Malformed("ACCINT row is missing CURRENCYID".to_owned())
             })?)?;
         let trade_date = TradeDate(parse_date(
             get("TRADEDATE")
@@ -625,9 +629,10 @@ mod tests {
     }
 
     #[test]
-    fn accrued_interest_takes_its_currency_from_face_unit_not_from_currency_id() {
+    fn accrued_interest_takes_its_currency_from_currency_id() {
         // In one row the source names the currency twice, differently:
-        // CURRENCYID=SUR and FACEUNIT=RUB. Accrued interest is in principal currency.
+        // CURRENCYID=SUR and FACEUNIT=RUB. Both are roubles here; the next
+        // test proves which field wins when they differ.
         let observations = parse_accrued_interest(
             BOND_HISTORY,
             InstrumentId::new_random(),
@@ -644,6 +649,30 @@ mod tests {
             observations[0].per_unit.value(),
             Dec::new(Decimal::from_str_exact("15.17").unwrap())
         );
+    }
+
+    #[test]
+    fn substituting_usd_bond_accrued_currency_follows_the_board_not_the_face_unit() {
+        // TQCB: the obligation's face is USD, the board settles in roubles and
+        // states ACCINT in roubles (5260.423232 eventually equals 63.04 USD at
+        // the CBR rate). TQOD: the same USD face, settled and accrued in USD.
+        let body = r#"{"history":{
+            "columns":["BOARDID","TRADEDATE","ACCINT","CURRENCYID","FACEUNIT","TRADINGSESSION"],
+            "data":[
+                ["TQCB","2026-12-18",5260.423232,"SUR","USD",3],
+                ["TQOD","2026-12-18",63.04,"USD","USD",3]
+            ]}}"#;
+        let observations = parse_accrued_interest(
+            body,
+            InstrumentId::new_random(),
+            ObservedAt(datetime!(2026-12-21 12:00:00 UTC)),
+        )
+        .unwrap();
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].venue.board, "TQCB");
+        assert_eq!(observations[0].per_unit.currency(), CurrencyCode::Rub);
+        assert_eq!(observations[1].venue.board, "TQOD");
+        assert_eq!(observations[1].per_unit.currency(), CurrencyCode::Usd);
     }
     #[test]
     fn accrued_interest_rejects_a_truncated_page() {

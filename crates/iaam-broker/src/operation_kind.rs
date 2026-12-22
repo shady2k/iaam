@@ -25,6 +25,8 @@ pub enum ChannelOperationKind {
     Dividend,
     /// Coupon payment.
     Coupon,
+    /// Payment for lending securities, distinct from income paid by the issuer.
+    SecuritiesLendingIncome,
     /// Broker tax charge or refund, preserving the signed cash effect.
     Tax,
     /// Broker or service fee.
@@ -70,6 +72,7 @@ impl ChannelOperationKind {
             Self::Sell => Some("sell"),
             Self::Dividend => Some("dividend"),
             Self::Coupon => Some("coupon"),
+            Self::SecuritiesLendingIncome => Some("securities_lending_income"),
             Self::Tax => Some("tax"),
             Self::Commission => Some("commission"),
             Self::Deposit => Some("deposit"),
@@ -96,6 +99,7 @@ impl ChannelOperationKind {
             "sell" => Some(Self::Sell),
             "dividend" => Some(Self::Dividend),
             "coupon" => Some(Self::Coupon),
+            "securities_lending_income" => Some(Self::SecuritiesLendingIncome),
             "tax" => Some(Self::Tax),
             "commission" => Some(Self::Commission),
             "deposit" => Some(Self::Deposit),
@@ -170,6 +174,33 @@ impl OperationKindDictionary {
             .unwrap_or_else(|| ChannelOperationKind::Other(source_kind.to_owned()))
     }
 
+    /// What a channel code means when the source also prints a transaction
+    /// name that disambiguates it.
+    ///
+    /// Some channels (Finam's `INCOME`) publish one broad operation category
+    /// whose economic kind is named only in `transaction_name`. The seed
+    /// lists those combinations as `<SOURCE_KIND>:<transaction_name>` entries,
+    /// so the mapping stays data and the owner can still override it.
+    #[must_use]
+    pub fn named_key(source_kind: &str, transaction_name: &str) -> String {
+        format!("{source_kind}:{transaction_name}")
+    }
+
+    /// The mapping for one `(source_kind, transaction_name)` pair, when the
+    /// dictionary names it. Unlike [`Self::kind_of`] there is no `Other`
+    /// fallback: the caller names a combination the source printed, and an
+    /// absent entry means the combination is unsupported.
+    #[must_use]
+    pub fn kind_of_named(
+        &self,
+        source_kind: &str,
+        transaction_name: &str,
+    ) -> Option<ChannelOperationKind> {
+        self.entries
+            .get(&Self::named_key(source_kind, transaction_name))
+            .cloned()
+    }
+
     /// Number of codes known to the dictionary.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -218,6 +249,18 @@ mod tests {
         assert_eq!(
             ChannelOperationKind::parse("tax"),
             Some(ChannelOperationKind::Tax)
+        );
+    }
+
+    #[test]
+    fn securities_lending_income_round_trips_through_dictionary_name() {
+        assert_eq!(
+            ChannelOperationKind::SecuritiesLendingIncome.code(),
+            Some("securities_lending_income")
+        );
+        assert_eq!(
+            ChannelOperationKind::parse("securities_lending_income"),
+            Some(ChannelOperationKind::SecuritiesLendingIncome)
         );
     }
 

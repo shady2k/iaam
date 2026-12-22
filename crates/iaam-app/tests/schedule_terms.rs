@@ -137,3 +137,97 @@ async fn both_default_flags_survive_the_trip() {
     assert!(!terms.default_declared);
     assert!(terms.default_technical);
 }
+
+#[tokio::test]
+async fn sync_issue_terms_updates_denomination_currency_and_rolls_back_atomically() {
+    const USD_DESCRIPTION: &str = r#"{
+  "description": {
+    "columns": ["name", "title", "value"],
+    "data": [
+      ["MATDATE", "Дата погашения", "2028-06-24"],
+      ["INITIALFACEVALUE", "Первоначальная номинальная стоимость", "1000"],
+      ["FACEVALUE", "Номинальная стоимость", "1000"],
+      ["FACEUNIT", "Валюта номинала", "USD"],
+      ["COUPONFREQUENCY", "Периодичность выплаты купона в год", "2"],
+      ["HASDEFAULT", "Допущен дефолт", "0"],
+      ["HASTECHNICALDEFAULT", "Допущен технический дефолт", "0"]
+    ]
+  }
+}"#;
+
+    let (mut store, instrument) = store();
+    store
+        .extend_market_source_codes(
+            SOURCE_ID,
+            "source profile 2026-12-21",
+            &[SourceCodeEntry {
+                domain: "currency".to_owned(),
+                source_code: "USD".to_owned(),
+                meaning: "USD".to_owned(),
+            }],
+        )
+        .expect("usd code added");
+    store
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER fail_denomination_update              BEFORE UPDATE OF denomination_currency ON instruments              BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .expect("trigger installed");
+    let transport = Body(USD_DESCRIPTION, Mutex::new(Vec::new()));
+    let err = sync_issue_terms(&mut store, &transport, instrument, "RU000TESTUSD")
+        .await
+        .expect_err("trigger failure must fail sync_issue_terms");
+    assert!(
+        err.to_string().contains("injected failure"),
+        "unexpected error: {err}"
+    );
+    let terms = store
+        .issue_terms_at_or_before(
+            &instrument.inner().to_string(),
+            SOURCE_ID,
+            "2100-01-01T00:00:00Z",
+        )
+        .expect("read");
+    assert!(
+        terms.is_none(),
+        "issue_terms write must roll back when denomination_currency update fails: {terms:?}"
+    );
+    assert_eq!(
+        store
+            .instrument(instrument)
+            .expect("read instrument")
+            .expect("instrument exists")
+            .currencies,
+        CurrencyRoles::uniform(CurrencyCode::Rub),
+        "denomination_currency remains RUB after rollback"
+    );
+
+    store
+        .connection()
+        .execute_batch("DROP TRIGGER fail_denomination_update;")
+        .expect("trigger removed");
+    sync_issue_terms(&mut store, &transport, instrument, "RU000TESTUSD")
+        .await
+        .expect("sync succeeds without trigger");
+    let terms = store
+        .issue_terms_at_or_before(
+            &instrument.inner().to_string(),
+            SOURCE_ID,
+            "2100-01-01T00:00:00Z",
+        )
+        .expect("read")
+        .expect("terms stored");
+    assert_eq!(terms.face_currency_code.as_deref(), Some("USD"));
+    assert_eq!(
+        store
+            .instrument(instrument)
+            .expect("read instrument")
+            .expect("instrument exists")
+            .currencies,
+        CurrencyRoles {
+            denomination: CurrencyCode::Usd,
+            settlement: CurrencyCode::Rub,
+            quote: CurrencyCode::Rub,
+        }
+    );
+}

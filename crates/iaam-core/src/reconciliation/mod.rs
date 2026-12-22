@@ -20,7 +20,8 @@ use time::Date;
 
 use crate::event::correction::resolve;
 use crate::event::{Event, kind::EventKind};
-use crate::ids::AccountId;
+use crate::ids::{AccountId, InstrumentId};
+use crate::instrument::InstrumentKind;
 pub use anchor::{OpeningAnchor, OpeningAnchors, OpeningIncorporation};
 use check::{ClaimOutcome, ObservationBasis, check_claim, observation_basis};
 use claim::{AssertionPeriod, BalancePoint, ControlClaim};
@@ -237,8 +238,17 @@ impl ReconciliationLedger {
         events: &[Event],
         exceptions: &crate::perimeter::PerimeterExceptions,
     ) -> Result<Self, ObserveError> {
+        Self::build_with_kinds(events, exceptions, &BTreeMap::new())
+    }
+
+    /// Build the registry with scope exceptions and known instrument kinds.
+    pub fn build_with_kinds(
+        events: &[Event],
+        exceptions: &crate::perimeter::PerimeterExceptions,
+        instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
+    ) -> Result<Self, ObserveError> {
         let effective_events = resolve(events)?;
-        Self::build_effective(&effective_events, Date::MAX, exceptions)
+        Self::build_effective_with_kinds(&effective_events, Date::MAX, exceptions, instrument_kinds)
     }
 
     /// Reconcile a resolved candidate set, with accounting and source
@@ -247,6 +257,22 @@ impl ReconciliationLedger {
         effective_events: &[&Event],
         accounting_through: Date,
         exceptions: &crate::perimeter::PerimeterExceptions,
+    ) -> Result<Self, ObserveError> {
+        Self::build_effective_with_kinds(
+            effective_events,
+            accounting_through,
+            exceptions,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Reconcile a resolved candidate set with known instrument kinds so bond
+    /// trades without accrued interest refuse cash comparisons for that pair.
+    pub fn build_effective_with_kinds(
+        effective_events: &[&Event],
+        accounting_through: Date,
+        exceptions: &crate::perimeter::PerimeterExceptions,
+        instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
     ) -> Result<Self, ObserveError> {
         let accounting: Vec<_> = effective_events
             .iter()
@@ -271,11 +297,12 @@ impl ReconciliationLedger {
         // Step 1: reconcile each group against its projection.
         let mut checked: Vec<Vec<ClaimCheck>> = Vec::with_capacity(groups.len());
         for group in &groups {
-            let observed = observed::observe_with_quantity_candidates(
+            let observed = observed::observe_with_quantity_candidates_and_kinds(
                 &accounting,
                 effective_events,
                 group.account,
                 group.period,
+                instrument_kinds,
             )?;
             checked.push(
                 group

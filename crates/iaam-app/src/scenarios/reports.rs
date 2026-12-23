@@ -49,8 +49,7 @@ use crate::AppServices;
 use crate::error::AppError;
 use crate::market_candidate::MOEX_ISS_SOURCE_ID;
 use crate::ports::{
-    AccountRetirementsView, AccountView, BrokerCode, ImportSessionState,
-    NegativeBalanceExpectation, Principal,
+    AccountRetirementsView, AccountView, ImportSessionState, NegativeBalanceExpectation, Principal,
 };
 
 pub use iaam_core::goal::ReportGoal;
@@ -2004,31 +2003,30 @@ pub async fn contributions(
     let (version, definition) =
         resolve_contour(services, principal, query.contour, query.contour_version).await?;
     let population = report_population(services, principal, &definition).await?;
-    let held = held_facts(services, principal, &query.held, to, false).await?;
+    // A transfer can pair across `to` within the matching window, so load the
+    // journal past the report's own boundary while keeping the period at `to`.
+    let matching_through = to.saturating_add(time::Duration::days(
+        crate::scenarios::transfer_pairing::MATCH_WINDOW_DAYS,
+    ));
+    let held = held_facts(services, principal, &query.held, matching_through, false).await?;
     let mut events = services
         .store
-        .load_events_through(principal.owner, to)
+        .load_events_through(principal.owner, matching_through)
         .await?;
-    events.extend(held.through(to));
+    events.extend(held.through(matching_through));
     let effective = resolve(&events).map_err(AppError::Correction)?;
 
+    let bindings = services
+        .store
+        .broker_account_bindings(principal.owner)
+        .await?;
+    let supported: Vec<&str> = crate::storage::supported_brokers().collect();
     let mut accounts = Vec::with_capacity(population.accounts.len());
     for entry in &population.accounts {
-        let mut broker = None;
-        for raw in crate::storage::supported_brokers() {
-            let Some(code) = BrokerCode::parse(raw) else {
-                continue;
-            };
-            if services
-                .store
-                .broker_account_binding(principal.owner, entry.account, &code)
-                .await?
-                .is_some()
-            {
-                broker = Some(code.as_str().to_owned());
-                break;
-            }
-        }
+        let broker = bindings
+            .get(&entry.account)
+            .filter(|code| supported.contains(&code.as_str()))
+            .map(|code| code.as_str().to_owned());
         accounts.push(ContributionAccount {
             account: entry.account,
             broker,

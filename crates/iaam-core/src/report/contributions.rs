@@ -40,7 +40,7 @@ use time::{Date, Month};
 use crate::event::Event;
 use crate::event::kind::EventKind;
 use crate::goal::ReportGoal;
-use crate::ids::{AccountId, EventId};
+use crate::ids::{AccountId, EventId, SourceId};
 use crate::money::{CurrencyCode, Money, MoneyError, MoneyTotals, PostedMinor};
 use crate::report::confidence::{Caveat, CaveatKind, CaveatSubject, ReportConfidence};
 use crate::report::population::ReportPopulation;
@@ -351,6 +351,8 @@ pub struct ContributionBrokerTotal {
 pub struct ContributionIncluded {
     pub event: EventId,
     pub account: AccountId,
+    pub source: SourceId,
+    pub reader: String,
     pub broker: String,
     pub date: Date,
     pub kind: &'static str,
@@ -364,6 +366,8 @@ pub struct ContributionIncluded {
 pub struct ContributionExcluded {
     pub event: EventId,
     pub account: AccountId,
+    pub source: SourceId,
+    pub reader: String,
     pub broker: Option<String>,
     pub date: Date,
     pub kind: &'static str,
@@ -379,6 +383,8 @@ pub struct ContributionExcluded {
 pub struct ContributionUnresolved {
     pub event: EventId,
     pub account: AccountId,
+    pub source: SourceId,
+    pub reader: String,
     pub broker: String,
     pub date: Date,
     pub kind: &'static str,
@@ -503,30 +509,29 @@ impl Contributions {
         }
         let mut unresolved_ids: BTreeSet<EventId> = unresolved_broker_ids.clone();
 
-        let broker_cash_index: Vec<(EventId, AccountId, ContributionFlow, Money, Date)> = events
-            .iter()
-            .filter_map(|event| {
-                if !covered_accounts.contains(&event.account) {
-                    return None;
-                }
-                let flow = match &event.kind {
-                    EventKind::CashIn { .. } => ContributionFlow::Contributed,
-                    EventKind::CashOut { .. } => ContributionFlow::Withdrawn,
-                    _ => return None,
-                };
-                let amount = match &event.kind {
-                    EventKind::CashIn { amount } | EventKind::CashOut { amount } => *amount,
-                    _ => return None,
-                };
-                Some((
-                    event.id,
-                    event.account,
-                    flow,
-                    amount,
-                    contribution_date(event),
-                ))
-            })
-            .collect();
+        let mut broker_cash_index: Vec<(EventId, AccountId, ContributionFlow, Money, Date)> =
+            Vec::new();
+        for event in events {
+            if !covered_accounts.contains(&event.account) {
+                continue;
+            }
+            let flow = match &event.kind {
+                EventKind::CashIn { .. } => ContributionFlow::Contributed,
+                EventKind::CashOut { .. } => ContributionFlow::Withdrawn,
+                _ => continue,
+            };
+            let amount = match &event.kind {
+                EventKind::CashIn { amount } | EventKind::CashOut { amount } => *amount,
+                _ => continue,
+            };
+            broker_cash_index.push((
+                event.id,
+                event.account,
+                flow,
+                magnitude(amount)?,
+                contribution_date(event),
+            ));
+        }
 
         let mut months: Vec<MonthBuilder> = month_range(period)
             .into_iter()
@@ -547,6 +552,8 @@ impl Contributions {
         let mut included = Vec::new();
         let mut excluded = Vec::new();
         let mut unresolved = Vec::new();
+        let mut matched_broker_records: BTreeSet<EventId> =
+            bank_duplicates.values().copied().collect();
 
         for event in events {
             let date = contribution_date(event);
@@ -562,6 +569,8 @@ impl Contributions {
                     excluded.push(ContributionExcluded {
                         event: event.id,
                         account: event.account,
+                        source: event.provenance.source(),
+                        reader: event.provenance.parser_version().0.clone(),
                         broker,
                         date,
                         kind,
@@ -590,6 +599,8 @@ impl Contributions {
                     excluded.push(ContributionExcluded {
                         event: event.id,
                         account,
+                        source: event.provenance.source(),
+                        reader: event.provenance.parser_version().0.clone(),
                         broker: broker_accounts.get(&account).cloned(),
                         date,
                         kind,
@@ -612,26 +623,31 @@ impl Contributions {
                     continue;
                 };
                 let amount = magnitude(*amount)?;
-                let duplicate_broker_record = broker_cash_index.iter().any(
-                    |(id, account, cash_flow, cash_amount, cash_date)| {
+                let duplicate_broker_record = broker_cash_index
+                    .iter()
+                    .find(|(id, account, cash_flow, cash_amount, cash_date)| {
                         !unresolved_ids.contains(id)
+                            && !matched_broker_records.contains(id)
                             && *account == broker_account
                             && *cash_flow == flow
                             && cash_amount.currency() == amount.currency()
                             && cash_amount.amount().raw() == amount.amount().raw()
                             && days_apart(*cash_date, date) <= 3
-                    },
-                );
-                if duplicate_broker_record {
+                    })
+                    .map(|(id, ..)| *id);
+                if let Some(broker_event_id) = duplicate_broker_record {
+                    matched_broker_records.insert(broker_event_id);
                     excluded.push(ContributionExcluded {
                         event: event.id,
                         account: event.account,
+                        source: event.provenance.source(),
+                        reader: event.provenance.parser_version().0.clone(),
                         broker: Some(broker),
                         date,
                         kind,
                         amount: Some(amount),
                         reason: ContributionExclusionReason::DuplicateOfBrokerRecord,
-                        paired_with: None,
+                        paired_with: Some(broker_event_id),
                     });
                     continue;
                 }
@@ -640,19 +656,24 @@ impl Contributions {
                 } else {
                     ContributionEvidence::Bank
                 };
+                let mut context = IncludeContext {
+                    months: &mut months,
+                    month_index: &month_index,
+                    broker_totals: &mut broker_totals,
+                    totals: &mut totals,
+                    included: &mut included,
+                };
                 include(
-                    &mut months,
-                    &month_index,
-                    &mut broker_totals,
-                    &mut totals,
-                    &mut included,
-                    event,
-                    date,
-                    broker_account,
-                    &broker,
-                    flow,
-                    amount,
-                    evidence,
+                    &mut context,
+                    IncludedMovement {
+                        event,
+                        date,
+                        account: broker_account,
+                        broker: &broker,
+                        flow,
+                        amount,
+                        evidence,
+                    },
                 )?;
                 continue;
             }
@@ -682,6 +703,8 @@ impl Contributions {
                         unresolved.push(ContributionUnresolved {
                             event: event.id,
                             account: event.account,
+                            source: event.provenance.source(),
+                            reader: event.provenance.parser_version().0.clone(),
                             broker,
                             date,
                             kind,
@@ -698,19 +721,24 @@ impl Contributions {
                         ContributionFlow::Withdrawn
                     };
                     let amount = magnitude(*amount)?;
+                    let mut context = IncludeContext {
+                        months: &mut months,
+                        month_index: &month_index,
+                        broker_totals: &mut broker_totals,
+                        totals: &mut totals,
+                        included: &mut included,
+                    };
                     include(
-                        &mut months,
-                        &month_index,
-                        &mut broker_totals,
-                        &mut totals,
-                        &mut included,
-                        event,
-                        date,
-                        event.account,
-                        &broker,
-                        flow,
-                        amount,
-                        ContributionEvidence::Broker,
+                        &mut context,
+                        IncludedMovement {
+                            event,
+                            date,
+                            account: event.account,
+                            broker: &broker,
+                            flow,
+                            amount,
+                            evidence: ContributionEvidence::Broker,
+                        },
                     )?;
                 }
                 EventKind::OwnAccountMovement { amount } => {
@@ -729,6 +757,8 @@ impl Contributions {
                     unresolved.push(ContributionUnresolved {
                         event: event.id,
                         account: event.account,
+                        source: event.provenance.source(),
+                        reader: event.provenance.parser_version().0.clone(),
                         broker,
                         date,
                         kind,
@@ -747,6 +777,8 @@ impl Contributions {
                     unresolved.push(ContributionUnresolved {
                         event: event.id,
                         account: event.account,
+                        source: event.provenance.source(),
+                        reader: event.provenance.parser_version().0.clone(),
                         broker,
                         date,
                         kind,
@@ -759,6 +791,8 @@ impl Contributions {
                     unresolved.push(ContributionUnresolved {
                         event: event.id,
                         account: event.account,
+                        source: event.provenance.source(),
+                        reader: event.provenance.parser_version().0.clone(),
                         broker,
                         date,
                         kind,
@@ -778,11 +812,12 @@ impl Contributions {
                     ));
                 }
                 EventKind::CorporateAction { .. } => {
+                    let amount = event_magnitude(event)?;
                     excluded.push(excluded_row(
                         event,
                         date,
                         kind,
-                        None,
+                        amount,
                         ContributionExclusionReason::CapitalReturn,
                         &broker,
                     ));
@@ -794,10 +829,7 @@ impl Contributions {
                 | EventKind::Fee { .. }
                 | EventKind::Tax { .. }
                 | EventKind::OfferExercise { .. } => {
-                    let amount = match &event.kind {
-                        EventKind::Refund { amount } => Some(magnitude(*amount)?),
-                        _ => None,
-                    };
+                    let amount = event_magnitude(event)?;
                     excluded.push(excluded_row(
                         event,
                         date,
@@ -931,35 +963,53 @@ struct MonthBuilder {
     brokers: BTreeMap<String, ContributionFigures>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn include(
-    months: &mut [MonthBuilder],
-    month_index: &BTreeMap<String, usize>,
-    broker_totals: &mut BTreeMap<String, ContributionFigures>,
-    totals: &mut ContributionFigures,
-    included: &mut Vec<ContributionIncluded>,
-    event: &Event,
+struct IncludeContext<'a> {
+    months: &'a mut [MonthBuilder],
+    month_index: &'a BTreeMap<String, usize>,
+    broker_totals: &'a mut BTreeMap<String, ContributionFigures>,
+    totals: &'a mut ContributionFigures,
+    included: &'a mut Vec<ContributionIncluded>,
+}
+
+struct IncludedMovement<'a> {
+    event: &'a Event,
     date: Date,
     account: AccountId,
-    broker: &str,
+    broker: &'a str,
     flow: ContributionFlow,
     amount: Money,
     evidence: ContributionEvidence,
+}
+
+fn include(
+    context: &mut IncludeContext<'_>,
+    movement: IncludedMovement<'_>,
 ) -> Result<(), MoneyError> {
-    apply_figures(totals, flow, amount)?;
-    let figures = broker_totals.entry(broker.to_owned()).or_default();
+    let IncludedMovement {
+        event,
+        date,
+        account,
+        broker,
+        flow,
+        amount,
+        evidence,
+    } = movement;
+    apply_figures(context.totals, flow, amount)?;
+    let figures = context.broker_totals.entry(broker.to_owned()).or_default();
     apply_figures(figures, flow, amount)?;
     let key = format!("{:04}-{:02}", date.year(), u8::from(date.month()));
-    if let Some(index) = month_index.get(&key).copied() {
-        if let Some(month) = months.get_mut(index) {
+    if let Some(index) = context.month_index.get(&key).copied() {
+        if let Some(month) = context.months.get_mut(index) {
             apply_figures(&mut month.total, flow, amount)?;
             let figures = month.brokers.entry(broker.to_owned()).or_default();
             apply_figures(figures, flow, amount)?;
         }
     }
-    included.push(ContributionIncluded {
+    context.included.push(ContributionIncluded {
         event: event.id,
         account,
+        source: event.provenance.source(),
+        reader: event.provenance.parser_version().0.clone(),
         broker: broker.to_owned(),
         date,
         kind: event.kind.discriminant(),
@@ -992,6 +1042,8 @@ fn excluded_row(
     ContributionExcluded {
         event: event.id,
         account: event.account,
+        source: event.provenance.source(),
+        reader: event.provenance.parser_version().0.clone(),
         broker: Some(broker.to_owned()),
         date,
         kind,
@@ -1100,9 +1152,8 @@ fn month_partial(year: i32, month: u8, period: ContributionPeriod) -> bool {
     let ends_early = period.to.year() == year
         && u8::from(period.to.month()) == u8::from(month)
         && period.to < last;
-    let falls_in_partial_present =
-        period.as_of >= first && period.as_of <= last && period.as_of < last;
-    starts_late || ends_early || falls_in_partial_present
+    let ends_after_knowledge = period.as_of < last;
+    starts_late || ends_early || ends_after_knowledge
 }
 
 #[cfg(test)]
@@ -1293,6 +1344,11 @@ mod tests {
         assert_eq!(march.amount, rub(20_000));
         assert_eq!(march.broker, "tinkoff");
         assert_eq!(march.kind, "cash_transfer");
+        assert_eq!(march.source, march_bank.provenance.source());
+        assert_eq!(
+            march.reader,
+            march_bank.provenance.parser_version().0.as_str()
+        );
         assert!(report.excluded.is_empty());
         assert!(report.unresolved.is_empty());
     }
@@ -1495,6 +1551,12 @@ mod tests {
             reason_of(fee.id),
             ContributionExclusionReason::InternalInvestmentActivity
         );
+        let fee_excluded = report
+            .excluded
+            .iter()
+            .find(|row| row.event == fee.id)
+            .unwrap();
+        assert_eq!(fee_excluded.amount, Some(rub(1_000)));
         assert_eq!(
             reason_of(opening.id),
             ContributionExclusionReason::LegacyValuationMigration
@@ -1505,6 +1567,16 @@ mod tests {
             .find(|row| row.event == bank_side.id)
             .unwrap();
         assert_eq!(bank_excluded.paired_with, Some(broker_record.id));
+        let bank_excluded_row = report
+            .excluded
+            .iter()
+            .find(|row| row.event == bank_side.id)
+            .unwrap();
+        assert_eq!(bank_excluded_row.source, bank_side.provenance.source());
+        assert_eq!(
+            bank_excluded_row.reader,
+            bank_side.provenance.parser_version().0.as_str()
+        );
         let transfer_excluded = report
             .excluded
             .iter()
@@ -1512,6 +1584,7 @@ mod tests {
             .unwrap();
         assert_eq!(transfer_excluded.broker.as_deref(), Some("tinkoff"));
         assert_eq!(transfer_excluded.amount, Some(rub(30_000)));
+        assert_eq!(transfer_excluded.paired_with, Some(broker_record_2.id));
 
         let unresolved_reason = |event_id: EventId| {
             report
@@ -1535,6 +1608,11 @@ mod tests {
             .find(|row| row.event == paired_out.id)
             .unwrap();
         assert_eq!(paired_row.paired_with, Some(paired_in.id));
+        assert_eq!(paired_row.source, paired_out.provenance.source());
+        assert_eq!(
+            paired_row.reader,
+            paired_out.provenance.parser_version().0.as_str()
+        );
         assert_eq!(
             unresolved_reason(own.id),
             ContributionUnresolvedReason::OwnAccountMovementWithoutFarSide
@@ -1565,6 +1643,180 @@ mod tests {
                 .caveats()
                 .iter()
                 .all(|caveat| caveat.kind() == CaveatKind::UnresolvedContribution)
+        );
+    }
+
+    #[test]
+    fn a_withdrawal_is_counted_once_when_the_broker_record_and_a_bank_transfer_both_exist() {
+        let tinkoff = AccountId::new_random();
+        let bank = AccountId::new_random();
+        let accounts = vec![
+            account(tinkoff, Some("tinkoff"), true),
+            account(bank, None, false),
+        ];
+        let broker_out = event(
+            tinkoff,
+            date!(2026 - 01 - 10),
+            1,
+            EventKind::CashOut {
+                amount: rub(-40_000),
+            },
+        );
+        let bank_transfer = event(
+            bank,
+            date!(2026 - 01 - 10),
+            1,
+            EventKind::CashTransfer {
+                transfer_id: TransferId::new_random(),
+                from: tinkoff,
+                to: bank,
+                amount: rub(40_000),
+            },
+        );
+        let events = [bank_transfer.clone(), broker_out.clone()];
+        let refs: Vec<&Event> = events.iter().collect();
+        let report = Contributions::fold(
+            period(
+                date!(2026 - 01 - 01),
+                date!(2026 - 01 - 31),
+                date!(2026 - 02 - 01),
+            ),
+            &accounts,
+            &refs,
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(report.totals.gross.get(CurrencyCode::Rub), None);
+        assert_eq!(
+            report.totals.withdrawn.get(CurrencyCode::Rub),
+            Some(rub(40_000)),
+            "the broker withdrawal and its bank transfer are one movement"
+        );
+        assert_eq!(report.included.len(), 1);
+        assert_eq!(report.included[0].event, broker_out.id);
+        assert_eq!(report.included[0].flow, ContributionFlow::Withdrawn);
+        assert_eq!(report.included[0].evidence, ContributionEvidence::Broker);
+        assert_eq!(report.excluded.len(), 1);
+        assert_eq!(report.excluded[0].event, bank_transfer.id);
+        assert_eq!(
+            report.excluded[0].reason,
+            ContributionExclusionReason::DuplicateOfBrokerRecord
+        );
+        assert_eq!(report.excluded[0].paired_with, Some(broker_out.id));
+        assert_eq!(report.excluded[0].amount, Some(rub(40_000)));
+    }
+
+    #[test]
+    fn a_single_broker_record_suppresses_only_one_bank_transfer() {
+        let tinkoff = AccountId::new_random();
+        let bank = AccountId::new_random();
+        let accounts = vec![
+            account(tinkoff, Some("tinkoff"), true),
+            account(bank, None, false),
+        ];
+        let broker_record = event(
+            tinkoff,
+            date!(2026 - 01 - 10),
+            1,
+            EventKind::CashIn {
+                amount: rub(70_000),
+            },
+        );
+        let first_transfer = event(
+            bank,
+            date!(2026 - 01 - 10),
+            1,
+            EventKind::CashTransfer {
+                transfer_id: TransferId::new_random(),
+                from: bank,
+                to: tinkoff,
+                amount: rub(70_000),
+            },
+        );
+        let second_transfer = event(
+            bank,
+            date!(2026 - 01 - 11),
+            1,
+            EventKind::CashTransfer {
+                transfer_id: TransferId::new_random(),
+                from: bank,
+                to: tinkoff,
+                amount: rub(70_000),
+            },
+        );
+        let events = [
+            first_transfer.clone(),
+            second_transfer.clone(),
+            broker_record.clone(),
+        ];
+        let refs: Vec<&Event> = events.iter().collect();
+        let report = Contributions::fold(
+            period(
+                date!(2026 - 01 - 01),
+                date!(2026 - 01 - 31),
+                date!(2026 - 02 - 01),
+            ),
+            &accounts,
+            &refs,
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.totals.gross.get(CurrencyCode::Rub),
+            Some(rub(140_000)),
+            "only one of two otherwise identical bank transfers duplicates the one broker record"
+        );
+        assert_eq!(report.included.len(), 2);
+        assert_eq!(report.excluded.len(), 1);
+        assert_eq!(report.excluded[0].event, first_transfer.id);
+        assert_eq!(
+            report.excluded[0].reason,
+            ContributionExclusionReason::DuplicateOfBrokerRecord
+        );
+        assert_eq!(report.excluded[0].paired_with, Some(broker_record.id));
+        let included_ids: BTreeSet<EventId> = report.included.iter().map(|row| row.event).collect();
+        assert!(included_ids.contains(&broker_record.id));
+        assert!(included_ids.contains(&second_transfer.id));
+    }
+
+    #[test]
+    fn months_after_as_of_are_partial_until_their_end() {
+        let tinkoff = AccountId::new_random();
+        let accounts = vec![account(tinkoff, Some("tinkoff"), true)];
+        let report = Contributions::fold(
+            period(
+                date!(2026 - 01 - 01),
+                date!(2026 - 12 - 31),
+                date!(2026 - 03 - 15),
+            ),
+            &accounts,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let partial: Vec<(&str, bool)> = report
+            .months
+            .iter()
+            .map(|month| (month.month.as_str(), month.partial))
+            .collect();
+        assert_eq!(
+            partial,
+            vec![
+                ("2026-01", false),
+                ("2026-02", false),
+                ("2026-03", true),
+                ("2026-04", true),
+                ("2026-05", true),
+                ("2026-06", true),
+                ("2026-07", true),
+                ("2026-08", true),
+                ("2026-09", true),
+                ("2026-10", true),
+                ("2026-11", true),
+                ("2026-12", true),
+            ]
         );
     }
 

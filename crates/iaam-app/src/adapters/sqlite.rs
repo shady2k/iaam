@@ -1886,6 +1886,14 @@ impl Store for SqliteAdapter {
         .await
     }
 
+    async fn broker_account_bindings(
+        &self,
+        owner: OwnerId,
+    ) -> Result<std::collections::BTreeMap<AccountId, BrokerCode>, AppError> {
+        self.blocking(move |store| store.broker_account_bindings(owner).map_err(store_error))
+            .await
+    }
+
     async fn record_broker_account_binding(
         &self,
         owner: OwnerId,

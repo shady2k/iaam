@@ -4020,7 +4020,7 @@ pub struct ContributionMonthDto {
     pub month: String,
     /// Whether the month was not complete when the report was folded: the
     /// period starts after its first day, ends before its last day, or `as_of`
-    /// falls inside it before its last day.
+    /// is earlier than its last day.
     pub partial: bool,
     pub totals: ContributionFiguresDto,
     /// One row per broker known to the report, in broker code order, with
@@ -4033,6 +4033,11 @@ pub struct ContributionMonthDto {
 pub struct ContributionIncludedDto {
     pub event: Uuid,
     pub account: Uuid,
+    /// Identity of the source this event arrived from.
+    pub source: Uuid,
+    /// The reader that produced this event, exactly the `reader` value from
+    /// the journal.
+    pub reader: String,
     pub broker: String,
     #[serde(with = "iso_date")]
     #[schema(value_type = String, format = Date)]
@@ -4051,6 +4056,11 @@ pub struct ContributionIncludedDto {
 pub struct ContributionExcludedDto {
     pub event: Uuid,
     pub account: Uuid,
+    /// Identity of the source this event arrived from.
+    pub source: Uuid,
+    /// The reader that produced this event, exactly the `reader` value from
+    /// the journal.
+    pub reader: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broker: Option<String>,
     #[serde(with = "iso_date")]
@@ -4074,6 +4084,11 @@ pub struct ContributionExcludedDto {
 pub struct ContributionUnresolvedDto {
     pub event: Uuid,
     pub account: Uuid,
+    /// Identity of the source this event arrived from.
+    pub source: Uuid,
+    /// The reader that produced this event, exactly the `reader` value from
+    /// the journal.
+    pub reader: String,
     pub broker: String,
     #[serde(with = "iso_date")]
     #[schema(value_type = String, format = Date)]
@@ -4180,6 +4195,8 @@ impl ContributionsReportDto {
             .map(|row| ContributionIncludedDto {
                 event: row.event.inner(),
                 account: row.account.inner(),
+                source: row.source.inner(),
+                reader: row.reader.clone(),
                 broker: row.broker.clone(),
                 date: row.date,
                 kind: row.kind.to_owned(),
@@ -4194,6 +4211,8 @@ impl ContributionsReportDto {
             .map(|row| ContributionExcludedDto {
                 event: row.event.inner(),
                 account: row.account.inner(),
+                source: row.source.inner(),
+                reader: row.reader.clone(),
                 broker: row.broker.clone(),
                 date: row.date,
                 kind: row.kind.to_owned(),
@@ -4209,6 +4228,8 @@ impl ContributionsReportDto {
             .map(|row| ContributionUnresolvedDto {
                 event: row.event.inner(),
                 account: row.account.inner(),
+                source: row.source.inner(),
+                reader: row.reader.clone(),
                 broker: row.broker.clone(),
                 date: row.date,
                 kind: row.kind.to_owned(),

@@ -1,5 +1,7 @@
 //! Reference data: accounts, instruments, and environment versions.
 
+use std::collections::BTreeMap;
+
 use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
 use iaam_core::custody::CustodyOrigin;
 use iaam_core::ids::{AccountId, CustodyId, InstrumentId, OwnerId, PrincipalId, SourceId};
@@ -1514,6 +1516,38 @@ impl SqliteStore {
             }
         }
         Ok(read)
+    }
+
+    /// Every broker account binding the owner holds, keyed by account.
+    ///
+    /// One query for the whole owner: reports that attribute accounts to
+    /// brokers need the complete map and must not ask once per account and
+    /// broker. Where an account is bound at more than one broker, the first
+    /// broker in code order is kept; the report attributes an account to one
+    /// broker only.
+    pub fn broker_account_bindings(
+        &self,
+        owner: OwnerId,
+    ) -> Result<BTreeMap<AccountId, BrokerCode>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT account, broker FROM broker_account_bindings
+             WHERE owner = ?1
+             ORDER BY account, broker",
+        )?;
+        let rows = statement.query_map([owner.inner().to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut bindings = BTreeMap::new();
+        for row in rows {
+            let (account, broker) = row?;
+            let account = AccountId(parse_uuid(&account, "account")?);
+            let broker = BrokerCode::parse(&broker).ok_or_else(|| StoreError::NotFound {
+                what: "broker",
+                id: broker,
+            })?;
+            bindings.entry(account).or_insert(broker);
+        }
+        Ok(bindings)
     }
 
     /// The broker's own account number one of the owner's accounts is bound

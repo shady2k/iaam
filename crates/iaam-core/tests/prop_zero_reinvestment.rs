@@ -475,6 +475,7 @@ fn resyncing_the_same_issue_keeps_every_report_number() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let initial = project(&events, &context).expect("initial synchronization succeeds");
     let resynced = advance(initial.snapshot(), &events, &context)

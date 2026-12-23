@@ -14,7 +14,8 @@ use iaam_core::projection::money_flow::CategoryIndex;
 use crate::AppServices;
 use crate::error::AppError;
 use crate::ports::{
-    CategoryGroupView, CategoryRuleUpsert, CategoryRuleView, CategoryView, Principal,
+    CategoryGroupView, CategoryRuleUpsert, CategoryRuleView, CategoryView, Principal, StoreTx,
+    TxResult,
 };
 
 #[derive(Debug, Clone)]
@@ -152,19 +153,27 @@ pub async fn create_category_rule(
         valid_from: input.interval.from,
         valid_to: input.interval.to,
     };
-    let created = services
-        .categories
-        .create_category_rule(principal.owner, rule, input.replaces)
+    let owner = principal.owner;
+    let replaces = input.replaces;
+    let result = services
+        .store
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            let created = tx.create_category_rule(owner, rule, replaces)?;
+            // A create or an edit (a replacement carries `replaces`) can change
+            // what any past event in the journal decomposes to, not only a
+            // future one, so the projection is rebuilt in the same transaction
+            // rather than left to go stale or split across two commits
+            // (spec §4.7, ADR 0042 point 1).
+            tx.rebuild_category_index(owner)?;
+            Ok(Box::new(created) as TxResult)
+        }))
         .await?;
-    // A create or an edit (a replacement carries `replaces`) can change what
-    // any past event in the journal decomposes to, not only a future one, so
-    // the projection is rebuilt from here rather than left to go stale
-    // (spec §4.7).
-    services
-        .categories
-        .rebuild_category_index(principal.owner)
-        .await?;
-    Ok(created)
+    result
+        .downcast::<CategoryRuleView>()
+        .map(|created| *created)
+        .map_err(|_| {
+            AppError::Store("category rule creation returned an unexpected result".to_owned())
+        })
 }
 
 pub async fn list_category_rules(
@@ -312,18 +321,21 @@ pub async fn retire_category_rule(
     principal: &Principal,
     rule: CategoryRuleId,
 ) -> Result<(), AppError> {
-    services
-        .categories
-        .retire_category_rule(principal.owner, rule)
+    let owner = principal.owner;
+    let result = services
+        .store
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            tx.retire_category_rule(owner, rule)?;
+            // A retired rule can leave events it used to decompose with no rule
+            // left that matches them, which must surface as an absent row rather
+            // than a stale one (spec §4.7, ADR 0042 point 1).
+            tx.rebuild_category_index(owner)?;
+            Ok(Box::new(()) as TxResult)
+        }))
         .await?;
-    // A retired rule can leave events it used to decompose with no rule left
-    // that matches them, which must surface as an absent row rather than a
-    // stale one (spec §4.7).
-    services
-        .categories
-        .rebuild_category_index(principal.owner)
-        .await?;
-    Ok(())
+    result.downcast::<()>().map(|_| ()).map_err(|_| {
+        AppError::Store("category rule retirement returned an unexpected result".to_owned())
+    })
 }
 
 pub(crate) struct LoadedCategoryIndex {

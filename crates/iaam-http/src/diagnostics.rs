@@ -68,8 +68,7 @@ pub(crate) fn log_broker_refusal(request: &HttpRequest, response: &HttpResponse,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use crate::test_log::Log;
     use std::time::Duration;
 
     fn request() -> HttpRequest {
@@ -126,29 +125,9 @@ mod tests {
         );
     }
 
-    #[derive(Clone)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[test]
     fn refusal_warning_has_safe_metadata_and_only_allowlisted_error_fields() {
-        let capture = Capture(Arc::default());
-        let writer = capture.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .without_time()
-            .finish();
+        let log = Log::capture();
         let response = HttpResponse {
             status: 429,
             body: br#"{"code":80002,"message":"presented-secret denied","description":"limit","account":"private-account"}"#.to_vec(),
@@ -160,23 +139,21 @@ mod tests {
             retry_after_header: Some(Duration::from_secs(12)),
             ..Default::default()
         };
-        tracing::subscriber::with_default(subscriber, || {
-            log_broker_refusal(&request(), &response, 2);
-            log_broker_refusal(
-                &request(),
-                &HttpResponse {
-                    status: 200,
-                    ..response.clone()
-                },
-                3,
-            );
-            log_broker_refusal(
-                &HttpRequest::get(Destination::MoexIss, "/test"),
-                &response,
-                1,
-            );
-        });
-        let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        log_broker_refusal(&request(), &response, 2);
+        log_broker_refusal(
+            &request(),
+            &HttpResponse {
+                status: 200,
+                ..response.clone()
+            },
+            3,
+        );
+        log_broker_refusal(
+            &HttpRequest::get(Destination::MoexIss, "/test"),
+            &response,
+            1,
+        );
+        let text = log.text();
         assert_eq!(text.lines().count(), 1, "{text}");
         for expected in [
             "WARN",

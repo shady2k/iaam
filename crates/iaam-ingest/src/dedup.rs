@@ -41,6 +41,7 @@ use std::collections::BTreeMap;
 use iaam_core::dates::EventDates;
 use iaam_core::event::{Event, kind::EventKind, provenance::RawHash};
 use iaam_core::ids::{AccountId, EventId, SourceId};
+use iaam_core::instrument::InstrumentKind;
 use iaam_core::money::PostedMinor;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -275,21 +276,51 @@ pub struct RecordedFact {
     account: AccountId,
     kind: EventKind,
     dates: EventDates,
+    instrument_kind: Option<InstrumentKind>,
 }
 
 impl RecordedFact {
     #[must_use]
     pub fn of(event: &Event) -> Self {
+        Self::of_with_instrument_kind(event, None)
+    }
+
+    #[must_use]
+    pub fn of_with_instrument_kind(event: &Event, instrument_kind: Option<InstrumentKind>) -> Self {
         Self {
             account: event.account,
             kind: event.kind.clone(),
             dates: event.dates,
+            instrument_kind,
         }
     }
 
+    /// Whether the recorded fact is a trade whose accrued interest was absent.
+    #[must_use]
+    pub const fn has_trade_without_accrued_interest(&self) -> bool {
+        matches!(
+            self.kind,
+            EventKind::Trade {
+                accrued_interest: None,
+                ..
+            }
+        )
+    }
+
     fn matches(&self, fresh: &Event) -> bool {
-        if self.account != fresh.account || self.dates != fresh.dates {
+        if self.account != fresh.account {
             return false;
+        }
+        if self.dates != fresh.dates {
+            // Historical broker syncs recorded cash deposits and withdrawals
+            // with only `trade`. A repeat that fills in that same day as
+            // `cash_posted` describes the same movement and preserves the
+            // recorded fact instead of quarantining it.
+            return matches!(
+                self.kind,
+                EventKind::CashIn { .. } | EventKind::CashOut { .. }
+            ) && self.kind == fresh.kind
+                && is_legacy_broker_cash_dates(self.dates, fresh.dates);
         }
         if let (
             EventKind::Tax {
@@ -308,8 +339,73 @@ impl RecordedFact {
             // preserves the recorded tax and its original attribution.
             return amount == fresh_amount && origin == fresh_origin;
         }
+        if let (
+            EventKind::Trade {
+                side,
+                instrument,
+                quantity,
+                gross,
+                fee,
+                basis_fee,
+                basis_fee_exact,
+                accrued_interest: None,
+            },
+            EventKind::Trade {
+                side: fresh_side,
+                instrument: fresh_instrument,
+                quantity: fresh_quantity,
+                gross: fresh_gross,
+                fee: fresh_fee,
+                basis_fee: fresh_basis_fee,
+                basis_fee_exact: fresh_basis_fee_exact,
+                accrued_interest: Some(fresh_accrued),
+            },
+        ) = (&self.kind, &fresh.kind)
+        {
+            // Historical broker syncs (for example Finam) collapsed explicit
+            // zero accrued interest into `None`. For confirmed bonds, `None`
+            // means unknown accrued interest (cash projections refuse it), so
+            // an incoming explicit zero refines an unknown fact and must
+            // surface as a conflict rather than a silent duplicate.
+            if self.instrument_kind == Some(InstrumentKind::Bond) {
+                return false;
+            }
+            return side == fresh_side
+                && instrument == fresh_instrument
+                && quantity == fresh_quantity
+                && gross == fresh_gross
+                && fee == fresh_fee
+                && basis_fee == fresh_basis_fee
+                && basis_fee_exact == fresh_basis_fee_exact
+                && fresh_accrued.amount().raw() == 0
+                && fresh_accrued.currency() == gross.currency();
+        }
         self.kind == fresh.kind
     }
+}
+
+fn is_legacy_broker_cash_dates(recorded: EventDates, fresh: EventDates) -> bool {
+    matches!(
+        (recorded, fresh),
+        (
+            EventDates {
+                trade: Some(recorded_trade),
+                settled: None,
+                cash_posted: None,
+                entitlement: None,
+                paid: None,
+                tax_period_override: None,
+            },
+            EventDates {
+                trade: Some(fresh_trade),
+                settled: None,
+                cash_posted: Some(fresh_posted),
+                entitlement: None,
+                paid: None,
+                tax_period_override: None,
+            },
+        ) if recorded_trade == fresh_trade && fresh_posted.0 == recorded_trade.0
+    )
 }
 
 /// Posted basis commissions of two normalized executions with the same other

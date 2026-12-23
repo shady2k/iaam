@@ -1330,7 +1330,8 @@ mod tests {
     use crate::adapters::sqlite::SqliteAdapter;
     use crate::ports::{AccountView, Clock, JournalStore, Principal, Scope};
     use crate::scenarios::correction::{
-        CorrectionRequest, ImportTarget, correct_events, correct_import,
+        CorrectionRequest, ImportCorrectionRequest, ImportCorrectionTarget, ImportTarget,
+        correct_events, correct_import,
     };
     use iaam_core::event::correction::resolve_with_supersession;
 
@@ -2028,12 +2029,16 @@ mod tests {
         correct_import(
             &ctx.services,
             &ctx.principal,
-            true,
-            false,
-            ImportTarget::Named {
-                source: ctx.source,
-                import: batch,
+            ImportCorrectionRequest {
+                acknowledge_retraction: true,
+                dry_run: false,
+                target: ImportCorrectionTarget::Resolved(ImportTarget::Named {
+                    source: ctx.source,
+                    import: batch,
+                }),
             },
+            None,
+            |_| Ok((200, String::new())),
         )
         .await
         .expect("the whole import taken back");

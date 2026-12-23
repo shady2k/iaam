@@ -214,6 +214,7 @@ fn balances_from(state: &LedgerState, fixture: &Fixture) -> BalancesReport {
             stated_securities: None,
         }],
         negative_cash: Vec::new(),
+        unprojected_cash: Vec::new(),
         population: ReportPopulation {
             contour: fixture.contour.id(),
             version: fixture.contour.version(),
@@ -249,11 +250,13 @@ fn both_prices(
         contour: &fixture.contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection = project(&events, &context).expect("projection builds");
     let state = projection.state();
 
     let schedules = BTreeMap::new();
+    let accrued_observations = BTreeMap::new();
     let report = balances_from(state, fixture);
     let snapshot = asset_snapshot(
         AS_OF,
@@ -263,6 +266,8 @@ fn both_prices(
             board: state.prices(),
             market,
             schedules: &schedules,
+            accrued_observations: &accrued_observations,
+            fx: &FxTable::new(FxSource::OwnerSupplied),
             coordinate: coordinate(),
         },
     )

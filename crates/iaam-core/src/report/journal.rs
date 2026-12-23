@@ -10,16 +10,22 @@ use thiserror::Error;
 use time::Date;
 
 use crate::event::Event;
-use crate::ids::AccountId;
+use crate::ids::{AccountId, SourceId};
 use crate::money::{CurrencyCode, Money, MoneyError};
 
 /// The closed grouping vocabulary for journal movement.
+///
+/// `Source` and `Reader` group on the event's provenance: the source identity
+/// and the reader (`parser_version`) that produced the fact. They are
+/// event-level dimensions, like `Kind` and `Month`, never copied from a leg.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum JournalAggregateGroupBy {
     Account,
     Currency,
     Kind,
     Month,
+    Source,
+    Reader,
 }
 
 /// A refusal or arithmetic failure while folding journal movement.
@@ -38,13 +44,20 @@ pub struct JournalAggregate {
 }
 
 /// One aggregate group. Account and currency grouping keys describe the legs
-/// that contributed to the group, never the event's filing account.
+/// that contributed to the group, never the event's filing account. Source and
+/// reader describe the events in the group when those dimensions were asked
+/// for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JournalAggregateGroup {
     pub account: Option<AccountId>,
     pub currency: Option<CurrencyCode>,
     pub kind: Option<String>,
     pub month: Option<String>,
+    /// The event's source identity when grouping by `source`, otherwise `None`.
+    pub source: Option<SourceId>,
+    /// The reader (`parser_version`) that wrote the event when grouping by
+    /// `reader`, otherwise `None`.
+    pub reader: Option<String>,
     pub events: u64,
     pub cash: Vec<Money>,
     pub first_effective_date: Option<Date>,
@@ -57,7 +70,8 @@ pub struct JournalAggregateGroup {
 /// membership. This function is pure and performs no store access or
 /// resolution. Grouping by account and currency uses each cash-bearing leg's
 /// own account and currency; without either leg dimension, every cash-bearing
-/// leg contributes to one event group.
+/// leg contributes to one event group. Grouping by source and reader uses the
+/// event's own provenance, never a leg's.
 ///
 /// With no grouping, an empty selection still returns one all-None group with
 /// zero events, so the ungrouped answer has one stable shape.
@@ -77,6 +91,8 @@ where
     });
     let has_kind = group_by.contains(&JournalAggregateGroupBy::Kind);
     let has_month = group_by.contains(&JournalAggregateGroupBy::Month);
+    let has_source = group_by.contains(&JournalAggregateGroupBy::Source);
+    let has_reader = group_by.contains(&JournalAggregateGroupBy::Reader);
     let mut groups = BTreeMap::<AggregateKey, AggregateGroupBuilder>::new();
 
     for event in events {
@@ -96,6 +112,8 @@ where
                         .then_some(money.currency()),
                     kind: has_kind.then(|| event.kind.discriminant().to_owned()),
                     month: has_month.then(|| month_key(event.order.date())),
+                    source: has_source.then(|| event.provenance.source()),
+                    reader: has_reader.then(|| event.provenance.parser_version().0.clone()),
                 })
                 .collect()
         } else {
@@ -104,6 +122,8 @@ where
                 currency: None,
                 kind: has_kind.then(|| event.kind.discriminant().to_owned()),
                 month: has_month.then(|| month_key(event.order.date())),
+                source: has_source.then(|| event.provenance.source()),
+                reader: has_reader.then(|| event.provenance.parser_version().0.clone()),
             }]
             .into_iter()
             .collect()
@@ -146,6 +166,8 @@ where
                 currency: None,
                 kind: None,
                 month: None,
+                source: None,
+                reader: None,
             },
             AggregateGroupBuilder::default(),
         );
@@ -166,6 +188,8 @@ where
                 currency: key.currency,
                 kind: key.kind,
                 month: key.month,
+                source: key.source,
+                reader: key.reader,
                 events: group.events,
                 cash: group.cash.into_values().collect(),
                 first_effective_date: group.first_effective_date,
@@ -181,6 +205,8 @@ struct AggregateKey {
     currency: Option<CurrencyCode>,
     kind: Option<String>,
     month: Option<String>,
+    source: Option<SourceId>,
+    reader: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -198,8 +224,9 @@ fn month_key(date: Date) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::provenance::{ParserVersion, Provenance, RawHash};
     use crate::event::{kind::EventKind, leg::Leg, test_support::event_with};
-    use crate::ids::{AccountId, TransferId};
+    use crate::ids::{AccountId, SourceId, TransferId};
     use crate::money::{CurrencyCode, PostedMinor};
     use time::macros::date;
     use uuid::Uuid;
@@ -307,6 +334,58 @@ mod tests {
     }
 
     #[test]
+    fn grouping_by_source_and_reader_separates_provenance_on_the_same_event_day() {
+        let account = account(6);
+        let day = date!(2026 - 08 - 09);
+        let broker_source = SourceId::new_random();
+        let legacy_source = SourceId::new_random();
+        let mut broker = cash_event(account, day, money(100, CurrencyCode::Rub));
+        broker.provenance = Provenance::new(
+            broker_source,
+            RawHash::parse(&"a".repeat(64)).unwrap(),
+            ParserVersion("tinkoff-xlsx/1".to_owned()),
+        );
+        let mut legacy = cash_event(account, day, money(25, CurrencyCode::Rub));
+        legacy.provenance = Provenance::new(
+            legacy_source,
+            RawHash::parse(&"b".repeat(64)).unwrap(),
+            ParserVersion("ingest/manual/1".to_owned()),
+        );
+
+        let aggregate = aggregate_journal(
+            [&broker, &legacy],
+            &[
+                JournalAggregateGroupBy::Source,
+                JournalAggregateGroupBy::Reader,
+                JournalAggregateGroupBy::Month,
+            ],
+            10,
+        )
+        .unwrap();
+
+        assert_eq!(aggregate.groups.len(), 2);
+        let by_reader = |reader: &str| {
+            aggregate
+                .groups
+                .iter()
+                .find(|group| group.reader.as_deref() == Some(reader))
+                .unwrap_or_else(|| panic!("missing group for {reader}"))
+        };
+        let broker_group = by_reader("tinkoff-xlsx/1");
+        assert_eq!(broker_group.source, Some(broker_source));
+        assert_eq!(broker_group.cash, vec![money(100, CurrencyCode::Rub)]);
+        let legacy_group = by_reader("ingest/manual/1");
+        assert_eq!(legacy_group.source, Some(legacy_source));
+        assert_eq!(legacy_group.cash, vec![money(25, CurrencyCode::Rub)]);
+        for group in &aggregate.groups {
+            assert_eq!(group.account, None);
+            assert_eq!(group.currency, None);
+            assert_eq!(group.kind, None);
+            assert_eq!(group.month.as_deref(), Some("2026-08"));
+        }
+    }
+
+    #[test]
     fn an_empty_ungrouped_selection_has_one_zero_event_group() {
         let aggregate = aggregate_journal(std::iter::empty::<&Event>(), &[], 1).unwrap();
 
@@ -317,6 +396,8 @@ mod tests {
                 currency: None,
                 kind: None,
                 month: None,
+                source: None,
+                reader: None,
                 events: 0,
                 cash: Vec::new(),
                 first_effective_date: None,

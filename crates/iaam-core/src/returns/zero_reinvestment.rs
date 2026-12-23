@@ -16,7 +16,7 @@ use crate::rules::{CashflowPlan, ExpectedPosting, PostingKind};
 use crate::valuation::QuotationBasis;
 use time::Date;
 
-use super::{Computed, NotComputable};
+use super::{Computed, NotComputable, PrincipalUnknownReason};
 
 /// The five §7.1 quantities for a single scenario.
 #[derive(Debug, Clone, PartialEq)]
@@ -282,7 +282,9 @@ fn quote_error(error: QuotationError) -> NotComputable {
         QuotationError::BasisUnknown => NotComputable::Numeric {
             code: "quotation_basis_unknown",
         },
-        QuotationError::PrincipalUnknown => NotComputable::PrincipalUnknown,
+        QuotationError::PrincipalUnknown => NotComputable::PrincipalUnknown {
+            cause: PrincipalUnknownReason::QuotationConversion,
+        },
         QuotationError::Numeric(_) => NotComputable::Numeric {
             code: "quotation_numeric",
         },
@@ -1329,7 +1331,9 @@ mod tests {
         assert!(matches!(
             missing_face,
             Computed::NotComputable {
-                reason: NotComputable::PrincipalUnknown
+                reason: NotComputable::PrincipalUnknown {
+                    cause: PrincipalUnknownReason::QuotationConversion,
+                }
             }
         ));
 

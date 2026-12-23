@@ -1365,7 +1365,15 @@ pub struct JournalQuery {
     /// Only facts with at least one leg whose money has one of these currencies.
     /// The whole event remains selected, including legs in other currencies.
     pub currencies: Vec<CurrencyCode>,
+    /// Only facts whose recorded source is exactly this identity — the same
+    /// value rows publish as `source`. This is the direct source filter; a
+    /// declaration's derived identity arrives in [`Self::declared_source`].
     pub source: Option<iaam_core::ids::SourceId>,
+    /// Only facts whose source was derived from a caller's declaration. Applied
+    /// beside [`Self::source`], so naming both requires both to match.
+    pub declared_source: Option<iaam_core::ids::SourceId>,
+    /// Only facts whose reader (`parser_version`) is exactly this string.
+    pub reader: Option<String>,
     /// Only facts carrying this declared import, the identity a retraction
     /// takes. This is distinct from the import session that committed them.
     pub import: Option<iaam_core::ids::ImportId>,

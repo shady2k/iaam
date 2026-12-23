@@ -11287,6 +11287,14 @@ pub struct JournalAggregateGroupDto {
     pub kind: Option<String>,
     /// Calendar month in `YYYY-MM` form when `group_by=month`.
     pub month: Option<String>,
+    /// The source identity of the events in this group when
+    /// `group_by=source`; absent otherwise. It is the same value rows publish
+    /// as `source`, never copied from an account.
+    pub source: Option<Uuid>,
+    /// The reader that produced the events in this group when
+    /// `group_by=reader`; absent otherwise. It is the recorded parser version
+    /// the same rows publish as `reader`.
+    pub reader: Option<String>,
     pub events: u64,
     /// Cash-bearing legs, one sum per currency. Currencies are never converted.
     pub cash: Vec<AmountDto>,
@@ -11310,6 +11318,8 @@ impl JournalAggregateDto {
                     currency: group.currency.map(CurrencyDto::from_domain),
                     kind: group.kind.clone(),
                     month: group.month.clone(),
+                    source: group.source.map(|source| source.inner()),
+                    reader: group.reader.clone(),
                     events: group.events,
                     cash: group
                         .cash
@@ -11422,6 +11432,11 @@ pub struct JournalEventReadDto {
     /// the account and the channel when the caller declared a source, and
     /// minted per request when it did not.
     pub source: Uuid,
+    /// The reader that produced this row: the parser version recorded on its
+    /// provenance, exactly the value `?reader=` matches. A broker's reading,
+    /// a manual or legacy entry, and a particular reading of the same account
+    /// are told apart by this field rather than by the source alone.
+    pub reader: String,
     /// The import this row arrived in, when the submission that carried it
     /// named one.
     ///
@@ -11775,6 +11790,7 @@ impl JournalEventReadDto {
             idempotency_key: view.idempotency_key.clone(),
             row_key: view.row_key.clone(),
             source: view.source.inner(),
+            reader: view.reader.clone(),
             import: view.import.map(|import| import.inner()),
             source_operation_id: view.source_operation_id.clone(),
             source_category: view.source_category.clone(),
@@ -11867,9 +11883,10 @@ pub struct OperationHistoryStepDto {
     /// reader.
     ///
     /// «Both states» is as much of each fact as this route publishes, which is
-    /// not the whole of it: the raw-row hash, the parser version and the row
-    /// locator are left out, because they answer «which line of which document
-    /// produced this» and nothing here names them. One aspect is named without
+    /// not the whole of it: the raw-row hash and the row locator are left out,
+    /// because they answer «which line of which document produced this» and
+    /// nothing here names them; the parser version is published on each state
+    /// as `reader`. One aspect is named without
     /// being published on its own, and it is stated rather than hidden — see
     /// `kind` on the vocabulary below.
     pub changed: Vec<HistoryChangedAspectDto>,

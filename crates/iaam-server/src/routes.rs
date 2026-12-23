@@ -7303,6 +7303,19 @@ macro_rules! journal_params {
             /// including legs in other currencies.
             #[serde(default)]
             pub currency: Option<String>,
+            /// Only events whose recorded source is exactly this identifier, the
+            /// same value published as `source` on a row. Distinct from
+            /// `source_account` + `source_channel`, which derive a declared
+            /// source; when both a direct `source` and a declaration are supplied,
+            /// both conditions apply and a mismatch selects nothing.
+            #[serde(default)]
+            pub source: Option<Uuid>,
+            /// Only events whose recorded reader (parser version) is exactly this
+            /// value, the same value published as `reader` on a row — for example
+            /// `tinkoff-xlsx/1`, `finam-xls/2`, `profile/<id>/<version>`,
+            /// `ingest/manual/1` or `correction/1`.
+            #[serde(default)]
+            pub reader: Option<String>,
             /// Account of the source the caller declared when it submitted. Supplied
             /// together with `source_channel`; the pair is how a caller asks what one
             /// import put in.
@@ -7408,7 +7421,8 @@ journal_params!(
     #[serde(deny_unknown_fields)]
     #[into_params(parameter_in = Query)]
     ; JournalAggregateParams {
-        /// Comma-separated closed vocabulary: account, currency, kind, month.
+        /// Comma-separated closed vocabulary: account, currency, kind, month,
+        /// source, reader.
         #[serde(default)]
         #[param(value_type = Option<String>, example = "account,currency")]
         pub group_by: Option<String>,
@@ -7527,6 +7541,8 @@ pub async fn list_journal_events(
             kinds: kinds.unwrap_or_default(),
             currencies,
             source,
+            source_id: params.source.map(SourceId),
+            reader: params.reader,
             import: params.import.map(ImportId).or(declared_import),
             import_session: params.import_session.map(ImportSessionId),
             settled_by_rule: params.settled_by_rule.map(ClassificationRuleId),
@@ -7555,7 +7571,8 @@ pub async fn list_journal_events(
 ///
 /// Filters select events first. The fold then runs over every cash-bearing leg
 /// of those events, and `group_by=account` or `currency` uses each leg's own
-/// account or currency, not the event's filing account. This is the same
+/// account or currency, not the event's filing account. `group_by=source` and
+/// `group_by=reader` use the event's provenance. This is the same
 /// event-then-leg basis used by the reports.
 ///
 /// The answer is movement over the filtered window, not a balance. It does not
@@ -7619,6 +7636,8 @@ pub async fn aggregate_journal_route(
             kinds: kinds.unwrap_or_default(),
             currencies,
             source,
+            source_id: params.source.map(SourceId),
+            reader: params.reader,
             import: params.import.map(ImportId).or(declared_import),
             import_session: params.import_session.map(ImportSessionId),
             settled_by_rule: params.settled_by_rule.map(ClassificationRuleId),
@@ -7644,7 +7663,7 @@ fn parse_aggregate_group_by(
     if value.is_empty() {
         return Err(invalid_field(
             "group_by",
-            "a comma-separated list of account, currency, kind, or month",
+            "a comma-separated list of account, currency, kind, month, source, or reader",
             value.to_owned(),
         ));
     }
@@ -7655,9 +7674,11 @@ fn parse_aggregate_group_by(
             "currency" => Ok(JournalAggregateGroupBy::Currency),
             "kind" => Ok(JournalAggregateGroupBy::Kind),
             "month" => Ok(JournalAggregateGroupBy::Month),
+            "source" => Ok(JournalAggregateGroupBy::Source),
+            "reader" => Ok(JournalAggregateGroupBy::Reader),
             _ => Err(invalid_field(
                 "group_by",
-                "a comma-separated list of account, currency, kind, or month",
+                "a comma-separated list of account, currency, kind, month, source, or reader",
                 value.to_owned(),
             )),
         })

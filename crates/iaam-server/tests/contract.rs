@@ -36024,9 +36024,616 @@ async fn the_journal_aggregate_refuses_more_than_its_group_ceiling() {
     assert!(message.contains("1000"), "{body}");
     assert!(message.contains("1001"), "{body}");
     assert!(message.contains("narrow filters"), "{body}");
+    assert!(
+        message.contains("source, reader"),
+        "the ceiling refusal names the provenance filters too: {body}"
+    );
 
     drop(harness);
     let _ = std::fs::remove_file(path);
+}
+
+fn invented_provenance_cash_in(
+    harness: &Harness,
+    source: SourceId,
+    reader: &str,
+    minor: i64,
+    day: Date,
+) -> iaam_core::event::Event {
+    use iaam_core::event::leg::Leg;
+    use iaam_core::event::provenance::{Provenance, RawHash};
+    use iaam_core::event::{Confidence, Event, Relation};
+    use iaam_core::ids::EventId;
+    use iaam_core::money::{Money, PostedMinor};
+
+    let amount = Money::new(PostedMinor::new(minor), CurrencyCode::Rub);
+    Event {
+        id: EventId::new_random(),
+        owner: harness.owner,
+        account: harness.account,
+        kind: EventKind::CashIn { amount },
+        dates: EventDates::for_cash(CashPostedDate(day)),
+        order: EffectiveOrder::new(day, 1),
+        legs: vec![Leg::cash(harness.account, amount)],
+        provenance: Provenance::new(
+            source,
+            RawHash::parse(&format!("{minor:064x}")).expect("invented raw hash"),
+            ParserVersion(reader.to_owned()),
+        ),
+        relation: Relation::None,
+        confidence: Confidence::Known,
+        idempotency_key: Some(format!("provenance-{reader}-{minor}")),
+    }
+}
+
+/// Invented facts on one account and kind: a broker reading and a manual
+/// legacy reading, each with its own source id and one row in each of two
+/// months. No owner data is used.
+async fn seed_provenance_fixture(
+    harness: &Harness,
+    path: &std::path::Path,
+) -> (SourceId, SourceId) {
+    let broker_source = SourceId::declared(harness.owner, harness.account, "tinkoff");
+    let legacy_source = SourceId::declared(harness.owner, harness.account, "manual");
+    let events = vec![
+        invented_provenance_cash_in(
+            harness,
+            broker_source,
+            "tinkoff-xlsx/1",
+            10_000,
+            date!(2026 - 01 - 10),
+        ),
+        invented_provenance_cash_in(
+            harness,
+            broker_source,
+            "tinkoff-xlsx/1",
+            20_000,
+            date!(2026 - 02 - 10),
+        ),
+        invented_provenance_cash_in(
+            harness,
+            legacy_source,
+            "ingest/manual/1",
+            3_000,
+            date!(2026 - 01 - 15),
+        ),
+        invented_provenance_cash_in(
+            harness,
+            legacy_source,
+            "ingest/manual/1",
+            4_000,
+            date!(2026 - 02 - 15),
+        ),
+    ];
+    let store = SqliteAdapter::new(SqliteStore::open(path).expect("second connection"));
+    store
+        .append_events(events, IdentityScope::Source)
+        .await
+        .expect("invented provenance facts");
+    (broker_source, legacy_source)
+}
+
+#[tokio::test]
+async fn the_journal_aggregate_filters_by_provenance_and_folds_each_reading_apart() {
+    let (harness, path) = harness_on_disk().await;
+    let (broker_source, legacy_source) = seed_provenance_fixture(&harness, &path).await;
+    let broker = broker_source.inner().to_string();
+    let legacy = legacy_source.inner().to_string();
+    let base = format!(
+        "/v1/journal/aggregate?account={}&kind=cash_in",
+        harness.account.inner()
+    );
+    let month_groups = |body: &Value| {
+        let mut groups = std::collections::BTreeMap::new();
+        for group in body["groups"].as_array().expect("groups") {
+            let month = group["month"].as_str().expect("month group").to_owned();
+            let events = group["events"].as_u64().expect("group events");
+            let amount = group["cash"][0]["amount"]
+                .as_str()
+                .expect("group cash amount")
+                .to_owned();
+            assert!(
+                groups.insert(month, (events, amount)).is_none(),
+                "one group per month: {body}"
+            );
+        }
+        groups
+    };
+
+    let (status, unfiltered) = call(
+        &harness.router,
+        get(
+            &format!("{base}&group_by=month"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unfiltered}");
+    let groups = month_groups(&unfiltered);
+    assert_eq!(groups.len(), 2, "{unfiltered}");
+    assert_eq!(groups["2026-01"], (2, "130.00".to_owned()), "{unfiltered}");
+    assert_eq!(groups["2026-02"], (2, "240.00".to_owned()), "{unfiltered}");
+
+    let (status, broker_reader) = call(
+        &harness.router,
+        get(
+            &format!("{base}&reader=tinkoff-xlsx%2F1&group_by=month"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{broker_reader}");
+    let groups = month_groups(&broker_reader);
+    assert_eq!(groups.len(), 2, "{broker_reader}");
+    assert_eq!(
+        groups["2026-01"],
+        (1, "100.00".to_owned()),
+        "{broker_reader}"
+    );
+    assert_eq!(
+        groups["2026-02"],
+        (1, "200.00".to_owned()),
+        "{broker_reader}"
+    );
+    assert_eq!(
+        broker_reader["groups"][0]["cash"],
+        json!([{ "amount": "100.00", "currency": "RUB" }]),
+        "{broker_reader}"
+    );
+
+    let (status, legacy_reader) = call(
+        &harness.router,
+        get(
+            &format!("{base}&reader=ingest%2Fmanual%2F1&group_by=month"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{legacy_reader}");
+    let groups = month_groups(&legacy_reader);
+    assert_eq!(groups.len(), 2, "{legacy_reader}");
+    assert_eq!(
+        groups["2026-01"],
+        (1, "30.00".to_owned()),
+        "{legacy_reader}"
+    );
+    assert_eq!(
+        groups["2026-02"],
+        (1, "40.00".to_owned()),
+        "{legacy_reader}"
+    );
+
+    for (source, expected) in [
+        (&broker, [("2026-01", "100.00"), ("2026-02", "200.00")]),
+        (&legacy, [("2026-01", "30.00"), ("2026-02", "40.00")]),
+    ] {
+        let (status, by_source) = call(
+            &harness.router,
+            get(
+                &format!("{base}&source={source}&group_by=month"),
+                Some(&harness.agent_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{by_source}");
+        let groups = month_groups(&by_source);
+        assert_eq!(groups.len(), 2, "{by_source}");
+        for (month, amount) in expected {
+            assert_eq!(groups[month], (1, amount.to_owned()), "{by_source}");
+        }
+    }
+
+    let (status, both_match) = call(
+        &harness.router,
+        get(
+            &format!(
+                "{base}&source={broker}&source_account={}&source_channel=tinkoff&group_by=month",
+                harness.account.inner()
+            ),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{both_match}");
+    let groups = month_groups(&both_match);
+    assert_eq!(groups["2026-01"], (1, "100.00".to_owned()), "{both_match}");
+    assert_eq!(groups["2026-02"], (1, "200.00".to_owned()), "{both_match}");
+
+    let (status, mismatch) = call(
+        &harness.router,
+        get(
+            &format!(
+                "{base}&source={broker}&source_account={}&source_channel=manual&group_by=month",
+                harness.account.inner()
+            ),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mismatch}");
+    assert!(
+        mismatch["groups"].as_array().expect("groups").is_empty(),
+        "a direct source and a declaration that disagree select nothing: {mismatch}"
+    );
+
+    drop(harness);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn the_journal_aggregate_groups_by_source_and_reader() {
+    let (harness, path) = harness_on_disk().await;
+    let (broker_source, legacy_source) = seed_provenance_fixture(&harness, &path).await;
+    let broker = broker_source.inner().to_string();
+    let legacy = legacy_source.inner().to_string();
+    let base = format!(
+        "/v1/journal/aggregate?account={}&kind=cash_in",
+        harness.account.inner()
+    );
+
+    let (status, by_reader) = call(
+        &harness.router,
+        get(
+            &format!("{base}&group_by=reader"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_reader}");
+    let groups = by_reader["groups"].as_array().expect("groups");
+    assert_eq!(groups.len(), 2, "{by_reader}");
+    let mut readers = std::collections::BTreeMap::new();
+    for group in groups {
+        assert!(group.get("source").is_some(), "{by_reader}");
+        assert!(group["source"].is_null(), "{by_reader}");
+        assert!(group["kind"].is_null(), "{by_reader}");
+        assert!(group["month"].is_null(), "{by_reader}");
+        readers.insert(
+            group["reader"].as_str().expect("reader").to_owned(),
+            (
+                group["events"].as_u64().expect("events"),
+                group["cash"][0]["amount"]
+                    .as_str()
+                    .expect("cash amount")
+                    .to_owned(),
+            ),
+        );
+    }
+    assert_eq!(readers["tinkoff-xlsx/1"], (2, "300.00".to_owned()));
+    assert_eq!(readers["ingest/manual/1"], (2, "70.00".to_owned()));
+
+    let (status, by_source) = call(
+        &harness.router,
+        get(
+            &format!("{base}&group_by=source"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_source}");
+    let groups = by_source["groups"].as_array().expect("groups");
+    assert_eq!(groups.len(), 2, "{by_source}");
+    let mut sources = std::collections::BTreeMap::new();
+    for group in groups {
+        assert!(group.get("reader").is_some(), "{by_source}");
+        assert!(group["reader"].is_null(), "{by_source}");
+        assert!(group["kind"].is_null(), "{by_source}");
+        assert!(group["month"].is_null(), "{by_source}");
+        sources.insert(
+            group["source"].as_str().expect("source").to_owned(),
+            (
+                group["events"].as_u64().expect("events"),
+                group["cash"][0]["amount"]
+                    .as_str()
+                    .expect("cash amount")
+                    .to_owned(),
+            ),
+        );
+    }
+    assert_eq!(sources[&broker], (2, "300.00".to_owned()));
+    assert_eq!(sources[&legacy], (2, "70.00".to_owned()));
+
+    let (status, month_reader) = call(
+        &harness.router,
+        get(
+            &format!("{base}&group_by=month,reader"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{month_reader}");
+    let groups = month_reader["groups"].as_array().expect("groups");
+    assert_eq!(groups.len(), 4, "{month_reader}");
+    let mut month_readers = std::collections::BTreeMap::new();
+    for group in groups {
+        assert!(group["source"].is_null(), "{month_reader}");
+        let key = (
+            group["month"].as_str().expect("month").to_owned(),
+            group["reader"].as_str().expect("reader").to_owned(),
+        );
+        let amount = group["cash"][0]["amount"]
+            .as_str()
+            .expect("cash amount")
+            .to_owned();
+        assert!(
+            month_readers.insert(key, amount).is_none(),
+            "{month_reader}"
+        );
+    }
+    assert_eq!(
+        month_readers[&("2026-01".to_owned(), "tinkoff-xlsx/1".to_owned())],
+        "100.00"
+    );
+    assert_eq!(
+        month_readers[&("2026-01".to_owned(), "ingest/manual/1".to_owned())],
+        "30.00"
+    );
+    assert_eq!(
+        month_readers[&("2026-02".to_owned(), "tinkoff-xlsx/1".to_owned())],
+        "200.00"
+    );
+    assert_eq!(
+        month_readers[&("2026-02".to_owned(), "ingest/manual/1".to_owned())],
+        "40.00"
+    );
+
+    let (status, month_source) = call(
+        &harness.router,
+        get(
+            &format!("{base}&group_by=month,source"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{month_source}");
+    let groups = month_source["groups"].as_array().expect("groups");
+    assert_eq!(groups.len(), 4, "{month_source}");
+    let mut month_sources = std::collections::BTreeMap::new();
+    for group in groups {
+        assert!(group["reader"].is_null(), "{month_source}");
+        let key = (
+            group["month"].as_str().expect("month").to_owned(),
+            group["source"].as_str().expect("source").to_owned(),
+        );
+        let amount = group["cash"][0]["amount"]
+            .as_str()
+            .expect("cash amount")
+            .to_owned();
+        assert!(
+            month_sources.insert(key, amount).is_none(),
+            "{month_source}"
+        );
+    }
+    assert_eq!(
+        month_sources[&("2026-01".to_owned(), broker.clone())],
+        "100.00"
+    );
+    assert_eq!(
+        month_sources[&("2026-01".to_owned(), legacy.clone())],
+        "30.00"
+    );
+    assert_eq!(
+        month_sources[&("2026-02".to_owned(), broker.clone())],
+        "200.00"
+    );
+    assert_eq!(
+        month_sources[&("2026-02".to_owned(), legacy.clone())],
+        "40.00"
+    );
+
+    let (status, refusal) = call(
+        &harness.router,
+        get(
+            "/v1/journal/aggregate?group_by=unknown",
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refusal}");
+    assert!(
+        refusal["expected"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("source, or reader"),
+        "{refusal}"
+    );
+
+    drop(harness);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn the_journal_events_publish_reader_and_filter_by_provenance() {
+    let (harness, path) = harness_on_disk().await;
+    let (broker_source, legacy_source) = seed_provenance_fixture(&harness, &path).await;
+    let broker = broker_source.inner().to_string();
+    let legacy = legacy_source.inner().to_string();
+    let base = format!(
+        "/v1/journal/events?account={}&kind=cash_in",
+        harness.account.inner()
+    );
+
+    let (status, unfiltered) = call(&harness.router, get(&base, Some(&harness.agent_token))).await;
+    assert_eq!(status, StatusCode::OK, "{unfiltered}");
+    let rows = unfiltered["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 4, "{unfiltered}");
+    let mut provenance = BTreeSet::new();
+    for row in rows {
+        assert!(row["source"].is_string(), "{row}");
+        provenance.insert((
+            row["source"].as_str().expect("source").to_owned(),
+            row["reader"]
+                .as_str()
+                .expect("every row names its reader")
+                .to_owned(),
+        ));
+    }
+    assert_eq!(
+        provenance,
+        BTreeSet::from([
+            (broker.clone(), "tinkoff-xlsx/1".to_owned()),
+            (legacy.clone(), "ingest/manual/1".to_owned()),
+        ]),
+        "{unfiltered}"
+    );
+
+    let (status, broker_reader) = call(
+        &harness.router,
+        get(
+            &format!("{base}&reader=tinkoff-xlsx%2F1"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{broker_reader}");
+    let rows = broker_reader["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2, "{broker_reader}");
+    for row in rows {
+        assert_eq!(row["reader"], "tinkoff-xlsx/1", "{broker_reader}");
+        assert_eq!(row["source"], broker.as_str(), "{broker_reader}");
+    }
+
+    let (status, legacy_source_rows) = call(
+        &harness.router,
+        get(
+            &format!("{base}&source={legacy}"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{legacy_source_rows}");
+    let rows = legacy_source_rows["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2, "{legacy_source_rows}");
+    for row in rows {
+        assert_eq!(row["source"], legacy.as_str(), "{legacy_source_rows}");
+        assert_eq!(row["reader"], "ingest/manual/1", "{legacy_source_rows}");
+    }
+
+    let (status, both_match) = call(
+        &harness.router,
+        get(
+            &format!(
+                "{base}&source={broker}&source_account={}&source_channel=tinkoff",
+                harness.account.inner()
+            ),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{both_match}");
+    assert_eq!(
+        both_match["rows"].as_array().expect("rows").len(),
+        2,
+        "{both_match}"
+    );
+
+    for query in [
+        format!(
+            "{base}&source={broker}&source_account={}&source_channel=manual",
+            harness.account.inner()
+        ),
+        format!("{base}&source={broker}&reader=ingest%2Fmanual%2F1"),
+    ] {
+        let (status, empty) = call(&harness.router, get(&query, Some(&harness.agent_token))).await;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert!(
+            empty["rows"].as_array().expect("rows").is_empty(),
+            "provenance filters combine as AND: {empty}"
+        );
+    }
+
+    drop(harness);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn the_journal_openapi_publishes_provenance_filters_fields_and_groupings() {
+    let harness = harness().await;
+    let (status, spec) = call(&harness.router, get("/v1/openapi.json", None)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for path in ["/v1/journal/events", "/v1/journal/aggregate"] {
+        let parameters = spec["paths"][path]["get"]["parameters"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{path} parameters: {spec}"));
+        for name in ["source", "reader"] {
+            let parameter = parameters
+                .iter()
+                .find(|parameter| parameter["name"] == name)
+                .unwrap_or_else(|| panic!("{path} must publish {name}: {spec}"));
+            assert_eq!(parameter["in"], "query", "{path} {name}: {parameter}");
+            assert_ne!(
+                parameter["required"],
+                json!(true),
+                "{path} {name}: {parameter}"
+            );
+            assert!(
+                !parameter["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty(),
+                "{path} {name} must describe what it matches: {parameter}"
+            );
+        }
+    }
+
+    let group_by = spec["paths"]["/v1/journal/aggregate"]["get"]["parameters"]
+        .as_array()
+        .expect("aggregate parameters")
+        .iter()
+        .find(|parameter| parameter["name"] == "group_by")
+        .expect("group_by parameter");
+    let description = group_by["description"]
+        .as_str()
+        .expect("group_by description")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for value in ["account", "currency", "kind", "month", "source", "reader"] {
+        assert!(
+            description.contains(value),
+            "group_by must publish {value}: {group_by}"
+        );
+    }
+    assert!(
+        description.contains("kind, month, source, reader"),
+        "group_by must publish source and reader in the closed vocabulary: {group_by}"
+    );
+
+    let event_schema = &spec["components"]["schemas"]["JournalEventReadDto"];
+    assert!(
+        event_schema["required"]
+            .as_array()
+            .expect("required event fields")
+            .iter()
+            .any(|field| field == "reader"),
+        "a journal row's reader is required: {event_schema}"
+    );
+    let row_reader = property_description(&spec, "JournalEventReadDto", "reader");
+    assert!(
+        row_reader.contains("parser version"),
+        "the row reader names its provenance: {row_reader}"
+    );
+
+    let aggregate_schema = &spec["components"]["schemas"]["JournalAggregateGroupDto"];
+    assert!(
+        aggregate_schema["properties"]["source"].is_object(),
+        "the aggregate group publishes source: {aggregate_schema}"
+    );
+    assert!(
+        aggregate_schema["properties"]["reader"].is_object(),
+        "the aggregate group publishes reader: {aggregate_schema}"
+    );
+    let group_source = property_description(&spec, "JournalAggregateGroupDto", "source");
+    let group_reader = property_description(&spec, "JournalAggregateGroupDto", "reader");
+    assert!(
+        group_source.contains("group_by=source"),
+        "the group source describes its dimension: {group_source}"
+    );
+    assert!(
+        group_reader.contains("group_by=reader") && group_reader.contains("parser version"),
+        "the group reader describes its dimension: {group_reader}"
+    );
 }
 #[tokio::test]
 async fn the_journal_filters_by_a_list_of_kinds_on_rows_and_aggregate() {

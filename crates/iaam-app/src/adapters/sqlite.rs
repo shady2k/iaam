@@ -1580,6 +1580,8 @@ impl Store for SqliteAdapter {
             kinds: query.kinds,
             currencies: query.currencies,
             source: query.source,
+            declared_source: query.declared_source,
+            reader: query.reader,
             import: query.import,
             import_session: query.import_session,
             settled_by_rule: query.settled_by_rule,

@@ -119,6 +119,10 @@ pub enum CaveatKind {
     TerminalValueNotComputed,
     /// The rate of return could not be computed.
     ReturnNotComputed,
+    /// A movement on a covered broker account was left out of the
+    /// contribution figures because the journal does not say enough to place
+    /// it in either column.
+    UnresolvedContribution,
 }
 
 impl CaveatKind {
@@ -127,7 +131,7 @@ impl CaveatKind {
     /// Iterated by the guard that resolves [`Self::closed_by`] against the
     /// published contract: a table checked for the kinds someone remembered to
     /// list is a table with a hole in it exactly where the mistake is.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::AccountInNoScope,
         Self::AccountInAnotherScope,
         Self::AccountRuledOutside,
@@ -143,6 +147,7 @@ impl CaveatKind {
         Self::RetiredAccountNotEmpty,
         Self::TerminalValueNotComputed,
         Self::ReturnNotComputed,
+        Self::UnresolvedContribution,
     ];
 
     /// The machine-readable name carried to a caller.
@@ -164,6 +169,7 @@ impl CaveatKind {
             Self::RetiredAccountNotEmpty => "retired_account_not_empty",
             Self::TerminalValueNotComputed => "terminal_value_not_computed",
             Self::ReturnNotComputed => "return_not_computed",
+            Self::UnresolvedContribution => "unresolved_contribution",
         }
     }
 
@@ -192,6 +198,7 @@ impl CaveatKind {
             Self::RetiredAccountNotEmpty => "accounts[]",
             Self::TerminalValueNotComputed => "terminal_value",
             Self::ReturnNotComputed => "xirr_pre_tax",
+            Self::UnresolvedContribution => "unresolved[]",
         }
     }
 
@@ -335,7 +342,8 @@ impl CaveatKind {
             | Self::UnpricedPosition
             | Self::HoldingNotValued
             | Self::TerminalValueNotComputed
-            | Self::ReturnNotComputed => &[],
+            | Self::ReturnNotComputed
+            | Self::UnresolvedContribution => &[],
             // A full position synchronisation is `SubmitOperations` for both:
             // it is what makes `positions.accounts_without_position_facts`
             // stop naming the account, and the same act is what makes
@@ -400,6 +408,9 @@ impl CaveatKind {
             }
             Self::ReturnNotComputed => {
                 "The rate of return could not be computed. No figure was substituted for it."
+            }
+            Self::UnresolvedContribution => {
+                "A movement on this broker account was left out of the contribution figures: it is an internal transfer whose far account the journal does not name, two broker legs may be one unconfirmed transfer, or a broker sync reported a coverage gap. The line's reason says which."
             }
         }
     }
@@ -734,6 +745,7 @@ mod tests {
                 "holding_not_valued",
                 "terminal_value_not_computed",
                 "return_not_computed",
+                "unresolved_contribution",
             ]
         );
     }

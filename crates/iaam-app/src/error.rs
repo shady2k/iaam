@@ -130,6 +130,10 @@ pub enum AppError {
     /// and it is their sum that does not fit.
     #[error("import batch not totalled: {0}")]
     BatchTotal(#[source] MoneyError),
+    /// The contribution report did not fold: adding or negating money
+    /// overflowed a decimal. Our defect, not the caller's.
+    #[error("contribution report not built: {0}")]
+    Contribution(#[source] MoneyError),
     /// An outside source — a broker, a market source — failed transiently
     /// and went on failing through the gateway's retries, or the call ran out
     /// of its deadline. Separate from `Store`, because our store is fine: the
@@ -402,6 +406,7 @@ impl AppError {
             Self::AssetSnapshot(_) => "asset_snapshot_not_built",
             Self::BrokerSnapshot(_) => "broker_snapshot_not_built",
             Self::BatchTotal(_) => "batch_not_totalled",
+            Self::Contribution(_) => "contribution_report_not_built",
             Self::Perimeter(_) => "perimeter_assessment_failed",
             Self::Correction(_) => "corrections_do_not_resolve",
             Self::NotConfigured { .. } => "not_configured",

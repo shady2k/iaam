@@ -617,6 +617,7 @@ impl ApiFailure {
             // the caller sent amounts the currency admits, and their sum does
             // not fit. Nothing it could send instead would help.
             | AppError::BatchTotal(_)
+            | AppError::Contribution(_)
             // Failure of the randomness source is also a `500`: no secret was issued,
             // and this is a server failure, not a request error. Retrying the request
             // makes sense, but substituting a fallback generator does not,

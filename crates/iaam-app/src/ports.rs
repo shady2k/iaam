@@ -1783,6 +1783,13 @@ pub trait Store: Send + Sync {
         owner: OwnerId,
     ) -> Result<Option<ContourId>, AppError>;
 
+    /// Every broker account binding the owner holds, keyed by account, read
+    /// in one query.
+    async fn broker_account_bindings(
+        &self,
+        owner: OwnerId,
+    ) -> Result<std::collections::BTreeMap<AccountId, BrokerCode>, AppError>;
+
     /// The broker's own account number one of the owner's accounts is bound
     /// to, or `None` while he has bound none (`iaam-xzz5.3.2`).
     async fn broker_account_binding(

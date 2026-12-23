@@ -28,6 +28,9 @@ use iaam_core::projection::{
 use iaam_core::reconciliation::claim::AssertionPeriod;
 use iaam_core::reconciliation::{OpeningAnchors, ReconciliationLedger};
 use iaam_core::report::assets;
+use iaam_core::report::contributions::{
+    ContributionAccount, ContributionPeriod, Contributions, contributions_confidence,
+};
 use iaam_core::returns::{
     KnowledgeCoordinate, ReturnsReport, ReturnsRequest, returns_report_with_bond_inputs,
 };
@@ -37,7 +40,7 @@ use iaam_market::{Executability, ObservedAt, PriceKind, PriceObservation, TradeD
 use iaam_store::market::{MarketWindow, PriceRow};
 use rust_decimal::Decimal;
 use time::format_description::well_known::{Iso8601, Rfc3339};
-use time::{Date, OffsetDateTime};
+use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
 use super::categories::{LoadedCategoryIndex, load_index};
@@ -1937,6 +1940,134 @@ async fn build_projection(
     }
 
     project(events, context).map_err(AppError::from_projection)
+}
+
+/// Investment contribution report request.
+///
+/// `from` and `to` default to the first day of the current year and today, so
+/// one call without a period answers exactly what the owner asked for: the
+/// current year's monthly contributions, with the current month marked
+/// partial.
+#[derive(Debug, Clone)]
+pub struct ContributionQuery {
+    pub contour: ContourId,
+    pub contour_version: Option<ContourVersion>,
+    pub from: Option<Date>,
+    pub to: Option<Date>,
+    /// Which held rows, beside the journal, these figures are folded over.
+    pub held: HeldScope,
+}
+
+/// The contribution report and the population and held rows it was folded
+/// over.
+#[derive(Debug, Clone)]
+pub struct ContributionsOutcome {
+    pub report: Contributions,
+    pub population: ReportPopulation,
+    pub held_rows: HeldRows,
+    pub contour: ContourId,
+    pub contour_version: ContourVersion,
+}
+
+impl ContributionsOutcome {
+    /// The register over the report's unresolved lines and the population
+    /// manifest's outside accounts, in one statement.
+    #[must_use]
+    pub fn confidence(&self) -> ReportConfidence {
+        contributions_confidence(&self.population, &self.report)
+    }
+}
+
+/// Contributions to and withdrawals from the owner's broker accounts over a
+/// period, per month and per broker, with every figure drilling down to the
+/// events it includes and excludes.
+pub async fn contributions(
+    services: &AppServices,
+    principal: &Principal,
+    query: &ContributionQuery,
+) -> Result<ContributionsOutcome, AppError> {
+    let today = services.clock.today();
+    let from = match query.from {
+        Some(from) => from,
+        None => Date::from_calendar_date(today.year(), Month::January, 1)
+            .expect("the first of January is a valid date"),
+    };
+    let to = query.to.unwrap_or(today);
+    if to < from {
+        return Err(AppError::Invalid {
+            field: "period".into(),
+            expected: "from no later than to".into(),
+            actual: format!("{from}..{to}"),
+        });
+    }
+    let (version, definition) =
+        resolve_contour(services, principal, query.contour, query.contour_version).await?;
+    let population = report_population(services, principal, &definition).await?;
+    // A transfer can pair across `to` within the matching window, so load the
+    // journal past the report's own boundary while keeping the period at `to`.
+    let matching_through = to.saturating_add(time::Duration::days(
+        crate::scenarios::transfer_pairing::MATCH_WINDOW_DAYS,
+    ));
+    let held = held_facts(services, principal, &query.held, matching_through, false).await?;
+    let mut events = services
+        .store
+        .load_events_through(principal.owner, matching_through)
+        .await?;
+    events.extend(held.through(matching_through));
+    let effective = resolve(&events).map_err(AppError::Correction)?;
+
+    let bindings = services
+        .store
+        .broker_account_bindings(principal.owner)
+        .await?;
+    let supported: Vec<&str> = crate::storage::supported_brokers().collect();
+    let mut accounts = Vec::with_capacity(population.accounts.len());
+    for entry in &population.accounts {
+        let broker = bindings
+            .get(&entry.account)
+            .filter(|code| supported.contains(&code.as_str()))
+            .map(|code| code.as_str().to_owned());
+        accounts.push(ContributionAccount {
+            account: entry.account,
+            broker,
+            covered: entry.standing == AccountStanding::Covered,
+        });
+    }
+
+    let legs: Vec<crate::scenarios::transfer_pairing::CashLeg> = effective
+        .iter()
+        .filter_map(|event| crate::scenarios::transfer_pairing::leg_of_event(event))
+        .collect();
+    let proposals = crate::scenarios::transfer_pairing::propose(&legs);
+    let mut candidates = Vec::new();
+    for candidate in &proposals.candidates {
+        if let (
+            crate::scenarios::transfer_pairing::LegOrigin::Recorded { event: left },
+            crate::scenarios::transfer_pairing::LegOrigin::Recorded { event: right },
+        ) = (candidate.outgoing.origin, candidate.incoming.origin)
+        {
+            candidates.push((left, right));
+        }
+    }
+    let report = Contributions::fold(
+        ContributionPeriod {
+            from,
+            to,
+            as_of: today,
+        },
+        &accounts,
+        &effective,
+        &candidates,
+    )
+    .map_err(AppError::Contribution)?;
+
+    Ok(ContributionsOutcome {
+        report,
+        population,
+        held_rows: held.statement,
+        contour: query.contour,
+        contour_version: version,
+    })
 }
 
 #[cfg(test)]

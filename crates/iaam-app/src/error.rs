@@ -210,6 +210,10 @@ pub enum AppError {
         series: String,
         retry_after: std::time::Duration,
     },
+    /// A request repeated an `Idempotency-Key` on the same route with a
+    /// different canonical request body (ADR 0042 point 4).
+    #[error("the Idempotency-Key was already used on {route} with a different request body")]
+    IdempotencyKeyReused { route: String },
 }
 
 /// A rejected request field, and everything the server can say about it.
@@ -410,6 +414,7 @@ impl AppError {
             Self::BrokerAccountUnseen { .. } => "broker_account_unseen",
             Self::BrokerAccountAmbiguous { .. } => "broker_account_ambiguous",
             Self::SyncInProgress { .. } => "sync_in_progress",
+            Self::IdempotencyKeyReused { .. } => "idempotency_key_reused",
         }
     }
 }
@@ -585,6 +590,13 @@ mod tests {
             }
             .code(),
             "already_exists"
+        );
+        assert_eq!(
+            AppError::IdempotencyKeyReused {
+                route: "POST /v1/accounts".into(),
+            }
+            .code(),
+            "idempotency_key_reused"
         );
     }
 }

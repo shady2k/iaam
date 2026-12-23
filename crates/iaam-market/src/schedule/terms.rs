@@ -29,6 +29,13 @@ pub struct IssueTerms {
     pub effective_from: Knowledge<Date>,
     pub maturity_date: Knowledge<Date>,
     pub initial_face_value: Knowledge<Dec>,
+    /// Current face value reported by the source (`FACEVALUE` on MOEX).
+    /// Used as the principal base only for inflation-indexed issues
+    /// (`face_value_type == "Индексированный"`), where the face value grows
+    /// with the index rather than only shrinking by scheduled amortisation.
+    pub current_face_value: Knowledge<Dec>,
+    /// Face value type as named by the source (`FACEVALUE_TYPE` on MOEX).
+    pub face_value_type: Knowledge<String>,
     /// Currency code **as named by the source**. Translation is by dictionary (§2.5).
     pub face_currency_code: Knowledge<String>,
     pub coupon_periods_per_year: Knowledge<u32>,
@@ -68,6 +75,8 @@ mod tests {
             effective_from: Knowledge::Unknown,
             maturity_date: Knowledge::Known(date!(2036 - 02 - 06)),
             initial_face_value: Knowledge::Known(Dec::new(Decimal::from(1000))),
+            current_face_value: Knowledge::Unknown,
+            face_value_type: Knowledge::Unknown,
             face_currency_code: Knowledge::Known("SUR".to_owned()),
             coupon_periods_per_year: Knowledge::Known(2),
             day_count: Knowledge::Unknown,

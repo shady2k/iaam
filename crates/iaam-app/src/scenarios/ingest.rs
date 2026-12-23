@@ -2,8 +2,10 @@
 
 use iaam_core::event::Event;
 use iaam_core::event::corporate_action::CorporateAction;
+use iaam_core::event::kind::EventKind;
 use iaam_core::event::provenance::ParserVersion;
 use iaam_core::ids::{ImportId, ImportSessionId, PrincipalId, SourceId};
+use iaam_core::instrument::InstrumentKind;
 use iaam_ingest::dedup::IdentityScope;
 use iaam_ingest::operation::NormalizationContext;
 use iaam_ingest::{
@@ -16,10 +18,12 @@ use time::format_description::well_known::Rfc3339;
 use crate::AppServices;
 use crate::error::AppError;
 use crate::market_candidate::MOEX_ISS_SOURCE_ID;
-use crate::ports::{Principal, Recorded};
+use crate::ports::{Principal, Recorded, StoreTx, TxResult};
 
-pub(crate) async fn journal_enrichment(
-    services: &AppServices,
+/// The schedule facts a partial-redemption fact is judged against, read
+/// through the transaction that will record it (ADR 0042 points 1 and 2).
+pub(crate) fn journal_enrichment_within(
+    tx: &mut dyn StoreTx,
     submitted: &SubmittedJournalEvent,
     knowledge_as_of: OffsetDateTime,
 ) -> Result<JournalEventEnrichment, AppError> {
@@ -33,23 +37,19 @@ pub(crate) async fn journal_enrichment(
             effective_date,
             ..
         }) => {
-            let loaded_schedule = {
-                let store = services.market_store.lock().await;
-                let offer_kinds = store
-                    .market_source_codes(MOEX_ISS_SOURCE_ID, "offer_kind")
-                    .map_err(|error| AppError::Store(error.to_string()))?;
-                let currencies = store
-                    .market_source_codes(MOEX_ISS_SOURCE_ID, "currency")
-                    .map_err(|error| AppError::Store(error.to_string()))?;
-                crate::market_candidate::schedule_from_store(
-                    &store,
-                    *instrument,
-                    &knowledge_as_of_wire,
-                    &offer_kinds,
-                    &currencies,
-                    None,
-                )?
-            };
+            let offer_kinds = tx.market_source_codes(MOEX_ISS_SOURCE_ID, "offer_kind")?;
+            let currencies = tx.market_source_codes(MOEX_ISS_SOURCE_ID, "currency")?;
+            let loaded_schedule = crate::market_candidate::schedule_from_tx(
+                tx,
+                *instrument,
+                crate::market_candidate::ScheduleCoordinate {
+                    knowledge_as_of: &knowledge_as_of_wire,
+                    as_of: Some(*effective_date),
+                },
+                &offer_kinds,
+                &currencies,
+                None,
+            )?;
             let (schedule, snapshot_id) = match loaded_schedule {
                 Some((schedule, snapshot_id)) => (Some(schedule), snapshot_id),
                 None => (None, String::new()),
@@ -94,6 +94,27 @@ pub struct RowOrigin {
     pub import: Option<ImportId>,
 }
 
+/// The route a request arrived through and whether it declared its source.
+///
+/// Both are properties of the request, not of a row: the route names itself in
+/// an idempotency-key refusal, and only an attempt that declared no source
+/// minted a fresh one and may compare across sources.
+#[derive(Debug, Clone, Copy)]
+pub struct SubmissionRoute {
+    route: &'static str,
+    source_declared: bool,
+}
+
+impl SubmissionRoute {
+    #[must_use]
+    pub const fn new(route: &'static str, source_declared: bool) -> Self {
+        Self {
+            route,
+            source_declared,
+        }
+    }
+}
+
 /// Submitting a batch of operations.
 ///
 /// A verdict is issued **for each line**: one unrecognised operation
@@ -121,6 +142,7 @@ pub async fn submit_operations(
     principal: &Principal,
     parser_version: &ParserVersion,
     operations: &[(RowOrigin, SubmittedOperation)],
+    route: SubmissionRoute,
 ) -> Result<Vec<Verdict>, AppError> {
     let candidates = operations
         .iter()
@@ -144,7 +166,7 @@ pub async fn submit_operations(
         .collect();
     // No session: this route writes straight to the journal, and a session
     // identifier stamped here would name an act that never happened.
-    submit_candidates(services, principal, "operation", None, candidates).await
+    submit_candidates(services, principal, "operation", None, candidates, route).await
 }
 
 /// Ingestion of journal facts with schedule-based depreciation enrichment.
@@ -167,32 +189,53 @@ pub async fn submit_journal_events(
     source: SourceId,
     import: Option<ImportId>,
     events: &[SubmittedJournalEvent],
+    source_declared: bool,
 ) -> Result<Vec<Verdict>, AppError> {
-    let knowledge_as_of = OffsetDateTime::now_utc();
-    // One reader for the whole batch, and it is this crate: a journal fact
-    // arrives as JSON and nothing outside parsed it.
-    let context = NormalizationContext {
-        owner: principal.owner,
-        source,
-        parser_version: ParserVersion(iaam_ingest::journal_event::PARSER_VERSION.to_owned()),
-    };
-    let mut candidates = Vec::with_capacity(events.len());
-
-    for submitted in events {
-        let enrichment = journal_enrichment(services, submitted, knowledge_as_of).await?;
-
-        candidates.push(
-            normalize_journal_event(submitted, &enrichment, &context).map(|normalized| {
-                let mut event = normalized.event;
-                if let Some(import) = import {
-                    event.provenance = event.provenance.with_import(import);
-                }
-                event
-            }),
-        );
-    }
-
-    submit_candidates(services, principal, "fact", None, candidates).await
+    require_submit(principal)?;
+    let owner = principal.owner;
+    let token_id = principal.token_id;
+    let events = events.to_vec();
+    let result = services
+        .store
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            let knowledge_as_of = OffsetDateTime::now_utc();
+            // One reader for the whole batch, and it is this crate: a journal
+            // fact arrives as JSON and nothing outside parsed it.
+            let context = NormalizationContext {
+                owner,
+                source,
+                parser_version: ParserVersion(
+                    iaam_ingest::journal_event::PARSER_VERSION.to_owned(),
+                ),
+            };
+            let mut candidates = Vec::with_capacity(events.len());
+            for submitted in &events {
+                let enrichment = journal_enrichment_within(tx, submitted, knowledge_as_of)?;
+                candidates.push(
+                    normalize_journal_event(submitted, &enrichment, &context).map(|normalized| {
+                        let mut event = normalized.event;
+                        if let Some(import) = import {
+                            event.provenance = event.provenance.with_import(import);
+                        }
+                        event
+                    }),
+                );
+            }
+            let verdicts = record_candidates_within(
+                tx,
+                PrincipalId(token_id),
+                None,
+                "fact",
+                candidates,
+                SubmissionRoute::new("POST /v1/ingest/journal-events", source_declared),
+            )?;
+            Ok(Box::new(verdicts) as TxResult)
+        }))
+        .await?;
+    result
+        .downcast::<Vec<Verdict>>()
+        .map(|verdicts| *verdicts)
+        .map_err(|_| AppError::Store("journal ingestion returned an unexpected result".to_owned()))
 }
 
 /// Ingestion of prepared candidates: submission permission, form, writing, verdict.
@@ -239,27 +282,38 @@ pub async fn submit_candidates(
     field: &'static str,
     session: Option<ImportSessionId>,
     candidates: Vec<Result<Event, Rejection>>,
+    route: SubmissionRoute,
 ) -> Result<Vec<Verdict>, AppError> {
-    if !principal.scope.may_submit() {
-        return Err(AppError::Invalid {
+    require_submit(principal)?;
+    let declared_by = PrincipalId(principal.token_id);
+    // One request is one transaction (ADR 0042 point 1): either every row the
+    // caller submitted stands or none does. A kill between two rows leaves no
+    // partial batch for an identical retry to meet as duplicates.
+    let result = services
+        .store
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            let verdicts =
+                record_candidates_within(tx, declared_by, session, field, candidates, route)?;
+            Ok(Box::new(verdicts) as TxResult)
+        }))
+        .await?;
+    result
+        .downcast::<Vec<Verdict>>()
+        .map(|verdicts| *verdicts)
+        .map_err(|_| AppError::Store("ingestion returned an unexpected result".to_owned()))
+}
+
+/// The submission permission shared by the batch writers.
+fn require_submit(principal: &Principal) -> Result<(), AppError> {
+    if principal.scope.may_submit() {
+        Ok(())
+    } else {
+        Err(AppError::Invalid {
             field: "scope".into(),
             expected: "permission to submit operations".into(),
             actual: principal.scope.code().to_owned(),
-        });
+        })
     }
-    let declared_by = PrincipalId(principal.token_id);
-
-    let mut verdicts = Vec::with_capacity(candidates.len());
-    for candidate in stamp_candidates(candidates, declared_by, session) {
-        // The sequence number within a day is assigned by the store in the same
-        // transaction as the insert: calling «get next» separately is
-        // a race that gives two events the same number (§4.8).
-        match candidate {
-            Ok(event) => verdicts.push(record_candidate(services, event, field).await?),
-            Err(rejection) => verdicts.push(Verdict::Rejected { rejection }),
-        }
-    }
-    Ok(verdicts)
 }
 
 /// The same submission inside the caller's transaction (ADR 0042 point 1).
@@ -271,16 +325,94 @@ pub async fn submit_candidates(
 /// read through the transaction's own handle, so it holds what this commit has
 /// already written (ADR 0042 point 2).
 pub fn submit_candidates_within(
-    tx: &mut dyn crate::ports::StoreTx,
+    tx: &mut dyn StoreTx,
     declared_by: PrincipalId,
     session: ImportSessionId,
     field: &'static str,
     candidates: Vec<Result<Event, Rejection>>,
 ) -> Result<Vec<Verdict>, AppError> {
+    record_candidates_within(
+        tx,
+        declared_by,
+        Some(session),
+        field,
+        candidates,
+        SubmissionRoute::new("POST /v1/import-sessions/{session}/commit", true),
+    )
+}
+
+/// What a row is keyed on, for deciding whether a later row of the same batch
+/// repeats a command this batch already accepted.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum RowKey {
+    Idempotency(String),
+    Natural(SourceId, String),
+}
+
+fn row_keys(event: &Event) -> Vec<RowKey> {
+    let mut keys = Vec::new();
+    if let Some(key) = &event.idempotency_key {
+        keys.push(RowKey::Idempotency(key.clone()));
+    }
+    if let Some(operation) = event.provenance.source_operation_id() {
+        keys.push(RowKey::Natural(
+            event.provenance.source(),
+            operation.to_owned(),
+        ));
+    }
+    keys
+}
+
+fn record_candidates_within(
+    tx: &mut dyn StoreTx,
+    declared_by: PrincipalId,
+    session: Option<ImportSessionId>,
+    field: &'static str,
+    candidates: Vec<Result<Event, Rejection>>,
+    route: SubmissionRoute,
+) -> Result<Vec<Verdict>, AppError> {
     let mut verdicts = Vec::with_capacity(candidates.len());
-    for candidate in stamp_candidates(candidates, declared_by, Some(session)) {
+    // Keys accepted by an earlier, structurally valid row of this same request.
+    // A matching command under such a key is answered `Duplicate` (this batch
+    // already wrote it), while a matching command whose key stood in the journal
+    // before the batch is a retry and repeats `Provisional`. A structurally
+    // rejected row records no key, so it cannot shadow a later valid row.
+    let mut keys_accepted = std::collections::BTreeSet::new();
+    // A commit of an import session keeps its own duplicate vocabulary against
+    // rows written by another session; a retry of that commit is answered by
+    // its stored receipt before it reaches here.
+    let recognize_retry = session.is_none();
+    let mut instrument_kinds = std::collections::BTreeMap::new();
+    for candidate in stamp_candidates(candidates, declared_by, session) {
+        // The sequence number within a day is assigned by the store in the same
+        // transaction as the insert: calling «get next» separately is
+        // a race that gives two events the same number (§4.8).
         match candidate {
-            Ok(event) => verdicts.push(record_candidate_within(tx, event, field)?),
+            Ok(event) => {
+                if let Some(rejection) = structural_rejection(&event, field) {
+                    verdicts.push(Verdict::Rejected { rejection });
+                    continue;
+                }
+                let keys = row_keys(&event);
+                let seen_in_batch =
+                    recognize_retry && keys.iter().any(|key| keys_accepted.contains(key));
+                let verdict = record_candidate_within_mode(
+                    tx,
+                    event,
+                    field,
+                    CandidateMode {
+                        recognize_retry,
+                        route: route.route,
+                        source_declared: route.source_declared,
+                        seen_in_batch,
+                    },
+                    &mut instrument_kinds,
+                )?;
+                if recognize_retry {
+                    keys_accepted.extend(keys);
+                }
+                verdicts.push(verdict);
+            }
             Err(rejection) => verdicts.push(Verdict::Rejected { rejection }),
         }
     }
@@ -319,6 +451,90 @@ pub fn structural_rejection(event: &Event, field: &'static str) -> Option<Reject
         expected: "event shape matching its type".into(),
         actual: error.to_string(),
     })
+}
+
+pub(crate) fn load_instrument_kind(
+    tx: &mut dyn StoreTx,
+    instrument: iaam_core::ids::InstrumentId,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        iaam_core::ids::InstrumentId,
+        Option<InstrumentKind>,
+    >,
+) -> Result<Option<InstrumentKind>, AppError> {
+    match instrument_kinds.entry(instrument) {
+        std::collections::btree_map::Entry::Occupied(entry) => Ok(*entry.get()),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let loaded = tx
+                .instrument(instrument)?
+                .and_then(|view| view.kind.as_deref().and_then(InstrumentKind::from_code));
+            Ok(*entry.insert(loaded))
+        }
+    }
+}
+
+/// Pure quarantine check for non-authoritative bond trades whose accrued interest is unknown.
+///
+/// T-Invest API orders carry an authoritative broker `payment` (which already
+/// includes accrued interest) and are not quarantined at ingress; the cash
+/// projection still refuses them conservatively without broker flags on
+/// `EventKind::Trade`. Only confirmed `InstrumentKind::Bond` trades are
+/// quarantined so shares and untyped instruments are unaffected.
+pub(crate) fn missing_bond_accrued_interest_reason(
+    event: &Event,
+    instrument_kind: Option<InstrumentKind>,
+) -> Option<String> {
+    if event
+        .provenance
+        .parser_version()
+        .0
+        .starts_with("tinkoff-api/")
+    {
+        return None;
+    }
+    let EventKind::Trade {
+        instrument,
+        accrued_interest: None,
+        ..
+    } = event.kind
+    else {
+        return None;
+    };
+    if instrument_kind != Some(InstrumentKind::Bond) {
+        return None;
+    }
+    Some(format!(
+        "bond trade for instrument {} does not report accrued interest; refusing to record a cash leg with zero substituted",
+        instrument.inner()
+    ))
+}
+
+/// Quarantine new non-authoritative bond trades whose accrued interest is unknown.
+pub(crate) fn missing_bond_accrued_interest_quarantine(
+    tx: &mut dyn StoreTx,
+    event: &Event,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        iaam_core::ids::InstrumentId,
+        Option<InstrumentKind>,
+    >,
+) -> Result<Option<String>, AppError> {
+    if event
+        .provenance
+        .parser_version()
+        .0
+        .starts_with("tinkoff-api/")
+    {
+        return Ok(None);
+    }
+    let EventKind::Trade {
+        instrument,
+        accrued_interest: None,
+        ..
+    } = event.kind
+    else {
+        return Ok(None);
+    };
+    let kind = load_instrument_kind(tx, instrument, instrument_kinds)?;
+    Ok(missing_bond_accrued_interest_reason(event, kind))
 }
 
 /// Refuse a batch that holds a structurally malformed fact, naming its place.
@@ -377,16 +593,17 @@ pub async fn record_candidate(
     if let Some(rejection) = structural_rejection(&event, field) {
         return Ok(Verdict::Rejected { rejection });
     }
-    let owner = event.owner;
-    let idempotency_key = event.idempotency_key.clone();
-    let recorded = append_checked(services, vec![event], IdentityScope::Source).await?;
-    let removal = match recorded.first() {
-        Some(Recorded::Duplicate { existing }) => {
-            services.store.removal_of(owner, *existing).await?
-        }
-        _ => None,
-    };
-    verdict_of(&recorded, idempotency_key.as_deref(), removal)
+    let result = services
+        .store
+        .transact(Box::new(move |tx: &mut dyn StoreTx| {
+            let verdict = record_candidate_within(tx, event, field)?;
+            Ok(Box::new(verdict) as TxResult)
+        }))
+        .await?;
+    result
+        .downcast::<Verdict>()
+        .map(|verdict| *verdict)
+        .map_err(|_| AppError::Store("ingestion returned an unexpected verdict".to_owned()))
 }
 
 /// The same write inside the caller's transaction (ADR 0042 point 1).
@@ -403,16 +620,92 @@ pub fn record_candidate_within(
     event: Event,
     field: &'static str,
 ) -> Result<Verdict, AppError> {
+    let mut instrument_kinds = std::collections::BTreeMap::new();
+    record_candidate_within_mode(
+        tx,
+        event,
+        field,
+        CandidateMode {
+            recognize_retry: false,
+            route: "POST /v1/documents",
+            source_declared: false,
+            seen_in_batch: false,
+        },
+        &mut instrument_kinds,
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CandidateMode {
+    recognize_retry: bool,
+    route: &'static str,
+    source_declared: bool,
+    seen_in_batch: bool,
+}
+
+fn record_candidate_within_mode(
+    tx: &mut dyn crate::ports::StoreTx,
+    event: Event,
+    field: &'static str,
+    mode: CandidateMode,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        iaam_core::ids::InstrumentId,
+        Option<InstrumentKind>,
+    >,
+) -> Result<Verdict, AppError> {
     if let Some(rejection) = structural_rejection(&event, field) {
         return Ok(Verdict::Rejected { rejection });
     }
+    if let Some(reason) = missing_bond_accrued_interest_quarantine(tx, &event, instrument_kinds)? {
+        return Ok(Verdict::Quarantined { reason });
+    }
     let owner = event.owner;
     let idempotency_key = event.idempotency_key.clone();
-    let recorded = append_checked_within(tx, vec![event], IdentityScope::Source)?;
+    let recorded = append_checked_within(tx, vec![event.clone()], IdentityScope::Source)?;
     let removal = match recorded.first() {
         Some(Recorded::Duplicate { existing }) => tx.removal_of(owner, *existing)?,
         _ => None,
     };
+    if mode.recognize_retry
+        && removal.is_none()
+        && let Some(Recorded::Duplicate { existing }) = recorded.first()
+        && let Some(held) = tx.event(owner, *existing)?
+    {
+        // Only an attempt that declared no source minted a fresh one; an
+        // attempt that declared one is compared on it, so two declared sources
+        // under one key stay two different commands.
+        let same = if event.idempotency_key.is_some() && !mode.source_declared {
+            event.records_same_command_under_any_source(&held)
+        } else {
+            event.records_same_command(&held)
+        };
+        if same {
+            // The key is held by a fact recording this very command. When an
+            // earlier accepted row of this same batch wrote it, this row is a
+            // duplicate of that row; otherwise the request is a retry of the
+            // first call (ADR 0042 point 4) and repeats its `Provisional`.
+            if mode.seen_in_batch {
+                return Ok(Verdict::Duplicate {
+                    existing: *existing,
+                });
+            }
+            return Ok(Verdict::Provisional { event: *existing });
+        }
+        // The same key with a different payload is refused, never answered as
+        // the first command's duplicate (ADR 0042 point 4).
+        if event.idempotency_key.is_some() && event.idempotency_key == held.idempotency_key {
+            return Err(AppError::IdempotencyKeyReused {
+                route: mode.route.to_owned(),
+            });
+        }
+        return Err(AppError::Conflict {
+            what: format!(
+                "the natural key of this row is held by event {:?}, which records a different \
+                 command",
+                existing
+            ),
+        });
+    }
     verdict_of(&recorded, idempotency_key.as_deref(), removal)
 }
 

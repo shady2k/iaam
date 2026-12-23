@@ -14,7 +14,7 @@ use crate::ports::{
 use crate::scenarios::coverage_gap;
 use crate::scenarios::schedule::{
     ParsedSchedule, ParsedTerms, SOURCE_ID as SCHEDULE_SOURCE_ID, ScheduleDictionaries,
-    read_schedule, read_terms, schedule_rows, terms_row,
+    face_currency, read_schedule, read_terms, schedule_rows, terms_row,
 };
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
 use iaam_core::event::correction::{Supersession, resolve_supersession};
@@ -31,7 +31,7 @@ use iaam_ingest::dedup::{
     self, DedupDecision, DocumentContext, IdentityScope, KnownRecord, RecordedFact,
 };
 use iaam_ingest::operation::NormalizationContext;
-use iaam_ingest::{JournalEventEnrichment, Rejection, Verdict, normalize};
+use iaam_ingest::{Rejection, Verdict, normalize};
 use iaam_market::cbr::key_rate::key_rate_request;
 use iaam_market::cbr::{daily_request, dynamic_request};
 use iaam_market::moex::{HistoryQuery, history_request};
@@ -537,11 +537,8 @@ async fn sync_broker_as(
     // the last network call (ADR 0042 point 1): the binding, every fact, the
     // coverage gap, the assertions and the owner's refusal questions land
     // together or not at all, and a read that depends on this sync's own
-    // earlier writes sees them (point 2). The payment schedule is the one
-    // answer the mapping needs that the transaction does not cover — it lives
-    // on the market connection — so it is taken before the transaction opens.
-    let enrichments =
-        journal_enrichments(services, &parsed.journal, OffsetDateTime::now_utc()).await?;
+    // earlier writes sees them (point 2), including the payment schedule read
+    // for each journal fact.
     // MOEX's public register is a network read, so it is taken before the
     // transaction opens; what it means for the journal is decided inside it.
     let split = if split_aware {
@@ -572,7 +569,7 @@ async fn sync_broker_as(
         report_backed_fills: parsed.report_backed_fills,
         fill_commission_orders: parsed.fill_commission_orders,
         quarantined: parsed.quarantined,
-        journal: journal_rows(parsed.journal, enrichments, parsed.pending_redemptions),
+        journal: journal_rows(parsed.journal, parsed.pending_redemptions),
         snapshot,
         pending_binding,
         broker_account: broker_account.clone(),
@@ -620,10 +617,9 @@ async fn sync_broker_as(
 
 /// One sync's writes, as the value its transaction runs.
 ///
-/// The network is over before this exists: it carries the fetch results, the
-/// binding the access's discovery earned, and the schedule enrichment the
-/// mapping needs — the one read that belongs to the market connection, which
-/// the store's transaction does not cover.
+/// The network is over before this exists: it carries the fetch results and the
+/// binding the access's discovery earned. Its journal facts are enriched from
+/// the payment schedule inside the transaction, where that read belongs.
 struct SyncWrite {
     owner: OwnerId,
     /// What presented these rows: a caller's token, or the daily queue.
@@ -668,11 +664,12 @@ struct SplitWrite {
     instruments: Vec<crate::ports::InstrumentView>,
 }
 
-/// One journal row in the write's order: a fact with the schedule enrichment
-/// taken for it, or a pending redemption resolved as the write reaches it.
+/// One journal row in the write's order: a supplied fact, or a pending
+/// redemption resolved as the write reaches it. Both are enriched from the
+/// schedule inside the transaction.
 type JournalRow = (
     Date,
-    Result<(iaam_ingest::SubmittedJournalEvent, JournalEventEnrichment), PendingFullRedemption>,
+    Result<iaam_ingest::SubmittedJournalEvent, PendingFullRedemption>,
 );
 
 /// What one sync's transaction leaves behind: its answer, and the instruments
@@ -683,40 +680,20 @@ struct SyncWritten {
     missing_fund_units: BTreeSet<InstrumentId>,
 }
 
-/// The schedule enrichment of every journal fact, taken before the transaction
-/// because it reads the payment schedule from the market connection; it
-/// depends on the market's rows alone, never on what this sync writes.
-async fn journal_enrichments(
-    services: &AppServices,
-    facts: &[iaam_ingest::SubmittedJournalEvent],
-    knowledge_as_of: OffsetDateTime,
-) -> Result<Vec<JournalEventEnrichment>, AppError> {
-    let mut enrichments = Vec::with_capacity(facts.len());
-    for submitted in facts {
-        enrichments.push(
-            crate::scenarios::ingest::journal_enrichment(services, submitted, knowledge_as_of)
-                .await?,
-        );
-    }
-    Ok(enrichments)
-}
-
-/// The journal facts, each with the schedule enrichment taken for it, and the
-/// pending redemptions, in the date order the write resolves them.
+/// The journal facts and pending redemptions, in the date order the write
+/// resolves them.
 fn journal_rows(
     facts: Vec<iaam_ingest::SubmittedJournalEvent>,
-    enrichments: Vec<JournalEventEnrichment>,
     pending_redemptions: Vec<PendingFullRedemption>,
 ) -> Vec<JournalRow> {
     let mut rows: Vec<JournalRow> = facts
         .into_iter()
-        .zip(enrichments)
-        .map(|(submitted, enrichment)| {
+        .map(|submitted| {
             let date = match &submitted.fact {
                 iaam_ingest::JournalFact::CorporateAction(action) => action.effective_date(),
                 iaam_ingest::JournalFact::OfferExercise { day, .. } => *day,
             };
-            (date, Ok((submitted, enrichment)))
+            (date, Ok(submitted))
         })
         .chain(
             pending_redemptions
@@ -776,6 +753,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         .chain(std::iter::once(to))
         .max()
         .unwrap_or(to);
+    let mut instrument_kinds = std::collections::BTreeMap::new();
     let mut journal_read = SyncJournal::new(tx.load_events_through(owner, journal_bound)?);
     let mut known = known_records(journal_read.through(journal_bound));
     let (mut operation_ids, mut idempotency_keys) = (BTreeSet::new(), BTreeSet::new());
@@ -789,7 +767,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             )
         })
         .chain(journal.iter().map(|(_, row)| match row {
-            Ok((row, _)) => (
+            Ok(row) => (
                 row.source_operation_id.as_deref(),
                 row.idempotency_key.as_deref(),
             ),
@@ -849,21 +827,18 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             )?
         };
     // Extra hits for order membership do not participate in ordinary dedup.
-    known.extend(
-        later
-            .iter()
-            .filter(|event| {
-                event.provenance.source_operation_id().is_some_and(|key| {
-                    event.provenance.source() == channel.source
-                        && (identity_scope != IdentityScope::Account || event.account == account)
-                        && operation_ids.contains(key)
-                }) || event
-                    .idempotency_key
-                    .as_deref()
-                    .is_some_and(|key| idempotency_keys.contains(key))
-            })
-            .map(|event| known_record(event, event.id)),
-    );
+    for event in later.iter().filter(|event| {
+        event.provenance.source_operation_id().is_some_and(|key| {
+            event.provenance.source() == channel.source
+                && (identity_scope != IdentityScope::Account || event.account == account)
+                && operation_ids.contains(key)
+        }) || event
+            .idempotency_key
+            .as_deref()
+            .is_some_and(|key| idempotency_keys.contains(key))
+    }) {
+        known.push(known_record(event, event.id));
+    }
 
     // The binding is rechecked for the same reason. A number another request
     // bound while this sync was on the network is not the number this sync
@@ -1066,6 +1041,34 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
             recorded.push(Verdict::Rejected { rejection });
             continue;
         }
+        if let Some(reason) = crate::scenarios::ingest::missing_bond_accrued_interest_quarantine(
+            tx,
+            &event,
+            &mut instrument_kinds,
+        )? {
+            tracing::debug!(
+                phase = "map",
+                row_index,
+                operation_type = operation_kind_name(&operation.kind),
+                reason = "missing_bond_accrued_interest",
+                "broker sync row quarantined"
+            );
+            let mut row = refused_row(&operation, channel.source);
+            row.dimensions = [Dimension::Cash, Dimension::Positions]
+                .into_iter()
+                .collect();
+            refusals.push(row.clone());
+            refusal_records.push(refusal_record(
+                &refusal_context,
+                &row.key,
+                &row.dimensions,
+                reason.clone(),
+                serde_json::to_string(&operation)
+                    .unwrap_or_else(|_| format!("{:?}", operation.dates)),
+            ));
+            recorded.push(Verdict::Quarantined { reason });
+            continue;
+        }
         let from_report = operation
             .idempotency_key
             .as_ref()
@@ -1076,6 +1079,14 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         } else {
             dedup::assess_operation(&operation, &context, seen, Some(&event))
         };
+        let (decision, rule) = resolve_trade_accrued_conflict(
+            tx,
+            &event,
+            seen,
+            decision,
+            rule,
+            &mut instrument_kinds,
+        )?;
         let (decision, rule) = match decision {
             DedupDecision::Conflict { key, existing }
                 if operation
@@ -1399,12 +1410,17 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                         broker_api_source: Some(channel.source),
                         identity_scope,
                     };
-                    let (decision, rule) = dedup::assess_operation(
-                        &operation,
-                        &context,
-                        &[known_record(prior, *existing)],
-                        Some(&event),
-                    );
+                    let prior_records = [known_record(prior, *existing)];
+                    let (decision, rule) =
+                        dedup::assess_operation(&operation, &context, &prior_records, Some(&event));
+                    let (decision, rule) = resolve_trade_accrued_conflict(
+                        tx,
+                        &event,
+                        &prior_records,
+                        decision,
+                        rule,
+                        &mut instrument_kinds,
+                    )?;
                     trace_dedup_decision(
                         row_index,
                         channel.source,
@@ -1461,11 +1477,12 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
     // snapshot write below so that the portfolio answer, the arrival history
     // and the facts they describe are one transaction (`iaam-xzz5.11`).
     let mut blocked_arrivals: Vec<BrokerBlockedArrivalRecord> = Vec::new();
+    let knowledge_as_of = OffsetDateTime::now_utc();
     // Resolve repayments in date order, after this sync's position movements
     // have entered the journal. Each lookup is bounded to the repayment date.
     for (row_index, (_, submission)) in journal.into_iter().enumerate() {
-        let (submitted, enrichment) = match submission {
-            Ok(pair) => pair,
+        let submitted = match submission {
+            Ok(submitted) => submitted,
             Err(pending) => {
                 let context = DocumentContext {
                     account: pending.account,
@@ -1598,7 +1615,7 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                         }
                     }
                 }
-                let submitted = match resolved {
+                match resolved {
                     Ok(submitted) => submitted,
                     Err(refusal) => {
                         if refusal.missing_fund_units {
@@ -1629,10 +1646,11 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                         recorded.push(Verdict::Quarantined { reason });
                         continue;
                     }
-                };
-                (submitted, JournalEventEnrichment::default())
+                }
             }
         };
+        let enrichment =
+            crate::scenarios::ingest::journal_enrichment_within(tx, &submitted, knowledge_as_of)?;
         let context = DocumentContext {
             account: submitted.account,
             document: None,
@@ -3115,6 +3133,69 @@ fn known_records(events: &[Event]) -> Vec<KnownRecord> {
         .map(|event| known_record(event, event.id))
         .collect()
 }
+
+/// Upgrade a `None -> Some(0)` trade match to a conflict for confirmed bonds,
+/// looking up the instrument kind only after the identity and content match.
+fn resolve_trade_accrued_conflict(
+    tx: &mut dyn StoreTx,
+    event: &Event,
+    seen: &[KnownRecord],
+    decision: DedupDecision,
+    rule: dedup::DedupRule,
+    instrument_kinds: &mut std::collections::BTreeMap<
+        InstrumentId,
+        Option<iaam_core::instrument::InstrumentKind>,
+    >,
+) -> Result<(DedupDecision, dedup::DedupRule), AppError> {
+    resolve_trade_accrued_conflict_with(event, seen, decision, rule, |instrument| {
+        crate::scenarios::ingest::load_instrument_kind(tx, instrument, instrument_kinds)
+    })
+}
+
+fn resolve_trade_accrued_conflict_with(
+    event: &Event,
+    seen: &[KnownRecord],
+    decision: DedupDecision,
+    rule: dedup::DedupRule,
+    mut lookup_kind: impl FnMut(
+        InstrumentId,
+    ) -> Result<Option<iaam_core::instrument::InstrumentKind>, AppError>,
+) -> Result<(DedupDecision, dedup::DedupRule), AppError> {
+    let (
+        DedupDecision::Duplicate { key, existing },
+        dedup::DedupRule::KeyMatchRecordedFact,
+        iaam_core::event::kind::EventKind::Trade {
+            instrument,
+            accrued_interest: Some(fresh_accrued),
+            ..
+        },
+    ) = (&decision, rule, &event.kind)
+    else {
+        return Ok((decision, rule));
+    };
+    if fresh_accrued.amount().raw() != 0 {
+        return Ok((decision, rule));
+    }
+    let legacy_missing = seen
+        .iter()
+        .find(|record| record.event == *existing)
+        .and_then(|record| record.fact.as_ref())
+        .is_some_and(RecordedFact::has_trade_without_accrued_interest);
+    if !legacy_missing {
+        return Ok((decision, rule));
+    }
+    if lookup_kind(*instrument)? == Some(iaam_core::instrument::InstrumentKind::Bond) {
+        return Ok((
+            DedupDecision::Conflict {
+                key: key.clone(),
+                existing: *existing,
+            },
+            dedup::DedupRule::SameIdentityChangedContent,
+        ));
+    }
+    Ok((decision, rule))
+}
+
 fn known_record(event: &Event, event_id: EventId) -> KnownRecord {
     let row = event.provenance.row();
     KnownRecord {
@@ -3492,7 +3573,24 @@ async fn read_bond_evidence(
     instrument: InstrumentId,
     secid: &str,
 ) -> BondEvidence {
-    let schedule = match read_schedule(transport, secid).await {
+    // Read issue terms first so schedule parsing knows whether the exchange
+    // confirmed inflation-indexed principal (`FACEVALUE_TYPE = 'Индексированный'`).
+    let terms = match read_terms(transport, instrument, secid).await {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            tracing::warn!(
+                secid,
+                error = %error,
+                "bond issue terms not read; the prices are published without them"
+            );
+            None
+        }
+    };
+    let indexed_principal = terms.as_ref().is_some_and(|parsed| {
+        parsed.terms.face_value_type.known().map(String::as_str)
+            == Some(iaam_market::moex::bondization::INDEXED_FACE_VALUE_TYPE)
+    });
+    let schedule = match read_schedule(transport, secid, indexed_principal).await {
         Ok(parsed) => Some(parsed),
         // The run publishes prices, and its range is what it was asked for.
         // A schedule the source did not answer for is absent evidence, not a
@@ -3503,17 +3601,6 @@ async fn read_bond_evidence(
                 secid,
                 error = %error,
                 "bond schedule not read; the prices are published without it"
-            );
-            None
-        }
-    };
-    let terms = match read_terms(transport, instrument, secid).await {
-        Ok(parsed) => Some(parsed),
-        Err(error) => {
-            tracing::warn!(
-                secid,
-                error = %error,
-                "bond issue terms not read; the prices are published without them"
             );
             None
         }
@@ -4035,7 +4122,18 @@ async fn publish(
             }
             if let Some(terms) = &bond.terms {
                 match terms_row(terms, instrument, &currencies) {
-                    Ok(row) => tx.record_issue_terms(&row)?,
+                    Ok(row) => {
+                        tx.record_issue_terms(&row)?;
+                        // The catalogue row may predate the exchange terms
+                        // (broker registration records the settlement
+                        // currency), so every recorded observation refreshes
+                        // the obligation currency from FACEUNIT. A currency
+                        // code the dictionary cannot translate is left as the
+                        // catalogue holds it rather than guessed.
+                        if let Some(currency) = face_currency(&row, &currencies) {
+                            tx.update_instrument_denomination_currency(instrument, currency)?;
+                        }
+                    }
                     Err(error @ AppError::Invalid { .. }) => tracing::warn!(
                         instrument = %instrument.inner(),
                         error = %error,
@@ -6230,5 +6328,196 @@ mod market_tests {
                 .expect("boundary"),
             None
         );
+    }
+
+    #[test]
+    fn resolve_trade_accrued_conflict_looks_up_only_for_none_to_zero_match() {
+        use iaam_core::instrument::InstrumentKind;
+        use iaam_core::money::{CurrencyCode, Money, PostedMinor};
+        use iaam_ingest::dedup::DedupKey;
+        use iaam_ingest::operation::{OperationDates, OperationKind, SubmittedOperation};
+
+        let owner = OwnerId::new_random();
+        let account = AccountId::new_random();
+        let source = SourceId::new_random();
+        let bond = InstrumentId::new_random();
+        let share = InstrumentId::new_random();
+        let day = date!(2026 - 03 - 15);
+        let norm = NormalizationContext {
+            owner,
+            source,
+            parser_version: ParserVersion("finam-api/1".to_owned()),
+        };
+
+        let trade = |instrument: InstrumentId, id: &str, accrued_interest_minor: Option<i64>| {
+            normalize(
+                &SubmittedOperation {
+                    account,
+                    kind: OperationKind::Buy {
+                        instrument,
+                        custody: None,
+                        quantity: iaam_core::numeric::decimal::Dec::new(
+                            rust_decimal::Decimal::from(1),
+                        ),
+                        gross_minor: 100_000,
+                        fee_minor: None,
+                        basis_fee: None,
+                        accrued_interest_minor,
+                        currency: CurrencyCode::Rub,
+                    },
+                    dates: OperationDates {
+                        trade: Some(day),
+                        ..Default::default()
+                    },
+                    source_time: None,
+                    idempotency_key: Some(id.to_owned()),
+                    source_operation_id: Some(id.to_owned()),
+                    source_position_id: None,
+                    source_category: None,
+                    owner_category: None,
+                    source_code: None,
+                    source_kind: Some("BUY".to_owned()),
+                    description: None,
+                    counterparty: None,
+                },
+                &norm,
+            )
+            .expect("normalize trade")
+            .event
+        };
+        let deposit = normalize(
+            &SubmittedOperation {
+                account,
+                kind: OperationKind::Deposit {
+                    amount_minor: 10_000,
+                    currency: CurrencyCode::Rub,
+                },
+                dates: OperationDates {
+                    cash_posted: Some(day),
+                    ..Default::default()
+                },
+                source_time: None,
+                idempotency_key: Some("dep-1".to_owned()),
+                source_operation_id: Some("dep-1".to_owned()),
+                source_position_id: None,
+                source_category: None,
+                owner_category: None,
+                source_code: None,
+                source_kind: Some("DEPOSIT".to_owned()),
+                description: None,
+                counterparty: None,
+            },
+            &norm,
+        )
+        .expect("normalize deposit")
+        .event;
+
+        let bond_none = trade(bond, "b-none", None);
+        let bond_zero_existing = trade(bond, "b-zero", Some(0));
+        let bond_zero_incoming = trade(bond, "b-none", Some(0));
+        let share_none = trade(share, "s-none", None);
+        let share_zero_incoming = trade(share, "s-none", Some(0));
+        let seen = known_records(&[
+            bond_none.clone(),
+            bond_zero_existing.clone(),
+            share_none.clone(),
+            deposit.clone(),
+        ]);
+
+        let dup = |existing: EventId, id: &str| DedupDecision::Duplicate {
+            key: DedupKey::SourceOperationId(id.to_owned()),
+            existing,
+        };
+
+        let mut lookups = 0usize;
+        let (decision, rule) = resolve_trade_accrued_conflict_with(
+            &deposit,
+            &seen,
+            dup(deposit.id, "dep-1"),
+            dedup::DedupRule::KeyMatchRecordedFact,
+            |_| {
+                lookups += 1;
+                Ok(Some(InstrumentKind::Bond))
+            },
+        )
+        .expect("deposit");
+        assert_eq!(lookups, 0);
+        assert!(matches!(decision, DedupDecision::Duplicate { .. }));
+        assert_eq!(rule, dedup::DedupRule::KeyMatchRecordedFact);
+
+        let (decision, rule) = resolve_trade_accrued_conflict_with(
+            &bond_zero_incoming,
+            &seen,
+            dup(bond_zero_existing.id, "b-zero"),
+            dedup::DedupRule::KeyMatchRecordedFact,
+            |_| {
+                lookups += 1;
+                Ok(Some(InstrumentKind::Bond))
+            },
+        )
+        .expect("some zero to some zero");
+        assert_eq!(lookups, 0);
+        assert!(matches!(decision, DedupDecision::Duplicate { .. }));
+        assert_eq!(rule, dedup::DedupRule::KeyMatchRecordedFact);
+
+        let (decision, rule) = resolve_trade_accrued_conflict_with(
+            &bond_zero_incoming,
+            &seen,
+            dup(bond_none.id, "b-none"),
+            dedup::DedupRule::KeyMatchRecordedFact,
+            |id| {
+                lookups += 1;
+                assert_eq!(id, bond);
+                Ok(Some(InstrumentKind::Bond))
+            },
+        )
+        .expect("bond none to zero");
+        assert_eq!(lookups, 1);
+        assert_eq!(
+            decision,
+            DedupDecision::Conflict {
+                key: DedupKey::SourceOperationId("b-none".to_owned()),
+                existing: bond_none.id,
+            }
+        );
+        assert_eq!(rule, dedup::DedupRule::SameIdentityChangedContent);
+
+        let (decision, rule) = resolve_trade_accrued_conflict_with(
+            &share_zero_incoming,
+            &seen,
+            dup(share_none.id, "s-none"),
+            dedup::DedupRule::KeyMatchRecordedFact,
+            |id| {
+                lookups += 1;
+                assert_eq!(id, share);
+                Ok(Some(InstrumentKind::Share))
+            },
+        )
+        .expect("share none to zero");
+        assert_eq!(lookups, 2);
+        assert!(matches!(decision, DedupDecision::Duplicate { .. }));
+        assert_eq!(rule, dedup::DedupRule::KeyMatchRecordedFact);
+
+        // Non-zero accrued interest never triggers a lookup.
+        let mut nonzero = bond_zero_incoming;
+        if let iaam_core::event::kind::EventKind::Trade {
+            accrued_interest, ..
+        } = &mut nonzero.kind
+        {
+            *accrued_interest = Some(Money::new(PostedMinor::new(500), CurrencyCode::Rub));
+        }
+        let (decision, _) = resolve_trade_accrued_conflict_with(
+            &nonzero,
+            &seen,
+            dup(bond_none.id, "b-none"),
+            dedup::DedupRule::KeyMatchRecordedFact,
+            |_| {
+                lookups += 1;
+                Ok(Some(InstrumentKind::Bond))
+            },
+        )
+        .expect("nonzero accrued");
+        assert_eq!(lookups, 2);
+        assert!(matches!(decision, DedupDecision::Duplicate { .. }));
     }
 }

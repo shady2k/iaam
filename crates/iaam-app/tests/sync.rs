@@ -226,10 +226,10 @@ fn services_at(today: Date) -> AppServices {
 /// before the wrap; custody places no longer are — `seed_custody` goes
 /// through `InstrumentDirectory::record_custody_place` on the returned
 /// `AppServices` instead.
-fn services_with(today: Date, setup: impl FnOnce(&SqliteStore)) -> AppServices {
-    let store =
+fn services_with(today: Date, setup: impl FnOnce(&mut SqliteStore)) -> AppServices {
+    let mut store =
         SqliteStore::open_in_memory().unwrap_or_else(|error| panic!("memory store: {error}"));
-    setup(&store);
+    setup(&mut store);
     let adapter = Arc::new(SqliteAdapter::new(store));
     let mut services = AppServices::new(
         adapter.clone(),
@@ -1307,6 +1307,7 @@ async fn a_gap_only_sync_does_not_move_the_coverage_dates() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection =
         project(&events, &context).unwrap_or_else(|error| panic!("projection: {error}"));
@@ -1414,6 +1415,7 @@ async fn an_assertion_only_sync_does_not_move_the_coverage_dates() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection =
         project(&events, &context).unwrap_or_else(|error| panic!("projection: {error}"));
@@ -2163,15 +2165,7 @@ async fn a_renumbered_operation_is_recorded_as_a_possible_duplicate() {
         } => [Some(*gross_minor), *fee_minor],
         _ => panic!("fixture must be a trade"),
     };
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let broker = api(account, SourceId::new_random(), operation);
     let outcome = sync_broker(
         &services,
@@ -2202,8 +2196,7 @@ async fn a_renumbered_operation_is_recorded_as_a_possible_duplicate() {
         "possible duplicate event must be recorded"
     );
 
-    let logs = String::from_utf8(captured.0.lock().expect("duplicate log buffer").clone())
-        .expect("UTF-8 logs");
+    let logs = _log.text();
     let line = logs
         .lines()
         .find(|line| {
@@ -3190,15 +3183,7 @@ async fn a_finam_asset_read_and_its_refusal_keep_the_account_out_of_the_log() {
         Arc::clone(&services.directory),
     );
 
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::TRACE);
     let parsed = channel
         .fetch_operations(
             account,
@@ -3213,7 +3198,7 @@ async fn a_finam_asset_read_and_its_refusal_keep_the_account_out_of_the_log() {
         )
         .await
         .expect("the page is read even when one row is set aside");
-    drop(_subscriber);
+    _log.stop();
 
     assert_eq!(
         parsed.quarantined.len(),
@@ -3241,8 +3226,7 @@ async fn a_finam_asset_read_and_its_refusal_keep_the_account_out_of_the_log() {
         "the account number reaches the wire in the asset query: {requests:?}"
     );
 
-    let log = String::from_utf8(captured.0.lock().expect("log buffer").clone())
-        .expect("UTF-8 tracing output");
+    let log = _log.text();
     for spelling in ["INV-42-7", "INV%2D42%2D7", "INV%2d42%2d7", "INV-42"] {
         assert!(
             !log.contains(spelling),
@@ -3927,55 +3911,54 @@ async fn a_partial_bond_repayment_preserves_quantity_and_is_recorded_only_once()
     let services = services_with(date!(2026 - 03 - 31), |store| {
         seed_account(store, owner, account, "Main");
         seed_instrument(store, instrument, "INVENTEDAMORTISINGBOND");
-    });
-    let mut store = services.market_store.lock().await;
-    seed_instrument(&store, instrument, "INVENTEDAMORTISINGBOND");
-    let snapshot = store
-        .record_schedule_snapshot(
-            &iaam_store::schedule::ScheduleSnapshotRow {
+        let snapshot = store
+            .record_schedule_snapshot(
+                &iaam_store::schedule::ScheduleSnapshotRow {
+                    instrument_id: instrument.inner().to_string(),
+                    source_id: "moex-iss".to_owned(),
+                    observed_at: "2026-03-01T00:00:00Z".to_owned(),
+                    content_hash: "invented-amortising-bond-schedule".to_owned(),
+                },
+                &[],
+                &[
+                    iaam_store::schedule::PrincipalRepaymentRow {
+                        repayment_date: "2026-03-15".to_owned(),
+                        share_percent: "20".to_owned(),
+                        source_kind: "maturity".to_owned(),
+                        source_entry_id: Some("invented-first-repayment".to_owned()),
+                    },
+                    iaam_store::schedule::PrincipalRepaymentRow {
+                        repayment_date: "2026-12-15".to_owned(),
+                        share_percent: "80".to_owned(),
+                        source_kind: "maturity".to_owned(),
+                        source_entry_id: Some("invented-final-repayment".to_owned()),
+                    },
+                ],
+                &[],
+            )
+            .expect("invented repayment schedule");
+        store
+            .record_schedule_completeness(&snapshot.snapshot_id, true, true, None, &[0])
+            .expect("validated invented schedule");
+        store
+            .record_issue_terms(&iaam_store::schedule::IssueTermsRow {
                 instrument_id: instrument.inner().to_string(),
                 source_id: "moex-iss".to_owned(),
                 observed_at: "2026-03-01T00:00:00Z".to_owned(),
-                content_hash: "invented-amortising-bond-schedule".to_owned(),
-            },
-            &[],
-            &[
-                iaam_store::schedule::PrincipalRepaymentRow {
-                    repayment_date: "2026-03-15".to_owned(),
-                    share_percent: "20".to_owned(),
-                    source_kind: "maturity".to_owned(),
-                    source_entry_id: Some("invented-first-repayment".to_owned()),
-                },
-                iaam_store::schedule::PrincipalRepaymentRow {
-                    repayment_date: "2026-12-15".to_owned(),
-                    share_percent: "80".to_owned(),
-                    source_kind: "maturity".to_owned(),
-                    source_entry_id: Some("invented-final-repayment".to_owned()),
-                },
-            ],
-            &[],
-        )
-        .expect("invented repayment schedule");
-    store
-        .record_schedule_completeness(&snapshot.snapshot_id, true, true, None, &[0])
-        .expect("validated invented schedule");
-    store
-        .record_issue_terms(&iaam_store::schedule::IssueTermsRow {
-            instrument_id: instrument.inner().to_string(),
-            source_id: "moex-iss".to_owned(),
-            observed_at: "2026-03-01T00:00:00Z".to_owned(),
-            effective_from: Some("2026-03-01".to_owned()),
-            maturity_date: Some("2026-12-15".to_owned()),
-            initial_face_value: Some("1000".to_owned()),
-            face_currency_code: Some("RUB".to_owned()),
-            coupon_periods_per_year: None,
-            day_count: None,
-            calendar: None,
-            default_declared: false,
-            default_technical: false,
-        })
-        .expect("invented initial principal");
-    drop(store);
+                effective_from: Some("2026-03-01".to_owned()),
+                maturity_date: Some("2026-12-15".to_owned()),
+                initial_face_value: Some("1000".to_owned()),
+                current_face_value: None,
+                face_value_type: None,
+                face_currency_code: Some("RUB".to_owned()),
+                coupon_periods_per_year: None,
+                day_count: None,
+                calendar: None,
+                default_declared: false,
+                default_technical: false,
+            })
+            .expect("invented initial principal");
+    });
     seed_redemption_history(
         &services,
         owner,
@@ -4047,6 +4030,7 @@ async fn a_partial_bond_repayment_preserves_quantity_and_is_recorded_only_once()
                     principal_returned_per_unit,
                     compensation,
                     effective_date,
+                    basis_allocation,
                     ..
                 },
         } => {
@@ -4061,6 +4045,16 @@ async fn a_partial_bond_repayment_preserves_quantity_and_is_recorded_only_once()
             assert_eq!(compensation.amount().raw(), 40_000);
             assert_eq!(compensation.currency(), CurrencyCode::Rub);
             assert_eq!(*effective_date, date!(2026 - 03 - 15));
+            match basis_allocation {
+                iaam_core::event::allocation::BasisAllocation::Known { share, .. } => {
+                    assert_eq!(
+                        share.inner(),
+                        Dec::new(rust_decimal::Decimal::new(2, 1)),
+                        "the schedule seeded on the main connection yields share 0.2"
+                    );
+                }
+                other => panic!("schedule read outside the transaction: {other:?}"),
+            }
         }
         other => panic!("expected partial redemption, got {other:?}"),
     }
@@ -4377,15 +4371,7 @@ async fn a_refused_full_redemption_logs_identity_and_matching_journal_history() 
         ],
     )
     .await;
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let channel = zero_quantity_repayment_channel(&services);
     let outcome = sync_broker(
         &services,
@@ -4398,7 +4384,7 @@ async fn a_refused_full_redemption_logs_identity_and_matching_journal_history() 
     .await
     .expect("unproven repayment sync");
     assert_eq!(outcome.set_aside, 1);
-    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logs = _log.text();
     let diagnostic = logs
         .lines()
         .find(|line| line.contains("full redemption has no positive journal position"))
@@ -6567,23 +6553,6 @@ impl Transport for AccountingPagesTinvest {
     }
 }
 
-#[derive(Clone, Default)]
-struct AccountingLogWriter(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for AccountingLogWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .expect("accounting log buffer")
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn distinct_t_invest_fee_and_fill_keys_are_not_possible_duplicates_and_resync_is_duplicate() {
     let owner = OwnerId::new_random();
@@ -6625,15 +6594,7 @@ async fn distinct_t_invest_fee_and_fill_keys_are_not_possible_duplicates_and_res
         },
         &services,
     );
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let first = sync_broker(
         &services,
         &principal(owner),
@@ -6692,8 +6653,7 @@ async fn distinct_t_invest_fee_and_fill_keys_are_not_possible_duplicates_and_res
     );
     assert_eq!(load(&services, owner).await.len(), 4);
 
-    let logs = String::from_utf8(captured.0.lock().expect("verdict log buffer").clone())
-        .expect("UTF-8 logs");
+    let logs = _log.text();
     assert!(!logs.contains("verdict=\"possible_duplicate\""), "{logs}");
     let distinct_keys = logs
         .lines()
@@ -6783,15 +6743,7 @@ async fn operation_pages_account_for_source_rows_without_counting_trade_fills_as
         },
         &services,
     );
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let result = channel
         .fetch_operations(
             account,
@@ -6826,8 +6778,7 @@ async fn operation_pages_account_for_source_rows_without_counting_trade_fills_as
             .iter()
             .any(|row| row.raw["id"] == "sub-minor-payment")
     );
-    let logs = String::from_utf8(captured.0.lock().expect("accounting log buffer").clone())
-        .expect("UTF-8 logs");
+    let logs = _log.text();
     // The source-row equation is 6 = 2 accepted + 2 quarantined + 2 reduced.
     // Three emitted operations must not be substituted for the two accepted rows.
     let summary = logs
@@ -7101,15 +7052,7 @@ async fn outbound_transfers_and_redemptions_share_one_transactional_journal_read
             });
     }
 
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let outcome = sync_broker(
         &services,
         &principal(owner),
@@ -7120,8 +7063,7 @@ async fn outbound_transfers_and_redemptions_share_one_transactional_journal_read
     )
     .await
     .expect("sync with transfers and redemptions");
-    let logs =
-        String::from_utf8(captured.0.lock().expect("accounting log buffer").clone()).unwrap();
+    let logs = _log.text();
     assert_eq!(
         logs.matches("the owner's journal read inside the transaction")
             .count(),
@@ -7175,15 +7117,7 @@ async fn repeated_sync_warns_about_existing_invalid_outbound_transfer_without_de
         .await
         .expect("seed old-build fact");
     let broker = api_with_claims(source, operation, vec![]);
-    let writer = AccountingLogWriter::default();
-    let captured = writer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
     let outcome = sync_broker(
         &services,
         &principal(owner),
@@ -7195,7 +7129,7 @@ async fn repeated_sync_warns_about_existing_invalid_outbound_transfer_without_de
     .await
     .expect("repeat old-build sync");
     assert_eq!(outcome.duplicates, 1);
-    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logs = _log.text();
     let warning = logs
         .lines()
         .find(|line| line.contains("retract this event explicitly"))
@@ -7838,15 +7772,7 @@ async fn both_paired_withdrawals_derive_when_one_handle_makes_the_catalogue_inst
                 .pending_redemptions
                 .reverse();
         }
-        let writer = AccountingLogWriter::default();
-        let captured = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(move || captured.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _log = iaam_app::test_log::Log::capture(tracing::Level::DEBUG);
         let result = sync_broker(
             &services,
             &principal(owner),
@@ -7877,7 +7803,7 @@ async fn both_paired_withdrawals_derive_when_one_handle_makes_the_catalogue_inst
             arrivals[1].dates.effective_date(),
             Some(date!(2026 - 03 - 20))
         );
-        let log = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+        let log = _log.text();
         assert!(
             log.contains("catalogue instrument blocked by another broker handle"),
             "{log}"
@@ -10863,6 +10789,461 @@ async fn a_legacy_tax_with_the_same_cash_and_a_new_instrument_is_a_repeat() {
     );
 }
 
+struct RepeatCashTinvest {
+    deposit_units: &'static str,
+    withdrawal_date: &'static str,
+}
+
+impl Transport for RepeatCashTinvest {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        let body = if request.path().ends_with("/GetOperationsByCursor") {
+            serde_json::json!({
+                "hasNext": false,
+                "items": [
+                    {
+                        "id": "legacy-in",
+                        "cursor": "legacy-in",
+                        "brokerAccountId": "invented-account",
+                        "date": "2026-03-15T10:00:00Z",
+                        "type": "OPERATION_TYPE_INPUT",
+                        "state": "OPERATION_STATE_EXECUTED",
+                        "quantityDone": "0",
+                        "payment": { "units": self.deposit_units, "nano": 0, "currency": "rub" }
+                    },
+                    {
+                        "id": "legacy-out",
+                        "cursor": "legacy-out",
+                        "brokerAccountId": "invented-account",
+                        "date": self.withdrawal_date,
+                        "type": "OPERATION_TYPE_OUTPUT",
+                        "state": "OPERATION_STATE_EXECUTED",
+                        "quantityDone": "0",
+                        "payment": { "units": "-400", "nano": 0, "currency": "rub" }
+                    }
+                ]
+            })
+            .to_string()
+        } else if request.path().ends_with("/GetPortfolio") {
+            r#"{"positions":[]}"#.to_owned()
+        } else {
+            panic!("unexpected Tinkoff cash repeat request: {}", request.path());
+        };
+        Ok(HttpResponse {
+            status: 200,
+            body: body.into_bytes(),
+            ..Default::default()
+        })
+    }
+}
+
+struct RepeatCashFinam {
+    deposit_units: &'static str,
+    withdrawal_date: &'static str,
+}
+
+impl Transport for RepeatCashFinam {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        let body = if request.path().ends_with("/v1/sessions") {
+            r#"{"token":"invented-finam-session"}"#.to_owned()
+        } else if request.path().contains("/trades") {
+            r#"{"trades":[]}"#.to_owned()
+        } else if request.path().contains("/transactions") {
+            serde_json::json!({
+                "transactions": [
+                    {
+                        "id": "legacy-finam-in",
+                        "timestamp": "2026-03-15T10:00:00Z",
+                        "category": "DEPOSIT",
+                        "change": { "units": self.deposit_units, "nanos": 0, "currencyCode": "rub" }
+                    },
+                    {
+                        "id": "legacy-finam-out",
+                        "timestamp": self.withdrawal_date,
+                        "category": "WITHDRAWAL",
+                        "change": { "units": "-400", "nanos": 0, "currencyCode": "rub" }
+                    }
+                ]
+            })
+            .to_string()
+        } else if request.path().ends_with("/v1/accounts/invented-account") {
+            r#"{"cash":[{"units":"600","nanos":0,"currency_code":"RUB"}],"positions":[]}"#
+                .to_owned()
+        } else {
+            panic!("unexpected Finam cash repeat request: {}", request.path());
+        };
+        Ok(HttpResponse {
+            status: 200,
+            body: body.into_bytes(),
+            ..Default::default()
+        })
+    }
+}
+
+struct LegacyCashSeed<'a> {
+    owner: OwnerId,
+    account: AccountId,
+    source: SourceId,
+    parser_version: &'a str,
+    in_id: &'a str,
+    in_key: &'a str,
+    out_id: &'a str,
+    out_key: &'a str,
+}
+
+async fn seed_legacy_trade_only_cash_legs(
+    services: &AppServices,
+    seed: LegacyCashSeed<'_>,
+) -> (EventId, EventId) {
+    let LegacyCashSeed {
+        owner,
+        account,
+        source,
+        parser_version,
+        in_id,
+        in_key,
+        out_id,
+        out_key,
+    } = seed;
+    use iaam_ingest::operation::{NormalizationContext, normalize};
+
+    let day = date!(2026 - 03 - 15);
+    let make = |kind, source_id: &str, key: &str| {
+        let operation = SubmittedOperation {
+            account,
+            kind,
+            dates: OperationDates {
+                trade: Some(day),
+                ..OperationDates::default()
+            },
+            source_time: None,
+            idempotency_key: Some(key.to_owned()),
+            source_operation_id: Some(source_id.to_owned()),
+            source_position_id: None,
+            source_category: None,
+            owner_category: None,
+            source_code: None,
+            source_kind: None,
+            description: None,
+            counterparty: None,
+        };
+        normalize(
+            &operation,
+            &NormalizationContext {
+                owner,
+                source,
+                parser_version: ParserVersion(parser_version.to_owned()),
+            },
+        )
+        .unwrap()
+        .event
+    };
+    let deposit = make(
+        OperationKind::Deposit {
+            amount_minor: 100_000,
+            currency: CurrencyCode::Rub,
+        },
+        in_id,
+        in_key,
+    );
+    let withdrawal = make(
+        OperationKind::Withdrawal {
+            amount_minor: 40_000,
+            currency: CurrencyCode::Rub,
+        },
+        out_id,
+        out_key,
+    );
+    let deposit_id = deposit.id;
+    let withdrawal_id = withdrawal.id;
+    append_checked(services, vec![deposit, withdrawal], IdentityScope::Account)
+        .await
+        .unwrap();
+    (deposit_id, withdrawal_id)
+}
+
+#[tokio::test]
+async fn tinkoff_repeat_sync_preserves_legacy_trade_only_cash_legs_and_quarantines_changes() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let source = SourceId::new_random();
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let services = services_with(to, |store| {
+        seed_account(store, owner, account, "Main");
+    });
+    services
+        .store
+        .record_broker_account_binding(
+            owner,
+            account,
+            &broker_code(),
+            "invented-account".to_owned(),
+        )
+        .await
+        .unwrap();
+    let (deposit_id, withdrawal_id) = seed_legacy_trade_only_cash_legs(
+        &services,
+        LegacyCashSeed {
+            owner,
+            account,
+            source,
+            parser_version: iaam_broker::tinkoff::TINKOFF_PARSER_VERSION,
+            in_id: "legacy-in",
+            in_key: "invented-account/legacy-in",
+            out_id: "legacy-out",
+            out_key: "invented-account/legacy-out",
+        },
+    )
+    .await;
+
+    let same_channel = channel_over_with(
+        RepeatCashTinvest {
+            deposit_units: "1000",
+            withdrawal_date: "2026-03-15T10:00:00Z",
+        },
+        source,
+        &services,
+    );
+    let repeat = sync_broker(
+        &services,
+        &principal(owner),
+        &same_channel,
+        account,
+        from,
+        to,
+    )
+    .await
+    .unwrap();
+    assert_eq!(repeat.duplicates, 2, "{repeat:?}");
+    assert_eq!(repeat.set_aside, 0, "{repeat:?}");
+    let existing: BTreeSet<EventId> = repeat
+        .recorded
+        .iter()
+        .filter_map(|verdict| match verdict {
+            Verdict::Duplicate { existing } => Some(*existing),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(existing, [deposit_id, withdrawal_id].into_iter().collect());
+    assert!(
+        services
+            .store
+            .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let after_repeat = load(&services, owner).await;
+    assert!(
+        !after_repeat
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. }))
+    );
+    for id in [deposit_id, withdrawal_id] {
+        let recorded = after_repeat.iter().find(|event| event.id == id).unwrap();
+        assert_eq!(
+            recorded.dates.trade.map(|d| d.0),
+            Some(date!(2026 - 03 - 15))
+        );
+        assert_eq!(recorded.dates.cash_posted, None);
+    }
+
+    let changed_channel = channel_over_with(
+        RepeatCashTinvest {
+            deposit_units: "1001",
+            withdrawal_date: "2026-03-16T10:00:00Z",
+        },
+        source,
+        &services,
+    );
+    let changed = sync_broker(
+        &services,
+        &principal(owner),
+        &changed_channel,
+        account,
+        from,
+        to,
+    )
+    .await
+    .unwrap();
+    assert_eq!(changed.duplicates, 0, "{changed:?}");
+    assert_eq!(changed.set_aside, 2, "{changed:?}");
+    assert_eq!(
+        changed
+            .recorded
+            .iter()
+            .filter(|verdict| matches!(
+                verdict,
+                Verdict::Quarantined { reason } if reason.contains("different content")
+            ))
+            .count(),
+        2,
+        "{changed:?}"
+    );
+    assert_eq!(
+        services
+            .store
+            .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn finam_repeat_sync_preserves_legacy_trade_only_cash_legs_and_quarantines_changes() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let source = SourceId::new_random();
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let services = services_with(to, |store| {
+        seed_account(store, owner, account, "Main");
+    });
+    let code = iaam_store::documents::BrokerCode::parse("finam").expect("Finam code");
+    services
+        .store
+        .record_broker_account_binding(owner, account, &code, "invented-account".to_owned())
+        .await
+        .unwrap();
+    let (deposit_id, withdrawal_id) = seed_legacy_trade_only_cash_legs(
+        &services,
+        LegacyCashSeed {
+            owner,
+            account,
+            source,
+            parser_version: iaam_broker::finam::FINAM_PARSER_VERSION,
+            in_id: "legacy-finam-in",
+            in_key: "legacy-finam-in",
+            out_id: "legacy-finam-out",
+            out_key: "legacy-finam-out",
+        },
+    )
+    .await;
+
+    let build_channel = |deposit_units: &'static str, withdrawal_date: &'static str| {
+        let time = Arc::new(FakeTime {
+            now: Mutex::new(Instant::now()),
+            wall: Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_774_958_400)),
+        });
+        let gateway = Gateway::with_parts_for_database(
+            RepeatCashFinam {
+                deposit_units,
+                withdrawal_date,
+            },
+            BUDGETS,
+            Arc::clone(&time) as Arc<dyn GatewayClock>,
+            time as Arc<dyn Sleeper>,
+            iaam_http::BrokerEgress::On,
+            &broker_egress_database(),
+        )
+        .expect("gateway");
+        let key = Key::from_bytes([5; 32]);
+        let token = open(&key, &seal(&key, "invented-finam-token")).expect("token");
+        let (_, seed) = seed_for("finam").expect("Finam dictionary");
+        let (dictionary, unreadable) = OperationKindDictionary::build(seed.iter().copied());
+        assert!(unreadable.is_empty());
+        iaam_app::adapters::finam::FinamChannel::new(
+            iaam_broker::finam::FinamClient::new(token, Arc::new(gateway)),
+            source,
+            dictionary,
+            Arc::clone(&services.directory),
+        )
+    };
+
+    let repeat = iaam_app::sync::sync_broker(
+        &services,
+        &principal(owner),
+        &build_channel("1000", "2026-03-15T10:00:00Z"),
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: code.clone(),
+            account,
+            from,
+            to,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(repeat.duplicates, 2, "{repeat:?}");
+    assert_eq!(repeat.set_aside, 0, "{repeat:?}");
+    let existing: BTreeSet<EventId> = repeat
+        .recorded
+        .iter()
+        .filter_map(|verdict| match verdict {
+            Verdict::Duplicate { existing } => Some(*existing),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(existing, [deposit_id, withdrawal_id].into_iter().collect());
+    assert!(
+        services
+            .store
+            .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let after_repeat = load(&services, owner).await;
+    assert!(
+        !after_repeat
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ImportCoverageGap { .. }))
+    );
+    for id in [deposit_id, withdrawal_id] {
+        let recorded = after_repeat.iter().find(|event| event.id == id).unwrap();
+        assert_eq!(
+            recorded.dates.trade.map(|d| d.0),
+            Some(date!(2026 - 03 - 15))
+        );
+        assert_eq!(recorded.dates.cash_posted, None);
+    }
+
+    let changed = iaam_app::sync::sync_broker(
+        &services,
+        &principal(owner),
+        &build_channel("1001", "2026-03-16T10:00:00Z"),
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: code,
+            account,
+            from,
+            to,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !changed.recorded.iter().any(|verdict| matches!(
+            verdict,
+            Verdict::Duplicate { existing }
+                if *existing == deposit_id || *existing == withdrawal_id
+        )),
+        "{changed:?}"
+    );
+    assert_eq!(changed.set_aside, 2, "{changed:?}");
+    assert_eq!(
+        changed
+            .recorded
+            .iter()
+            .filter(|verdict| matches!(
+                verdict,
+                Verdict::Quarantined { reason } if reason.contains("different content")
+            ))
+            .count(),
+        2,
+        "{changed:?}"
+    );
+    assert_eq!(
+        services
+            .store
+            .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 #[tokio::test]
 async fn a_journal_row_moved_into_the_window_conflicts_with_its_later_recorded_date() {
     use iaam_core::event::allocation::BasisAllocation;
@@ -11086,4 +11467,336 @@ async fn a_finam_portfolio_at_half_past_midnight_keeps_the_utc_day() {
         "a fresh Finam snapshot of the channel's own day is the requested day"
     );
     assert_eq!(outcome.assertions, 1, "{:?}", outcome.recorded);
+}
+
+#[tokio::test]
+async fn bond_none_to_explicit_zero_conflicts_while_share_matches_as_duplicate() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let source = SourceId::new_random();
+    let bond = InstrumentId::new_random();
+    let share = InstrumentId::new_random();
+    let day = date!(2026 - 03 - 15);
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let services = services_with(to, |store| {
+        seed_account(store, owner, account, "Main");
+        for (instrument, kind, symbol) in [
+            (bond, iaam_core::instrument::InstrumentKind::Bond, "BOND-Z"),
+            (share, iaam_core::instrument::InstrumentKind::Share, "SHR-Z"),
+        ] {
+            store
+                .upsert_instrument(&iaam_store::reference::InstrumentRecord {
+                    id: instrument,
+                    kind: Some(kind),
+                    symbol: symbol.to_owned(),
+                    title: symbol.to_owned(),
+                    blocked_tca_flag: false,
+                    currencies: iaam_core::instrument::CurrencyRoles::uniform(CurrencyCode::Rub),
+                    lineage: None,
+                    metadata: None,
+                })
+                .expect("seed instrument");
+        }
+    });
+    let code = iaam_store::documents::BrokerCode::parse("finam").expect("Finam code");
+    services
+        .store
+        .record_broker_account_binding(owner, account, &code, "invented-bond-account".to_owned())
+        .await
+        .unwrap();
+
+    let trade_op = |instrument: InstrumentId, id: &str, accrued_interest_minor: Option<i64>| {
+        SubmittedOperation {
+            account,
+            kind: OperationKind::Buy {
+                instrument,
+                custody: None,
+                quantity: iaam_core::numeric::decimal::Dec::new(rust_decimal::Decimal::from(1)),
+                gross_minor: 100_000,
+                fee_minor: None,
+                basis_fee: None,
+                accrued_interest_minor,
+                currency: CurrencyCode::Rub,
+            },
+            dates: iaam_ingest::operation::OperationDates {
+                trade: Some(day),
+                ..Default::default()
+            },
+            source_time: None,
+            idempotency_key: Some(id.to_owned()),
+            source_operation_id: Some(id.to_owned()),
+            source_position_id: None,
+            source_category: None,
+            owner_category: None,
+            source_code: None,
+            source_kind: Some("BUY".to_owned()),
+            description: None,
+            counterparty: None,
+        }
+    };
+
+    let normalization = iaam_ingest::operation::NormalizationContext {
+        owner,
+        source,
+        parser_version: ParserVersion("finam-api/1".to_owned()),
+    };
+    let bond_legacy =
+        iaam_ingest::operation::normalize(&trade_op(bond, "legacy-bond-1", None), &normalization)
+            .expect("normalize legacy bond")
+            .event;
+    let share_legacy =
+        iaam_ingest::operation::normalize(&trade_op(share, "legacy-share-1", None), &normalization)
+            .expect("normalize legacy share")
+            .event;
+    let bond_event_id = bond_legacy.id;
+    let share_event_id = share_legacy.id;
+    services
+        .store
+        .append_events(vec![bond_legacy, share_legacy], IdentityScope::Source)
+        .await
+        .expect("seed legacy events");
+
+    let broker = FakeBroker {
+        same_day_rows_keep_their_order: false,
+        accounts: vec!["invented-bond-account".to_owned()],
+        requested_numbers: Mutex::new(Vec::new()),
+        accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
+        source: SourceChannel {
+            source,
+            parser_version: ParserVersion("finam-api/1".to_owned()),
+            document: None,
+        },
+        identity_scope: IdentityScope::Source,
+        operations: Ok(ParsedOperations {
+            has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
+            journal: Vec::new(),
+            pending_redemptions: Vec::new(),
+            accepted: vec![
+                trade_op(bond, "legacy-bond-1", Some(0)),
+                trade_op(share, "legacy-share-1", Some(0)),
+            ],
+            quarantined: Vec::new(),
+        }),
+        portfolio: Ok(PortfolioSnapshot {
+            as_of: PortfolioAsOf::Current,
+            claims: Vec::new(),
+            refused: Vec::new(),
+            observed_on: None,
+            positions: Vec::new(),
+            observed_at: None,
+            position_time: None,
+        }),
+    };
+
+    let outcome = iaam_app::sync::sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: code,
+            account,
+            from,
+            to,
+        },
+    )
+    .await
+    .expect("sync succeeds");
+
+    assert_eq!(outcome.duplicates, 1, "{outcome:?}");
+    assert_eq!(outcome.set_aside, 1, "{outcome:?}");
+    assert!(
+        outcome
+            .recorded
+            .iter()
+            .any(|verdict| matches!(verdict, Verdict::Duplicate { existing } if *existing == share_event_id)),
+        "share None -> Some(0) should remain a duplicate: {outcome:?}"
+    );
+    assert!(
+        outcome.recorded.iter().any(|verdict| matches!(
+            verdict,
+            Verdict::Quarantined { reason } if reason.contains("different content")
+        )),
+        "bond None -> Some(0) must surface as a conflict: {outcome:?}"
+    );
+    assert!(
+        !outcome.recorded.iter().any(|verdict| matches!(
+            verdict,
+            Verdict::Duplicate { existing } if *existing == bond_event_id
+        )),
+        "bond None -> Some(0) must not be treated as a duplicate: {outcome:?}"
+    );
+
+    let open_refusals = services
+        .store
+        .list_open_sync_refusals(owner, account, &source.inner().to_string(), from, to)
+        .await
+        .expect("list open refusals");
+    assert_eq!(open_refusals.len(), 1, "{open_refusals:?}");
+
+    let events = load(&services, owner).await;
+    let recorded_bond = events
+        .iter()
+        .find(|event| event.id == bond_event_id)
+        .expect("original bond event remains in journal");
+    match &recorded_bond.kind {
+        EventKind::Trade {
+            accrued_interest, ..
+        } => assert_eq!(
+            *accrued_interest, None,
+            "journal must keep original None until operator records correction"
+        ),
+        other => panic!("expected trade, got {other:?}"),
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.provenance.source_operation_id() == Some("legacy-bond-1"))
+            .count(),
+        1,
+        "conflict must not append a second bond event"
+    );
+    let recorded_share = events
+        .iter()
+        .find(|event| event.id == share_event_id)
+        .expect("original share event remains in journal");
+    match &recorded_share.kind {
+        EventKind::Trade {
+            accrued_interest, ..
+        } => assert_eq!(*accrued_interest, None),
+        other => panic!("expected trade, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn bond_explicit_zero_repeat_with_legacy_hash_remains_duplicate() {
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let source = SourceId::new_random();
+    let bond = InstrumentId::new_random();
+    let day = date!(2026 - 03 - 15);
+    let from = date!(2026 - 03 - 01);
+    let to = date!(2026 - 03 - 31);
+    let services = services_with(to, |store| {
+        seed_account(store, owner, account, "Main");
+        store
+            .upsert_instrument(&iaam_store::reference::InstrumentRecord {
+                id: bond,
+                kind: Some(iaam_core::instrument::InstrumentKind::Bond),
+                symbol: "BOND-Z0".to_owned(),
+                title: "BOND-Z0".to_owned(),
+                blocked_tca_flag: false,
+                currencies: iaam_core::instrument::CurrencyRoles::uniform(CurrencyCode::Rub),
+                lineage: None,
+                metadata: None,
+            })
+            .expect("seed instrument");
+    });
+    let code = iaam_store::documents::BrokerCode::parse("finam").expect("Finam code");
+    services
+        .store
+        .record_broker_account_binding(owner, account, &code, "invented-bond-zero".to_owned())
+        .await
+        .unwrap();
+
+    let op = SubmittedOperation {
+        account,
+        kind: OperationKind::Buy {
+            instrument: bond,
+            custody: None,
+            quantity: iaam_core::numeric::decimal::Dec::new(rust_decimal::Decimal::from(1)),
+            gross_minor: 100_000,
+            fee_minor: None,
+            basis_fee: None,
+            accrued_interest_minor: Some(0),
+            currency: CurrencyCode::Rub,
+        },
+        dates: iaam_ingest::operation::OperationDates {
+            trade: Some(day),
+            ..Default::default()
+        },
+        source_time: None,
+        idempotency_key: Some("bond-zero-legacy-hash".to_owned()),
+        source_operation_id: Some("bond-zero-legacy-hash".to_owned()),
+        source_position_id: None,
+        source_category: None,
+        owner_category: None,
+        source_code: None,
+        source_kind: Some("BUY".to_owned()),
+        description: None,
+        counterparty: None,
+    };
+    let normalization = iaam_ingest::operation::NormalizationContext {
+        owner,
+        source,
+        parser_version: ParserVersion("finam-api/1".to_owned()),
+    };
+    let mut legacy = iaam_ingest::operation::normalize(&op, &normalization)
+        .expect("normalize bond")
+        .event;
+    let legacy_hash =
+        iaam_core::event::provenance::RawHash::parse(&"1".repeat(64)).expect("legacy hash");
+    legacy.provenance = legacy.provenance.with_raw_hash(legacy_hash);
+    let legacy_id = legacy.id;
+    services
+        .store
+        .append_events(vec![legacy], IdentityScope::Source)
+        .await
+        .expect("seed legacy bond event");
+
+    let broker = FakeBroker {
+        same_day_rows_keep_their_order: false,
+        accounts: vec!["invented-bond-zero".to_owned()],
+        requested_numbers: Mutex::new(Vec::new()),
+        accounts_requests: AtomicUsize::new(0),
+        moex_splits: false,
+        source: SourceChannel {
+            source,
+            parser_version: ParserVersion("finam-api/1".to_owned()),
+            document: None,
+        },
+        identity_scope: IdentityScope::Source,
+        operations: Ok(ParsedOperations {
+            has_out_of_interval_trade: false,
+            report_backed_fills: Default::default(),
+            fill_commission_orders: Vec::new(),
+            journal: Vec::new(),
+            pending_redemptions: Vec::new(),
+            accepted: vec![op],
+            quarantined: Vec::new(),
+        }),
+        portfolio: Ok(PortfolioSnapshot {
+            as_of: PortfolioAsOf::Current,
+            claims: Vec::new(),
+            refused: Vec::new(),
+            observed_on: None,
+            positions: Vec::new(),
+            observed_at: None,
+            position_time: None,
+        }),
+    };
+
+    let outcome = iaam_app::sync::sync_broker(
+        &services,
+        &principal(owner),
+        &broker,
+        iaam_app::sync::BrokerSyncRequest {
+            broker_code: code,
+            account,
+            from,
+            to,
+        },
+    )
+    .await
+    .expect("sync succeeds");
+
+    assert_eq!(outcome.duplicates, 1, "{outcome:?}");
+    assert_eq!(outcome.set_aside, 0, "{outcome:?}");
+    assert!(matches!(
+        outcome.recorded.as_slice(),
+        [Verdict::Duplicate { existing }] if *existing == legacy_id
+    ));
 }

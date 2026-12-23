@@ -17,18 +17,19 @@ use crate::ports::{
     BrokerPortfolioSnapshotRecord, BrokerSyncTargets, BrokerVault, CategoryGroupView,
     CategoryRuleUpsert, CategoryRuleView, CategoryStore, CategoryView, ClassificationRuleStore,
     ClassificationRuleView, ContourView, ControlAssertionView, CustodyUpsert, CustodyView,
-    DecisionQuery, DecisionRecord, Declared, DeclinedAccountNameView, DocumentToKeep,
-    HeldImportRow, ImportCommitReceipt, ImportObservationView, ImportPlanReads, ImportQuestionView,
-    ImportSessionState, ImportSessionSummaryView, ImportSessionView, InstrumentDirectory,
-    InstrumentUpsert, InstrumentView, IssuedToken, JournalQuery, JournalSourceCategoryQuery,
-    NewImportQuestion, Principal, Recorded, RecordedEvent, Removal, Scope, SoleOwner, Store,
-    StoreTx, SyncRefusalFilter, SyncRefusalRecord, TokenAdmin, TokenView, TransactionalWork,
-    TxResult, UnresolvedAccountSourceView, UnresolvedAccountView,
+    DecisionEntry, DecisionQuery, DecisionRecord, Declared, DeclinedAccountNameView,
+    DocumentToKeep, HeldImportRow, ImportCommitReceipt, ImportObservationView, ImportPlanReads,
+    ImportQuestionView, ImportSessionState, ImportSessionSummaryView, ImportSessionView,
+    InstrumentDirectory, InstrumentUpsert, InstrumentView, IssuedToken, JournalQuery,
+    JournalSourceCategoryQuery, NewImportQuestion, Principal, Recorded, RecordedEvent, Removal,
+    RequestReceipt, Scope, SoleOwner, Store, StoreTx, SyncRefusalFilter, SyncRefusalRecord,
+    TokenAdmin, TokenView, TransactionalWork, TxResult, UnresolvedAccountSourceView,
+    UnresolvedAccountView,
 };
 use crate::ports::{
     AccruedInterestRow, CouponPeriodRow, Coverage, FxRow, IssueTermsRow, KeyRateRow,
-    OfferWindowRow, PriceRow, PrincipalRepaymentRow, RunHandle, RunOutcome, ScheduleSnapshotRow,
-    SeriesKey, SnapshotOutcome,
+    OfferWindowRow, PriceRow, PrincipalRepaymentRow, RunHandle, RunOutcome,
+    ScheduleCompletenessRow, ScheduleSnapshotRow, SeriesKey, SnapshotOutcome, StoredSnapshot,
 };
 use crate::tokens::{hash_token, secret_hex};
 use async_trait::async_trait;
@@ -58,6 +59,7 @@ use iaam_store::SqliteStore;
 use iaam_store::broker_access::{NewBrokerAccess, SoleOwner as StoredSoleOwner};
 use iaam_store::broker_operation_kinds::BrokerOperationKind;
 use iaam_store::categories::NewCategoryRule;
+use iaam_store::decisions::NewDecision;
 use iaam_store::documents::{
     BrokerCode, DocumentStored, NewDocument as StoredNewDocument,
     ReportFormat as StoredReportFormat,
@@ -76,6 +78,7 @@ use iaam_store::reference::{
     AccountScopeExclusionRecord, AccountTransferStatementRecord, AliasRecord, ContourRecord,
     Declared as StoredDeclared, InstrumentRecord,
 };
+use iaam_store::request_receipts::RequestReceipt as StoredRequestReceipt;
 use iaam_store::tokens::{TokenRecord, TokenScope};
 use time::Date;
 use uuid::Uuid;
@@ -224,9 +227,7 @@ impl SqliteAdapter {
     {
         let store = Arc::clone(&self.store);
         let span = tracing::Span::current();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         tokio::task::spawn_blocking(move || {
-            let _dispatch = tracing::dispatcher::set_default(&dispatch);
             let _entered = span.enter();
             let mut guard = match store.lock() {
                 Ok(guard) => guard,
@@ -270,6 +271,91 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(store_error)
     }
 
+    fn keep_document(&mut self, document: DocumentToKeep) -> Result<DocumentStored, AppError> {
+        let stored = stored_new_document(document)?;
+        self.store
+            .insert_document_within(&stored)
+            .map_err(store_error)
+    }
+
+    fn create_account(
+        &mut self,
+        owner: OwnerId,
+        account: AccountDetailView,
+    ) -> Result<AccountCreated, AppError> {
+        let record = account_detail_record(owner, account);
+        match self
+            .store
+            .create_account_within(&record)
+            .map_err(store_error)?
+        {
+            AccountCreation::Created(stored) => {
+                Ok(AccountCreated::Created(account_detail_view(stored)))
+            }
+            AccountCreation::Existing(stored) => {
+                Ok(AccountCreated::Existing(account_detail_view(stored)))
+            }
+        }
+    }
+
+    fn record_decision(&mut self, entry: DecisionEntry) -> Result<(), AppError> {
+        self.store
+            .record_decision_within(&NewDecision {
+                owner: entry.owner,
+                declared_by: entry.declared_by,
+                operation: &entry.operation,
+                subject: &entry.subject,
+                decision: &entry.decision,
+                undo: &entry.undo,
+            })
+            .map_err(store_error)
+    }
+
+    fn list_account_retractions(&mut self, owner: OwnerId) -> Result<Vec<AccountId>, AppError> {
+        self.store
+            .list_account_retractions(owner)
+            .map_err(store_error)
+    }
+
+    fn request_receipt(
+        &mut self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+    ) -> Result<Option<RequestReceipt>, AppError> {
+        self.store
+            .request_receipt(owner, route, key)
+            .map(|found| {
+                found.map(|receipt| RequestReceipt {
+                    request_hash: receipt.request_hash,
+                    response_status: receipt.response_status,
+                    response_body: receipt.response_body,
+                })
+            })
+            .map_err(store_error)
+    }
+
+    fn record_request_receipt(
+        &mut self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+        receipt: &RequestReceipt,
+    ) -> Result<(), AppError> {
+        self.store
+            .record_request_receipt_within(
+                owner,
+                route,
+                key,
+                &StoredRequestReceipt {
+                    request_hash: receipt.request_hash.clone(),
+                    response_status: receipt.response_status,
+                    response_body: receipt.response_body.clone(),
+                },
+            )
+            .map_err(store_error)
+    }
+
     fn load_events_through(
         &mut self,
         owner: OwnerId,
@@ -287,6 +373,24 @@ impl StoreTx for TransactionHandle<'_> {
         self.store
             .load_events_through(owner, through)
             .map_err(store_error)
+    }
+
+    fn event_recorded_at(
+        &mut self,
+        owner: OwnerId,
+        events: &[iaam_core::ids::EventId],
+    ) -> Result<std::collections::BTreeMap<iaam_core::ids::EventId, String>, AppError> {
+        self.store
+            .event_recorded_at(owner, events)
+            .map_err(store_error)
+    }
+
+    fn event(
+        &mut self,
+        owner: OwnerId,
+        id: iaam_core::ids::EventId,
+    ) -> Result<Option<Event>, AppError> {
+        self.store.event_by_id(owner, id).map_err(store_error)
     }
 
     fn load_events(&mut self, owner: OwnerId) -> Result<Vec<Event>, AppError> {
@@ -362,6 +466,16 @@ impl StoreTx for TransactionHandle<'_> {
         self.store
             .list_aliases()
             .map(|rows| rows.into_iter().map(alias_view).collect())
+            .map_err(store_error)
+    }
+
+    fn list_custody_places(
+        &mut self,
+        owner: OwnerId,
+    ) -> Result<Vec<crate::ports::CustodyView>, AppError> {
+        self.store
+            .list_custody_places(owner)
+            .map(|rows| rows.into_iter().map(custody_view).collect())
             .map_err(store_error)
     }
 
@@ -529,6 +643,42 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(store_error)
     }
 
+    fn create_category_rule(
+        &mut self,
+        owner: OwnerId,
+        rule: CategoryRuleUpsert,
+        replaces: Option<CategoryRuleId>,
+    ) -> Result<CategoryRuleView, AppError> {
+        let store_rule = NewCategoryRule {
+            matcher: rule.matcher,
+            category: rule.category.inner(),
+            valid_from: rule.valid_from,
+            valid_to: rule.valid_to,
+        };
+        let row = match replaces {
+            Some(previous) => self
+                .store
+                .amend_category_rule_within(owner, previous, store_rule),
+            None => self
+                .store
+                .insert_category_rule_within(owner, store_rule, None),
+        }
+        .map_err(category_store_error)?;
+        Ok(category_rule_view(row))
+    }
+
+    fn retire_category_rule(&mut self, owner: OwnerId, id: CategoryRuleId) -> Result<(), AppError> {
+        self.store
+            .retire_category_rule_within(owner, id)
+            .map_err(category_store_error)
+    }
+
+    fn rebuild_category_index(&mut self, owner: OwnerId) -> Result<u32, AppError> {
+        self.store
+            .rebuild_category_index_within(owner)
+            .map_err(category_store_error)
+    }
+
     fn list_classification_rules(
         &mut self,
         owner: OwnerId,
@@ -647,6 +797,24 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(import_session_error)
     }
 
+    fn withdraw_unruled_import_answer(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        settled: &[ImportQuestionId],
+    ) -> Result<ImportQuestionView, AppError> {
+        self.store
+            .withdraw_unruled_import_answer_within(owner, session, question, settled)
+            .map(import_question_view)
+            .map_err(|error| match error {
+                iaam_store::StoreError::AlreadyExists { what } => AppError::Conflict {
+                    what: what.to_owned(),
+                },
+                other => import_session_error(other),
+            })
+    }
+
     fn attach_import_question_rule(
         &mut self,
         owner: OwnerId,
@@ -720,6 +888,60 @@ impl StoreTx for TransactionHandle<'_> {
             .map_err(store_error)
     }
 
+    fn schedule_at_or_before(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<StoredSnapshot>, AppError> {
+        self.store
+            .schedule_at_or_before(instrument_id, source_id, knowledge_as_of)
+            .map_err(store_error)
+    }
+
+    fn schedule_completeness(
+        &mut self,
+        snapshot_id: &str,
+    ) -> Result<Option<ScheduleCompletenessRow>, AppError> {
+        self.store
+            .schedule_completeness(snapshot_id)
+            .map_err(store_error)
+    }
+
+    fn issue_terms_at_or_before(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError> {
+        self.store
+            .issue_terms_at_or_before(instrument_id, source_id, knowledge_as_of)
+            .map_err(store_error)
+    }
+
+    fn issue_terms_latest_face_value_type(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        knowledge_as_of: &str,
+    ) -> Result<Option<String>, AppError> {
+        self.store
+            .issue_terms_latest_face_value_type(instrument_id, source_id, knowledge_as_of)
+            .map_err(store_error)
+    }
+
+    fn issue_terms_at_or_before_as_of(
+        &mut self,
+        instrument_id: &str,
+        source_id: &str,
+        as_of: Option<&str>,
+        knowledge_as_of: &str,
+    ) -> Result<Option<IssueTermsRow>, AppError> {
+        self.store
+            .issue_terms_at_or_before_as_of(instrument_id, source_id, as_of, knowledge_as_of)
+            .map_err(store_error)
+    }
+
     fn record_schedule_snapshot(
         &mut self,
         header: &ScheduleSnapshotRow,
@@ -759,6 +981,16 @@ impl StoreTx for TransactionHandle<'_> {
     fn record_issue_terms(&mut self, row: &IssueTermsRow) -> Result<(), AppError> {
         self.store
             .record_issue_terms_within(row)
+            .map_err(store_error)
+    }
+
+    fn update_instrument_denomination_currency(
+        &mut self,
+        id: InstrumentId,
+        currency: iaam_core::money::CurrencyCode,
+    ) -> Result<(), AppError> {
+        self.store
+            .update_instrument_denomination_currency_within(id, currency)
             .map_err(store_error)
     }
 
@@ -1049,6 +1281,12 @@ fn import_plan_reads_of(
         journal: store
             .load_events_through(owner, time::Date::MAX)
             .map_err(store_error)?,
+        instrument_kinds: store
+            .list_instruments()
+            .map_err(store_error)?
+            .into_iter()
+            .filter_map(|record| record.kind.map(|kind| (record.id, kind)))
+            .collect(),
     }))
 }
 
@@ -1100,6 +1338,28 @@ fn iso(date: Date) -> String {
     // two ports (the refused-row write and the report read) from ever
     // disagreeing about the shape of an interval endpoint.
     date.to_string()
+}
+
+fn stored_new_document(document: DocumentToKeep) -> Result<StoredNewDocument, AppError> {
+    let broker = BrokerCode::parse(&document.broker).ok_or_else(|| AppError::Invalid {
+        field: "broker".to_owned(),
+        expected: "the code the parser registry identifies the broker by".to_owned(),
+        actual: document.broker.clone(),
+    })?;
+    let format = StoredReportFormat::parse(&document.format).ok_or_else(|| AppError::Invalid {
+        field: "format".to_owned(),
+        expected: "the code the parser registry identifies the format by".to_owned(),
+        actual: document.format.clone(),
+    })?;
+    Ok(StoredNewDocument {
+        id: document.id,
+        owner: document.owner,
+        broker,
+        format,
+        parser_version: document.parser_version,
+        document_hash: document.document_hash,
+        body: document.body,
+    })
 }
 
 fn store_error(error: iaam_store::StoreError) -> AppError {
@@ -1320,6 +1580,8 @@ impl Store for SqliteAdapter {
             kinds: query.kinds,
             currencies: query.currencies,
             source: query.source,
+            declared_source: query.declared_source,
+            reader: query.reader,
             import: query.import,
             import_session: query.import_session,
             settled_by_rule: query.settled_by_rule,
@@ -1490,25 +1752,6 @@ impl Store for SqliteAdapter {
                     institution: account.institution,
                 })
                 .map_err(store_error)
-        })
-        .await
-    }
-
-    async fn create_account(
-        &self,
-        owner: OwnerId,
-        account: AccountDetailView,
-    ) -> Result<AccountCreated, AppError> {
-        self.blocking(move |store| {
-            let record = account_detail_record(owner, account);
-            match store.create_account(&record).map_err(store_error)? {
-                AccountCreation::Created(stored) => {
-                    Ok(AccountCreated::Created(account_detail_view(stored)))
-                }
-                AccountCreation::Existing(stored) => {
-                    Ok(AccountCreated::Existing(account_detail_view(stored)))
-                }
-            }
         })
         .await
     }
@@ -1994,27 +2237,31 @@ impl Store for SqliteAdapter {
         .await
     }
 
+    async fn request_receipt(
+        &self,
+        owner: OwnerId,
+        route: &str,
+        key: &str,
+    ) -> Result<Option<RequestReceipt>, AppError> {
+        let route = route.to_owned();
+        let key = key.to_owned();
+        self.blocking(move |store| {
+            store
+                .request_receipt(owner, &route, &key)
+                .map(|found| {
+                    found.map(|receipt| RequestReceipt {
+                        request_hash: receipt.request_hash,
+                        response_status: receipt.response_status,
+                        response_body: receipt.response_body,
+                    })
+                })
+                .map_err(store_error)
+        })
+        .await
+    }
+
     async fn keep_document(&self, document: DocumentToKeep) -> Result<SourceId, AppError> {
-        let broker = BrokerCode::parse(&document.broker).ok_or_else(|| AppError::Invalid {
-            field: "broker".to_owned(),
-            expected: "the code the parser registry identifies the broker by".to_owned(),
-            actual: document.broker.clone(),
-        })?;
-        let format =
-            StoredReportFormat::parse(&document.format).ok_or_else(|| AppError::Invalid {
-                field: "format".to_owned(),
-                expected: "the code the parser registry identifies the format by".to_owned(),
-                actual: document.format.clone(),
-            })?;
-        let stored = StoredNewDocument {
-            id: document.id,
-            owner: document.owner,
-            broker,
-            format,
-            parser_version: document.parser_version,
-            document_hash: document.document_hash,
-            body: document.body,
-        };
+        let stored = stored_new_document(document)?;
         self.blocking(move |store| {
             store
                 .insert_document(&stored)

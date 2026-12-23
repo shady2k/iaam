@@ -72,6 +72,9 @@ pub enum CaveatKind {
     /// A cash figure accumulated from a start nothing asserts, so it is a
     /// running sum and not a balance.
     RunningCashSum,
+    /// A cash balance could not be reconstructed because a bond trade lacked
+    /// accrued coupon interest.
+    CashNotProjected,
     /// §11 refuses one account's period reports.
     PeriodReportsRefused,
     /// Cash movements the six flow quantities do not decompose.
@@ -124,11 +127,12 @@ impl CaveatKind {
     /// Iterated by the guard that resolves [`Self::closed_by`] against the
     /// published contract: a table checked for the kinds someone remembered to
     /// list is a table with a hole in it exactly where the mistake is.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::AccountInNoScope,
         Self::AccountInAnotherScope,
         Self::AccountRuledOutside,
         Self::RunningCashSum,
+        Self::CashNotProjected,
         Self::PeriodReportsRefused,
         Self::UndecomposedMovements,
         Self::UnexplainedCashChange,
@@ -149,6 +153,7 @@ impl CaveatKind {
             Self::AccountInAnotherScope => "account_in_another_scope",
             Self::AccountRuledOutside => "account_ruled_outside",
             Self::RunningCashSum => "running_cash_sum",
+            Self::CashNotProjected => "cash_not_projected",
             Self::PeriodReportsRefused => "period_reports_refused",
             Self::UndecomposedMovements => "undecomposed_movements",
             Self::UnexplainedCashChange => "unexplained_cash_change",
@@ -176,6 +181,7 @@ impl CaveatKind {
                 "population.outside[]"
             }
             Self::RunningCashSum => "accounts[].cash[].kind",
+            Self::CashNotProjected => "unprojected_cash[]",
             Self::PeriodReportsRefused => "accounts[].period_reports",
             Self::UndecomposedMovements => "currencies[].not_decomposed.by_account[]",
             Self::UnexplainedCashChange => "unexplained[]",
@@ -324,6 +330,7 @@ impl CaveatKind {
             ],
             Self::UndecomposedMovements => &[OperationKey::CreateCategoryRule],
             Self::PeriodReportsRefused
+            | Self::CashNotProjected
             | Self::UnexplainedCashChange
             | Self::UnpricedPosition
             | Self::HoldingNotValued
@@ -360,6 +367,9 @@ impl CaveatKind {
             }
             Self::RunningCashSum => {
                 "Nothing asserts what this account held in this currency before its first recorded movement, so the figure is the movement since an unknown start and is not a balance."
+            }
+            Self::CashNotProjected => {
+                "Accrued coupon interest was not reported for a bond trade in this account and currency, so the cash figure is omitted rather than computed with zero substituted."
             }
             Self::PeriodReportsRefused => {
                 "The perimeter refuses this account's period reports (§11). Its observed cash and positions are stated, and the economics of the period behind them are not reconstructed."
@@ -578,6 +588,15 @@ pub fn money_flow_confidence(
             },
         ));
     }
+    for failure in flow.unprojected_cash() {
+        caveats.push(Caveat::new(
+            CaveatKind::CashNotProjected,
+            CaveatSubject::AccountCurrency {
+                account: failure.account,
+                currency: failure.currency,
+            },
+        ));
+    }
     Ok(ReportConfidence::new(ReportGoal::MoneyFlow, caveats)
         .with_undecomposed_outflows(undecomposed_outflows))
 }
@@ -607,6 +626,15 @@ pub fn returns_confidence(
         caveats.push(Caveat::new(
             CaveatKind::UnpricedPosition,
             CaveatSubject::Instrument(uncovered.instrument),
+        ));
+    }
+    for failure in &report.unprojected_cash {
+        caveats.push(Caveat::new(
+            CaveatKind::CashNotProjected,
+            CaveatSubject::AccountCurrency {
+                account: failure.account,
+                currency: failure.currency,
+            },
         ));
     }
     if report.terminal_value.value().is_none() {
@@ -699,6 +727,7 @@ mod tests {
         assert_eq!(
             unclosable,
             vec![
+                "cash_not_projected",
                 "period_reports_refused",
                 "unexplained_cash_change",
                 "unpriced_position",

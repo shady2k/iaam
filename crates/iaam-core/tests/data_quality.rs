@@ -109,6 +109,7 @@ fn report_of(fixture: &Fixture) -> iaam_core::returns::ReturnsReport {
         contour: &fixture.contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection = project(&fixture.events, &ctx).expect("projection");
     let perimeter = assess(&fixture.events, PerimeterPolicy::default()).expect("perimeter");

@@ -108,6 +108,7 @@ fn a_snapshot_survives_a_write_and_a_read() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let events = vec![
         deposit(owner, account, 1, 100_000),
@@ -141,6 +142,7 @@ fn a_projection_snapshot_written_before_acquisition_basis_loads() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let snapshot = project(&[purchase(owner, account, instrument)], &ctx)
         .unwrap()
@@ -189,6 +191,7 @@ fn saving_a_snapshot_twice_replaces_it() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let first = project(&[deposit(owner, account, 1, 100_000)], &ctx)
         .unwrap()
@@ -625,6 +628,7 @@ fn a_snapshot_of_another_owner_is_not_found() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let snapshot = project(&[deposit(owner, account, 1, 1_000)], &ctx)
         .unwrap()
@@ -653,6 +657,7 @@ fn dropping_a_snapshot_actually_removes_it() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let snapshot = project(&[deposit(owner, account, 1, 100_000)], &ctx)
         .unwrap()

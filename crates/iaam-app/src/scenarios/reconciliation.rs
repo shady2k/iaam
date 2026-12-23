@@ -80,8 +80,13 @@ pub async fn report(
     // would have made two routes render one account's cash dimension differently,
     // one `discrepant` and one `excepted`, from the same journal.
     let perimeter = assess_effective(&accounting, PerimeterPolicy::default())?;
-    let ledger =
-        ReconciliationLedger::build_effective(&effective, period.to, &perimeter.exceptions())?;
+    let instrument_kinds = crate::scenarios::reports::load_instrument_kinds(services).await?;
+    let ledger = ReconciliationLedger::build_effective_with_kinds(
+        &effective,
+        period.to,
+        &perimeter.exceptions(),
+        &instrument_kinds,
+    )?;
     // The account itself, not only its identifier: every item this range emits
     // says what the owner calls the account it is about, and the name is his
     // and lives on the account.

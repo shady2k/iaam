@@ -834,6 +834,109 @@ impl SqliteStore {
         Ok(stored)
     }
 
+    /// Withdraw an unruled answer (and any sibling questions settled by the
+    /// same receipt) inside the caller's transaction.
+    ///
+    /// Refuses unless the session is open, every named question is answered
+    /// with `rule IS NULL`, and every corresponding observation has
+    /// `answer_rule IS NULL`. Clears the questions' answer state and receipt
+    /// together with their observations' answers so the caller can re-answer
+    /// them in the same session without tripping the repeat-answer receipt.
+    pub fn withdraw_unruled_import_answer_within(
+        &mut self,
+        owner: OwnerId,
+        session: ImportSessionId,
+        question: ImportQuestionId,
+        settled: &[ImportQuestionId],
+    ) -> Result<StoredQuestion, StoreError> {
+        self.require_transaction("withdraw_unruled_import_answer_within")?;
+        require_open(&self.conn, owner, session)?;
+        let mut ids: std::collections::BTreeSet<ImportQuestionId> =
+            settled.iter().copied().collect();
+        ids.insert(question);
+        let session_str = session.inner().to_string();
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let id_str = id.inner().to_string();
+            let (row, answered_at, rule): (u32, Option<String>, Option<String>) = self
+                .conn
+                .query_row(
+                    "SELECT row, answered_at, rule FROM import_questions
+                     WHERE session = ?1 AND id = ?2",
+                    params![&session_str, &id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => StoreError::NotFound {
+                        what: "an import question",
+                        id: id_str.clone(),
+                    },
+                    other => StoreError::from(other),
+                })?;
+            if rule.is_some() {
+                return Err(StoreError::AlreadyExists {
+                    what: "the import question carries a standing rule",
+                });
+            }
+            if answered_at.is_none() {
+                return Err(StoreError::AlreadyExists {
+                    what: "the import question is already open",
+                });
+            }
+            let obs_rule: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT answer_rule FROM import_observations
+                     WHERE session = ?1 AND row = ?2",
+                    params![&session_str, row],
+                    |r| r.get(0),
+                )
+                .map_err(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => StoreError::NotFound {
+                        what: "an import observation",
+                        id: row.to_string(),
+                    },
+                    other => StoreError::from(other),
+                })?;
+            if obs_rule.is_some() {
+                return Err(StoreError::AlreadyExists {
+                    what: "an import observation is stamped with a standing rule",
+                });
+            }
+            rows.push((*id, row));
+        }
+        for (id, row) in rows {
+            let id_str = id.inner().to_string();
+            let updated_q = self.conn.execute(
+                "UPDATE import_questions
+                 SET answered_at = NULL, answer = NULL, rule = NULL, answer_receipt = NULL
+                 WHERE session = ?1 AND id = ?2
+                   AND answered_at IS NOT NULL AND rule IS NULL",
+                params![&session_str, &id_str],
+            )?;
+            if updated_q != 1 {
+                return Err(StoreError::AlreadyExists {
+                    what: "the import question changed while withdrawing",
+                });
+            }
+            let updated_obs = self.conn.execute(
+                "UPDATE import_observations
+                 SET answer = NULL, answer_rule = NULL, answer_rule_version = NULL
+                 WHERE session = ?1 AND row = ?2 AND answer_rule IS NULL",
+                params![&session_str, row],
+            )?;
+            if updated_obs != 1 {
+                return Err(StoreError::AlreadyExists {
+                    what: "the import observation changed while withdrawing",
+                });
+            }
+        }
+        question_by_id(&self.conn, session, question)?.ok_or(StoreError::NotFound {
+            what: "an import question",
+            id: question.inner().to_string(),
+        })
+    }
+
     /// Name the standing rule an answer was generalised into.
     ///
     /// A second write rather than a column of [`Self::answer_import_question`],

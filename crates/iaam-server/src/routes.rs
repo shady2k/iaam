@@ -61,7 +61,8 @@ use iaam_app::scenarios::market_reference::{
 };
 use iaam_app::scenarios::reconciliation::{OwnerBalance, record_owner_balance, report, statuses};
 use iaam_app::scenarios::reports::{
-    HeldScope, MoneyFlowQuery, ReturnsQuery, account_balances, asset_snapshot, money_flow, returns,
+    ContributionQuery, HeldScope, MoneyFlowQuery, ReturnsQuery, account_balances, asset_snapshot,
+    contributions, money_flow, returns,
 };
 use iaam_app::storage::BrokerCode;
 use iaam_app::sync::{
@@ -108,8 +109,8 @@ use crate::dto::{
     CategoryDto, CategoryGroupDto, CategoryGroupRequest, CategoryMatcherDto, CategoryRequest,
     CategoryRuleBatchRequest, CategoryRuleDto, CategoryRuleImpactDto, CategoryRuleRequest,
     ClassificationRuleBatchRequest, ClassificationRuleChangeDto, ClassificationRuleDto,
-    ClassificationRuleRequest, ContourDto, ContourVersionDto, CorrectImportRequest,
-    CorrectionVerdictDto, CreateAccountRequest, CreateAccountsBatchRequest,
+    ClassificationRuleRequest, ContourDto, ContourVersionDto, ContributionsReportDto,
+    CorrectImportRequest, CorrectionVerdictDto, CreateAccountRequest, CreateAccountsBatchRequest,
     CreateContourVersionRequest, CreateInstrumentRequest, CreateTokenRequest, CurrencyDto,
     DecisionDto, DeclaredAccountDto, DeclaredSourceDto, DocumentDto, DocumentParams, FxRateDto,
     HealthDto, ImportCorrectionDto, InputAlternativeDto, InstrumentDto, InstrumentListDto,
@@ -6792,6 +6793,72 @@ pub async fn flow_report(
     Ok(Json(dto))
 }
 
+/// Investment contribution report parameters.
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ContributionsParams {
+    /// Scope identifier.
+    pub contour: Uuid,
+    /// Scope composition version. By default — the latest.
+    #[serde(default)]
+    pub contour_version: Option<u32>,
+    /// Inclusive start, ISO-8601. By default the first day of the current year.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Inclusive end, ISO-8601. By default today.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Which held rows, beside the journal, these figures are folded over.
+    ///
+    /// Absent — the journal alone, which is the default and stays it. `all` —
+    /// the journal, plus every import session of the owner's that is still
+    /// open. Otherwise a comma-separated list of import session identifiers,
+    /// each taken from a response that handed it out.
+    #[serde(default)]
+    pub held: Option<String>,
+}
+
+/// Investment contributions and withdrawals per month and per broker.
+#[utoipa::path(
+    get,
+    path = "/v1/reports/contributions",
+    params(ContributionsParams),
+    responses(
+        (status = 200, description = "Contributions and withdrawals per month and per broker", body = ContributionsReportDto),
+        (status = 404, description = "Scope or import session not found", body = ApiError),
+        (status = 422, description = "Invalid interval, or an unreadable held-row scope", body = ApiError),
+        (status = 500, description = "Contribution report could not be built", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn contributions_report(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    Extension(catalog): Extension<Arc<ActionCatalog>>,
+    ApiQuery(params): ApiQuery<ContributionsParams>,
+) -> Result<Json<ContributionsReportDto>, ApiFailure> {
+    let query = ContributionQuery {
+        contour: ContourId(params.contour),
+        contour_version: params.contour_version.map(ContourVersion),
+        from: params
+            .from
+            .as_deref()
+            .map(|value| parse_query_date("from", value))
+            .transpose()?,
+        to: params
+            .to
+            .as_deref()
+            .map(|value| parse_query_date("to", value))
+            .transpose()?,
+        held: parse_held_scope(params.held.as_deref())?,
+    };
+    let outcome = contributions(&state.services, &principal, &query).await?;
+    let dto = ContributionsReportDto::from_domain(&outcome, &catalog)
+        .map_err(iaam_app::error::AppError::Contribution)?;
+    Ok(Json(dto))
+}
+
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
@@ -7767,6 +7834,10 @@ impl crate::extract::QueryRequirements for IngestCsvParams {
 
 impl crate::extract::QueryRequirements for MoneyFlowParams {
     const REQUIRED: &'static [&'static str] = &["contour", "from", "to"];
+}
+
+impl crate::extract::QueryRequirements for ContributionsParams {
+    const REQUIRED: &'static [&'static str] = &["contour"];
 }
 
 impl crate::extract::QueryRequirements for ReportSeriesParams {

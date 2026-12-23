@@ -9570,6 +9570,305 @@ async fn flow_report_rejects_a_reversed_interval() {
 }
 
 #[tokio::test]
+async fn contributions_report_publishes_monthly_and_broker_figures_with_drill_down_and_defaults_to_the_current_year()
+ {
+    let harness = harness().await;
+    let tinkoff = harness.account;
+    let finam = create_account(&harness, "Second broker").await;
+    let bank = create_account(&harness, "Bank").await;
+    for (account, broker, number) in [(tinkoff, "tinkoff", "t-1"), (finam, "finam", "f-1")] {
+        let (status, body) = call(
+            &harness.router,
+            put(
+                &binding_path(&account, broker),
+                &harness.owner_token,
+                &json!({ "broker_account": number }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let contour = json!({
+        "title": "Contributions 2026",
+        "accounts": [tinkoff.inner(), finam.inner(), bank.inner()],
+    });
+    let (status, contour_response) = call(
+        &harness.router,
+        post("/v1/contours", &harness.owner_token, &contour),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{contour_response}");
+    let contour_id = contour_response["contour"].as_str().expect("contour id");
+
+    let operations = json!({
+        "source_label": "manual entry",
+        "operations": [
+            {
+                "account": tinkoff.inner(),
+                "type": "deposit",
+                "amount": "3000.00",
+                "currency": "RUB",
+                "dates": { "cash_posted": "2026-08-05" },
+                "idempotency_key": "contrib-deposit"
+            },
+            {
+                "account": tinkoff.inner(),
+                "type": "withdrawal",
+                "amount": "1200.00",
+                "currency": "RUB",
+                "dates": { "cash_posted": "2026-08-12" },
+                "idempotency_key": "contrib-withdrawal"
+            },
+            {
+                "account": bank.inner(),
+                "type": "transfer",
+                "to_account": tinkoff.inner(),
+                "amount": "500.00",
+                "currency": "RUB",
+                "dates": { "cash_posted": "2026-08-20" },
+                "idempotency_key": "contrib-bank-transfer"
+            },
+            {
+                "account": finam.inner(),
+                "type": "deposit",
+                "amount": "2000.00",
+                "currency": "RUB",
+                "dates": { "cash_posted": "2026-08-21" },
+                "idempotency_key": "contrib-finam-deposit"
+            },
+            {
+                "account": tinkoff.inner(),
+                "type": "income",
+                "amount": "50.00",
+                "currency": "RUB",
+                "dates": { "cash_posted": "2026-08-25" },
+                "idempotency_key": "contrib-income"
+            },
+            {
+                "account": tinkoff.inner(),
+                "type": "transfer",
+                "to_account": finam.inner(),
+                "amount": "400.00",
+                "currency": "RUB",
+                "dates": { "cash_posted": "2026-08-26" },
+                "idempotency_key": "contrib-between-brokers"
+            },
+            {
+                "account": tinkoff.inner(),
+                "type": "fee",
+                "amount": "10.00",
+                "currency": "RUB",
+                "origin": "brokerage",
+                "dates": { "cash_posted": "2026-08-27" },
+                "idempotency_key": "contrib-fee"
+            }
+        ]
+    });
+    let (status, verdicts) = call(
+        &harness.router,
+        post("/v1/ingest/operations", &harness.owner_token, &operations),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+
+    let (status, body) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/reports/contributions?contour={contour_id}&from=2026-08-01&to=2026-08-31"
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["contour"], contour_id);
+    assert_eq!(body["contour_version"], 1);
+    assert_eq!(body["from"], "2026-08-01");
+    assert_eq!(body["to"], "2026-08-31");
+    assert!(
+        body["definition"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
+    assert_eq!(body["confidence"]["goal"], "money_flow");
+    assert_eq!(body["confidence"]["complete"], true);
+    assert_eq!(body["confidence"]["caveats"], json!([]));
+
+    let months = body["months"].as_array().expect("months");
+    assert_eq!(months.len(), 1);
+    assert_eq!(months[0]["month"], "2026-08");
+    let rub = &months[0]["totals"]["currencies"][0];
+    assert_eq!(rub["currency"], "RUB");
+    assert_eq!(rub["gross"], "5500.00");
+    assert_eq!(rub["withdrawn"], "1200.00");
+    assert_eq!(rub["net"], "4300.00");
+    let month_brokers = months[0]["brokers"].as_array().expect("month brokers");
+    assert_eq!(month_brokers.len(), 2);
+    assert_eq!(month_brokers[0]["broker"], "finam");
+    assert_eq!(
+        month_brokers[0]["figures"]["currencies"][0]["gross"],
+        "2000.00"
+    );
+    assert_eq!(month_brokers[1]["broker"], "tinkoff");
+    assert_eq!(
+        month_brokers[1]["figures"]["currencies"][0]["gross"],
+        "3500.00"
+    );
+    assert_eq!(
+        month_brokers[1]["figures"]["currencies"][0]["withdrawn"],
+        "1200.00"
+    );
+    assert_eq!(
+        month_brokers[1]["figures"]["currencies"][0]["net"],
+        "2300.00"
+    );
+    assert_eq!(body["brokers"].as_array().expect("brokers").len(), 2);
+    let totals = &body["totals"]["currencies"][0];
+    assert_eq!(totals["gross"], "5500.00");
+    assert_eq!(totals["withdrawn"], "1200.00");
+    assert_eq!(totals["net"], "4300.00");
+
+    let included = body["included"].as_array().expect("included");
+    assert_eq!(included.len(), 4);
+    let bank_row = included
+        .iter()
+        .find(|row| row["kind"] == "cash_transfer")
+        .expect("bank transfer included");
+    assert_eq!(bank_row["broker"], "tinkoff");
+    assert_eq!(bank_row["evidence"], "bank");
+    assert_eq!(bank_row["flow"], "contributed");
+    assert_eq!(bank_row["amount"]["amount"], "500.00");
+    let deposit_row = included
+        .iter()
+        .find(|row| row["kind"] == "cash_in")
+        .expect("broker deposit included");
+    assert_eq!(deposit_row["evidence"], "broker");
+
+    let excluded = body["excluded"].as_array().expect("excluded");
+    let reasons: Vec<&str> = excluded
+        .iter()
+        .map(|row| row["reason"].as_str().expect("reason"))
+        .collect();
+    assert!(reasons.contains(&"capital_income"), "{excluded:?}");
+    assert!(
+        reasons.contains(&"transfer_between_broker_accounts"),
+        "{excluded:?}"
+    );
+    assert!(
+        reasons.contains(&"internal_investment_activity"),
+        "{excluded:?}"
+    );
+    assert!(excluded.iter().all(|row| {
+        row["reason_detail"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    }));
+    assert_eq!(body["unresolved"], json!([]));
+    assert!(body["population"].is_object());
+    assert!(body["held_rows"].is_object());
+
+    // Without from/to the report defaults to the first day of the current year
+    // through `as_of`, and the month that has not ended is marked partial.
+    let (status, default_body) = call(
+        &harness.router,
+        get(
+            &format!("/v1/reports/contributions?contour={contour_id}"),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{default_body}");
+    let as_of = default_body["as_of"].as_str().expect("as_of");
+    let year = &as_of[..4];
+    assert_eq!(default_body["from"], format!("{year}-01-01"));
+    assert_eq!(default_body["to"], as_of);
+    let months = default_body["months"].as_array().expect("default months");
+    assert_eq!(months[0]["month"], format!("{year}-01"));
+    assert_eq!(months[months.len() - 1]["month"], &as_of[..7]);
+}
+
+#[tokio::test]
+async fn contributions_report_rejects_a_reversed_interval_and_publishes_its_shape_in_openapi() {
+    let harness = harness().await;
+    let (status, contour_response) = call(
+        &harness.router,
+        post(
+            "/v1/contours",
+            &harness.owner_token,
+            &json!({ "title": "Contributions", "accounts": [harness.account.inner()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{contour_response}");
+    let contour_id = contour_response["contour"].as_str().expect("contour id");
+    let (status, body) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/reports/contributions?contour={contour_id}&from=2026-08-31&to=2026-08-01"
+            ),
+            Some(&harness.owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "invalid_request");
+    assert_eq!(body["field"], "period");
+
+    let (status, spec) = call(&harness.router, get("/v1/openapi.json", None)).await;
+    assert_eq!(status, StatusCode::OK, "{spec}");
+    let operation = &spec["paths"]["/v1/reports/contributions"]["get"];
+    assert!(operation.is_object(), "missing OpenAPI operation");
+    let parameters = operation["parameters"].as_array().expect("parameters");
+    for name in ["contour", "contour_version", "from", "to", "held"] {
+        assert!(
+            parameters.iter().any(|parameter| parameter["name"] == name),
+            "contributions report does not publish query parameter {name}: {parameters:?}"
+        );
+    }
+    let from = parameters
+        .iter()
+        .find(|parameter| parameter["name"] == "from")
+        .expect("from parameter");
+    assert_ne!(
+        from["required"],
+        json!(true),
+        "from must default to the current year"
+    );
+    let to = parameters
+        .iter()
+        .find(|parameter| parameter["name"] == "to")
+        .expect("to parameter");
+    assert_ne!(to["required"], json!(true), "to must default to today");
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ContributionsReportDto"
+    );
+    let schema = &spec["components"]["schemas"]["ContributionsReportDto"];
+    for field in [
+        "confidence",
+        "from",
+        "to",
+        "as_of",
+        "definition",
+        "months",
+        "brokers",
+        "totals",
+        "included",
+        "excluded",
+        "unresolved",
+        "population",
+        "held_rows",
+    ] {
+        assert!(
+            schema["properties"].get(field).is_some(),
+            "ContributionsReportDto lacks {field}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn balances_keep_cash_and_positions_as_separate_fields() {
     let (harness, path) = harness_on_disk().await;
     seed_instrument_and_custody(&path, &harness).await;
@@ -19334,7 +19633,8 @@ fn remedy_coverage(kind: CaveatKind) -> RemedyCoverage {
         | CaveatKind::UnpricedPosition
         | CaveatKind::HoldingNotValued
         | CaveatKind::TerminalValueNotComputed
-        | CaveatKind::ReturnNotComputed => RemedyCoverage::NothingCloses,
+        | CaveatKind::ReturnNotComputed
+        | CaveatKind::UnresolvedContribution => RemedyCoverage::NothingCloses,
     }
 }
 

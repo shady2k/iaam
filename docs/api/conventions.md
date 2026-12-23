@@ -237,6 +237,7 @@ things. Read it as the lookup table for §1.
 | `GET /v1/reports/assets/series` | `AssetSnapshotSeriesDto` | object, `reports` | one complete `AssetSnapshotDto` per requested date, beside its date, in request order |
 | `GET /v1/reports/returns` | `ReturnsAnswerDto` | object | not a list at the top level; `population` and `held_rows` sit beside the report's own figures |
 | `GET /v1/reports/flow` | `MoneyFlowReportDto` | object, `currencies` | the interval, the scope version, `population`, `held_rows`, `actions` |
+| `GET /v1/reports/contributions` | `ContributionsReportDto` | object, `months` | the published `definition`, `from`, `to` and `as_of` the figures follow, `totals` per broker, and the `included`, `excluded` and `unresolved` drill-down behind them beside `confidence`, `population` and `held_rows` |
 | `POST /v1/ingest/operations` | `[VerdictDto]` | bare array | one verdict per submitted row, in the caller's own order |
 | `POST /v1/ingest/journal-events` | `[VerdictDto]` | bare array | one verdict per submitted row |
 | `POST /v1/ingest/csv` | `[VerdictDto]` | bare array | one verdict per parsed row |

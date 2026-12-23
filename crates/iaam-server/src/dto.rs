@@ -100,7 +100,7 @@ use iaam_core::returns::zero_reinvestment::{
 use iaam_core::returns::{
     AmountQualification, BondPositionAttributes, Computed, DataQuality, EvaluatedPosition,
     ExecutabilityShares, LiquidationEstimate, MaterialIssue, NotComputable, PositionCoverage,
-    ReturnsReport, UncoveredPosition,
+    PrincipalUnknownReason, ReturnsReport, UncoveredPosition,
 };
 use iaam_core::rules::{ExpectedPosting, PostingKind};
 use iaam_core::valuation::{
@@ -2012,9 +2012,15 @@ fn describe(reason: &NotComputable) -> String {
         NotComputable::ExitNotExecutable => {
             "no executable exit for realising accrued interest".to_owned()
         }
-        NotComputable::PrincipalUnknown => {
-            "face value for converting the quotation is unknown".into()
-        }
+        NotComputable::PrincipalUnknown { cause } => match cause {
+            PrincipalUnknownReason::InitialFaceValue => "initial face value is unknown".into(),
+            PrincipalUnknownReason::IndexedFaceValueToMaturity => {
+                "future indexed face value to maturity is unknown".into()
+            }
+            PrincipalUnknownReason::QuotationConversion => {
+                "face value for converting the quotation is unknown".into()
+            }
+        },
         NotComputable::NonPositiveDuration {
             coordinate,
             terminal_date,
@@ -7895,7 +7901,7 @@ mod tests {
                     NotComputable::OverlappingScheduleCoverage { .. } => {
                         "overlapping_schedule_coverage"
                     }
-                    NotComputable::PrincipalUnknown => "principal_unknown",
+                    NotComputable::PrincipalUnknown { .. } => "principal_unknown",
                     NotComputable::ExitNotExecutable => "exit_not_executable",
                     NotComputable::NonPositiveDuration { .. } => "non_positive_duration",
                     NotComputable::NonPositiveInitialCapital => "non_positive_initial_capital",
@@ -7945,6 +7951,11 @@ mod tests {
             },
             UncoveredReason::NotComputable {
                 reason: NotComputable::RemainingFaceUnknown { instrument },
+            },
+            UncoveredReason::NotComputable {
+                reason: NotComputable::PrincipalUnknown {
+                    cause: PrincipalUnknownReason::IndexedFaceValueToMaturity,
+                },
             },
             UncoveredReason::NotComputable {
                 reason: NotComputable::SolverRefused {
@@ -8293,6 +8304,33 @@ mod tests {
                 .as_deref()
                 .is_some_and(|detail| detail.contains("accrued interest observation"))
         );
+    }
+    #[test]
+    fn principal_unknown_names_the_face_value_that_is_missing() {
+        let cases = [
+            (
+                PrincipalUnknownReason::InitialFaceValue,
+                "initial face value is unknown",
+            ),
+            (
+                PrincipalUnknownReason::IndexedFaceValueToMaturity,
+                "future indexed face value to maturity is unknown",
+            ),
+            (
+                PrincipalUnknownReason::QuotationConversion,
+                "face value for converting the quotation is unknown",
+            ),
+        ];
+        for (cause, expected_detail) in cases {
+            let dto = ComputedDto::from_dec(&Computed::NotComputable {
+                reason: NotComputable::PrincipalUnknown { cause },
+            });
+            assert_eq!(
+                dto.not_computable.map(NotComputableCodeDto::code),
+                Some("principal_unknown")
+            );
+            assert_eq!(dto.detail.as_deref(), Some(expected_detail));
+        }
     }
     #[test]
     fn overlapping_accrual_serialises_with_a_distinct_reason() {

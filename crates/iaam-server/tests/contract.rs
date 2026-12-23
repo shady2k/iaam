@@ -3152,6 +3152,10 @@ async fn the_openapi_document_enumerates_and_explains_every_refusal() {
             "expense_unknown",
         ]
     );
+    let principal_unknown = published_meaning(&spec, "NotComputableCodeDto", "principal_unknown");
+    assert!(principal_unknown.contains("future indexed face value to maturity"));
+    assert!(principal_unknown.contains("initial face value"));
+    assert!(principal_unknown.contains("convert a percentage quotation"));
 }
 
 #[tokio::test]

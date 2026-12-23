@@ -83,6 +83,17 @@ impl<T> Computed<T> {
     }
 }
 
+/// Which face value a calculation needed but could not determine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrincipalUnknownReason {
+    /// The issue schedule does not provide the initial face value.
+    InitialFaceValue,
+    /// An indexed bond's future face value to maturity is not yet determined.
+    IndexedFaceValueToMaturity,
+    /// The face value needed to convert a percentage quotation is unknown.
+    QuotationConversion,
+}
+
 /// Why the value was not computed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotComputable {
@@ -112,8 +123,10 @@ pub enum NotComputable {
     QuotationBasisContradictsEvidence { instrument: InstrumentId },
     /// The bond's face value is unknown.
     RemainingFaceUnknown { instrument: InstrumentId },
-    /// No face value was provided for quote conversion.
-    PrincipalUnknown,
+    /// A face value needed by the calculation is unknown: the initial face
+    /// value, the future indexed face value to maturity, or the face value
+    /// used to convert a percentage quotation.
+    PrincipalUnknown { cause: PrincipalUnknownReason },
     /// The solver failed: no root, multiple roots, or no convergence.
     SolverRefused { refusal: SolverRefusal },
     /// No flows cross the perimeter boundary.
@@ -206,7 +219,7 @@ macro_rules! not_computable_vocabulary {
             RemainingFaceUnknown => "remaining_face_unknown":
                 "The remaining face value of the bond is unknown, so a percentage quote cannot be turned into an amount.",
             PrincipalUnknown => "principal_unknown":
-                "No face value was supplied for converting the quote.",
+                "A face value needed by the calculation is unknown: the initial face value, the future indexed face value to maturity, or the face value used to convert a percentage quotation.",
             SolverRefused => "solver_refused":
                 "The return equation has no unique root, or the solver did not converge: the return is not defined for this sequence of flows.",
             NoExternalFlows => "no_external_flows":
@@ -1602,9 +1615,13 @@ fn cashflow_reason(error: crate::rules::CashflowError, instrument: InstrumentId)
         crate::rules::CashflowError::CouponUndetermined { .. } => {
             NotComputable::CouponUndetermined { instrument }
         }
-        crate::rules::CashflowError::PrincipalUnknown
-        | crate::rules::CashflowError::IndexedPrincipalUndetermined => {
-            NotComputable::PrincipalUnknown
+        crate::rules::CashflowError::PrincipalUnknown => NotComputable::PrincipalUnknown {
+            cause: PrincipalUnknownReason::InitialFaceValue,
+        },
+        crate::rules::CashflowError::IndexedPrincipalUndetermined => {
+            NotComputable::PrincipalUnknown {
+                cause: PrincipalUnknownReason::IndexedFaceValueToMaturity,
+            }
         }
         crate::rules::CashflowError::ScheduleIncomplete { .. }
         | crate::rules::CashflowError::ScheduleCompletenessUnknown
@@ -7211,7 +7228,9 @@ mod tests {
         assert!(matches!(
             report.bond_metrics[0].scenarios[0].prospective.metrics,
             Computed::NotComputable {
-                reason: NotComputable::PrincipalUnknown
+                reason: NotComputable::PrincipalUnknown {
+                    cause: PrincipalUnknownReason::InitialFaceValue,
+                }
             }
         ));
         assert!(missing_postings(&report).iter().any(|issue| matches!(

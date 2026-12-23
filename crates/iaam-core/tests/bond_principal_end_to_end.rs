@@ -192,6 +192,7 @@ fn schedule_with_principal() -> BondSchedule {
             share_percent: dec("100"),
         }],
         initial_principal: Some(per_unit("1000")),
+        indexed_principal: None,
         offer_windows: Vec::new(),
         completeness: iaam_core::bond::offer::ScheduleCompleteness::Validated,
         default_flags: Some(DefaultFlags {
@@ -202,11 +203,15 @@ fn schedule_with_principal() -> BondSchedule {
     }
 }
 
+static EMPTY_INSTRUMENT_KINDS: BTreeMap<InstrumentId, iaam_core::instrument::InstrumentKind> =
+    BTreeMap::new();
+
 fn context<'a>(contour: &'a ContourDefinition, rules: &'a RuleRegistry) -> ProjectionContext<'a> {
     ProjectionContext {
         contour,
         rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &EMPTY_INSTRUMENT_KINDS,
     }
 }
 

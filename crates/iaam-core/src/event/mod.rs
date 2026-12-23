@@ -218,6 +218,90 @@ pub fn compare_replay_key(left: &Event, right: &Event) -> std::cmp::Ordering {
 }
 
 impl Event {
+    /// Whether `existing` records the same command as this event.
+    ///
+    /// Five things differ on a replay by construction and are not part of the
+    /// command: the identifier this attempt minted, the sequence the store
+    /// assigned, the transfer link generated per attempt, the credential that
+    /// presented the fact, and the basis allocation the server computed for a
+    /// partial redemption from the knowledge coordinate of that attempt.
+    /// Everything else is what the command stated, so
+    /// a difference in any of it is a different command under one key —
+    /// including the date and the source's time of day when the caller stated
+    /// one.
+    #[must_use]
+    pub fn records_same_command(&self, existing: &Event) -> bool {
+        self.records_same_command_inner(existing, false)
+    }
+
+    /// The same comparison when the attempt that carried the command declared
+    /// no source and therefore minted a fresh one: the idempotency key is
+    /// owner-wide, and a retry under the same key with the same body is the
+    /// same command however its undeclared source was minted.
+    #[must_use]
+    pub fn records_same_command_under_any_source(&self, existing: &Event) -> bool {
+        self.records_same_command_inner(existing, true)
+    }
+
+    fn records_same_command_inner(&self, existing: &Event, any_source: bool) -> bool {
+        let mut normalized = self.clone();
+        normalized.id = existing.id;
+        let stated = normalized.order;
+        normalized.order = stated.source_time().map_or_else(
+            || EffectiveOrder::new(stated.date(), existing.order.sequence()),
+            |source_time| {
+                EffectiveOrder::with_source_time(
+                    stated.date(),
+                    source_time,
+                    existing.order.sequence(),
+                )
+            },
+        );
+        normalized.provenance = normalized.provenance.without_declared_by();
+        if any_source {
+            normalized.provenance = normalized
+                .provenance
+                .under_source(existing.provenance.source());
+        }
+        let mut existing = existing.clone();
+        existing.provenance = existing.provenance.without_declared_by();
+        // A transfer's link identifier is generated per attempt, not stated by
+        // the command.
+        if let (
+            EventKind::CashTransfer { transfer_id, .. },
+            EventKind::CashTransfer {
+                transfer_id: existing_transfer,
+                ..
+            },
+        ) = (&mut normalized.kind, &existing.kind)
+        {
+            *transfer_id = *existing_transfer;
+        }
+        // The basis allocation enrichment is computed by the server from the
+        // knowledge coordinate at submission time, not stated by the command:
+        // a retry carries a fresh coordinate (or a fuller schedule) and is the
+        // same command all the same. Compare it against the recorded answer.
+        if let (
+            EventKind::CorporateAction {
+                action:
+                    CorporateAction::PartialRedemption {
+                        basis_allocation, ..
+                    },
+            },
+            EventKind::CorporateAction {
+                action:
+                    CorporateAction::PartialRedemption {
+                        basis_allocation: existing_allocation,
+                        ..
+                    },
+            },
+        ) = (&mut normalized.kind, &existing.kind)
+        {
+            *basis_allocation = existing_allocation.clone();
+        }
+        normalized == existing
+    }
+
     /// Total monetary effect of all legs in the specified currency.
     pub fn cash_effect(&self, currency: CurrencyCode) -> Result<Money, MoneyError> {
         let amounts: Vec<Money> = self

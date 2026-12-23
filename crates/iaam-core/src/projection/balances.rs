@@ -14,7 +14,9 @@ use time::Date;
 use crate::event::Event;
 use crate::event::corporate_action::{CorporateAction, SplitRatio};
 use crate::event::kind::EventKind;
+use crate::event::leg::LegKind;
 use crate::ids::{AccountId, EventId, InstrumentId, SourceId};
+use crate::instrument::InstrumentKind;
 use crate::money::{CurrencyCode, Money, PostedMinor, Quantity};
 use crate::numeric::NumericError;
 
@@ -47,10 +49,59 @@ pub enum BalanceError {
     Numeric(#[from] NumericError),
 }
 
+/// Why an account's cash balance in a currency could not be projected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CashFailure {
+    /// A bond trade did not report accrued coupon interest, so substituting zero
+    /// would invent a cash movement.
+    AccruedInterestUnknown,
+}
+
+impl CashFailure {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::AccruedInterestUnknown => "accrued_interest_unknown",
+        }
+    }
+}
+
+/// First event that prevented reconstructing an account's cash in a currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnprojectedCash {
+    pub account: AccountId,
+    pub currency: CurrencyCode,
+    pub event: EventId,
+    pub instrument: InstrumentId,
+    pub reason: CashFailure,
+}
+
+/// Returns the bond instrument when a trade omits accrued interest for a confirmed bond.
+///
+/// Instruments whose kind is absent or not `InstrumentKind::Bond` return `None`
+/// so shares and untyped instruments are never refused.
+#[must_use]
+pub fn unprojected_bond_accrued_interest(
+    event: &Event,
+    instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
+) -> Option<InstrumentId> {
+    let EventKind::Trade {
+        instrument,
+        accrued_interest: None,
+        ..
+    } = event.kind
+    else {
+        return None;
+    };
+    (instrument_kinds.get(&instrument) == Some(&InstrumentKind::Bond)).then_some(instrument)
+}
+
 /// Cash and securities balances.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Balances {
     cash: BTreeMap<(AccountId, CurrencyCode), PostedMinor>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unprojected_cash: BTreeMap<(AccountId, CurrencyCode), UnprojectedCash>,
     positions: BTreeMap<PositionKey, Quantity>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     split_boundaries: BTreeMap<PositionKey, (Date, SourceId)>,
@@ -74,20 +125,53 @@ impl Balances {
         Self::default()
     }
 
-    /// Applies a single event. The body is extracted from the projection loop
-    /// so that the leg traversal order is visible and verifiable.
+    /// Applies a single event without instrument-kind context.
     pub fn apply(&mut self, event: &Event) -> Result<(), BalanceError> {
         self.apply_cash(event)?;
         self.apply_positions(event, |_| false)
     }
 
+    /// Applies a single event with known instrument kinds so bond trades with
+    /// absent accrued interest mark their `(account, currency)` cash unprojected.
+    pub fn apply_with_kinds(
+        &mut self,
+        event: &Event,
+        instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
+    ) -> Result<(), BalanceError> {
+        self.apply_cash_with_kinds(event, instrument_kinds)?;
+        self.apply_positions(event, |_| false)
+    }
+
     pub(crate) fn apply_cash(&mut self, event: &Event) -> Result<(), BalanceError> {
+        self.apply_cash_with_kinds(event, &BTreeMap::new())
+    }
+
+    pub(crate) fn apply_cash_with_kinds(
+        &mut self,
+        event: &Event,
+        instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
+    ) -> Result<(), BalanceError> {
+        let missing_bond_accrued = unprojected_bond_accrued_interest(event, instrument_kinds);
         for leg in &event.legs {
             if let Some(money) = leg.cash_effect() {
-                let slot = self
-                    .cash
-                    .entry((leg.account, money.currency()))
-                    .or_insert_with(|| PostedMinor::new(0));
+                let key = (leg.account, money.currency());
+                if leg.kind == LegKind::Cash
+                    && let Some(instrument) = missing_bond_accrued
+                {
+                    self.cash.remove(&key);
+                    self.unprojected_cash.entry(key).or_insert(UnprojectedCash {
+                        account: leg.account,
+                        currency: money.currency(),
+                        event: event.id,
+                        instrument,
+                        reason: CashFailure::AccruedInterestUnknown,
+                    });
+                    continue;
+                }
+                if self.unprojected_cash.contains_key(&key) {
+                    continue;
+                }
+                let slot = self.cash.entry(key).or_insert_with(|| PostedMinor::new(0));
                 *slot = slot
                     .checked_add(money.amount())
                     .ok_or(BalanceError::CashOverflow {
@@ -249,10 +333,14 @@ impl Balances {
         })
     }
 
-    /// Account balance in the currency. `None` means “there were no movements”,
+    /// Account balance in the currency. `None` means “there were no movements”
+    /// or the balance is unprojected (see [`Self::unprojected_cash_for`]),
     /// not “zero”: the distinction is visible in the data completeness report (§10.7).
     #[must_use]
     pub fn cash(&self, account: AccountId, currency: CurrencyCode) -> Option<Money> {
+        if self.unprojected_cash.contains_key(&(account, currency)) {
+            return None;
+        }
         self.cash
             .get(&(account, currency))
             .map(|amount| Money::new(*amount, currency))
@@ -261,7 +349,29 @@ impl Balances {
     pub fn iter_cash(&self) -> impl Iterator<Item = (AccountId, Money)> {
         self.cash
             .iter()
+            .filter(|(key, _)| !self.unprojected_cash.contains_key(*key))
             .map(|((account, currency), amount)| (*account, Money::new(*amount, *currency)))
+    }
+
+    /// Account-and-currency cash pairs whose balance could not be reconstructed.
+    pub fn unprojected_cash(&self) -> impl Iterator<Item = &UnprojectedCash> {
+        self.unprojected_cash.values()
+    }
+
+    /// First failure preventing cash reconstruction for an account and currency.
+    #[must_use]
+    pub fn unprojected_cash_for(
+        &self,
+        account: AccountId,
+        currency: CurrencyCode,
+    ) -> Option<&UnprojectedCash> {
+        self.unprojected_cash.get(&(account, currency))
+    }
+
+    /// Whether cash for an account and currency is excluded from trusted balances.
+    #[must_use]
+    pub fn is_cash_unprojected(&self, account: AccountId, currency: CurrencyCode) -> bool {
+        self.unprojected_cash.contains_key(&(account, currency))
     }
 
     /// The quantity held under one key, account and instrument.
@@ -476,5 +586,114 @@ mod tests {
         balances.apply(&cash_event(account, rub(-5_000))).unwrap();
         assert_eq!(balances.cash(account, CurrencyCode::Rub), Some(rub(0)));
         assert_eq!(balances.negative_cash().count(), 0);
+    }
+
+    fn trade_event(
+        account: AccountId,
+        instrument: InstrumentId,
+        accrued_interest: Option<Money>,
+    ) -> Event {
+        let gross = rub(10_000);
+        let settlement = rub(10_000 + accrued_interest.map_or(0, |value| value.amount().raw()));
+        crate::event::test_support::event_with(
+            account,
+            date!(2025 - 01 - 01),
+            1,
+            EventKind::Trade {
+                side: crate::event::kind::TradeSide::Buy,
+                instrument,
+                quantity: Quantity(crate::numeric::decimal::Dec::new(1.into())),
+                gross,
+                fee: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+                accrued_interest,
+            },
+            vec![
+                Leg::cash(account, rub(-settlement.amount().raw())),
+                Leg {
+                    kind: LegKind::SecurityQuantity,
+                    account,
+                    custody: None,
+                    instrument: Some(instrument),
+                    money: None,
+                    quantity: Some(Quantity(crate::numeric::decimal::Dec::new(1.into()))),
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn bond_trade_without_accrued_interest_marks_only_its_account_currency_unprojected() {
+        let affected = AccountId::new_random();
+        let unaffected = AccountId::new_random();
+        let bond = InstrumentId::new_random();
+        let share = InstrumentId::new_random();
+        let untyped = InstrumentId::new_random();
+        let kinds = BTreeMap::from([(bond, InstrumentKind::Bond), (share, InstrumentKind::Share)]);
+        let usd = Money::new(PostedMinor::new(500), CurrencyCode::Usd);
+        let first_bad = trade_event(affected, bond, None);
+        let second_bad = trade_event(affected, bond, None);
+
+        let mut balances = Balances::new();
+        balances
+            .apply_with_kinds(&cash_event(affected, rub(50_000)), &kinds)
+            .unwrap();
+        balances
+            .apply_with_kinds(&cash_event(affected, usd), &kinds)
+            .unwrap();
+        balances
+            .apply_with_kinds(&cash_event(unaffected, rub(7_000)), &kinds)
+            .unwrap();
+        balances.apply_with_kinds(&first_bad, &kinds).unwrap();
+        balances.apply_with_kinds(&second_bad, &kinds).unwrap();
+        // Later cash movements on the poisoned pair stay excluded.
+        balances
+            .apply_with_kinds(&cash_event(affected, rub(1_000)), &kinds)
+            .unwrap();
+        // Shares and untyped instruments without accrued interest stay trusted.
+        balances
+            .apply_with_kinds(&trade_event(unaffected, share, None), &kinds)
+            .unwrap();
+        balances
+            .apply_with_kinds(&trade_event(unaffected, untyped, None), &kinds)
+            .unwrap();
+        // Explicit zero accrued interest on a bond stays trusted.
+        let bond_zero = AccountId::new_random();
+        balances
+            .apply_with_kinds(&cash_event(bond_zero, rub(20_000)), &kinds)
+            .unwrap();
+        balances
+            .apply_with_kinds(&trade_event(bond_zero, bond, Some(rub(0))), &kinds)
+            .unwrap();
+
+        assert_eq!(balances.cash(affected, CurrencyCode::Rub), None);
+        assert!(balances.is_cash_unprojected(affected, CurrencyCode::Rub));
+        let failure = balances
+            .unprojected_cash_for(affected, CurrencyCode::Rub)
+            .expect("unprojected cash entry");
+        assert_eq!(failure.event, first_bad.id);
+        assert_eq!(failure.instrument, bond);
+        assert_eq!(failure.reason, CashFailure::AccruedInterestUnknown);
+        assert_eq!(balances.unprojected_cash().count(), 1);
+        assert!(
+            !balances.iter_cash().any(
+                |(account, money)| account == affected && money.currency() == CurrencyCode::Rub
+            )
+        );
+        assert!(
+            !balances.negative_cash().any(
+                |(account, money)| account == affected && money.currency() == CurrencyCode::Rub
+            )
+        );
+        assert_eq!(balances.cash(affected, CurrencyCode::Usd), Some(usd));
+        assert_eq!(
+            balances.cash(unaffected, CurrencyCode::Rub),
+            Some(rub(-13_000))
+        );
+        assert_eq!(
+            balances.cash(bond_zero, CurrencyCode::Rub),
+            Some(rub(10_000))
+        );
     }
 }

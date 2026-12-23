@@ -368,3 +368,16 @@ fn a_hash_that_names_nothing_is_an_absence_rather_than_a_failure() {
             .is_none()
     );
 }
+
+#[test]
+fn insert_document_within_refuses_to_run_outside_a_transaction() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let uploaded = upload(OwnerId::new_random(), "9");
+
+    assert!(matches!(
+        store.insert_document_within(&uploaded),
+        Err(iaam_store::StoreError::NoTransaction {
+            method: "insert_document_within"
+        })
+    ));
+}

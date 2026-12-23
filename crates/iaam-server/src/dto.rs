@@ -2013,7 +2013,7 @@ fn describe(reason: &NotComputable) -> String {
             "no executable exit for realising accrued interest".to_owned()
         }
         NotComputable::PrincipalUnknown => {
-            "face value for converting the quotation is unknown".into()
+            "future indexed face value to maturity is unknown".into()
         }
         NotComputable::NonPositiveDuration {
             coordinate,

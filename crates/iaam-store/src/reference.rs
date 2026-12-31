@@ -990,6 +990,36 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Resolve a unique instrument recorded under a broker descriptor handle in
+    /// `instrument_broker_blocks` (for example `tinkoff:uid:<uuid>`).
+    ///
+    /// Returns `Ok(None)` when absent or ambiguous (more than one instrument).
+    pub fn find_instrument_by_broker_handle(
+        &self,
+        handle: &str,
+    ) -> Result<Option<InstrumentId>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT instrument FROM instrument_broker_blocks WHERE handle = ?1")
+            .map_err(StoreError::from)?;
+        let rows = stmt
+            .query_map([handle], |row| row.get::<_, String>(0))
+            .map_err(StoreError::from)?;
+        let mut found = None;
+        for row in rows {
+            let raw = row.map_err(StoreError::from)?;
+            if found.is_some() {
+                return Ok(None);
+            }
+            let id = uuid::Uuid::parse_str(&raw).map_err(|_| StoreError::NotFound {
+                what: "instrument",
+                id: raw,
+            })?;
+            found = Some(InstrumentId(id));
+        }
+        Ok(found)
+    }
+
     /// Creating or updating a custody place.
     ///
     /// The `WHERE custody_places.owner = excluded.owner` condition

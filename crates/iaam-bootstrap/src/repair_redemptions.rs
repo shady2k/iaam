@@ -133,11 +133,33 @@ fn confirmed_kind(
     }
 }
 
+fn broker_handle(kind: &str, raw: &str) -> String {
+    let normalized =
+        uuid::Uuid::parse_str(raw).map_or_else(|_| raw.to_owned(), |id| id.to_string());
+    format!("tinkoff:{kind}:{normalized}")
+}
+
 fn resolve_operation_instrument(
     store: &SqliteStore,
     op: &ChannelOperation,
     on: Date,
 ) -> Option<InstrumentId> {
+    if let Some(uid) = op.instrument_uid.as_deref().filter(|s| !s.is_empty())
+        && let Ok(Some(id)) = store.find_instrument_by_broker_handle(&broker_handle("uid", uid))
+    {
+        return Some(id);
+    }
+    if let Some(figi) = op.figi.as_deref().filter(|s| !s.is_empty())
+        && let Ok(Some(id)) = store.find_instrument_by_broker_handle(&broker_handle("figi", figi))
+    {
+        return Some(id);
+    }
+    if let Some(pos) = op.position_uid.as_deref().filter(|s| !s.is_empty())
+        && let Ok(Some(id)) =
+            store.find_instrument_by_broker_handle(&broker_handle("position_uid", pos))
+    {
+        return Some(id);
+    }
     if let Some(uid) = op.instrument_uid.as_deref().filter(|s| !s.is_empty())
         && let Ok(id) = store.resolve_instrument(AliasNamespace::BrokerCode, uid, on)
     {
@@ -536,5 +558,150 @@ mod tests {
         .await;
 
         assert_eq!(result, Err(RepairError::Fetch));
+    }
+
+    #[tokio::test]
+    async fn resolves_tinvest_json_through_isin_only_catalogue_and_matches_unit_redemption() {
+        use iaam_core::dates::{EffectiveOrder, EventDates, SettledDate};
+        use iaam_core::event::leg::Leg;
+        use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
+        use iaam_core::event::{Confidence, Event, Relation};
+        use iaam_core::ids::{CustodyId, EventId, SourceId};
+        use iaam_core::instrument::{CurrencyRoles, InstrumentKind};
+        use iaam_core::money::{CurrencyCode, PostedMinor, Quantity};
+        use iaam_store::reference::InstrumentRecord;
+
+        let (dir, db_path) = temp_db("isin-only");
+        let owner = OwnerId::new_random();
+        let account = AccountId::new_random();
+        let source = SourceId::new_random();
+        let custody = CustodyId::new_random();
+        let instrument_id = InstrumentId::new_random();
+        let uid = Uuid::new_v4().to_string();
+        let day = date!(2026 - 08 - 10);
+
+        let mut store = SqliteStore::open(&db_path).expect("open db");
+        // Register instrument through the standard ISIN-only catalogue path
+        // plus `instrument_broker_blocks`, with NO BrokerCode or Figi alias.
+        store
+            .register_instrument_with_isin(
+                &InstrumentRecord {
+                    id: instrument_id,
+                    kind: Some(InstrumentKind::Bond),
+                    symbol: "RU000A10TEST".to_owned(),
+                    title: "Invented Fund".to_owned(),
+                    currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                    lineage: None,
+                    metadata: None,
+                    blocked_tca_flag: false,
+                },
+                "RU000A10TEST",
+                source,
+                day,
+            )
+            .expect("register instrument with isin");
+        store
+            .update_blocked_tca_flag(instrument_id, &broker_handle("uid", &uid), false)
+            .expect("record broker handle");
+
+        let dictionary = tinkoff_dictionary().expect("dictionary");
+        let page_json = serde_json::json!({
+            "hasNext": false,
+            "nextCursor": "",
+            "items": [{
+                "cursor": "c-1",
+                "brokerAccountId": "acc-1",
+                "id": "op-unit-json",
+                "parentOperationId": "",
+                "currency": "rub",
+                "payment": { "currency": "rub", "units": "1000", "nano": 0 },
+                "price": { "currency": "rub", "units": "1000", "nano": 0 },
+                "state": "OPERATION_STATE_EXECUTED",
+                "quantity": "1",
+                "quantityRest": "0",
+                "figi": "BBG000TEST01",
+                "instrumentUid": uid,
+                "positionUid": "",
+                "date": "2026-08-11T09:00:00Z",
+                "type": "OPERATION_TYPE_BOND_REPAYMENT_FULL",
+                "tradesInfo": { "trades": [] }
+            }]
+        })
+        .to_string();
+
+        let confirmed = fetch_confirmed_with(
+            account,
+            "acc-1",
+            day,
+            date!(2026 - 08 - 11),
+            MAX_PAGES_PER_ACCOUNT,
+            &dictionary,
+            |op, on| resolve_operation_instrument(&store, op, on),
+            |_request| {
+                let body = page_json.clone();
+                async move { Ok(body) }
+            },
+        )
+        .await
+        .expect("fetch confirmed from json");
+
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].instrument, Some(instrument_id));
+        assert_eq!(confirmed[0].kind, Some(ConfirmedKind::Redemption));
+
+        let compensation = Money::new(PostedMinor::new(100_000), CurrencyCode::Rub);
+        let event = Event {
+            id: EventId::new_random(),
+            owner,
+            account,
+            kind: EventKind::CorporateAction {
+                action: CorporateAction::UnitRedemption {
+                    instrument: instrument_id,
+                    custody: Some(custody),
+                    quantity: Quantity(iaam_core::numeric::decimal::Dec::new(1.into())),
+                    principal_returned_per_unit: iaam_core::money::ReturnedPrincipal::PerUnit(
+                        iaam_core::money::PerUnitAmount::new(
+                            iaam_core::numeric::decimal::Dec::new(1000.into()),
+                            CurrencyCode::Rub,
+                        ),
+                    ),
+                    compensation,
+                    effective_date: day,
+                    record_date: None,
+                    grounds: None,
+                },
+            },
+            dates: EventDates {
+                settled: Some(SettledDate(day)),
+                ..EventDates::empty()
+            },
+            order: EffectiveOrder::new(day, 1),
+            legs: vec![
+                Leg::security(
+                    account,
+                    custody,
+                    instrument_id,
+                    Quantity(iaam_core::numeric::decimal::Dec::new((-1).into())),
+                ),
+                Leg::cash(account, compensation),
+            ],
+            provenance: Provenance::new(
+                source,
+                RawHash::parse(&"a".repeat(64)).expect("hash"),
+                ParserVersion("tinkoff-api/7".to_owned()),
+            )
+            .with_source_operation_id("op-unit-json"),
+            relation: Relation::None,
+            confidence: Confidence::Known,
+            idempotency_key: Some("tinkoff/op-unit-json".to_owned()),
+        };
+
+        let report = preview_redemption_repair(&[event], &confirmed).expect("preview");
+        assert_eq!(report.candidates, 1);
+        assert_eq!(report.matched, 1);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.skipped.payload_mismatch, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

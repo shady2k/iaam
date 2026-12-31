@@ -883,3 +883,93 @@ async fn skips_payload_mismatch_for_changed_amount_kind_or_instrument() {
     let check = SqliteStore::open_read_only(&db.path).expect("ro check");
     assert_eq!(check.load_events(owner).expect("load").len(), 4);
 }
+
+#[tokio::test]
+async fn bond_redemption_matches_unit_redemption_and_partial_mismatch_stays_skipped() {
+    let db = TempDb::new("unit-redemption-kind");
+    let mut store = SqliteStore::open(&db.path).expect("open store");
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let source = SourceId::new_random();
+    let instrument = InstrumentId::new_random();
+    let custody = CustodyId::new_random();
+    seed_fixture(&store, owner, account, instrument, custody);
+
+    let compensation = Money::new(PostedMinor::new(100_000), CurrencyCode::Rub);
+    let make_unit = |day: Date, op_id: &str| Event {
+        id: EventId::new_random(),
+        owner,
+        account,
+        kind: EventKind::CorporateAction {
+            action: CorporateAction::UnitRedemption {
+                instrument,
+                custody: Some(custody),
+                quantity: Quantity(Dec::new(Decimal::from(1))),
+                principal_returned_per_unit: iaam_core::money::ReturnedPrincipal::PerUnit(
+                    PerUnitAmount::new(Dec::new(Decimal::from(1000)), CurrencyCode::Rub),
+                ),
+                compensation,
+                effective_date: day,
+                record_date: None,
+                grounds: None,
+            },
+        },
+        dates: EventDates {
+            settled: Some(SettledDate(day)),
+            ..EventDates::empty()
+        },
+        order: EffectiveOrder::new(day, 1),
+        legs: vec![
+            Leg::security(
+                account,
+                custody,
+                instrument,
+                Quantity(Dec::new(Decimal::from(-1))),
+            ),
+            Leg::principal(account, instrument, compensation),
+        ],
+        provenance: Provenance::new(source, hash('e'), ParserVersion("tinkoff-api/7".to_owned()))
+            .with_source_operation_id(op_id),
+        relation: Relation::None,
+        confidence: Confidence::Known,
+        idempotency_key: Some(format!("tinkoff/{op_id}")),
+    };
+
+    let matched_unit = make_unit(date!(2026 - 07 - 01), "op-unit-full");
+    let skipped_unit = make_unit(date!(2026 - 07 - 02), "op-unit-partial");
+    store
+        .append_event(&matched_unit, IdentityScope::Account)
+        .expect("seed matched unit");
+    store
+        .append_event(&skipped_unit, IdentityScope::Account)
+        .expect("seed skipped unit");
+
+    let confirmed = vec![
+        ConfirmedRedemption {
+            account,
+            source_operation_id: "op-unit-full".to_owned(),
+            cash_posted: date!(2026 - 07 - 02),
+            kind: Some(ConfirmedKind::Redemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
+        },
+        ConfirmedRedemption {
+            account,
+            source_operation_id: "op-unit-partial".to_owned(),
+            cash_posted: date!(2026 - 07 - 03),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
+        },
+    ];
+
+    let adapter = SqliteAdapter::new(store);
+    let report = run_redemption_repair(&adapter, owner, confirmed, true)
+        .await
+        .expect("repair");
+    assert_eq!(report.candidates, 2);
+    assert_eq!(report.matched, 1);
+    assert_eq!(report.planned, 1);
+    assert_eq!(report.written, 1);
+    assert_eq!(report.skipped.payload_mismatch, 1);
+}

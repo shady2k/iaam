@@ -159,8 +159,23 @@ fn redemption_payload(event: &Event) -> Option<HistoricalRedemption> {
     }
 }
 
+fn kind_matches(historical: ConfirmedKind, confirmed: ConfirmedKind) -> bool {
+    matches!(
+        (historical, confirmed),
+        (
+            ConfirmedKind::PartialRedemption,
+            ConfirmedKind::PartialRedemption
+        ) | (
+            ConfirmedKind::Redemption | ConfirmedKind::UnitRedemption,
+            ConfirmedKind::Redemption
+        ) | (ConfirmedKind::UnitRedemption, ConfirmedKind::UnitRedemption)
+    )
+}
+
 fn payload_matches(historical: HistoricalRedemption, confirmed: &ConfirmedPayload) -> bool {
-    confirmed.kind == Some(historical.kind)
+    confirmed
+        .kind
+        .is_some_and(|kind| kind_matches(historical.kind, kind))
         && confirmed.instrument == Some(historical.instrument)
         && confirmed.amount == Some(historical.compensation)
 }

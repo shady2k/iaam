@@ -86,6 +86,15 @@ pub struct BondSchedule {
     /// of truth would silently diverge from the first.
     #[serde(default)]
     pub initial_principal: Option<PerUnitAmount>,
+    /// Current indexed face value per security as of the report date, for
+    /// inflation-linked issues (`FACEVALUE_TYPE = 'Индексированный'`).
+    ///
+    /// When present, share-based calculations (`remaining_principal`,
+    /// `CashflowProjection`, `resolve_basis_allocation`) use this as their
+    /// principal base instead of `initial_principal`, while `initial_principal`
+    /// retains the unindexed original face value reported by the source.
+    #[serde(default)]
+    pub indexed_principal: Option<PerUnitAmount>,
     #[serde(default)]
     pub offer_windows: Vec<offer::OfferWindowTerms>,
     #[serde(default)]
@@ -94,6 +103,18 @@ pub struct BondSchedule {
     pub default_flags: Option<DefaultFlags>,
     #[serde(default)]
     pub currency_roles: Option<CurrencyRoles>,
+}
+
+impl BondSchedule {
+    /// Principal base used for share-based calculations: the indexed face value
+    /// when the issue is inflation-linked, otherwise `initial_principal`.
+    #[must_use]
+    pub const fn principal_base(&self) -> Option<PerUnitAmount> {
+        match self.indexed_principal {
+            Some(indexed) => Some(indexed),
+            None => self.initial_principal,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -138,6 +159,7 @@ mod tests {
             periods: Vec::new(),
             principal_returns: Vec::new(),
             initial_principal: None,
+            indexed_principal: None,
             offer_windows: vec![offer::OfferWindowTerms {
                 window,
                 right: offer::OfferRight::HolderPut,

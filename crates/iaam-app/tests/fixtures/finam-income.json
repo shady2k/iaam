@@ -1,0 +1,38 @@
+{
+  "transactions": [
+    {
+      "id": "invented-income-coupon",
+      "timestamp": "2025-06-10T10:00:00Z",
+      "category": "INCOME",
+      "symbol": "FIXT@MISX",
+      "change": {"currencyCode": "RUB", "units": "17", "nanos": 250000000},
+      "transactionCategory": "ACCRUALS",
+      "transactionName": "Купонный доход"
+    },
+    {
+      "id": "invented-income-dividend",
+      "timestamp": "2025-06-11T10:00:00Z",
+      "category": "INCOME",
+      "symbol": "FIXT@MISX",
+      "change": {"currencyCode": "RUB", "units": "17", "nanos": 250000000},
+      "transactionCategory": "ACCRUALS",
+      "transactionName": "Дивиденды"
+    },
+    {
+      "id": "invented-income-lending",
+      "timestamp": "2025-06-12T10:00:00Z",
+      "category": "INCOME",
+      "change": {"currencyCode": "RUB", "units": "23", "nanos": 0},
+      "transactionCategory": "ACCRUALS",
+      "transactionName": "Доход по предоставлениям займа"
+    },
+    {
+      "id": "invented-income-unknown",
+      "timestamp": "2025-06-13T10:00:00Z",
+      "category": "INCOME",
+      "change": {"currencyCode": "RUB", "units": "5", "nanos": 0},
+      "transactionCategory": "ACCRUALS",
+      "transactionName": "Invented income"
+    }
+  ]
+}

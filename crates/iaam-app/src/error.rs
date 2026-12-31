@@ -130,6 +130,10 @@ pub enum AppError {
     /// and it is their sum that does not fit.
     #[error("import batch not totalled: {0}")]
     BatchTotal(#[source] MoneyError),
+    /// The contribution report did not fold: adding or negating money
+    /// overflowed a decimal. Our defect, not the caller's.
+    #[error("contribution report not built: {0}")]
+    Contribution(#[source] MoneyError),
     /// An outside source — a broker, a market source — failed transiently
     /// and went on failing through the gateway's retries, or the call ran out
     /// of its deadline. Separate from `Store`, because our store is fine: the
@@ -210,6 +214,10 @@ pub enum AppError {
         series: String,
         retry_after: std::time::Duration,
     },
+    /// A request repeated an `Idempotency-Key` on the same route with a
+    /// different canonical request body (ADR 0042 point 4).
+    #[error("the Idempotency-Key was already used on {route} with a different request body")]
+    IdempotencyKeyReused { route: String },
 }
 
 /// A rejected request field, and everything the server can say about it.
@@ -398,6 +406,7 @@ impl AppError {
             Self::AssetSnapshot(_) => "asset_snapshot_not_built",
             Self::BrokerSnapshot(_) => "broker_snapshot_not_built",
             Self::BatchTotal(_) => "batch_not_totalled",
+            Self::Contribution(_) => "contribution_report_not_built",
             Self::Perimeter(_) => "perimeter_assessment_failed",
             Self::Correction(_) => "corrections_do_not_resolve",
             Self::NotConfigured { .. } => "not_configured",
@@ -410,6 +419,7 @@ impl AppError {
             Self::BrokerAccountUnseen { .. } => "broker_account_unseen",
             Self::BrokerAccountAmbiguous { .. } => "broker_account_ambiguous",
             Self::SyncInProgress { .. } => "sync_in_progress",
+            Self::IdempotencyKeyReused { .. } => "idempotency_key_reused",
         }
     }
 }
@@ -585,6 +595,13 @@ mod tests {
             }
             .code(),
             "already_exists"
+        );
+        assert_eq!(
+            AppError::IdempotencyKeyReused {
+                route: "POST /v1/accounts".into(),
+            }
+            .code(),
+            "idempotency_key_reused"
         );
     }
 }

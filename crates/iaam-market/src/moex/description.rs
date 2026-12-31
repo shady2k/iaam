@@ -101,6 +101,17 @@ pub fn parse_description(
         })?)),
         None => Knowledge::Unknown,
     };
+    let current_face_value =
+        match fields.get("FACEVALUE") {
+            Some(text) => Knowledge::Known(Dec::new(text.parse::<Decimal>().map_err(|_| {
+                MarketError::Malformed(format!("FACEVALUE is not a number: {text}"))
+            })?)),
+            None => Knowledge::Unknown,
+        };
+    let face_value_type = fields
+        .get("FACEVALUE_TYPE")
+        .cloned()
+        .map_or(Knowledge::Unknown, Knowledge::Known);
     let coupon_periods_per_year = match fields.get("COUPONFREQUENCY") {
         Some(text) => Knowledge::Known(text.parse::<u32>().map_err(|_| {
             MarketError::Malformed(format!("COUPONFREQUENCY is not an integer: {text}"))
@@ -116,6 +127,8 @@ pub fn parse_description(
         effective_from: Knowledge::Unknown,
         maturity_date,
         initial_face_value,
+        current_face_value,
+        face_value_type,
         face_currency_code: fields
             .get("FACEUNIT")
             .cloned()
@@ -187,5 +200,42 @@ mod tests {
         let terms = parsed();
         assert!(!terms.default_flags.declared);
         assert!(!terms.default_flags.technical);
+    }
+
+    #[test]
+    fn indexed_face_value_and_type_are_parsed_from_description() {
+        const INDEXED_DESC: &str = r#"{
+          "description": {
+            "columns": ["name", "title", "value"],
+            "data": [
+              ["MATDATE", "Дата погашения", "2028-02-02"],
+              ["INITIALFACEVALUE", "Первоначальная номинальная стоимость", "1000"],
+              ["FACEVALUE", "Номинальная стоимость", "1784.9"],
+              ["FACEVALUE_TYPE", "Тип номинала", "Индексированный"],
+              ["FACEUNIT", "Валюта номинала", "SUR"],
+              ["COUPONFREQUENCY", "Периодичность", "2"],
+              ["HASDEFAULT", "Дефолт", "0"],
+              ["HASTECHNICALDEFAULT", "Техдефолт", "0"]
+            ]
+          }
+        }"#;
+        let terms = parse_description(
+            INDEXED_DESC.as_bytes(),
+            InstrumentId::new_random(),
+            ObservedAt(datetime!(2026-12-19 12:00:00 UTC)),
+        )
+        .expect("indexed description parsed");
+        assert_eq!(
+            terms.initial_face_value,
+            Knowledge::Known(Dec::new(Decimal::from(1000)))
+        );
+        assert_eq!(
+            terms.current_face_value,
+            Knowledge::Known(Dec::new(Decimal::from_str_exact("1784.9").unwrap()))
+        );
+        assert_eq!(
+            terms.face_value_type,
+            Knowledge::Known("Индексированный".to_owned())
+        );
     }
 }

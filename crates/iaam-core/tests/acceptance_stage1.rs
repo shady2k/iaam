@@ -177,6 +177,7 @@ fn single_account_answers_the_three_questions_of_stage_one() {
         contour: &contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
 
     let projection = project(&events, &ctx).expect("projection builds successfully");

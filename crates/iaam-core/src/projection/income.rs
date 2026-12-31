@@ -89,6 +89,13 @@ impl IncomeLedger {
         self.entries.get(key).and_then(|entry| entry.gap)
     }
 
+    /// Keys carrying an unverifiable income gap, in key order.
+    pub fn gapped(&self) -> impl Iterator<Item = (&LotKey, IncomeGap)> {
+        self.entries
+            .iter()
+            .filter_map(|(key, entry)| entry.gap.map(|gap| (key, gap)))
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -1286,5 +1293,61 @@ mod tests {
         };
         assert!(ledger.postings(&key).is_empty());
         assert_eq!(ledger.gap(&key), Some(IncomeGap::PaymentDateUnknown));
+    }
+
+    #[test]
+    fn gapped_yields_only_keys_with_a_gap_in_key_order() {
+        let account = AccountId::new_random();
+        let dated_instrument = InstrumentId::new_random();
+        let unknown_date_instrument = InstrumentId::new_random();
+        let unknown_kind_instrument = InstrumentId::new_random();
+        let mut ledger = IncomeLedger::default();
+
+        assert!(ledger.gapped().next().is_none());
+
+        ledger
+            .apply(&coupon(
+                account,
+                dated_instrument,
+                date!(2026 - 03 - 18),
+                500,
+            ))
+            .expect("dated coupon accepted");
+        ledger
+            .apply(&coupon_without_payment_date(
+                account,
+                unknown_date_instrument,
+                500,
+            ))
+            .expect("undated coupon accepted");
+        ledger
+            .apply(&income_of_unknown_kind(
+                account,
+                unknown_kind_instrument,
+                date!(2026 - 03 - 19),
+                700,
+            ))
+            .expect("unknown-kind income accepted");
+
+        let mut expected = vec![
+            (
+                LotKey {
+                    account,
+                    instrument: unknown_date_instrument,
+                },
+                IncomeGap::PaymentDateUnknown,
+            ),
+            (
+                LotKey {
+                    account,
+                    instrument: unknown_kind_instrument,
+                },
+                IncomeGap::IncomeKindUnknown,
+            ),
+        ];
+        expected.sort_by_key(|(key, _)| *key);
+
+        let actual: Vec<_> = ledger.gapped().map(|(key, gap)| (*key, gap)).collect();
+        assert_eq!(actual, expected);
     }
 }

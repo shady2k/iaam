@@ -32,6 +32,7 @@ pub mod fault;
 pub mod import_session;
 pub mod journal;
 pub mod reference;
+pub mod request_receipts;
 pub mod rules;
 pub mod schedule;
 pub mod schema;

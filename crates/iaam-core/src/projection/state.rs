@@ -18,8 +18,9 @@ use super::balances::Balances;
 use super::flows::FlowLog;
 use super::income::IncomeLedger;
 use super::lots::LotBook;
-use crate::event::{Confidence, Event};
-use crate::ids::AccountId;
+use crate::event::{Confidence, Event, kind::EventKind};
+use crate::ids::{AccountId, InstrumentId};
+use crate::instrument::InstrumentKind;
 use crate::valuation::PriceBoard;
 
 /// State fingerprint: SHA-256 over an ordered traversal.
@@ -270,13 +271,29 @@ impl LedgerState {
 /// tradeoff: silently calculating from a stale snapshot is worse than recalculating.
 #[must_use]
 pub fn prefix_digest(events: &[&Event]) -> StateHash {
+    prefix_digest_with_kinds(events, &BTreeMap::new())
+}
+
+/// Fingerprint of the journal prefix together with the bond classification of
+/// trades in that prefix whose accrued interest is absent.
+///
+/// The projection depends on `instrument_kinds` for `EventKind::Trade` rows
+/// with `accrued_interest: None`: reclassifying such an instrument to or from
+/// `InstrumentKind::Bond` changes whether its cash pair is unprojected and must
+/// invalidate an otherwise matching snapshot prefix.
+#[must_use]
+pub fn prefix_digest_with_kinds(
+    events: &[&Event],
+    instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
+) -> StateHash {
     let mut hasher = Sha256::new();
-    hasher.update(b"iaam/journal-prefix/v3");
+    hasher.update(b"iaam/journal-prefix/v4");
     hasher.update(
         u64::try_from(events.len())
             .unwrap_or(u64::MAX)
             .to_be_bytes(),
     );
+    let mut missing_accrued_instruments = BTreeSet::new();
     for event in events {
         // The identity is fed separately even though the body contains it:
         // this ensures that coverage of key fields does not depend on what may eventually
@@ -289,6 +306,24 @@ pub fn prefix_digest(events: &[&Event]) -> StateHash {
             "event must be serializable: otherwise this is a type defect, not a data error",
         );
         hasher.update(&body);
+        if let EventKind::Trade {
+            instrument,
+            accrued_interest: None,
+            ..
+        } = event.kind
+        {
+            missing_accrued_instruments.insert(instrument);
+        }
+    }
+    hasher.update(
+        u64::try_from(missing_accrued_instruments.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    for instrument in missing_accrued_instruments {
+        hasher.update(instrument.inner().as_bytes());
+        let is_bond = instrument_kinds.get(&instrument) == Some(&InstrumentKind::Bond);
+        hasher.update([u8::from(is_bond)]);
     }
     StateHash(hasher.finalize().into())
 }

@@ -239,6 +239,7 @@ mod projection_properties {
                 contour: &contour,
                 rules: &rules,
                 lot_rule: LotRuleVersion(1),
+                            instrument_kinds: &std::collections::BTreeMap::new(),
             };
 
             let events: Vec<Event> = amounts
@@ -275,6 +276,7 @@ mod projection_properties {
                 contour: &contour,
                 rules: &rules,
                 lot_rule: LotRuleVersion(1),
+                            instrument_kinds: &std::collections::BTreeMap::new(),
             };
 
             let original = deposit(account, 1, minor);

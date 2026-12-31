@@ -612,6 +612,55 @@ fn accrued_interest_is_invisible_before_its_knowledge_coordinate() {
             .map(|row| row.per_unit),
         Some("15.17".to_owned())
     );
+
+    let run2 = store
+        .begin_run(
+            series("SU26238RMFS4:TQOB:3"),
+            date!(2026 - 08 - 24),
+            date!(2026 - 08 - 24),
+            lease(),
+        )
+        .unwrap();
+    store
+        .record_accrued_interest(
+            &run2,
+            &"d".repeat(64),
+            &[AccruedInterestRow {
+                instrument_id: instrument.inner().to_string(),
+                board: "TQOB".to_owned(),
+                session: 3,
+                trade_date: "2026-08-24".to_owned(),
+                observed_at: "2026-08-27T13:00:00Z".to_owned(),
+                per_unit: "15.95".to_owned(),
+                currency: "RUB".to_owned(),
+            }],
+        )
+        .unwrap();
+    store
+        .finish_run(&run2, RunOutcome::Succeeded, None)
+        .unwrap();
+
+    let rows = store
+        .accrued_interest_for_instrument_between(
+            &instrument.inner().to_string(),
+            iaam_store::market::MarketWindow {
+                from: "2026-08-19",
+                to: "2026-08-24",
+                knowledge_as_of: "2026-08-27T13:00:00Z",
+            },
+        )
+        .unwrap();
+    let pairs: Vec<_> = rows
+        .into_iter()
+        .map(|row| (row.trade_date, row.per_unit))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("2026-08-20".to_owned(), "15.17".to_owned()),
+            ("2026-08-24".to_owned(), "15.95".to_owned()),
+        ]
+    );
 }
 
 #[test]

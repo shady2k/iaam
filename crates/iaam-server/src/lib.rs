@@ -198,6 +198,7 @@ pub fn build(state: ServerState) -> Result<(Router, utoipa::openapi::OpenApi), B
             routes::returns_report_with_rates
         ))
         .routes(routes!(routes::flow_report))
+        .routes(routes!(routes::contributions_report))
         .routes(routes!(routes::balances_report))
         .routes(routes!(routes::balances_report_series))
         .routes(routes!(routes::asset_snapshot_report))

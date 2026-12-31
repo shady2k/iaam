@@ -1070,3 +1070,24 @@ fn a_transfer_widens_the_coverage_it_reaches_beyond() {
     assert_eq!(arrived.first_effective_date, Some(date!(2026 - 02 - 01)));
     assert_eq!(arrived.last_effective_date, Some(day));
 }
+
+#[test]
+fn event_recorded_at_returns_only_requested_owner_stamps() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let ctx = Ctx::new();
+    let other = Ctx::new();
+    insert_account(&store, &ctx);
+    insert_account(&store, &other);
+    let mine = ctx.deposit(1, 100_000);
+    let theirs = other.deposit(1, 200_000);
+    store.append_event(&mine, IdentityScope::Source).unwrap();
+    store.append_event(&theirs, IdentityScope::Source).unwrap();
+
+    assert!(store.event_recorded_at(ctx.owner, &[]).unwrap().is_empty());
+    let stamps = store
+        .event_recorded_at(ctx.owner, &[mine.id, theirs.id])
+        .unwrap();
+    assert_eq!(stamps.len(), 1);
+    assert!(stamps.contains_key(&mine.id));
+    assert!(!stamps.contains_key(&theirs.id));
+}

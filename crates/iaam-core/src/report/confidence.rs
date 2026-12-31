@@ -72,6 +72,9 @@ pub enum CaveatKind {
     /// A cash figure accumulated from a start nothing asserts, so it is a
     /// running sum and not a balance.
     RunningCashSum,
+    /// A cash balance could not be reconstructed because a bond trade lacked
+    /// accrued coupon interest.
+    CashNotProjected,
     /// §11 refuses one account's period reports.
     PeriodReportsRefused,
     /// Cash movements the six flow quantities do not decompose.
@@ -116,6 +119,10 @@ pub enum CaveatKind {
     TerminalValueNotComputed,
     /// The rate of return could not be computed.
     ReturnNotComputed,
+    /// A movement on a covered broker account was left out of the
+    /// contribution figures because the journal does not say enough to place
+    /// it in either column.
+    UnresolvedContribution,
 }
 
 impl CaveatKind {
@@ -124,11 +131,12 @@ impl CaveatKind {
     /// Iterated by the guard that resolves [`Self::closed_by`] against the
     /// published contract: a table checked for the kinds someone remembered to
     /// list is a table with a hole in it exactly where the mistake is.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::AccountInNoScope,
         Self::AccountInAnotherScope,
         Self::AccountRuledOutside,
         Self::RunningCashSum,
+        Self::CashNotProjected,
         Self::PeriodReportsRefused,
         Self::UndecomposedMovements,
         Self::UnexplainedCashChange,
@@ -139,6 +147,7 @@ impl CaveatKind {
         Self::RetiredAccountNotEmpty,
         Self::TerminalValueNotComputed,
         Self::ReturnNotComputed,
+        Self::UnresolvedContribution,
     ];
 
     /// The machine-readable name carried to a caller.
@@ -149,6 +158,7 @@ impl CaveatKind {
             Self::AccountInAnotherScope => "account_in_another_scope",
             Self::AccountRuledOutside => "account_ruled_outside",
             Self::RunningCashSum => "running_cash_sum",
+            Self::CashNotProjected => "cash_not_projected",
             Self::PeriodReportsRefused => "period_reports_refused",
             Self::UndecomposedMovements => "undecomposed_movements",
             Self::UnexplainedCashChange => "unexplained_cash_change",
@@ -159,6 +169,7 @@ impl CaveatKind {
             Self::RetiredAccountNotEmpty => "retired_account_not_empty",
             Self::TerminalValueNotComputed => "terminal_value_not_computed",
             Self::ReturnNotComputed => "return_not_computed",
+            Self::UnresolvedContribution => "unresolved_contribution",
         }
     }
 
@@ -176,6 +187,7 @@ impl CaveatKind {
                 "population.outside[]"
             }
             Self::RunningCashSum => "accounts[].cash[].kind",
+            Self::CashNotProjected => "unprojected_cash[]",
             Self::PeriodReportsRefused => "accounts[].period_reports",
             Self::UndecomposedMovements => "currencies[].not_decomposed.by_account[]",
             Self::UnexplainedCashChange => "unexplained[]",
@@ -186,6 +198,7 @@ impl CaveatKind {
             Self::RetiredAccountNotEmpty => "accounts[]",
             Self::TerminalValueNotComputed => "terminal_value",
             Self::ReturnNotComputed => "xirr_pre_tax",
+            Self::UnresolvedContribution => "unresolved[]",
         }
     }
 
@@ -324,11 +337,13 @@ impl CaveatKind {
             ],
             Self::UndecomposedMovements => &[OperationKey::CreateCategoryRule],
             Self::PeriodReportsRefused
+            | Self::CashNotProjected
             | Self::UnexplainedCashChange
             | Self::UnpricedPosition
             | Self::HoldingNotValued
             | Self::TerminalValueNotComputed
-            | Self::ReturnNotComputed => &[],
+            | Self::ReturnNotComputed
+            | Self::UnresolvedContribution => &[],
             // A full position synchronisation is `SubmitOperations` for both:
             // it is what makes `positions.accounts_without_position_facts`
             // stop naming the account, and the same act is what makes
@@ -361,6 +376,9 @@ impl CaveatKind {
             Self::RunningCashSum => {
                 "Nothing asserts what this account held in this currency before its first recorded movement, so the figure is the movement since an unknown start and is not a balance."
             }
+            Self::CashNotProjected => {
+                "Accrued coupon interest was not reported for a bond trade in this account and currency, so the cash figure is omitted rather than computed with zero substituted."
+            }
             Self::PeriodReportsRefused => {
                 "The perimeter refuses this account's period reports (§11). Its observed cash and positions are stated, and the economics of the period behind them are not reconstructed."
             }
@@ -390,6 +408,9 @@ impl CaveatKind {
             }
             Self::ReturnNotComputed => {
                 "The rate of return could not be computed. No figure was substituted for it."
+            }
+            Self::UnresolvedContribution => {
+                "A movement on this broker account was left out of the contribution figures: it is an internal transfer whose far account the journal does not name, two broker legs may be one unconfirmed transfer, or a broker sync reported a coverage gap. The line's reason says which."
             }
         }
     }
@@ -578,6 +599,15 @@ pub fn money_flow_confidence(
             },
         ));
     }
+    for failure in flow.unprojected_cash() {
+        caveats.push(Caveat::new(
+            CaveatKind::CashNotProjected,
+            CaveatSubject::AccountCurrency {
+                account: failure.account,
+                currency: failure.currency,
+            },
+        ));
+    }
     Ok(ReportConfidence::new(ReportGoal::MoneyFlow, caveats)
         .with_undecomposed_outflows(undecomposed_outflows))
 }
@@ -607,6 +637,15 @@ pub fn returns_confidence(
         caveats.push(Caveat::new(
             CaveatKind::UnpricedPosition,
             CaveatSubject::Instrument(uncovered.instrument),
+        ));
+    }
+    for failure in &report.unprojected_cash {
+        caveats.push(Caveat::new(
+            CaveatKind::CashNotProjected,
+            CaveatSubject::AccountCurrency {
+                account: failure.account,
+                currency: failure.currency,
+            },
         ));
     }
     if report.terminal_value.value().is_none() {
@@ -699,12 +738,14 @@ mod tests {
         assert_eq!(
             unclosable,
             vec![
+                "cash_not_projected",
                 "period_reports_refused",
                 "unexplained_cash_change",
                 "unpriced_position",
                 "holding_not_valued",
                 "terminal_value_not_computed",
                 "return_not_computed",
+                "unresolved_contribution",
             ]
         );
     }

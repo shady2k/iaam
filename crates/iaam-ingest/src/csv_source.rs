@@ -52,7 +52,7 @@ pub const PARSER_VERSION: &str = "ingest/csv/1";
 /// Three tables, and only one of them is tiered: see [`AccountNames`] for why
 /// an account is not looked up by name, and `lookup_custody` for why a place of
 /// custody still is.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Directory {
     pub accounts: AccountNames,
     pub custodies: CustodyNames,
@@ -72,7 +72,7 @@ pub struct Directory {
 /// document. Decision 0004 wants an identity to win over a title rather than
 /// tie with it, so the vocabularies are searched in order, and a list is what
 /// can be searched in order.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountNames {
     entries: Vec<AccountEntry>,
 }

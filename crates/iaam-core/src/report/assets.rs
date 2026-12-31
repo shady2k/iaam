@@ -45,7 +45,7 @@ use crate::ids::{AccountId, InstrumentId};
 use crate::money::{CalcMoney, CurrencyCode, Money, MoneyError, PerUnitAmount, Quantity};
 use crate::numeric::NumericError;
 use crate::numeric::decimal::Dec;
-use crate::projection::balances::{Balances, PositionKey};
+use crate::projection::balances::{Balances, PositionKey, UnprojectedCash};
 use crate::projection::lots::UnprojectedPosition;
 use crate::projection::state::LedgerState;
 use crate::projection::stated_securities::StatedSecuritiesValue;
@@ -53,10 +53,10 @@ use crate::reconciliation::OpeningIncorporation;
 use crate::returns::KnowledgeCoordinate;
 use crate::rules::quotation::{QuotationRule, QuotationV1};
 use crate::rules::valuation::SourcePriorityVersion;
-use crate::rules::{AccruedInterestRule, AccruedInterestV1};
+use crate::rules::{AccruedInterestError, AccruedInterestRule, AccruedInterestV1};
 use crate::valuation::{
-    PriceBoard, PriceCandidate, PriceDecision, PriceInputs, PriceQuery, QuotationBasis,
-    decide_price_in_units,
+    FxTable, PriceBoard, PriceCandidate, PriceDecision, PriceInputs, PriceOrigin, PriceQuery,
+    QuotationBasis, Venue, decide_price_in_units,
 };
 
 use super::balances::{AccountBalanceRow, AccountCash, BalancesReport, CashFigure};
@@ -258,6 +258,8 @@ pub struct AssetSnapshot {
     /// addition, and a reader who decides the addition means something can
     /// perform it.
     pub total: Vec<CalcMoney>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    pub unprojected_cash: Vec<UnprojectedCash>,
     /// The rows the totals were folded from, in the balances answer's order.
     pub accounts: Vec<AssetAccount>,
     /// The accounts this answer covered, and the known accounts it did not. A
@@ -352,6 +354,15 @@ impl AssetSnapshot {
                 CaveatSubject::Instrument(instrument),
             ));
         }
+        for failure in &self.unprojected_cash {
+            caveats.push(Caveat::new(
+                CaveatKind::CashNotProjected,
+                CaveatSubject::AccountCurrency {
+                    account: failure.account,
+                    currency: failure.currency,
+                },
+            ));
+        }
         ReportConfidence::new(ReportGoal::AssetSnapshot, caveats)
     }
 }
@@ -378,6 +389,18 @@ pub struct SnapshotPrices<'a> {
     /// and the holding stays unvalued rather than being multiplied as if the
     /// percentage were roubles.
     pub schedules: &'a BTreeMap<InstrumentId, BondSchedule>,
+    /// Published accrued-interest observations from the market store, keyed by
+    /// `(instrument, venue, trade_date)`. Used as a fallback only when the
+    /// schedule cannot determine the current period's coupon (e.g. a floater)
+    /// and the selected quote is a clean MOEX bond quote at that exact venue
+    /// and trade date.
+    pub accrued_observations: &'a BTreeMap<(InstrumentId, Venue, Date), PerUnitAmount>,
+    /// Official rates for the currencies a bond's face must be converted
+    /// from when its settlement currency differs from its obligation
+    /// currency. Only percentage-of-face quotes use it: the dimensionless
+    /// percentage times a USD face gives USD money, while the holding settles
+    /// and is reported in roubles. Cash is never converted here.
+    pub fx: &'a FxTable,
     /// The coordinate the selection was made at. Shared with the returns
     /// report, which is what makes the two answers comparable.
     pub coordinate: KnowledgeCoordinate,
@@ -431,13 +454,24 @@ fn snapshot(
         })
         .copied()
         .collect();
+    let unprojected_cash: Vec<_> = report
+        .unprojected_cash
+        .iter()
+        .filter(|failure| {
+            report
+                .accounts
+                .iter()
+                .any(|row| row.account == failure.account)
+        })
+        .copied()
+        .collect();
     // One pass over the report's own rows produces the rows this answer
     // publishes; every total below is folded from that same vector, so no
     // figure here can disagree with a figure beside it.
     let accounts: Vec<AssetAccount> = report
         .accounts
         .iter()
-        .filter(|row| !retired_and_empty(&report.population, as_of, row))
+        .filter(|row| !retired_and_empty(&report.population, as_of, row, &report.unprojected_cash))
         .map(|row| AssetAccount {
             account: row.account,
             cash_class: classes.get(&row.account).cloned(),
@@ -459,13 +493,14 @@ fn snapshot(
         projected.map(LedgerState::balances),
         split_refusals,
     )?;
-    let total = fold_total(&cash, &positions)?;
+    let total = fold_total(&cash, &positions, &unprojected_cash)?;
 
     Ok(AssetSnapshot {
         as_of,
         cash,
         positions,
         total,
+        unprojected_cash,
         accounts,
         population: report.population.clone(),
     })
@@ -506,11 +541,19 @@ fn snapshot(
 /// feature almost never fired — a deposit opened and closed inside one imported
 /// month is anchored by nothing — while removing no risk, because the row it
 /// would have kept is a row of zeros.
-fn retired_and_empty(population: &ReportPopulation, as_of: Date, row: &AccountBalanceRow) -> bool {
-    population
-        .accounts
+fn retired_and_empty(
+    population: &ReportPopulation,
+    as_of: Date,
+    row: &AccountBalanceRow,
+    unprojected_cash: &[UnprojectedCash],
+) -> bool {
+    !unprojected_cash
         .iter()
-        .any(|entry| entry.account == row.account && entry.retired_by(as_of))
+        .any(|failure| failure.account == row.account)
+        && population
+            .accounts
+            .iter()
+            .any(|entry| entry.account == row.account && entry.retired_by(as_of))
         && row.cash.iter().all(|cash| cash.money.is_zero())
         && row
             .positions
@@ -667,18 +710,28 @@ fn quoted(decision: &PriceDecision) -> Option<(Dec, CurrencyCode, QuotationBasis
 /// includes accrued coupon income for a proven clean MOEX bond quote; returns
 /// retains its separate accrued-interest field. A failure leaves the holding
 /// out of the total instead of inventing a figure.
+struct PerUnitMarket<'a> {
+    schedules: &'a BTreeMap<InstrumentId, BondSchedule>,
+    accrued_observations: &'a BTreeMap<(InstrumentId, Venue, Date), PerUnitAmount>,
+    fx: &'a FxTable,
+}
+
 fn money_per_unit(
     quote: (Dec, CurrencyCode, QuotationBasis, Date),
     decision: &PriceDecision,
-    schedules: &BTreeMap<InstrumentId, BondSchedule>,
+    market: PerUnitMarket<'_>,
     instrument: InstrumentId,
     as_of: Date,
 ) -> Option<(Dec, CurrencyCode)> {
+    let PerUnitMarket {
+        schedules,
+        accrued_observations,
+        fx,
+    } = market;
     let (price, currency, basis, _) = quote;
+    let schedule = schedules.get(&instrument);
     let remaining_face: Option<PerUnitAmount> = match basis {
-        QuotationBasis::PercentOfRemainingFace => {
-            Some(remaining_principal(schedules.get(&instrument)?, as_of).ok()?)
-        }
+        QuotationBasis::PercentOfRemainingFace => Some(remaining_principal(schedule?, as_of).ok()?),
         QuotationBasis::MoneyPerUnit | QuotationBasis::Unknown => None,
     };
     let (clean, currency) = QuotationV1
@@ -687,19 +740,69 @@ fn money_per_unit(
     if basis != QuotationBasis::PercentOfRemainingFace {
         return Some((clean, currency));
     }
+    let schedule = schedule?;
     let PriceDecision::Selected(selected) = decision else {
         return None;
     };
     if selected.candidate.basis_evidence != "iss:engines/stock/markets/bonds" {
         return None;
     }
-    let accrued = AccruedInterestV1
-        .accrued_per_unit(&schedules.get(&instrument)?.periods, as_of)
-        .ok()?;
-    if accrued.currency() != currency {
-        return None;
+    // A percentage is dimensionless, so the clean part is money in the face
+    // currency. The holding settles in the instrument's settlement currency:
+    // a substituted USD bond on TQCB quotes a percentage of its USD face but
+    // settles in roubles, so the face component is converted at the official
+    // rate. Uniform-currency bonds take the identity rate.
+    let target = schedule
+        .currency_roles
+        .map_or(currency, |roles| roles.settlement);
+    let convert = |amount: Dec, from: CurrencyCode| -> Option<Dec> {
+        let rate = fx.rate(from, target, as_of)?;
+        amount.checked_mul(rate).ok()
+    };
+    let clean = convert(clean, currency)?;
+    let periods = &schedule.periods;
+    let accrued = match AccruedInterestV1.accrued_per_unit(periods, as_of) {
+        Ok(accrued) => accrued,
+        Err(AccruedInterestError::CouponUndetermined) => {
+            let PriceOrigin::Market { venue, .. } = &selected.candidate.origin else {
+                return None;
+            };
+            let trade_date = selected.candidate.trade_date;
+            if !same_accrual_period(periods, as_of, trade_date) {
+                return None;
+            }
+            *accrued_observations.get(&(instrument, venue.clone(), trade_date))?
+        }
+        Err(_) => return None,
+    };
+    // Convert the accrued coupon from the currency its own source stated it
+    // in, never from the face currency assumed for the clean part: TQCB
+    // already states ACCINT in roubles while TQOD states it in dollars. Each
+    // part is converted exactly once.
+    let accrued = convert(accrued.value(), accrued.currency())?;
+    Some((clean.checked_add(accrued).ok()?, target))
+}
+
+/// Whether `trade_date` belongs to the same half-open accrual period
+/// `[period_start, accrual_end)` that covers `as_of`.
+///
+/// Prevents a Friday `ACCINT` observation from leaking into a weekend report
+/// after a coupon period boundary when the new period's coupon is undetermined.
+fn same_accrual_period(
+    periods: &[crate::bond::AccrualPeriod],
+    as_of: Date,
+    trade_date: Date,
+) -> bool {
+    let mut covering = periods
+        .iter()
+        .filter(|period| period.period_start <= as_of && as_of < period.accrual_end);
+    let Some(period) = covering.next() else {
+        return false;
+    };
+    if covering.next().is_some() {
+        return false;
     }
-    Some((clean.checked_add(accrued.value()).ok()?, currency))
+    period.period_start <= trade_date && trade_date < period.accrual_end
 }
 
 /// The market-dependent half, at the prices the policy selected.
@@ -753,9 +856,19 @@ fn fold_positions(
             balances.and_then(|balances| balances.latest_split_boundary(instrument)),
         );
         let quote = quoted(&price);
-        let value = match quote
-            .and_then(|quote| money_per_unit(quote, &price, prices.schedules, instrument, as_of))
-        {
+        let value = match quote.and_then(|quote| {
+            money_per_unit(
+                quote,
+                &price,
+                PerUnitMarket {
+                    schedules: prices.schedules,
+                    accrued_observations: prices.accrued_observations,
+                    fx: prices.fx,
+                },
+                instrument,
+                as_of,
+            )
+        }) {
             Some((per_unit, currency)) => {
                 let value = CalcMoney::new(per_unit, currency).checked_mul(quantity.0)?;
                 add_calc(&mut totals, value)?;
@@ -842,15 +955,23 @@ fn fold_positions(
 fn fold_total(
     cash: &CashSide,
     positions: &PositionsSide,
+    unprojected_cash: &[UnprojectedCash],
 ) -> Result<Vec<CalcMoney>, AssetSnapshotError> {
     let mut total: BTreeMap<CurrencyCode, CalcMoney> = BTreeMap::new();
-    let mut without_a_whole: BTreeSet<CurrencyCode> = BTreeSet::new();
+    let mut without_a_whole: BTreeSet<CurrencyCode> = unprojected_cash
+        .iter()
+        .map(|failure| failure.currency)
+        .collect();
     for figure in &cash.totals {
         match figure {
-            CashFigure::Balance(money) => add_calc(
-                &mut total,
-                CalcMoney::new(money.to_calc_dec(), money.currency()),
-            )?,
+            CashFigure::Balance(money) => {
+                if !without_a_whole.contains(&money.currency()) {
+                    add_calc(
+                        &mut total,
+                        CalcMoney::new(money.to_calc_dec(), money.currency()),
+                    )?;
+                }
+            }
             CashFigure::Movement(_) | CashFigure::Mixed { .. } => {
                 without_a_whole.insert(figure.currency());
             }
@@ -897,9 +1018,10 @@ mod tests {
     use crate::report::population::{AccountStanding, PopulationAccount};
     use crate::retirement::RetirementRevision;
     use crate::valuation::{
-        InstrumentPrice, PriceKind, PriceOrigin, PriceQuality, SourceExecutability,
+        FxSource, InstrumentPrice, PriceKind, PriceOrigin, PriceQuality, SourceExecutability,
         UncoveredReason, Venue,
     };
+    use std::sync::LazyLock;
     use time::macros::{date, datetime};
     use uuid::Uuid;
 
@@ -908,6 +1030,8 @@ mod tests {
     /// No bond schedules. A `static` because [`SnapshotPrices`] borrows the map
     /// and a helper cannot lend out a local.
     static NO_SCHEDULES: BTreeMap<InstrumentId, BondSchedule> = BTreeMap::new();
+    static NO_ACCRUED: BTreeMap<(InstrumentId, Venue, Date), PerUnitAmount> = BTreeMap::new();
+    static NO_FX: LazyLock<FxTable> = LazyLock::new(|| FxTable::new(FxSource::OwnerSupplied));
 
     /// The inputs as they stand for an owner who has synced no market data:
     /// the journal's board and nothing else. What this report saw before the
@@ -917,6 +1041,8 @@ mod tests {
             board,
             market: &[],
             schedules: &NO_SCHEDULES,
+            accrued_observations: &NO_ACCRUED,
+            fx: &NO_FX,
             coordinate: KnowledgeCoordinate::default(),
         }
     }
@@ -986,13 +1112,33 @@ mod tests {
         let quote = quoted(&decision).expect("selected price");
         let mut schedules = BTreeMap::from([(id, schedule.clone())]);
         assert_eq!(
-            money_per_unit(quote, &decision, &schedules, id, date!(2026 - 01 - 20)),
+            money_per_unit(
+                quote,
+                &decision,
+                PerUnitMarket {
+                    schedules: &schedules,
+                    accrued_observations: &BTreeMap::new(),
+                    fx: &NO_FX,
+                },
+                id,
+                date!(2026 - 01 - 20),
+            ),
             Some((number(740), CurrencyCode::Rub))
         );
         schedule.periods[0].coupon_per_unit = None;
         schedules.insert(id, schedule);
         assert_eq!(
-            money_per_unit(quote, &decision, &schedules, id, date!(2026 - 01 - 20)),
+            money_per_unit(
+                quote,
+                &decision,
+                PerUnitMarket {
+                    schedules: &schedules,
+                    accrued_observations: &BTreeMap::new(),
+                    fx: &NO_FX,
+                },
+                id,
+                date!(2026 - 01 - 20),
+            ),
             None
         );
     }
@@ -1037,6 +1183,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let mut board = PriceBoard::new();
         board.record(InstrumentPrice {
@@ -1184,6 +1331,7 @@ mod tests {
         BalancesReport {
             accounts,
             negative_cash: Vec::new(),
+            unprojected_cash: Vec::new(),
             population,
         }
     }
@@ -1904,6 +2052,8 @@ mod tests {
                 board: &board,
                 market: &market,
                 schedules: &NO_SCHEDULES,
+                accrued_observations: &NO_ACCRUED,
+                fx: &NO_FX,
                 coordinate: KnowledgeCoordinate {
                     knowledge_as_of: datetime!(2026 - 02 - 01 12:00 UTC),
                     source_priority_version: 1,
@@ -1984,6 +2134,8 @@ mod tests {
                 board: &board,
                 market: &market,
                 schedules: &NO_SCHEDULES,
+                accrued_observations: &NO_ACCRUED,
+                fx: &NO_FX,
                 coordinate: KnowledgeCoordinate {
                     knowledge_as_of: datetime!(2026 - 02 - 01 12:00 UTC),
                     source_priority_version: 1,
@@ -2160,5 +2312,411 @@ mod tests {
             Dec::new(1_000.into()),
             "the priced position, not the retired assertion, is the total now"
         );
+    }
+
+    #[test]
+    fn floater_uses_published_accint_observation_when_coupon_is_undetermined() {
+        let broker = account(10);
+        let floater = instrument(70);
+        let mut rows = row(broker, Vec::new());
+        rows.positions = vec![(position(broker, floater), quantity(5))];
+        let report = report(vec![rows]);
+
+        let venue = Venue {
+            board: "TQOB".to_owned(),
+            session: 3,
+        };
+        let trade_date = date!(2026 - 01 - 30);
+        let mut quote = market_quote(floater, 98, trade_date);
+        quote.basis = QuotationBasis::PercentOfRemainingFace;
+        quote.basis_evidence = "iss:engines/stock/markets/bonds".to_owned();
+        quote.origin = PriceOrigin::Market {
+            venue: venue.clone(),
+            kind: crate::valuation::PriceKind::Close,
+        };
+        let market = [quote];
+
+        let schedule = BondSchedule {
+            periods: vec![crate::bond::AccrualPeriod {
+                period_start: date!(2026 - 01 - 01),
+                accrual_end: date!(2026 - 04 - 01),
+                payment_date: date!(2026 - 04 - 01),
+                record_date: None,
+                coupon_per_unit: None,
+            }],
+            principal_returns: vec![crate::bond::PrincipalReturn {
+                repayment_date: date!(2026 - 04 - 01),
+                share_percent: Dec::new(100.into()),
+            }],
+            initial_principal: Some(PerUnitAmount::new(Dec::new(1000.into()), CurrencyCode::Rub)),
+            completeness: crate::bond::offer::ScheduleCompleteness::Validated,
+            ..BondSchedule::default()
+        };
+        let schedules = BTreeMap::from([(floater, schedule)]);
+        let board = PriceBoard::new();
+        let coordinate = KnowledgeCoordinate {
+            knowledge_as_of: datetime!(2026 - 02 - 01 12:00 UTC),
+            source_priority_version: 1,
+            valuation_policy_version: 1,
+        };
+
+        // Without ACCINT observation: stays unvalued (None).
+        let without_accint = asset_snapshot(
+            AS_OF,
+            &report,
+            &BTreeMap::new(),
+            SnapshotPrices {
+                board: &board,
+                market: &market,
+                schedules: &schedules,
+                accrued_observations: &NO_ACCRUED,
+                fx: &NO_FX,
+                coordinate,
+            },
+        )
+        .expect("snapshot without accint");
+        assert!(without_accint.positions.holdings[0].value.is_none());
+
+        // With matching ACCINT observation: valued as (clean + accint) * qty.
+        let accint = PerUnitAmount::new(
+            Dec::new(rust_decimal::Decimal::from_str_exact("12.50").unwrap()),
+            CurrencyCode::Rub,
+        );
+        let accrued_observations = BTreeMap::from([((floater, venue, trade_date), accint)]);
+        let with_accint = asset_snapshot(
+            AS_OF,
+            &report,
+            &BTreeMap::new(),
+            SnapshotPrices {
+                board: &board,
+                market: &market,
+                schedules: &schedules,
+                accrued_observations: &accrued_observations,
+                fx: &NO_FX,
+                coordinate,
+            },
+        )
+        .expect("snapshot with accint");
+        // 5 * (98% * 1000 + 12.50) = 5 * 992.50 = 4962.50 RUB
+        assert_eq!(
+            with_accint.positions.holdings[0].value,
+            Some(CalcMoney::new(
+                Dec::new(rust_decimal::Decimal::from_str_exact("4962.50").unwrap()),
+                CurrencyCode::Rub,
+            ))
+        );
+
+        // Across a coupon period boundary: Friday's ACCINT from the elapsed
+        // period must NOT leak into a Saturday report in the new period whose
+        // coupon is undetermined.
+        let boundary_schedule = BondSchedule {
+            periods: vec![
+                crate::bond::AccrualPeriod {
+                    period_start: date!(2025 - 08 - 01),
+                    accrual_end: AS_OF,
+                    payment_date: AS_OF,
+                    record_date: None,
+                    coupon_per_unit: Some(PerUnitAmount::new(
+                        Dec::new(rust_decimal::Decimal::from_str_exact("45.00").unwrap()),
+                        CurrencyCode::Rub,
+                    )),
+                },
+                crate::bond::AccrualPeriod {
+                    period_start: AS_OF,
+                    accrual_end: date!(2026 - 08 - 01),
+                    payment_date: date!(2026 - 08 - 01),
+                    record_date: None,
+                    coupon_per_unit: None,
+                },
+            ],
+            principal_returns: vec![crate::bond::PrincipalReturn {
+                repayment_date: date!(2026 - 08 - 01),
+                share_percent: Dec::new(100.into()),
+            }],
+            initial_principal: Some(PerUnitAmount::new(Dec::new(1000.into()), CurrencyCode::Rub)),
+            completeness: crate::bond::offer::ScheduleCompleteness::Validated,
+            ..BondSchedule::default()
+        };
+        let boundary_schedules = BTreeMap::from([(floater, boundary_schedule)]);
+        let cross_boundary = asset_snapshot(
+            AS_OF,
+            &report,
+            &BTreeMap::new(),
+            SnapshotPrices {
+                board: &board,
+                market: &market,
+                schedules: &boundary_schedules,
+                accrued_observations: &accrued_observations,
+                fx: &NO_FX,
+                coordinate,
+            },
+        )
+        .expect("cross-boundary snapshot");
+        assert!(
+            cross_boundary.positions.holdings[0].value.is_none(),
+            "prior-period ACCINT must not leak across a coupon period boundary"
+        );
+    }
+
+    #[test]
+    fn indexed_bond_values_using_indexed_principal_plus_accrued() {
+        let broker = account(10);
+        let linker = instrument(71);
+        let mut rows = row(broker, Vec::new());
+        rows.positions = vec![(position(broker, linker), quantity(10))];
+        let report = report(vec![rows]);
+
+        let trade_date = date!(2026 - 01 - 30);
+        let mut quote = market_quote(linker, 93, trade_date);
+        quote.price = Dec::new(rust_decimal::Decimal::from_str_exact("93.057").unwrap());
+        quote.basis = QuotationBasis::PercentOfRemainingFace;
+        quote.basis_evidence = "iss:engines/stock/markets/bonds".to_owned();
+        let market = [quote];
+
+        let schedule = BondSchedule {
+            periods: vec![crate::bond::AccrualPeriod {
+                period_start: date!(2026 - 01 - 01),
+                accrual_end: date!(2026 - 07 - 01),
+                payment_date: date!(2026 - 07 - 01),
+                record_date: None,
+                coupon_per_unit: Some(PerUnitAmount::new(
+                    Dec::new(rust_decimal::Decimal::from_str_exact("22.13").unwrap()),
+                    CurrencyCode::Rub,
+                )),
+            }],
+            principal_returns: vec![crate::bond::PrincipalReturn {
+                repayment_date: date!(2026 - 07 - 01),
+                share_percent: Dec::new(100.into()),
+            }],
+            initial_principal: Some(PerUnitAmount::new(Dec::new(1000.into()), CurrencyCode::Rub)),
+            indexed_principal: Some(PerUnitAmount::new(
+                Dec::new(rust_decimal::Decimal::from_str_exact("1784.9").unwrap()),
+                CurrencyCode::Rub,
+            )),
+            completeness: crate::bond::offer::ScheduleCompleteness::Validated,
+            ..BondSchedule::default()
+        };
+        let schedules = BTreeMap::from([(linker, schedule)]);
+        let board = PriceBoard::new();
+        let snapshot = asset_snapshot(
+            AS_OF,
+            &report,
+            &BTreeMap::new(),
+            SnapshotPrices {
+                board: &board,
+                market: &market,
+                schedules: &schedules,
+                accrued_observations: &NO_ACCRUED,
+                fx: &NO_FX,
+                coordinate: KnowledgeCoordinate {
+                    knowledge_as_of: datetime!(2026 - 02 - 01 12:00 UTC),
+                    source_priority_version: 1,
+                    valuation_policy_version: 1,
+                },
+            },
+        )
+        .expect("indexed bond snapshot");
+
+        let value = snapshot.positions.holdings[0]
+            .value
+            .expect("indexed bond must be valued");
+        assert_eq!(value.currency(), CurrencyCode::Rub);
+        // Clean per unit = 93.057% * 1784.9 = 1660.974393, > 16000 for 10 units
+        // (well above unindexed 9305.7 for 10 units).
+        assert!(value.value().inner() > rust_decimal::Decimal::from(16_600));
+    }
+
+    #[test]
+    fn usd_face_bond_converts_clean_and_ruble_accrued_each_exactly_once() {
+        use crate::bond::{AccrualPeriod, offer::ScheduleCompleteness};
+        use crate::instrument::CurrencyRoles;
+        use rust_decimal::Decimal;
+
+        let dec = |text: &str| Dec::new(Decimal::from_str_exact(text).unwrap());
+        let id = instrument(1);
+        let venue = Venue {
+            board: "TQCB".to_owned(),
+            session: 3,
+        };
+        let candidate = PriceCandidate {
+            instrument: id,
+            price: dec("90"),
+            // TQCB states its percentage quote in roubles (CURRENCYID=SUR);
+            // the percentage is dimensionless and multiplies the USD face.
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::PercentOfRemainingFace,
+            basis_evidence: "iss:engines/stock/markets/bonds".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: date!(2026 - 01 - 20),
+            observed_at: None,
+            origin: PriceOrigin::Market {
+                venue: venue.clone(),
+                kind: PriceKind::Close,
+            },
+            executability: SourceExecutability::Executable,
+        };
+        let board = PriceBoard::new();
+        let market = [candidate];
+        let decision = crate::valuation::decide_price(
+            PriceInputs {
+                board: &board,
+                market: &market,
+                source_priority: SourcePriorityVersion(1),
+            },
+            &PriceQuery {
+                instrument: id,
+                as_of: date!(2026 - 01 - 20),
+                knowledge_as_of: datetime!(2026-02-01 0:00 UTC),
+            },
+        );
+        let quote = quoted(&decision).expect("selected price");
+        let fx = FxTable::new(FxSource::CbrOfficial).with_rate(
+            CurrencyCode::Usd,
+            CurrencyCode::Rub,
+            date!(2026 - 01 - 20),
+            dec("80"),
+        );
+        let schedule = BondSchedule {
+            initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Usd)),
+            periods: vec![AccrualPeriod {
+                period_start: date!(2026 - 01 - 10),
+                accrual_end: date!(2026 - 01 - 30),
+                payment_date: date!(2026 - 01 - 30),
+                record_date: None,
+                coupon_per_unit: None,
+            }],
+            currency_roles: Some(CurrencyRoles {
+                denomination: CurrencyCode::Usd,
+                settlement: CurrencyCode::Rub,
+                quote: CurrencyCode::Rub,
+            }),
+            completeness: ScheduleCompleteness::Validated,
+            ..BondSchedule::default()
+        };
+        let schedules = BTreeMap::from([(id, schedule)]);
+        let observed = BTreeMap::from([(
+            (id, venue, date!(2026 - 01 - 20)),
+            PerUnitAmount::new(dec("5260.423232"), CurrencyCode::Rub),
+        )]);
+        // 90% of 1000 USD = 900 USD -> 72,000 RUB at 80, plus the 5,260.423232
+        // RUB ACCINT exactly once. Treating ACCINT as USD would convert it
+        // again and add 420,833.86 RUB instead.
+        assert_eq!(
+            money_per_unit(
+                quote,
+                &decision,
+                PerUnitMarket {
+                    schedules: &schedules,
+                    accrued_observations: &observed,
+                    fx: &fx,
+                },
+                id,
+                date!(2026 - 01 - 20),
+            ),
+            Some((dec("77260.423232"), CurrencyCode::Rub))
+        );
+    }
+
+    #[test]
+    fn unprojected_cash_omits_its_currency_from_total_keeps_retired_account_and_warns() {
+        use crate::ids::EventId;
+        use crate::projection::balances::{CashFailure, UnprojectedCash};
+        use crate::retirement::RetirementRevision;
+
+        let retired = account(1);
+        let healthy = account(2);
+        let as_of = date!(2026 - 01 - 20);
+        let bond = InstrumentId::new_random();
+        let population = ReportPopulation {
+            contour: ContourId(Uuid::from_u128(1)),
+            version: ContourVersion(1),
+            retirement_revision: RetirementRevision::NONE.successor(),
+            accounts: vec![
+                PopulationAccount {
+                    account: retired,
+                    title: "Retired Bond".to_owned(),
+                    institution: None,
+                    standing: AccountStanding::Covered,
+                    retirement: Some(date!(2026 - 01 - 10)),
+                },
+                PopulationAccount {
+                    account: healthy,
+                    title: "Healthy".to_owned(),
+                    institution: None,
+                    standing: AccountStanding::Covered,
+                    retirement: None,
+                },
+            ],
+        };
+        let balances = BalancesReport {
+            accounts: vec![
+                AccountBalanceRow {
+                    account: retired,
+                    cash: Vec::new(),
+                    reconciliation: Vec::new(),
+                    positions: Vec::new(),
+                    period_reports: PeriodReports::Calculated,
+                    stated_securities: None,
+                },
+                AccountBalanceRow {
+                    account: healthy,
+                    cash: vec![AccountCash {
+                        money: Money::new(PostedMinor::new(50_000), CurrencyCode::Rub),
+                        opening: OpeningIncorporation::Incorporated,
+                    }],
+                    reconciliation: Vec::new(),
+                    positions: Vec::new(),
+                    period_reports: PeriodReports::Calculated,
+                    stated_securities: None,
+                },
+            ],
+            negative_cash: Vec::new(),
+            unprojected_cash: vec![UnprojectedCash {
+                account: retired,
+                currency: CurrencyCode::Rub,
+                event: EventId::new_random(),
+                instrument: bond,
+                reason: CashFailure::AccruedInterestUnknown,
+            }],
+            population,
+        };
+        let board = PriceBoard::new();
+        let schedules = BTreeMap::new();
+        let accrued = BTreeMap::new();
+        let fx = FxTable::new(crate::valuation::FxSource::OwnerSupplied);
+        let snapshot = asset_snapshot(
+            as_of,
+            &balances,
+            &BTreeMap::new(),
+            SnapshotPrices {
+                board: &board,
+                market: &[],
+                schedules: &schedules,
+                accrued_observations: &accrued,
+                fx: &fx,
+                coordinate: KnowledgeCoordinate {
+                    knowledge_as_of: time::macros::datetime!(2026-01-20 12:00 UTC),
+                    source_priority_version: 1,
+                    valuation_policy_version: 1,
+                },
+            },
+        )
+        .expect("snapshot");
+
+        assert!(snapshot.total.is_empty(), "RUB total must be omitted");
+        assert!(
+            snapshot.accounts.iter().any(|row| row.account == retired),
+            "retired account with unprojected cash must not be hidden as empty"
+        );
+        let confidence = snapshot.confidence();
+        assert!(!confidence.complete());
+        assert!(confidence.caveats().iter().any(|caveat| {
+            caveat.kind() == CaveatKind::CashNotProjected
+                && caveat.subject()
+                    == CaveatSubject::AccountCurrency {
+                        account: retired,
+                        currency: CurrencyCode::Rub,
+                    }
+        }));
     }
 }

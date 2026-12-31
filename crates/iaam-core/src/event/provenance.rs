@@ -34,6 +34,27 @@ impl RawHash {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ParserVersion(pub String);
 
+impl ParserVersion {
+    /// Whether this parser builds a trade's cash leg from an authoritative
+    /// broker payment that already includes accrued coupon interest.
+    ///
+    /// Starting with `tinkoff-api/8` (commit `59fe741c`), T-Invest API orders
+    /// allocate the broker's `payment` directly into trade cash legs regardless
+    /// of whether `accruedInt` was omitted or reported with an empty currency,
+    /// so an absent `accrued_interest` field does not make the cash leg
+    /// unknown. Earlier versions (`<= /7`) and malformed suffixes stay
+    /// non-authoritative, and `accrued_interest` itself always stays `None`
+    /// (zero is never substituted).
+    #[must_use]
+    pub fn has_authoritative_trade_payment(&self) -> bool {
+        self.0
+            .strip_prefix("tinkoff-api/")
+            .filter(|version| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|version| version.parse::<u32>().ok())
+            .is_some_and(|version| version >= 8)
+    }
+}
+
 /// Reference to a specific line in the source document.
 ///
 /// The document is identified by its hash, not its filename: the name is not

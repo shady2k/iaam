@@ -1776,8 +1776,8 @@ fn bond_scenario(
         Ok(plan) => {
             let prospective =
                 zero_reinvestment::prospective_metric(request.as_of, &plan, c0, &choice);
-            let lifetime = lots.map_or_else(
-                || Computed::NotComputable {
+            let lifetime = lots.map_or(
+                Computed::NotComputable {
                     reason: NotComputable::CohortGap {
                         gap: crate::projection::lots::CohortGap::AcquisitionDateUnknown,
                     },
@@ -8320,5 +8320,160 @@ mod tests {
         );
         assert_ne!(bond_report.inputs_hash, untyped_report.inputs_hash);
         assert!(untyped_report.unprojected_cash.is_empty());
+    }
+
+    #[test]
+    fn tinkoff_bond_trade_without_accrued_interest_does_not_block_returns() {
+        use crate::event::kind::TradeSide;
+        use crate::event::leg::{Leg, LegKind};
+        use crate::event::provenance::{ParserVersion, Provenance, RawHash};
+        use crate::instrument::InstrumentKind;
+        use crate::projection::ProjectionContext;
+        use crate::rules::RuleRegistry;
+
+        let account = AccountId::new_random();
+        let bond = InstrumentId::new_random();
+        let rub = |minor| Money::new(PostedMinor::new(minor), CurrencyCode::Rub);
+        let as_of = date!(2026 - 08 - 26);
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let rules = RuleRegistry::with_defaults();
+        let mut trade = event_with(
+            account,
+            date!(2026 - 08 - 02),
+            1,
+            EventKind::Trade {
+                side: TradeSide::Buy,
+                instrument: bond,
+                quantity: Quantity(dec("1")),
+                gross: rub(10_000),
+                fee: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+                accrued_interest: None,
+            },
+            vec![
+                Leg::cash(account, rub(-10_000)),
+                Leg {
+                    kind: LegKind::SecurityQuantity,
+                    account,
+                    custody: None,
+                    instrument: Some(bond),
+                    money: None,
+                    quantity: Some(Quantity(dec("1"))),
+                },
+            ],
+        );
+        trade.provenance = Provenance::new(
+            SourceId::new_random(),
+            RawHash::parse(&"e".repeat(64)).unwrap(),
+            ParserVersion("tinkoff-api/14".into()),
+        );
+        let events = vec![
+            event_with(
+                account,
+                date!(2026 - 08 - 01),
+                1,
+                EventKind::CashIn {
+                    amount: rub(50_000),
+                },
+                vec![Leg::cash(account, rub(50_000))],
+            ),
+            trade,
+        ];
+        let bond_kinds = BTreeMap::from([(bond, InstrumentKind::Bond)]);
+        let state = crate::projection::project(
+            &events,
+            &ProjectionContext {
+                contour: &contour,
+                rules: &rules,
+                lot_rule: LotRuleVersion(1),
+                instrument_kinds: &bond_kinds,
+            },
+        )
+        .expect("tinkoff bond projection keeps authoritative cash")
+        .into_snapshot()
+        .into_parts()
+        .state;
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let coordinate = KnowledgeCoordinate {
+            knowledge_as_of: time::macros::datetime!(2026-08-26 18:00 UTC),
+            source_priority_version: 1,
+            valuation_policy_version: 1,
+        };
+        let request = ReturnsRequest {
+            contour: &contour,
+            as_of,
+            report_currency: CurrencyCode::Rub,
+            fx: &fx,
+            solver_policy: SolverPolicy::returns_default(),
+            coordinate,
+            ledger: &ledger,
+            perimeter: &perimeter,
+            market_prices: &[],
+            bond_schedules: &BTreeMap::new(),
+            accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+        };
+        let partial_report = returns_report(&state, &request);
+
+        assert!(partial_report.unprojected_cash.is_empty());
+        assert!(matches!(
+            partial_report.partial_terminal_value,
+            Some(Computed::Value(value)) if value == dec("400.00")
+        ));
+        assert!(!matches!(
+            partial_report.terminal_value,
+            Computed::NotComputable {
+                reason: NotComputable::AccruedInterestUnknown { .. }
+            }
+        ));
+        assert!(!matches!(
+            partial_report.xirr,
+            Computed::NotComputable {
+                reason: NotComputable::AccruedInterestUnknown { .. }
+            }
+        ));
+
+        // With a valuation price available, both terminal_value and xirr_pre_tax
+        // compute numerically while accrued_interest on the trade stays None.
+        let market_prices = [PriceCandidate {
+            instrument: bond,
+            price: dec("110"),
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::MoneyPerUnit,
+            basis_evidence: "iss:engines/stock/markets/bonds".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: as_of,
+            observed_at: None,
+            origin: PriceOrigin::Market {
+                venue: Venue {
+                    board: "TQCB".to_owned(),
+                    session: 1,
+                },
+                kind: CorePriceKind::Close,
+            },
+            executability: SourceExecutability::IndicativePreviousClose,
+        }];
+        let priced_request = ReturnsRequest {
+            market_prices: &market_prices,
+            ..request
+        };
+        let priced_report = returns_report(&state, &priced_request);
+
+        assert!(priced_report.unprojected_cash.is_empty());
+        assert_eq!(priced_report.partial_terminal_value, None);
+        assert_eq!(priced_report.terminal_value, Computed::Value(dec("510.00")));
+        match priced_report.xirr {
+            Computed::Value(outcome) => {
+                let rate = outcome.rate().value();
+                let expected = (510.0_f64 / 500.0).powf(365.0 / 25.0) - 1.0;
+                assert!(
+                    (rate - expected).abs() < 1e-6,
+                    "expected numeric xirr {expected}, got {rate}"
+                );
+            }
+            other => panic!("expected numeric xirr_pre_tax, got {other:?}"),
+        }
     }
 }

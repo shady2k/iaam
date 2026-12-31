@@ -20,7 +20,7 @@ use iaam_app::adapters::sqlite::SqliteAdapter;
 use iaam_app::error::AppError;
 use iaam_app::ports::{Recorded, Store};
 use iaam_app::scenarios::redemption_repair::{
-    ConfirmedRedemption, REPAIR_IDEMPOTENCY_PREFIX, run_redemption_repair,
+    ConfirmedKind, ConfirmedRedemption, REPAIR_IDEMPOTENCY_PREFIX, run_redemption_repair,
     run_redemption_repair_in_tx_with_hook,
 };
 use iaam_app::storage::SqliteStore;
@@ -54,10 +54,8 @@ struct TempDb {
 
 impl TempDb {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "iaam-redemption-repair-{label}-{}",
-            Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("iaam-redemption-repair-{label}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("iaam.sqlite");
         Self { dir, path }
@@ -126,11 +124,8 @@ fn make_redemption(
     source_time: Option<time::Time>,
 ) -> Event {
     let compensation = Money::new(PostedMinor::new(100_000), CurrencyCode::Rub);
-    let mut provenance = Provenance::new(
-        source,
-        hash('a'),
-        ParserVersion("tinkoff-api/7".to_owned()),
-    );
+    let mut provenance =
+        Provenance::new(source, hash('a'), ParserVersion("tinkoff-api/7".to_owned()));
     if let Some(op_id) = source_op_id {
         provenance = provenance.with_source_operation_id(op_id);
     }
@@ -203,12 +198,8 @@ fn make_coupon(
         },
         order,
         legs: vec![Leg::cash(account, amount)],
-        provenance: Provenance::new(
-            source,
-            hash('b'),
-            ParserVersion("tinkoff-api/7".to_owned()),
-        )
-        .with_source_operation_id(op_id),
+        provenance: Provenance::new(source, hash('b'), ParserVersion("tinkoff-api/7".to_owned()))
+            .with_source_operation_id(op_id),
         relation: Relation::None,
         confidence: Confidence::Known,
         idempotency_key: Some(format!("tinkoff/{op_id}")),
@@ -252,12 +243,8 @@ fn make_buy(
             Leg::security(account, custody, instrument, quantity),
             Leg::cash(account, cost),
         ],
-        provenance: Provenance::new(
-            source,
-            hash('c'),
-            ParserVersion("tinkoff-api/8".to_owned()),
-        )
-        .with_source_operation_id(op_id),
+        provenance: Provenance::new(source, hash('c'), ParserVersion("tinkoff-api/8".to_owned()))
+            .with_source_operation_id(op_id),
         relation: Relation::None,
         confidence: Confidence::Known,
         idempotency_key: Some(format!("tinkoff/{op_id}")),
@@ -410,31 +397,47 @@ async fn skips_replaced_reversed_dated_unmatched_ambiguous_and_is_idempotent() {
             .expect("seed event");
     }
 
+    let compensation = Money::new(PostedMinor::new(100_000), CurrencyCode::Rub);
     let confirmed = vec![
         ConfirmedRedemption {
             account,
             source_operation_id: "op-valid".to_owned(),
             cash_posted: date!(2026 - 05 - 02),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
         },
         ConfirmedRedemption {
             account,
             source_operation_id: "op-replaced".to_owned(),
             cash_posted: date!(2026 - 01 - 11),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
         },
         ConfirmedRedemption {
             account,
             source_operation_id: "op-reversed".to_owned(),
             cash_posted: date!(2026 - 02 - 11),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
         },
         ConfirmedRedemption {
             account,
             source_operation_id: "op-ambiguous".to_owned(),
             cash_posted: date!(2026 - 04 - 02),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
         },
         ConfirmedRedemption {
             account,
             source_operation_id: "op-ambiguous".to_owned(),
             cash_posted: date!(2026 - 04 - 03),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
         },
     ];
 
@@ -587,16 +590,23 @@ async fn same_day_order_safe_vs_conflict_and_rollback() {
             .expect("seed event");
     }
 
+    let compensation = Money::new(PostedMinor::new(100_000), CurrencyCode::Rub);
     let confirmed = vec![
         ConfirmedRedemption {
             account,
             source_operation_id: "op-safe-redemption".to_owned(),
             cash_posted: date!(2026 - 06 - 01),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
         },
         ConfirmedRedemption {
             account,
             source_operation_id: "op-conflict-redemption".to_owned(),
             cash_posted: date!(2026 - 06 - 02),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
         },
     ];
 
@@ -619,6 +629,9 @@ async fn same_day_order_safe_vs_conflict_and_rollback() {
         account,
         source_operation_id: "op-safe-redemption".to_owned(),
         cash_posted: date!(2026 - 06 - 01),
+        kind: Some(ConfirmedKind::PartialRedemption),
+        instrument: Some(instrument),
+        amount: Some(compensation),
     }];
     let injected_day = safe_day;
     let err = adapter2
@@ -716,6 +729,7 @@ async fn repair_clears_payment_date_unknown_and_preserves_projection_invariants(
         "undated redemption must produce PaymentDateUnknown before repair"
     );
 
+    let compensation = Money::new(PostedMinor::new(100_000), CurrencyCode::Rub);
     let adapter = SqliteAdapter::new(store);
     let report = run_redemption_repair(
         &adapter,
@@ -724,6 +738,9 @@ async fn repair_clears_payment_date_unknown_and_preserves_projection_invariants(
             account,
             source_operation_id: "op-redemption".to_owned(),
             cash_posted: date!(2026 - 05 - 21),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
         }],
         true,
     )
@@ -743,6 +760,126 @@ async fn repair_clears_payment_date_unknown_and_preserves_projection_invariants(
             .any(|(_, gap)| gap == IncomeGap::PaymentDateUnknown),
         "repaired redemption must clear PaymentDateUnknown"
     );
-    assert_eq!(after_proj.state().balances(), before_proj.state().balances());
+    assert_eq!(
+        after_proj.state().balances(),
+        before_proj.state().balances()
+    );
     assert_eq!(after_proj.state().book(), before_proj.state().book());
+}
+
+#[tokio::test]
+async fn skips_payload_mismatch_for_changed_amount_kind_or_instrument() {
+    let db = TempDb::new("payload-mismatch");
+    let mut store = SqliteStore::open(&db.path).expect("open store");
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let source = SourceId::new_random();
+    let instrument = InstrumentId::new_random();
+    let other_instrument = InstrumentId::new_random();
+    let custody = CustodyId::new_random();
+    seed_fixture(&store, owner, account, instrument, custody);
+
+    let r_amount = make_redemption(
+        owner,
+        account,
+        source,
+        instrument,
+        custody,
+        date!(2026 - 05 - 01),
+        1,
+        Some("op-amount"),
+        None,
+        None,
+    );
+    let r_kind = make_redemption(
+        owner,
+        account,
+        source,
+        instrument,
+        custody,
+        date!(2026 - 05 - 02),
+        1,
+        Some("op-kind"),
+        None,
+        None,
+    );
+    let r_instrument = make_redemption(
+        owner,
+        account,
+        source,
+        instrument,
+        custody,
+        date!(2026 - 05 - 03),
+        1,
+        Some("op-instrument"),
+        None,
+        None,
+    );
+    let r_other_kind = make_redemption(
+        owner,
+        account,
+        source,
+        instrument,
+        custody,
+        date!(2026 - 05 - 04),
+        1,
+        Some("op-non-redemption"),
+        None,
+        None,
+    );
+    for event in [&r_amount, &r_kind, &r_instrument, &r_other_kind] {
+        store
+            .append_event(event, IdentityScope::Account)
+            .expect("seed event");
+    }
+
+    let compensation = Money::new(PostedMinor::new(100_000), CurrencyCode::Rub);
+    let changed_amount = Money::new(PostedMinor::new(99_999), CurrencyCode::Rub);
+    let confirmed = vec![
+        ConfirmedRedemption {
+            account,
+            source_operation_id: "op-amount".to_owned(),
+            cash_posted: date!(2026 - 05 - 01),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(changed_amount),
+        },
+        ConfirmedRedemption {
+            account,
+            source_operation_id: "op-kind".to_owned(),
+            cash_posted: date!(2026 - 05 - 02),
+            kind: Some(ConfirmedKind::Redemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
+        },
+        ConfirmedRedemption {
+            account,
+            source_operation_id: "op-instrument".to_owned(),
+            cash_posted: date!(2026 - 05 - 03),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(other_instrument),
+            amount: Some(compensation),
+        },
+        ConfirmedRedemption {
+            account,
+            source_operation_id: "op-non-redemption".to_owned(),
+            cash_posted: date!(2026 - 05 - 04),
+            kind: None,
+            instrument: Some(instrument),
+            amount: Some(compensation),
+        },
+    ];
+
+    let adapter = SqliteAdapter::new(store);
+    let report = run_redemption_repair(&adapter, owner, confirmed, true)
+        .await
+        .expect("repair");
+    assert_eq!(report.candidates, 4);
+    assert_eq!(report.matched, 0);
+    assert_eq!(report.planned, 0);
+    assert_eq!(report.written, 0);
+    assert_eq!(report.skipped.payload_mismatch, 4);
+
+    let check = SqliteStore::open_read_only(&db.path).expect("ro check");
+    assert_eq!(check.load_events(owner).expect("load").len(), 4);
 }

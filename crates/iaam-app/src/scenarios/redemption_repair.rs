@@ -4,9 +4,12 @@
 //! broker `OperationItem.date` values *before* calling into this module, so no
 //! network I/O occurs inside `Store::transact`.
 //!
-//! Inside one transaction, the scenario reads the full owner journal without
+//! Inside one transaction (or over an already-loaded read-only snapshot for
+//! dry-run), the scenario inspects the full owner journal without
 //! `journal_bound`, resolves correction chains once with
-//! [`resolve_with_supersession`], builds `Replacement` events with
+//! [`resolve_with_supersession`], verifies exact match of operation kind,
+//! instrument, and compensation amount in addition to `(account,
+//! source_operation_id)`, builds `Replacement` events with
 //! `source_operation_id = None` and a dedicated repair `idempotency_key`,
 //! verifies relative order preservation under both
 //! [`compare_for_replay`] and [`compare_for_quantity`], and rolls back the
@@ -16,11 +19,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
 use iaam_core::event::corporate_action::CorporateAction;
-use iaam_core::event::correction::{SupersededBy, resolve_with_supersession};
+use iaam_core::event::correction::{Resolution, SupersededBy, resolve_with_supersession};
 use iaam_core::event::kind::EventKind;
 use iaam_core::event::quantity::compare_for_quantity;
 use iaam_core::event::{Event, Relation, compare_for_replay};
-use iaam_core::ids::{AccountId, EventId, OwnerId};
+use iaam_core::ids::{AccountId, EventId, InstrumentId, OwnerId};
+use iaam_core::money::Money;
 use iaam_core::reconciliation::evidence::IdentityScope;
 use serde::Serialize;
 use time::Date;
@@ -35,13 +39,27 @@ use crate::ports::{Recorded, Store, StoreTx};
 /// sync deduplication.
 pub const REPAIR_IDEMPOTENCY_PREFIX: &str = "correction/redemption-cash-posted/";
 
-/// Proven `OperationItem.date` (or equivalent documented primary source date)
-/// for one broker operation on one account.
+/// Redemption kind confirmed from the broker operation record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConfirmedKind {
+    PartialRedemption,
+    Redemption,
+    UnitRedemption,
+}
+
+/// Proven `OperationItem` facts (date + identity payload) for one broker
+/// operation on one account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmedRedemption {
     pub account: AccountId,
     pub source_operation_id: String,
     pub cash_posted: Date,
+    /// Confirmed redemption kind, or `None` when the broker row is another kind.
+    pub kind: Option<ConfirmedKind>,
+    /// Confirmed instrument resolved from the broker identifiers.
+    pub instrument: Option<InstrumentId>,
+    /// Confirmed monetary payment reported by the broker.
+    pub amount: Option<Money>,
 }
 
 /// Anonymized skip counters grouped by reason.
@@ -53,11 +71,13 @@ pub struct RepairSkipCounts {
     pub missing_source_operation_id: usize,
     pub unmatched: usize,
     pub ambiguous: usize,
+    pub payload_mismatch: usize,
     pub already_repaired: usize,
     pub order_conflict: usize,
 }
 
-/// Anonymized report emitted by [`run_redemption_repair`].
+/// Anonymized report emitted by [`run_redemption_repair`] and
+/// [`preview_redemption_repair`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RedemptionRepairReport {
     pub mode: &'static str,
@@ -70,20 +90,79 @@ pub struct RedemptionRepairReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HistoricalRedemption {
+    kind: ConfirmedKind,
+    instrument: InstrumentId,
+    compensation: Money,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfirmedPayload {
+    cash_posted: Date,
+    kind: Option<ConfirmedKind>,
+    instrument: Option<InstrumentId>,
+    amount: Option<Money>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MatchState {
-    Confirmed(Date),
+    Confirmed(ConfirmedPayload),
     Ambiguous,
 }
 
-fn is_redemption(event: &Event) -> bool {
-    matches!(
-        event.kind,
+struct RepairPlan<'a> {
+    resolution: Resolution<'a>,
+    report: RedemptionRepairReport,
+    accepted: Vec<Event>,
+    replacement_map: BTreeMap<EventId, EventId>,
+}
+
+fn redemption_payload(event: &Event) -> Option<HistoricalRedemption> {
+    match event.kind {
         EventKind::CorporateAction {
-            action: CorporateAction::PartialRedemption { .. }
-                | CorporateAction::Redemption { .. }
-                | CorporateAction::UnitRedemption { .. },
-        }
-    )
+            action:
+                CorporateAction::PartialRedemption {
+                    instrument,
+                    compensation,
+                    ..
+                },
+        } => Some(HistoricalRedemption {
+            kind: ConfirmedKind::PartialRedemption,
+            instrument,
+            compensation,
+        }),
+        EventKind::CorporateAction {
+            action:
+                CorporateAction::Redemption {
+                    instrument,
+                    compensation,
+                    ..
+                },
+        } => Some(HistoricalRedemption {
+            kind: ConfirmedKind::Redemption,
+            instrument,
+            compensation,
+        }),
+        EventKind::CorporateAction {
+            action:
+                CorporateAction::UnitRedemption {
+                    instrument,
+                    compensation,
+                    ..
+                },
+        } => Some(HistoricalRedemption {
+            kind: ConfirmedKind::UnitRedemption,
+            instrument,
+            compensation,
+        }),
+        _ => None,
+    }
+}
+
+fn payload_matches(historical: HistoricalRedemption, confirmed: &ConfirmedPayload) -> bool {
+    confirmed.kind == Some(historical.kind)
+        && confirmed.instrument == Some(historical.instrument)
+        && confirmed.amount == Some(historical.compensation)
 }
 
 fn build_confirmed_index(
@@ -92,11 +171,17 @@ fn build_confirmed_index(
     let mut index = HashMap::with_capacity(confirmed.len());
     for item in confirmed {
         let key = (item.account, item.source_operation_id.as_str());
-        match index.get(&key).copied() {
+        let payload = ConfirmedPayload {
+            cash_posted: item.cash_posted,
+            kind: item.kind,
+            instrument: item.instrument,
+            amount: item.amount,
+        };
+        match index.get(&key) {
             None => {
-                index.insert(key, MatchState::Confirmed(item.cash_posted));
+                index.insert(key, MatchState::Confirmed(payload));
             }
-            Some(MatchState::Confirmed(existing)) if existing == item.cash_posted => {}
+            Some(MatchState::Confirmed(existing)) if existing == &payload => {}
             Some(MatchState::Confirmed(_) | MatchState::Ambiguous) => {
                 index.insert(key, MatchState::Ambiguous);
             }
@@ -137,11 +222,7 @@ fn replacement_event(original: &Event, cash_posted: Date, predicted_sequence: u3
     }
 }
 
-fn candidate_preserves_order(
-    effective: &[Event],
-    original: &Event,
-    replacement: &Event,
-) -> bool {
+fn candidate_preserves_order(effective: &[Event], original: &Event, replacement: &Event) -> bool {
     effective.iter().all(|other| {
         other.id == original.id
             || (compare_for_replay(original, other) == compare_for_replay(replacement, other)
@@ -199,36 +280,18 @@ fn verify_effective_order_preserved(
     Ok(())
 }
 
-/// Core synchronous repair step executed inside one `Store::transact`.
-///
-/// Exposed as `pub` for deterministic tests (including fault/mismatch rollback
-/// verification) while production callers go through [`run_redemption_repair`].
-pub fn run_redemption_repair_in_tx(
-    tx: &mut dyn StoreTx,
-    owner: OwnerId,
+fn plan_redemption_repair<'a>(
+    events: &'a [Event],
     confirmed: &[ConfirmedRedemption],
     apply: bool,
-) -> Result<RedemptionRepairReport, AppError> {
-    run_redemption_repair_in_tx_with_hook(tx, owner, confirmed, apply, |_tx, _accepted| Ok(()))
-}
-
-/// Same as [`run_redemption_repair_in_tx`], with a hook executed right after
-/// appending replacements and before post-write order verification.
-pub fn run_redemption_repair_in_tx_with_hook(
-    tx: &mut dyn StoreTx,
-    owner: OwnerId,
-    confirmed: &[ConfirmedRedemption],
-    apply: bool,
-    after_write: impl FnOnce(&mut dyn StoreTx, &[Event]) -> Result<(), AppError>,
-) -> Result<RedemptionRepairReport, AppError> {
-    let events = tx.load_events(owner)?;
-    let resolution = resolve_with_supersession(&events).map_err(AppError::Correction)?;
+) -> Result<RepairPlan<'a>, AppError> {
+    let resolution = resolve_with_supersession(events).map_err(AppError::Correction)?;
     let supersession = resolution.supersession();
     let confirmed_index = build_confirmed_index(confirmed);
 
     let mut existing_keys = HashSet::new();
     let mut max_seq_by_day: HashMap<Date, u32> = HashMap::new();
-    for event in &events {
+    for event in events {
         if let Some(key) = event.idempotency_key.as_deref() {
             existing_keys.insert(key.to_owned());
         }
@@ -262,10 +325,10 @@ pub fn run_redemption_repair_in_tx_with_hook(
     let mut accepted = Vec::new();
     let mut replacement_map = BTreeMap::new();
 
-    for event in &events {
-        if !is_redemption(event) {
+    for event in events {
+        let Some(historical) = redemption_payload(event) else {
             continue;
-        }
+        };
         report.redemptions_total += 1;
 
         if matches!(event.relation, Relation::Reversal { .. }) {
@@ -298,7 +361,7 @@ pub fn run_redemption_repair_in_tx_with_hook(
             report.skipped.missing_source_operation_id += 1;
             continue;
         };
-        let cash_posted = match confirmed_index.get(&(event.account, operation_id)).copied() {
+        let confirmed_payload = match confirmed_index.get(&(event.account, operation_id)) {
             None => {
                 report.skipped.unmatched += 1;
                 continue;
@@ -307,8 +370,12 @@ pub fn run_redemption_repair_in_tx_with_hook(
                 report.skipped.ambiguous += 1;
                 continue;
             }
-            Some(MatchState::Confirmed(date)) => date,
+            Some(MatchState::Confirmed(payload)) => payload,
         };
+        if !payload_matches(historical, confirmed_payload) {
+            report.skipped.payload_mismatch += 1;
+            continue;
+        }
         report.matched += 1;
 
         let key = repair_idempotency_key(event.id);
@@ -327,7 +394,7 @@ pub fn run_redemption_repair_in_tx_with_hook(
             });
         }
         let next_seq = current_seq + 1;
-        let candidate = replacement_event(event, cash_posted, next_seq);
+        let candidate = replacement_event(event, confirmed_payload.cash_posted, next_seq);
 
         if !candidate_preserves_order(&working_effective, event, &candidate) {
             report.skipped.order_conflict += 1;
@@ -346,19 +413,63 @@ pub fn run_redemption_repair_in_tx_with_hook(
     }
 
     report.planned = accepted.len();
-    if !apply || accepted.is_empty() {
-        return Ok(report);
+    Ok(RepairPlan {
+        resolution,
+        report,
+        accepted,
+        replacement_map,
+    })
+}
+
+/// Compute the dry-run repair report over an already-loaded full owner journal
+/// without opening a write transaction (`BEGIN IMMEDIATE`).
+///
+/// Safe to execute against a `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only=ON`
+/// connection in both DELETE and WAL journal modes.
+pub fn preview_redemption_repair(
+    events: &[Event],
+    confirmed: &[ConfirmedRedemption],
+) -> Result<RedemptionRepairReport, AppError> {
+    plan_redemption_repair(events, confirmed, false).map(|plan| plan.report)
+}
+
+/// Core synchronous repair step executed inside one `Store::transact`.
+///
+/// Exposed as `pub` for deterministic tests (including fault/mismatch rollback
+/// verification) while production callers go through [`run_redemption_repair`].
+pub fn run_redemption_repair_in_tx(
+    tx: &mut dyn StoreTx,
+    owner: OwnerId,
+    confirmed: &[ConfirmedRedemption],
+    apply: bool,
+) -> Result<RedemptionRepairReport, AppError> {
+    run_redemption_repair_in_tx_with_hook(tx, owner, confirmed, apply, |_tx, _accepted| Ok(()))
+}
+
+/// Same as [`run_redemption_repair_in_tx`], with a hook executed right after
+/// appending replacements and before post-write order verification.
+pub fn run_redemption_repair_in_tx_with_hook(
+    tx: &mut dyn StoreTx,
+    owner: OwnerId,
+    confirmed: &[ConfirmedRedemption],
+    apply: bool,
+    after_write: impl FnOnce(&mut dyn StoreTx, &[Event]) -> Result<(), AppError>,
+) -> Result<RedemptionRepairReport, AppError> {
+    let events = tx.load_events(owner)?;
+    let mut plan = plan_redemption_repair(&events, confirmed, apply)?;
+    if !apply || plan.accepted.is_empty() {
+        return Ok(plan.report);
     }
 
-    let outcomes = tx.append_events_in_order(accepted.clone(), IdentityScope::Account)?;
-    if outcomes.len() != accepted.len() {
+    let outcomes = tx.append_events_in_order(plan.accepted.clone(), IdentityScope::Account)?;
+    if outcomes.len() != plan.accepted.len() {
         return Err(AppError::Invalid {
             field: "redemption_repair.outcomes".to_owned(),
-            expected: accepted.len().to_string(),
+            expected: plan.accepted.len().to_string(),
             actual: outcomes.len().to_string(),
         });
     }
-    for (outcome, expected) in outcomes.iter().zip(&accepted) {
+    for (outcome, expected) in outcomes.iter().zip(&plan.accepted) {
         match outcome {
             Recorded::Inserted { id } if *id == expected.id => {}
             Recorded::Inserted { id } => {
@@ -378,7 +489,7 @@ pub fn run_redemption_repair_in_tx_with_hook(
         }
     }
 
-    after_write(tx, &accepted)?;
+    after_write(tx, &plan.accepted)?;
 
     // Re-read the full journal inside the same transaction and verify that
     // actual assigned sequences preserve order under both comparators.
@@ -386,12 +497,12 @@ pub fn run_redemption_repair_in_tx_with_hook(
     let after_resolution =
         resolve_with_supersession(&after_events).map_err(AppError::Correction)?;
     verify_effective_order_preserved(
-        resolution.effective(),
+        plan.resolution.effective(),
         after_resolution.effective(),
-        &replacement_map,
+        &plan.replacement_map,
     )?;
 
-    for (original_id, replacement_id) in &replacement_map {
+    for (original_id, replacement_id) in &plan.replacement_map {
         if after_resolution.supersession().superseded_by(*original_id)
             != Some(SupersededBy::Replacement(*replacement_id))
         {
@@ -403,8 +514,8 @@ pub fn run_redemption_repair_in_tx_with_hook(
         }
     }
 
-    report.written = accepted.len();
-    Ok(report)
+    plan.report.written = plan.accepted.len();
+    Ok(plan.report)
 }
 
 /// Run the one-shot redemption `cash_posted` repair inside a single

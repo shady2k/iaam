@@ -1,8 +1,10 @@
 //! One-shot CLI command for repairing historical redemption `cash_posted` dates.
 //!
-//! Dry-run by default: prints only anonymized counters (candidates, skips by
-//! reason, order conflicts) without writing to the database. Pass `--apply` to
-//! execute the repair `Replacement` batch inside a single `Store::transact`.
+//! Dry-run by default: reads the SQLite file with `SQLITE_OPEN_READ_ONLY` +
+//! `PRAGMA query_only=ON` and computes the preview without opening a write
+//! transaction (`BEGIN IMMEDIATE`). Prints only anonymized counters
+//! (candidates, skips by reason, order conflicts). Pass `--apply` to execute
+//! the repair `Replacement` batch inside a single `Store::transact`.
 //!
 //! All T-Invest network reads happen strictly *before* `Store::transact` is
 //! opened. `diagnose-tinvest`, HTTP API, schema, and the broker sync path
@@ -10,21 +12,27 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iaam_app::adapters::sqlite::SqliteAdapter;
 use iaam_app::scenarios::redemption_repair::{
-    ConfirmedRedemption, RedemptionRepairReport, run_redemption_repair,
+    ConfirmedKind, ConfirmedRedemption, RedemptionRepairReport, preview_redemption_repair,
+    run_redemption_repair,
 };
 use iaam_broker::credentials::{BrokerToken, SealedToken, open};
 use iaam_broker::environment::Environment;
-use iaam_broker::tinkoff::parse::{ChannelOrderState, parse_operations};
+use iaam_broker::operation_kind::{ChannelOperationKind, OperationKindDictionary};
+use iaam_broker::tinkoff::dictionary_seed::TINKOFF_OPERATION_KINDS;
+use iaam_broker::tinkoff::parse::{ChannelOperation, ChannelOrderState, parse_operations};
 use iaam_broker::tinkoff::{GetOperationsByCursorRequest, TinkoffClient};
 use iaam_core::event::corporate_action::CorporateAction;
 use iaam_core::event::correction::resolve_with_supersession;
 use iaam_core::event::kind::EventKind;
-use iaam_core::ids::{AccountId, OwnerId};
+use iaam_core::ids::{AccountId, InstrumentId, OwnerId};
+use iaam_core::instrument::AliasNamespace;
+use iaam_core::money::Money;
 use iaam_http::{BrokerEgress, Gateway, RequestAllowance};
 use iaam_store::SqliteStore;
 use iaam_store::broker_access::SoleOwner;
@@ -60,7 +68,7 @@ pub(super) struct Args {
 }
 
 /// Errors emitted with fixed text so no identifier, date, or payload leaks.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum RepairError {
     #[error("use valid UTC dates in YYYY-MM-DD format with from <= to")]
     Range,
@@ -78,6 +86,8 @@ pub(super) enum RepairError {
     Gateway,
     #[error("failed to fetch or parse T-Invest operations")]
     Fetch,
+    #[error("T-Invest operations pagination exceeded the page limit before completion")]
+    PageLimit,
     #[error("redemption repair transaction failed")]
     Repair,
 }
@@ -112,14 +122,73 @@ fn credentials(
     open(key, &SealedToken::of(access.nonce, access.ciphertext)).map_err(|_| RepairError::Key)
 }
 
-async fn fetch_confirmed_for_account(
-    client: &TinkoffClient,
+fn confirmed_kind(
+    dictionary: &OperationKindDictionary,
+    source_kind: &str,
+) -> Option<ConfirmedKind> {
+    match dictionary.kind_of(source_kind) {
+        ChannelOperationKind::BondAmortisation => Some(ConfirmedKind::PartialRedemption),
+        ChannelOperationKind::BondRedemption => Some(ConfirmedKind::Redemption),
+        _ => None,
+    }
+}
+
+fn resolve_operation_instrument(
+    store: &SqliteStore,
+    op: &ChannelOperation,
+    on: Date,
+) -> Option<InstrumentId> {
+    if let Some(uid) = op.instrument_uid.as_deref().filter(|s| !s.is_empty())
+        && let Ok(id) = store.resolve_instrument(AliasNamespace::BrokerCode, uid, on)
+    {
+        return Some(id);
+    }
+    if let Some(figi) = op.figi.as_deref().filter(|s| !s.is_empty())
+        && let Ok(id) = store.resolve_instrument(AliasNamespace::Figi, figi, on)
+    {
+        return Some(id);
+    }
+    None
+}
+
+fn build_confirmed_row(
+    account: AccountId,
+    op: ChannelOperation,
+    date: Date,
+    dictionary: &OperationKindDictionary,
+    resolve_instrument: &impl Fn(&ChannelOperation, Date) -> Option<InstrumentId>,
+) -> ConfirmedRedemption {
+    let kind = confirmed_kind(dictionary, &op.source_kind);
+    let instrument = resolve_instrument(&op, date);
+    let amount = op
+        .payment
+        .as_ref()
+        .map(|payment| Money::new(payment.amount, payment.currency));
+    ConfirmedRedemption {
+        account,
+        source_operation_id: op.operation_id,
+        cash_posted: date,
+        kind,
+        instrument,
+        amount,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_confirmed_with<F, Fut>(
     account: AccountId,
     broker_account: &str,
     from: Date,
     to: Date,
-    allowance: &RequestAllowance,
-) -> Result<Vec<ConfirmedRedemption>, RepairError> {
+    max_pages: usize,
+    dictionary: &OperationKindDictionary,
+    resolve_instrument: impl Fn(&ChannelOperation, Date) -> Option<InstrumentId>,
+    mut fetch_page: F,
+) -> Result<Vec<ConfirmedRedemption>, RepairError>
+where
+    F: FnMut(GetOperationsByCursorRequest) -> Fut,
+    Fut: Future<Output = Result<String, RepairError>>,
+{
     let start = from.saturating_sub(Duration::days(1));
     let end = to.saturating_add(Duration::days(1));
     let from_ts = format!("{start}T00:00:00Z");
@@ -128,8 +197,9 @@ async fn fetch_confirmed_for_account(
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
     let mut confirmed = Vec::new();
+    let mut completed = false;
 
-    for _ in 0..MAX_PAGES_PER_ACCOUNT {
+    for _ in 0..max_pages {
         let mut request = GetOperationsByCursorRequest::new(broker_account.to_owned());
         request.from = Some(from_ts.clone());
         request.to = Some(to_ts.clone());
@@ -140,10 +210,7 @@ async fn fetch_confirmed_for_account(
         request.without_overnights = true;
         request.cursor = cursor.clone();
 
-        let body = client
-            .get_operations_by_cursor(&request, None, allowance)
-            .await
-            .map_err(|_| RepairError::Fetch)?;
+        let body = fetch_page(request).await?;
         let page = parse_operations(&body).map_err(|_| RepairError::Fetch)?;
 
         for op in page.operations {
@@ -154,19 +221,22 @@ async fn fetch_confirmed_for_account(
                 continue;
             }
             if let Some(date) = op.date {
-                confirmed.push(ConfirmedRedemption {
+                confirmed.push(build_confirmed_row(
                     account,
-                    source_operation_id: op.operation_id,
-                    cash_posted: date,
-                });
+                    op,
+                    date,
+                    dictionary,
+                    &resolve_instrument,
+                ));
             }
         }
 
         if !page.has_next {
+            completed = true;
             break;
         }
         let Some(next) = page.next_cursor.filter(|c| !c.is_empty()) else {
-            break;
+            return Err(RepairError::Fetch);
         };
         if !seen_cursors.insert(next.clone()) {
             return Err(RepairError::Fetch);
@@ -174,7 +244,34 @@ async fn fetch_confirmed_for_account(
         cursor = Some(next);
     }
 
+    if !completed {
+        return Err(RepairError::PageLimit);
+    }
+
     Ok(confirmed)
+}
+
+fn tinkoff_dictionary() -> Result<OperationKindDictionary, RepairError> {
+    let (dictionary, unreadable) =
+        OperationKindDictionary::build(TINKOFF_OPERATION_KINDS.iter().copied());
+    if !unreadable.is_empty() {
+        return Err(RepairError::Fetch);
+    }
+    Ok(dictionary)
+}
+
+/// Run read-only dry-run repair over `db_path` using `SQLITE_OPEN_READ_ONLY` +
+/// `PRAGMA query_only=ON`, without issuing `BEGIN IMMEDIATE`.
+fn run_dry_run_read_only(
+    db_path: &Path,
+    owner: OwnerId,
+    confirmed: &[ConfirmedRedemption],
+) -> Result<RedemptionRepairReport, RepairError> {
+    let store = SqliteStore::open_read_only(db_path).map_err(|_| RepairError::Database)?;
+    let events = store
+        .load_events(owner)
+        .map_err(|_| RepairError::Database)?;
+    preview_redemption_repair(&events, confirmed).map_err(|_| RepairError::Repair)
 }
 
 pub(super) async fn run(
@@ -229,7 +326,7 @@ pub(super) async fn run(
             .or_insert((day, day));
     }
 
-    // Step 2: Fetch T-Invest OperationItem.date strictly before Store::transact.
+    // Step 2: Fetch T-Invest OperationItem facts strictly before Store::transact.
     let mut confirmed = Vec::new();
     if !account_ranges.is_empty() {
         let bindings: BTreeMap<AccountId, String> = read_store
@@ -250,6 +347,7 @@ pub(super) async fn run(
             .collect();
 
         if !to_fetch.is_empty() {
+            let dictionary = tinkoff_dictionary()?;
             let stored = read_store
                 .broker_egress()
                 .map_err(|_| RepairError::Database)?;
@@ -273,24 +371,170 @@ pub(super) async fn run(
             );
 
             for (account, broker_account, from, to) in to_fetch {
-                let mut rows =
-                    fetch_confirmed_for_account(&client, account, &broker_account, from, to, &allowance)
-                        .await?;
+                let mut rows = fetch_confirmed_with(
+                    account,
+                    &broker_account,
+                    from,
+                    to,
+                    MAX_PAGES_PER_ACCOUNT,
+                    &dictionary,
+                    |op, date| resolve_operation_instrument(&read_store, op, date),
+                    |request| {
+                        let client = &client;
+                        let allowance = &allowance;
+                        async move {
+                            client
+                                .get_operations_by_cursor(&request, None, allowance)
+                                .await
+                                .map_err(|_| RepairError::Fetch)
+                        }
+                    },
+                )
+                .await?;
                 confirmed.append(&mut rows);
             }
         }
     }
     drop(read_store);
 
-    // Step 3: Execute repair inside a single Store::transact.
-    // Dry-run opens the store read-only so no write is possible even by accident.
-    let store = if args.apply {
-        SqliteStore::open(&db_path).map_err(|_| RepairError::Database)?
-    } else {
-        SqliteStore::open_read_only(&db_path).map_err(|_| RepairError::Database)?
-    };
+    // Step 3: Dry-run reads directly via SQLITE_OPEN_READ_ONLY (never calls
+    // BEGIN IMMEDIATE); `--apply` executes inside a single Store::transact.
+    if !args.apply {
+        return run_dry_run_read_only(&db_path, owner, &confirmed);
+    }
+
+    let store = SqliteStore::open(&db_path).map_err(|_| RepairError::Database)?;
     let adapter = SqliteAdapter::new(store);
-    run_redemption_repair(&adapter, owner, confirmed, args.apply)
+    run_redemption_repair(&adapter, owner, confirmed, true)
         .await
         .map_err(|_| RepairError::Repair)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use iaam_core::ids::OwnerId;
+    use iaam_store::tokens::{TokenRecord, TokenScope};
+    use time::macros::date;
+    use uuid::Uuid;
+
+    #[derive(Debug, Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn temp_db(label: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("iaam-repair-cli-{label}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("iaam.sqlite");
+        (dir, path)
+    }
+
+    #[tokio::test]
+    async fn default_dry_run_succeeds_read_only_in_delete_and_wal_modes() {
+        for mode in ["DELETE", "WAL"] {
+            let (dir, db_path) = temp_db(mode);
+            let owner = OwnerId::new_random();
+            {
+                let store = SqliteStore::open(&db_path).expect("create db");
+                store
+                    .insert_token(
+                        &TokenRecord {
+                            id: Uuid::new_v4(),
+                            owner,
+                            label: "owner".to_owned(),
+                            scope: TokenScope::Owner,
+                            revoked: false,
+                        },
+                        "hash",
+                    )
+                    .expect("seed owner");
+                drop(store);
+                // Switch journal mode explicitly to test both DELETE and WAL.
+                let conn = rusqlite::Connection::open(&db_path).expect("open conn");
+                conn.pragma_update(None, "journal_mode", mode)
+                    .expect("set journal_mode");
+            }
+
+            let parsed = Wrapper::parse_from([
+                "repair-redemptions",
+                "--database",
+                db_path.to_str().expect("utf8 path"),
+            ]);
+            assert!(!parsed.args.apply, "dry-run must be the default");
+
+            let env = |name: &str| match name {
+                "IAAM_DATABASE" => Some(db_path.as_os_str().to_owned()),
+                _ => None,
+            };
+            let report = run(parsed.args, &env).await.expect("dry-run must succeed");
+            assert_eq!(report.mode, "dry_run");
+            assert_eq!(report.written, 0);
+            assert_eq!(report.redemptions_total, 0);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn pagination_fails_with_page_limit_when_has_next_is_still_true() {
+        let dictionary = tinkoff_dictionary().expect("dictionary");
+        let account = AccountId::new_random();
+        let mut calls = 0usize;
+
+        let result = fetch_confirmed_with(
+            account,
+            "acc-1",
+            date!(2026 - 05 - 01),
+            date!(2026 - 05 - 02),
+            MAX_PAGES_PER_ACCOUNT,
+            &dictionary,
+            |_, _| None,
+            |_request| {
+                calls += 1;
+                let cursor = format!("cursor-{calls}");
+                async move {
+                    Ok(serde_json::json!({
+                        "hasNext": true,
+                        "nextCursor": cursor,
+                        "items": []
+                    })
+                    .to_string())
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Err(RepairError::PageLimit));
+        assert_eq!(calls, MAX_PAGES_PER_ACCOUNT);
+    }
+
+    #[tokio::test]
+    async fn pagination_fails_when_has_next_is_true_without_cursor() {
+        let dictionary = tinkoff_dictionary().expect("dictionary");
+        let account = AccountId::new_random();
+
+        let result = fetch_confirmed_with(
+            account,
+            "acc-1",
+            date!(2026 - 05 - 01),
+            date!(2026 - 05 - 02),
+            MAX_PAGES_PER_ACCOUNT,
+            &dictionary,
+            |_, _| None,
+            |_request| async move {
+                Ok(serde_json::json!({
+                    "hasNext": true,
+                    "nextCursor": "",
+                    "items": []
+                })
+                .to_string())
+            },
+        )
+        .await;
+
+        assert_eq!(result, Err(RepairError::Fetch));
+    }
 }

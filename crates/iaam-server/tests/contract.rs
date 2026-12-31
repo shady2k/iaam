@@ -42533,7 +42533,7 @@ async fn bond_trade_without_accrued_interest_quarantines_on_ingress_and_reports_
     assert_eq!(rows[3]["verdict"], "provisional", "{rows:?}");
     assert_eq!(rows[4]["verdict"], "provisional", "{rows:?}");
 
-    // Seed an already-stored bond trade with accrued_interest: None (e.g., historical or T-Invest API order).
+    // Seed an already-stored non-authoritative bond trade with accrued_interest: None.
     let mut raw_store = SqliteStore::open(&path).expect("store");
     let source = SourceId::new_random();
     let one = iaam_core::money::Quantity(iaam_core::numeric::decimal::Dec::new(1.into()));
@@ -42573,7 +42573,7 @@ async fn bond_trade_without_accrued_interest_quarantines_on_ingress_and_reports_
         provenance: iaam_core::event::provenance::Provenance::new(
             source,
             iaam_core::event::provenance::RawHash::parse(&"c".repeat(64)).expect("hash"),
-            ParserVersion("tinkoff-api/14".to_owned()),
+            ParserVersion("finam-api/3".to_owned()),
         ),
         idempotency_key: Some("alx-5131-historical-bond".to_owned()),
         confidence: iaam_core::event::Confidence::Known,

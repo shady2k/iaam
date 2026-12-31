@@ -8321,4 +8321,110 @@ mod tests {
         assert_ne!(bond_report.inputs_hash, untyped_report.inputs_hash);
         assert!(untyped_report.unprojected_cash.is_empty());
     }
+
+    #[test]
+    fn tinkoff_bond_trade_without_accrued_interest_does_not_block_returns() {
+        let account = AccountId::new_random();
+        let bond = InstrumentId::new_random();
+        let as_of = date!(2026 - 08 - 26);
+        let contour = Contour::new([account]);
+        let rules = RuleSet::default();
+        let mut trade = event_with(
+            account,
+            date!(2026 - 08 - 02),
+            1,
+            EventKind::Trade {
+                side: TradeSide::Buy,
+                instrument: bond,
+                quantity: Quantity(dec("1")),
+                gross: rub(10_000),
+                fee: None,
+                basis_fee: None,
+                basis_fee_exact: None,
+                accrued_interest: None,
+            },
+            vec![
+                Leg::cash(account, rub(-10_000)),
+                Leg {
+                    kind: LegKind::SecurityQuantity,
+                    account,
+                    custody: None,
+                    instrument: Some(bond),
+                    money: None,
+                    quantity: Some(Quantity(dec("1"))),
+                },
+            ],
+        );
+        trade.provenance = Provenance::new(
+            SourceId::new_random(),
+            RawHash::parse(&"e".repeat(64)).unwrap(),
+            ParserVersion("tinkoff-api/14".into()),
+        );
+        let events = vec![
+            event_with(
+                account,
+                date!(2026 - 08 - 01),
+                1,
+                EventKind::CashIn {
+                    amount: rub(50_000),
+                },
+                vec![Leg::cash(account, rub(50_000))],
+            ),
+            trade,
+        ];
+        let bond_kinds = BTreeMap::from([(bond, InstrumentKind::Bond)]);
+        let state = crate::projection::project(
+            &events,
+            &ProjectionContext {
+                contour: &contour,
+                rules: &rules,
+                lot_rule: LotRuleVersion(1),
+                instrument_kinds: &bond_kinds,
+            },
+        )
+        .expect("tinkoff bond projection keeps authoritative cash")
+        .into_snapshot()
+        .into_parts()
+        .state;
+        let fx = FxTable::new(FxSource::OwnerSupplied);
+        let ledger = ReconciliationLedger::default();
+        let perimeter = PerimeterAssessment::empty(PerimeterPolicy::default());
+        let coordinate = KnowledgeCoordinate {
+            knowledge_as_of: time::macros::datetime!(2026-08-26 18:00 UTC),
+            source_priority_version: 1,
+            valuation_policy_version: 1,
+        };
+        let request = ReturnsRequest {
+            contour: &contour,
+            as_of,
+            report_currency: CurrencyCode::Rub,
+            fx: &fx,
+            solver_policy: SolverPolicy::returns_default(),
+            coordinate,
+            ledger: &ledger,
+            perimeter: &perimeter,
+            market_prices: &[],
+            bond_schedules: &BTreeMap::new(),
+            accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
+        };
+        let report = returns_report(&state, &request);
+
+        assert!(report.unprojected_cash.is_empty());
+        assert!(matches!(
+            report.partial_terminal_value,
+            Some(Computed::Value(value)) if value == dec("400.00")
+        ));
+        assert!(!matches!(
+            report.terminal_value,
+            Computed::NotComputable {
+                reason: NotComputable::AccruedInterestUnknown { .. }
+            }
+        ));
+        assert!(!matches!(
+            report.xirr,
+            Computed::NotComputable {
+                reason: NotComputable::AccruedInterestUnknown { .. }
+            }
+        ));
+    }
 }

@@ -475,10 +475,10 @@ pub(crate) fn load_instrument_kind(
 /// Pure quarantine check for non-authoritative bond trades whose accrued interest is unknown.
 ///
 /// T-Invest API orders carry an authoritative broker `payment` (which already
-/// includes accrued interest) and are not quarantined at ingress; the cash
-/// projection still refuses them conservatively without broker flags on
-/// `EventKind::Trade`. Only confirmed `InstrumentKind::Bond` trades are
-/// quarantined so shares and untyped instruments are unaffected.
+/// includes accrued interest) and are neither quarantined at ingress nor
+/// refused in cash projection, while `accrued_interest` itself remains `None`.
+/// Only confirmed `InstrumentKind::Bond` trades from non-authoritative sources
+/// are quarantined so shares and untyped instruments are unaffected.
 pub(crate) fn missing_bond_accrued_interest_reason(
     event: &Event,
     instrument_kind: Option<InstrumentKind>,
@@ -486,8 +486,7 @@ pub(crate) fn missing_bond_accrued_interest_reason(
     if event
         .provenance
         .parser_version()
-        .0
-        .starts_with("tinkoff-api/")
+        .has_authoritative_trade_payment()
     {
         return None;
     }
@@ -520,8 +519,7 @@ pub(crate) fn missing_bond_accrued_interest_quarantine(
     if event
         .provenance
         .parser_version()
-        .0
-        .starts_with("tinkoff-api/")
+        .has_authoritative_trade_payment()
     {
         return Ok(None);
     }

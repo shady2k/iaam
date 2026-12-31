@@ -34,6 +34,20 @@ impl RawHash {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ParserVersion(pub String);
 
+impl ParserVersion {
+    /// Whether this parser builds a trade's cash leg from an authoritative
+    /// broker payment that already includes accrued coupon interest.
+    ///
+    /// T-Invest API orders settle at the broker's `payment` regardless of
+    /// whether `accruedInt` was omitted or reported with an empty currency,
+    /// so an absent `accrued_interest` field does not make the cash leg
+    /// unknown. The field itself stays `None` (zero is never substituted).
+    #[must_use]
+    pub fn has_authoritative_trade_payment(&self) -> bool {
+        self.0.starts_with("tinkoff-api/")
+    }
+}
+
 /// Reference to a specific line in the source document.
 ///
 /// The document is identified by its hash, not its filename: the name is not

@@ -277,17 +277,17 @@ pub fn prefix_digest(events: &[&Event]) -> StateHash {
 /// Fingerprint of the journal prefix together with the bond classification of
 /// trades in that prefix whose accrued interest is absent.
 ///
-/// The projection depends on `instrument_kinds` for `EventKind::Trade` rows
-/// with `accrued_interest: None`: reclassifying such an instrument to or from
-/// `InstrumentKind::Bond` changes whether its cash pair is unprojected and must
-/// invalidate an otherwise matching snapshot prefix.
+/// The projection depends on `instrument_kinds` for non-authoritative
+/// `EventKind::Trade` rows with `accrued_interest: None`: reclassifying such an
+/// instrument to or from `InstrumentKind::Bond` changes whether its cash pair
+/// is unprojected and must invalidate an otherwise matching snapshot prefix.
 #[must_use]
 pub fn prefix_digest_with_kinds(
     events: &[&Event],
     instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
 ) -> StateHash {
     let mut hasher = Sha256::new();
-    hasher.update(b"iaam/journal-prefix/v4");
+    hasher.update(b"iaam/journal-prefix/v5");
     hasher.update(
         u64::try_from(events.len())
             .unwrap_or(u64::MAX)
@@ -306,11 +306,15 @@ pub fn prefix_digest_with_kinds(
             "event must be serializable: otherwise this is a type defect, not a data error",
         );
         hasher.update(&body);
-        if let EventKind::Trade {
-            instrument,
-            accrued_interest: None,
-            ..
-        } = event.kind
+        if !event
+            .provenance
+            .parser_version()
+            .has_authoritative_trade_payment()
+            && let EventKind::Trade {
+                instrument,
+                accrued_interest: None,
+                ..
+            } = event.kind
         {
             missing_accrued_instruments.insert(instrument);
         }

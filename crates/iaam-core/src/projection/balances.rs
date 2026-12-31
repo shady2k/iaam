@@ -76,15 +76,26 @@ pub struct UnprojectedCash {
     pub reason: CashFailure,
 }
 
-/// Returns the bond instrument when a trade omits accrued interest for a confirmed bond.
+/// Returns the bond instrument when a non-authoritative trade omits accrued
+/// interest for a confirmed bond.
 ///
-/// Instruments whose kind is absent or not `InstrumentKind::Bond` return `None`
-/// so shares and untyped instruments are never refused.
+/// Authoritative broker-payment trades (for example `tinkoff-api/*`) already
+/// include accrued coupon interest in the settled cash leg, so an absent
+/// `accrued_interest` field stays `None` without poisoning cash projection.
+/// Instruments whose kind is absent or not `InstrumentKind::Bond` also return
+/// `None` so shares and untyped instruments are never refused.
 #[must_use]
 pub fn unprojected_bond_accrued_interest(
     event: &Event,
     instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
 ) -> Option<InstrumentId> {
+    if event
+        .provenance
+        .parser_version()
+        .has_authoritative_trade_payment()
+    {
+        return None;
+    }
     let EventKind::Trade {
         instrument,
         accrued_interest: None,
@@ -695,5 +706,35 @@ mod tests {
             balances.cash(bond_zero, CurrencyCode::Rub),
             Some(rub(10_000))
         );
+    }
+
+    #[test]
+    fn authoritative_tinkoff_bond_trade_keeps_cash_projected_without_substituting_zero() {
+        let account = AccountId::new_random();
+        let bond = InstrumentId::new_random();
+        let kinds = BTreeMap::from([(bond, InstrumentKind::Bond)]);
+        let mut trade = trade_event(account, bond, None);
+        trade.provenance = Provenance::new(
+            SourceId::new_random(),
+            RawHash::parse(&"d".repeat(64)).unwrap(),
+            ParserVersion("tinkoff-api/14".into()),
+        );
+        assert!(matches!(
+            trade.kind,
+            EventKind::Trade {
+                accrued_interest: None,
+                ..
+            }
+        ));
+
+        let mut balances = Balances::new();
+        balances
+            .apply_with_kinds(&cash_event(account, rub(50_000)), &kinds)
+            .unwrap();
+        balances.apply_with_kinds(&trade, &kinds).unwrap();
+
+        assert!(!balances.is_cash_unprojected(account, CurrencyCode::Rub));
+        assert_eq!(balances.unprojected_cash().count(), 0);
+        assert_eq!(balances.cash(account, CurrencyCode::Rub), Some(rub(40_000)));
     }
 }

@@ -11480,6 +11480,7 @@ impl JournalEventDto {
         Ok(SubmittedJournalEvent {
             account: AccountId(self.account),
             fact,
+            cash_posted: None,
             idempotency_key: self.idempotency_key.clone(),
             source_operation_id: self.source_operation_id.clone(),
         })

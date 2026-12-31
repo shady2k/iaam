@@ -143,6 +143,7 @@ fn journal_fingerprint_diagnostics_follow_the_fact_schema() {
             },
             day: date!(2026 - 04 - 01),
         },
+        cash_posted: None,
         idempotency_key: Some("private-client-key".to_owned()),
         source_operation_id: Some("private-source-id".to_owned()),
     };

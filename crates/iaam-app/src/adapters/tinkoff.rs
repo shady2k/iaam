@@ -2005,6 +2005,9 @@ fn pending_redemption(
         account,
         instrument,
         effective_date,
+        // Per owner decision (ALX-4803, 2026-12-31): behavioral verification on T-Invest
+        // redemptions/unit redemptions confirmed OperationItem.date is the cash availability date.
+        cash_posted: Some(effective_date),
         compensation: iaam_core::money::Money::new(payment.amount, payment.currency),
         idempotency_key: operation.deduplication_key.clone(),
         source_operation_id: operation.operation_id.clone(),
@@ -2054,6 +2057,9 @@ fn amortisation_to_journal(
             grounds: None,
             basis_allocation: Default::default(),
         }),
+        // Per owner decision (ALX-4803, 2026-12-31): map OperationItem.date to cash_posted
+        // in the T-Invest adapter without weakening IncomeLedger::payment_date in iaam-core.
+        cash_posted: Some(effective_date),
         idempotency_key: Some(operation.deduplication_key),
         source_operation_id: Some(operation.operation_id),
     })
@@ -2093,6 +2099,9 @@ fn redemption_to_journal(
             record_date: None,
             grounds: None,
         }),
+        // Per owner decision (ALX-4803, 2026-12-31): map OperationItem.date to cash_posted
+        // in the T-Invest adapter without weakening IncomeLedger::payment_date in iaam-core.
+        cash_posted: Some(effective_date),
         idempotency_key: Some(operation.deduplication_key),
         source_operation_id: Some(operation.operation_id),
     })
@@ -4928,11 +4937,13 @@ mod tests {
             principal_returned_per_unit,
             compensation,
             custody,
+            effective_date,
             ..
         }) = &parsed.journal[0].fact
         else {
             panic!("expected amortisation")
         };
+        assert_eq!(parsed.journal[0].cash_posted, Some(*effective_date));
         assert_eq!(
             quantity.0,
             iaam_core::numeric::decimal::Dec::new(rust_decimal::Decimal::ONE)
@@ -7519,6 +7530,7 @@ mod full_redemption_tests {
         else {
             panic!("full repayment must be a journal redemption");
         };
+        assert_eq!(submitted.cash_posted, Some(*effective_date));
         assert_eq!(
             *instrument,
             InstrumentId(

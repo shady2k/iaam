@@ -486,6 +486,7 @@ fn redemption_fact(account: AccountId, instrument: InstrumentId) -> SubmittedJou
             grounds: None,
             basis_allocation: BasisAllocation::default(),
         }),
+        cash_posted: None,
         idempotency_key: Some("ingest-schedule-fact-1".to_owned()),
         source_operation_id: Some("invented-redemption-1".to_owned()),
     }

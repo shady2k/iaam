@@ -8613,6 +8613,134 @@ async fn an_unknown_allocation_is_named_to_the_owner() {
 }
 
 #[tokio::test]
+async fn returns_report_omits_payment_date_unknown_when_redemption_carries_cash_posted() {
+    use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates, SettledDate};
+    use iaam_core::event::allocation::BasisAllocation;
+    use iaam_core::event::corporate_action::CorporateAction;
+    use iaam_core::event::leg::Leg;
+    use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
+    use iaam_core::event::{Confidence, Event, Relation};
+    use iaam_core::ids::EventId;
+    use iaam_core::money::{Money, PerUnitAmount, PostedMinor, Quantity};
+    use time::macros::date;
+
+    for (cash_posted, expect_gap) in [(None, true), (Some(date!(2026 - 05 - 21)), false)] {
+        let (harness, path) = harness_on_disk().await;
+        seed_instrument_and_custody(&path, &harness).await;
+        let contour = json!({
+            "title": "Portfolio with redemption cash_posted",
+            "accounts": [harness.account.inner()],
+        });
+        let (status, contour_response) = call(
+            &harness.router,
+            post("/v1/contours", &harness.owner_token, &contour),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{contour_response}");
+        let contour_id = contour_response["contour"]
+            .as_str()
+            .expect("scope")
+            .to_owned();
+
+        let operations = json!({
+            "source_label": "test",
+            "operations": [{
+                "account": harness.account.inner(),
+                "type": "buy",
+                "instrument": harness.instrument.inner(),
+                "custody": harness.custody.inner(),
+                "quantity": "10",
+                "amount": "1000.00",
+                "currency": "RUB",
+                "dates": { "trade": "2026-05-01", "cash_posted": "2026-05-01" }
+            }]
+        });
+        let (status, response) = call(
+            &harness.router,
+            post("/v1/ingest/operations", &harness.owner_token, &operations),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+
+        let compensation = Money::new(
+            PostedMinor::new(100_000),
+            iaam_core::money::CurrencyCode::Rub,
+        );
+        let day = date!(2026 - 05 - 20);
+        let event = Event {
+            id: EventId::new_random(),
+            owner: harness.owner,
+            account: harness.account,
+            kind: EventKind::CorporateAction {
+                action: CorporateAction::PartialRedemption {
+                    instrument: harness.instrument,
+                    custody: Some(harness.custody),
+                    quantity: Quantity(iaam_core::numeric::decimal::Dec::new(
+                        rust_decimal::Decimal::from(10),
+                    )),
+                    principal_returned_per_unit: PerUnitAmount::new(
+                        iaam_core::numeric::decimal::Dec::new(rust_decimal::Decimal::from(100)),
+                        iaam_core::money::CurrencyCode::Rub,
+                    ),
+                    compensation,
+                    effective_date: day,
+                    record_date: None,
+                    grounds: None,
+                    basis_allocation: BasisAllocation::default(),
+                },
+            },
+            dates: EventDates {
+                settled: Some(SettledDate(day)),
+                cash_posted: cash_posted.map(CashPostedDate),
+                ..EventDates::empty()
+            },
+            order: EffectiveOrder::new(day, 1),
+            legs: vec![Leg::principal(
+                harness.account,
+                harness.instrument,
+                compensation,
+            )],
+            provenance: Provenance::new(
+                SourceId::new_random(),
+                RawHash::parse(&"a".repeat(64)).expect("valid hash"),
+                ParserVersion("tinkoff-api/8".to_owned()),
+            )
+            .with_source_operation_id("contract-redemption-cash-posted"),
+            relation: Relation::None,
+            confidence: Confidence::Known,
+            idempotency_key: Some("contract-redemption-cash-posted".to_owned()),
+        };
+        let mut store = SqliteStore::open(&path).expect("second connection");
+        store
+            .append_event(&event, IdentityScope::Source)
+            .expect("append redemption");
+
+        let (status, report) = call(
+            &harness.router,
+            get(
+                &format!("/v1/reports/returns?contour={contour_id}&currency=RUB&as_of=2026-05-31"),
+                Some(&harness.owner_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        let has_payment_date_unknown = report["data_quality"]["material_issues"]
+            .as_array()
+            .expect("material issues")
+            .iter()
+            .filter_map(|issue| issue.as_str())
+            .any(|issue| issue.contains("payment_date_unknown"));
+        assert_eq!(
+            has_payment_date_unknown, expect_gap,
+            "cash_posted={cash_posted:?}, report={report}"
+        );
+
+        drop(harness);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[tokio::test]
 async fn returns_report_names_payment_date_unknown_for_a_fund_without_a_schedule() {
     let (harness, path) = harness_on_disk().await;
     SqliteStore::open(&path)

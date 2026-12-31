@@ -3014,6 +3014,7 @@ fn resolve_full_redemption(
     Ok(Ok(iaam_ingest::SubmittedJournalEvent {
         account: pending.account,
         fact: iaam_ingest::JournalFact::CorporateAction(action),
+        cash_posted: pending.cash_posted,
         idempotency_key: Some(pending.idempotency_key.clone()),
         source_operation_id: Some(pending.source_operation_id.clone()),
     }))

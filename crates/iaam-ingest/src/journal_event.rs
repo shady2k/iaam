@@ -17,7 +17,9 @@
 //! positive quantities, while the negative quantity of the departing security
 //! and the cash settlement total are calculated here.
 
-use iaam_core::dates::{EffectiveOrder, EntitlementDate, EventDates, SettledDate, TradeDate};
+use iaam_core::dates::{
+    CashPostedDate, EffectiveOrder, EntitlementDate, EventDates, SettledDate, TradeDate,
+};
 use iaam_core::event::allocation::BasisAllocation;
 use iaam_core::event::corporate_action::CorporateAction;
 use iaam_core::event::kind::EventKind;
@@ -69,6 +71,13 @@ pub enum JournalFact {
 pub struct SubmittedJournalEvent {
     pub account: AccountId,
     pub fact: JournalFact,
+    /// Date when cash was actually posted to the account, when known from the source.
+    ///
+    /// Kept separate from the corporate action's `effective_date`: `dates_of` never
+    /// falls back to `effective_date` / `settled`, so callers only populate this when
+    /// the source channel supports cash-posting semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cash_posted: Option<Date>,
     /// Client idempotency key (§10.6).
     pub idempotency_key: Option<String>,
     /// Identifier of the fact in the source, if present.
@@ -94,7 +103,7 @@ pub fn normalize_journal_event(
     enrichment: &JournalEventEnrichment,
     context: &NormalizationContext,
 ) -> Result<Normalized, Rejection> {
-    let (dates, day) = dates_of(&submitted.fact);
+    let (dates, day) = dates_of(&submitted.fact, submitted.cash_posted);
     let (kind, legs) = build(submitted.account, &submitted.fact, enrichment)?;
     // The fingerprint is computed in the same place as deduplication: a second instance
     // of this function would silently diverge from the first (§10.6).
@@ -133,17 +142,20 @@ pub fn normalize_journal_event(
 /// The day is returned alongside the dates rather than fetched later through
 /// `effective_date()`: both families have it by construction, and the “no dates”
 /// failure would be an unreachable branch.
-fn dates_of(fact: &JournalFact) -> (EventDates, Date) {
+fn dates_of(fact: &JournalFact, cash_posted: Option<Date>) -> (EventDates, Date) {
     match fact {
         // The effective date is the day on which the fact occurred
         // on the account: the face value decreased, the security left, or the replacement
         // occurred. The registry record date goes in `entitlement`:
         // the input is kept separate for it from the operations.
+        // `cash_posted` is only forwarded when explicitly provided by the caller;
+        // it never falls back to `effective_date` / `settled`.
         JournalFact::CorporateAction(action) => {
             let day = action.effective_date();
             (
                 EventDates {
                     settled: Some(SettledDate(day)),
+                    cash_posted: cash_posted.map(CashPostedDate),
                     entitlement: action.record_date().map(EntitlementDate),
                     ..EventDates::empty()
                 },
@@ -372,6 +384,7 @@ mod tests {
         SubmittedJournalEvent {
             account: AccountId::new_random(),
             fact,
+            cash_posted: None,
             idempotency_key: None,
             source_operation_id: None,
         }
@@ -586,6 +599,7 @@ mod tests {
         let one = SubmittedJournalEvent {
             account,
             fact: JournalFact::CorporateAction(partial_redemption()),
+            cash_posted: None,
             idempotency_key: None,
             source_operation_id: None,
         };
@@ -596,6 +610,7 @@ mod tests {
         let two = SubmittedJournalEvent {
             account,
             fact: JournalFact::CorporateAction(other),
+            cash_posted: None,
             idempotency_key: None,
             source_operation_id: None,
         };
@@ -614,12 +629,14 @@ mod tests {
         let one = SubmittedJournalEvent {
             account: AccountId::new_random(),
             fact: JournalFact::CorporateAction(fact.clone()),
+            cash_posted: None,
             idempotency_key: None,
             source_operation_id: None,
         };
         let two = SubmittedJournalEvent {
             account: AccountId::new_random(),
             fact: JournalFact::CorporateAction(fact),
+            cash_posted: None,
             idempotency_key: None,
             source_operation_id: None,
         };
@@ -712,6 +729,7 @@ mod tests {
             &SubmittedJournalEvent {
                 account: AccountId::new_random(),
                 fact: JournalFact::CorporateAction(partial_redemption()),
+                cash_posted: None,
                 idempotency_key: None,
                 source_operation_id: Some("амортизация-7".into()),
             },
@@ -759,12 +777,14 @@ mod tests {
         let one = SubmittedJournalEvent {
             account,
             fact: JournalFact::CorporateAction(fact.clone()),
+            cash_posted: None,
             idempotency_key: Some("first".into()),
             source_operation_id: None,
         };
         let two = SubmittedJournalEvent {
             account,
             fact: JournalFact::CorporateAction(fact),
+            cash_posted: None,
             idempotency_key: Some("second".into()),
             source_operation_id: Some("внешний-1".into()),
         };
@@ -772,5 +792,32 @@ mod tests {
             crate::dedup::fingerprint_journal_event(&one),
             crate::dedup::fingerprint_journal_event(&two)
         );
+    }
+
+    #[test]
+    fn corporate_action_cash_posted_is_forwarded_without_falling_back_to_effective_date() {
+        let without = normalized_and_valid(JournalFact::CorporateAction(partial_redemption()));
+        assert_eq!(without.dates.settled, Some(SettledDate(date!(2026 - 05 - 20))));
+        assert_eq!(
+            without.dates.cash_posted, None,
+            "absent cash_posted must never fall back to effective_date"
+        );
+
+        let posted = date!(2026 - 05 - 21);
+        let with = normalize_journal_event(
+            &SubmittedJournalEvent {
+                account: AccountId::new_random(),
+                fact: JournalFact::CorporateAction(partial_redemption()),
+                cash_posted: Some(posted),
+                idempotency_key: None,
+                source_operation_id: None,
+            },
+            &JournalEventEnrichment::default(),
+            &context(),
+        )
+        .expect("normalization must succeed")
+        .event;
+        assert_eq!(with.dates.settled, Some(SettledDate(date!(2026 - 05 - 20))));
+        assert_eq!(with.dates.cash_posted, Some(CashPostedDate(posted)));
     }
 }

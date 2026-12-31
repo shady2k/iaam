@@ -3090,6 +3090,8 @@ pub struct PendingFullRedemption {
     pub instrument: InstrumentId,
     pub compensation: iaam_core::money::Money,
     pub effective_date: Date,
+    /// Cash posting date supplied by the broker adapter when supported.
+    pub cash_posted: Option<Date>,
     pub idempotency_key: String,
     pub source_operation_id: String,
     pub raw: String,

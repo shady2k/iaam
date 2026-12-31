@@ -478,7 +478,9 @@ impl Contributions {
         // counted, and a bank-side transfer matching it is not treated as a
         // duplicate of a counted record.
         let mut unresolved_broker_ids: BTreeSet<EventId> = BTreeSet::new();
-        let mut bank_duplicates: BTreeMap<EventId, EventId> = BTreeMap::new();
+        let mut reserved_bank_links: BTreeMap<EventId, EventId> = BTreeMap::new();
+        let mut broker_bank_partners: BTreeMap<EventId, BTreeSet<EventId>> = BTreeMap::new();
+        let mut bank_broker_partners: BTreeMap<EventId, BTreeSet<EventId>> = BTreeMap::new();
         for event in events {
             let is_broker_cash = matches!(
                 event.kind,
@@ -499,14 +501,31 @@ impl Contributions {
                 .any(|partner| broker_accounts.contains_key(&partner.account));
             if has_broker_partner {
                 unresolved_broker_ids.insert(event.id);
+                for partner in partners {
+                    if !broker_accounts.contains_key(&partner.account) {
+                        bank_broker_partners
+                            .entry(partner.id)
+                            .or_default()
+                            .insert(event.id);
+                    }
+                }
             } else {
                 for partner in partners {
                     if !broker_accounts.contains_key(&partner.account) {
-                        bank_duplicates.entry(partner.id).or_insert(event.id);
+                        reserved_bank_links.entry(partner.id).or_insert(event.id);
+                        broker_bank_partners
+                            .entry(event.id)
+                            .or_default()
+                            .insert(partner.id);
+                        bank_broker_partners
+                            .entry(partner.id)
+                            .or_default()
+                            .insert(event.id);
                     }
                 }
             }
         }
+        let bank_duplicates = match_bank_duplicates(&broker_bank_partners, &bank_broker_partners);
         let mut unresolved_ids: BTreeSet<EventId> = unresolved_broker_ids.clone();
 
         let mut broker_cash_index: Vec<(EventId, AccountId, ContributionFlow, Money, Date)> =
@@ -552,8 +571,12 @@ impl Contributions {
         let mut included = Vec::new();
         let mut excluded = Vec::new();
         let mut unresolved = Vec::new();
+        // Keep `matched_broker_records` identical to `origin/main`: each unique
+        // non-broker partner reserves at most one (the first) broker cash
+        // record from `CashTransfer` deduplication. `bank_duplicates` governs
+        // only which bank rows carry `DuplicateOfBrokerRecord` in `excluded[]`.
         let mut matched_broker_records: BTreeSet<EventId> =
-            bank_duplicates.values().copied().collect();
+            reserved_bank_links.values().copied().collect();
 
         for event in events {
             let date = contribution_date(event);
@@ -1083,6 +1106,38 @@ fn corporate_action_amount(
         }
         _ => None,
     }
+}
+
+fn match_bank_duplicates(
+    broker_bank_partners: &BTreeMap<EventId, BTreeSet<EventId>>,
+    bank_broker_partners: &BTreeMap<EventId, BTreeSet<EventId>>,
+) -> BTreeMap<EventId, EventId> {
+    let mut bank_duplicates: BTreeMap<EventId, EventId> = BTreeMap::new();
+    let mut matched_brokers: BTreeSet<EventId> = BTreeSet::new();
+
+    // Label a bank row as `DuplicateOfBrokerRecord` only when it is the sole
+    // candidate on both sides across the matching window. A local
+    // `source_operation_id` never disambiguates multiple candidates.
+    for (broker_id, bank_ids) in broker_bank_partners {
+        if bank_ids.len() != 1 || matched_brokers.contains(broker_id) {
+            continue;
+        }
+        let Some(&bank_id) = bank_ids.iter().next() else {
+            continue;
+        };
+        if bank_duplicates.contains_key(&bank_id) {
+            continue;
+        }
+        let unique_bank = bank_broker_partners
+            .get(&bank_id)
+            .is_some_and(|brokers| brokers.len() == 1);
+        if unique_bank {
+            bank_duplicates.insert(bank_id, *broker_id);
+            matched_brokers.insert(*broker_id);
+        }
+    }
+
+    bank_duplicates
 }
 
 fn days_apart(first: Date, second: Date) -> i64 {
@@ -1705,6 +1760,506 @@ mod tests {
         );
         assert_eq!(report.excluded[0].paired_with, Some(broker_out.id));
         assert_eq!(report.excluded[0].amount, Some(rub(40_000)));
+    }
+
+    #[test]
+    fn ambiguous_bank_debits_are_not_attributed_many_to_one_to_broker_deposits() {
+        let tinkoff = AccountId::new_random();
+        let bank = AccountId::new_random();
+        let accounts = vec![
+            account(tinkoff, Some("tinkoff"), true),
+            account(bank, None, false),
+        ];
+
+        // Pattern 1: 4 bank debits of 341 RUB near 1 broker deposit of 341 RUB.
+        let broker_a = event(
+            tinkoff,
+            date!(2024 - 03 - 14),
+            1,
+            EventKind::CashIn {
+                amount: rub(34_100),
+            },
+        );
+        let bank_a = [
+            event(
+                bank,
+                date!(2024 - 03 - 11),
+                1,
+                EventKind::CashOut {
+                    amount: rub(-34_100),
+                },
+            ),
+            event(
+                bank,
+                date!(2024 - 03 - 12),
+                1,
+                EventKind::CashOut {
+                    amount: rub(-34_100),
+                },
+            ),
+            event(
+                bank,
+                date!(2024 - 03 - 12),
+                2,
+                EventKind::CashOut {
+                    amount: rub(-34_100),
+                },
+            ),
+            event(
+                bank,
+                date!(2024 - 03 - 13),
+                1,
+                EventKind::CashOut {
+                    amount: rub(-34_100),
+                },
+            ),
+        ];
+
+        // Pattern 2: 7 bank debits of 79 RUB near 2 broker deposits of 79 RUB.
+        let broker_b_one = event(
+            tinkoff,
+            date!(2024 - 07 - 10),
+            2,
+            EventKind::CashIn { amount: rub(7_900) },
+        );
+        let broker_b_two = event(
+            tinkoff,
+            date!(2024 - 07 - 11),
+            2,
+            EventKind::CashIn { amount: rub(7_900) },
+        );
+        let bank_b: Vec<Event> = (7..=13)
+            .enumerate()
+            .map(|(idx, day)| {
+                event(
+                    bank,
+                    Date::from_calendar_date(2024, Month::July, day).unwrap(),
+                    u32::try_from(idx + 10).unwrap(),
+                    EventKind::CashOut {
+                        amount: rub(-7_900),
+                    },
+                )
+            })
+            .collect();
+
+        // Pattern 3: 1 bank debit of 512 RUB near 2 broker deposits of 512 RUB (1-to-M).
+        let broker_c_one = event(
+            tinkoff,
+            date!(2024 - 09 - 17),
+            1,
+            EventKind::CashIn {
+                amount: rub(51_200),
+            },
+        );
+        let broker_c_two = event(
+            tinkoff,
+            date!(2024 - 09 - 18),
+            1,
+            EventKind::CashIn {
+                amount: rub(51_200),
+            },
+        );
+        let bank_c = event(
+            bank,
+            date!(2024 - 09 - 17),
+            2,
+            EventKind::CashOut {
+                amount: rub(-51_200),
+            },
+        );
+
+        let mut events = vec![
+            broker_a.clone(),
+            broker_b_one.clone(),
+            broker_b_two.clone(),
+            broker_c_one.clone(),
+            broker_c_two.clone(),
+            bank_c.clone(),
+        ];
+        events.extend(bank_a.iter().cloned());
+        events.extend(bank_b.iter().cloned());
+
+        let mut candidates = Vec::new();
+        for b in &bank_a {
+            candidates.push((b.id, broker_a.id));
+        }
+        for b in &bank_b {
+            candidates.push((b.id, broker_b_one.id));
+            candidates.push((b.id, broker_b_two.id));
+        }
+        candidates.push((bank_c.id, broker_c_one.id));
+        candidates.push((bank_c.id, broker_c_two.id));
+
+        let refs: Vec<&Event> = events.iter().collect();
+        let report = Contributions::fold(
+            period(
+                date!(2024 - 01 - 01),
+                date!(2024 - 12 - 31),
+                date!(2025 - 01 - 05),
+            ),
+            &accounts,
+            &refs,
+            &candidates,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.totals.gross.get(CurrencyCode::Rub),
+            Some(rub(152_300)),
+            "broker deposits are counted unchanged"
+        );
+        assert_eq!(report.totals.withdrawn.get(CurrencyCode::Rub), None);
+        assert!(
+            report.excluded.is_empty(),
+            "ambiguous bank debits must not be labeled duplicate_of_broker_record: {:?}",
+            report.excluded
+        );
+    }
+
+    fn with_source_op(event: &mut Event, source: SourceId, op_id: &str) {
+        event.provenance = crate::event::provenance::Provenance::new(
+            source,
+            event.provenance.raw_hash().clone(),
+            event.provenance.parser_version().clone(),
+        )
+        .with_source_operation_id(op_id);
+    }
+
+    #[test]
+    fn same_source_equal_source_operation_id_among_multiple_candidates_stays_ambiguous() {
+        let tinkoff = AccountId::new_random();
+        let bank = AccountId::new_random();
+        let accounts = vec![
+            account(tinkoff, Some("tinkoff"), true),
+            account(bank, None, false),
+        ];
+        let shared_source = SourceId::new_random();
+
+        let mut broker_alpha = event(
+            tinkoff,
+            date!(2024 - 02 - 19),
+            1,
+            EventKind::CashIn {
+                amount: rub(62_800),
+            },
+        );
+        with_source_op(&mut broker_alpha, shared_source, "SYNTH-REF-ALPHA");
+
+        let mut bank_expense_a = event(
+            bank,
+            date!(2024 - 02 - 17),
+            1,
+            EventKind::CashOut {
+                amount: rub(-62_800),
+            },
+        );
+        with_source_op(&mut bank_expense_a, shared_source, "SYNTH-REF-OTHER");
+        let mut bank_same_local_id = event(
+            bank,
+            date!(2024 - 02 - 18),
+            1,
+            EventKind::CashOut {
+                amount: rub(-62_800),
+            },
+        );
+        with_source_op(&mut bank_same_local_id, shared_source, "SYNTH-REF-ALPHA");
+        let mut bank_expense_b = event(
+            bank,
+            date!(2024 - 02 - 18),
+            2,
+            EventKind::CashOut {
+                amount: rub(-62_800),
+            },
+        );
+        with_source_op(&mut bank_expense_b, shared_source, "SYNTH-REF-ANOTHER");
+
+        let events = [
+            broker_alpha.clone(),
+            bank_expense_a.clone(),
+            bank_same_local_id.clone(),
+            bank_expense_b.clone(),
+        ];
+        let candidates = [
+            (bank_expense_a.id, broker_alpha.id),
+            (bank_same_local_id.id, broker_alpha.id),
+            (bank_expense_b.id, broker_alpha.id),
+        ];
+        let refs: Vec<&Event> = events.iter().collect();
+        let report = Contributions::fold(
+            period(
+                date!(2024 - 01 - 01),
+                date!(2024 - 12 - 31),
+                date!(2025 - 01 - 05),
+            ),
+            &accounts,
+            &refs,
+            &candidates,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.totals.gross.get(CurrencyCode::Rub),
+            Some(rub(62_800))
+        );
+        assert_eq!(report.totals.withdrawn.get(CurrencyCode::Rub), None);
+        assert_eq!(
+            report.totals.net().unwrap().get(CurrencyCode::Rub),
+            Some(rub(62_800))
+        );
+        assert!(
+            report.excluded.is_empty(),
+            "equal local source_operation_id on the same SourceId must not disambiguate multiple candidates: {:?}",
+            report.excluded
+        );
+    }
+
+    #[test]
+    fn equal_source_operation_id_from_different_sources_stays_ambiguous() {
+        let tinkoff = AccountId::new_random();
+        let bank = AccountId::new_random();
+        let accounts = vec![
+            account(tinkoff, Some("tinkoff"), true),
+            account(bank, None, false),
+        ];
+        let broker_source = SourceId::new_random();
+        let bank_source = SourceId::new_random();
+
+        let mut broker_in = event(
+            tinkoff,
+            date!(2024 - 04 - 22),
+            1,
+            EventKind::CashIn {
+                amount: rub(41_900),
+            },
+        );
+        with_source_op(&mut broker_in, broker_source, "LOCAL-73");
+        let mut bank_purchase = event(
+            bank,
+            date!(2024 - 04 - 22),
+            1,
+            EventKind::CashOut {
+                amount: rub(-41_900),
+            },
+        );
+        with_source_op(&mut bank_purchase, bank_source, "LOCAL-73");
+        let mut bank_deposit_leg = event(
+            bank,
+            date!(2024 - 04 - 22),
+            2,
+            EventKind::CashOut {
+                amount: rub(-41_900),
+            },
+        );
+        with_source_op(&mut bank_deposit_leg, bank_source, "LOCAL-88");
+
+        let events = [
+            broker_in.clone(),
+            bank_purchase.clone(),
+            bank_deposit_leg.clone(),
+        ];
+        let candidates = [
+            (bank_purchase.id, broker_in.id),
+            (bank_deposit_leg.id, broker_in.id),
+        ];
+        let refs: Vec<&Event> = events.iter().collect();
+        let report = Contributions::fold(
+            period(
+                date!(2024 - 04 - 01),
+                date!(2024 - 04 - 30),
+                date!(2024 - 05 - 01),
+            ),
+            &accounts,
+            &refs,
+            &candidates,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.totals.gross.get(CurrencyCode::Rub),
+            Some(rub(41_900))
+        );
+        assert!(
+            report.excluded.is_empty(),
+            "local source_operation_id from a different source must not pick an expense as duplicate: {:?}",
+            report.excluded
+        );
+    }
+
+    #[test]
+    fn ambiguous_bank_debit_does_not_let_broker_record_swallow_separate_cash_transfer() {
+        let tinkoff = AccountId::new_random();
+        let bank = AccountId::new_random();
+        let accounts = vec![
+            account(tinkoff, Some("tinkoff"), true),
+            account(bank, None, false),
+        ];
+
+        // Contribution 1: confirmed CashTransfer of 273 RUB.
+        let cash_transfer = event(
+            bank,
+            date!(2024 - 06 - 12),
+            1,
+            EventKind::CashTransfer {
+                transfer_id: TransferId::new_random(),
+                from: bank,
+                to: tinkoff,
+                amount: rub(27_300),
+            },
+        );
+        // Contribution 2: broker CashIn + bank CashOut of 273 RUB, plus an
+        // unrelated ordinary bank expense of 273 RUB on the same day.
+        let broker_in = event(
+            tinkoff,
+            date!(2024 - 06 - 12),
+            2,
+            EventKind::CashIn {
+                amount: rub(27_300),
+            },
+        );
+        let bank_deposit_leg = event(
+            bank,
+            date!(2024 - 06 - 12),
+            3,
+            EventKind::CashOut {
+                amount: rub(-27_300),
+            },
+        );
+        let bank_expense = event(
+            bank,
+            date!(2024 - 06 - 12),
+            4,
+            EventKind::CashOut {
+                amount: rub(-27_300),
+            },
+        );
+
+        let events = [
+            cash_transfer.clone(),
+            broker_in.clone(),
+            bank_deposit_leg.clone(),
+            bank_expense.clone(),
+        ];
+        let candidates = [
+            (bank_deposit_leg.id, broker_in.id),
+            (bank_expense.id, broker_in.id),
+        ];
+        let refs: Vec<&Event> = events.iter().collect();
+        let report = Contributions::fold(
+            period(
+                date!(2024 - 06 - 01),
+                date!(2024 - 06 - 30),
+                date!(2024 - 07 - 01),
+            ),
+            &accounts,
+            &refs,
+            &candidates,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.totals.gross.get(CurrencyCode::Rub),
+            Some(rub(54_600)),
+            "both real contributions must be counted even when the bank debit pairing is ambiguous"
+        );
+        assert_eq!(
+            report.totals.net().unwrap().get(CurrencyCode::Rub),
+            Some(rub(54_600))
+        );
+        assert!(
+            report.excluded.is_empty(),
+            "ambiguous bank debits must not be labeled duplicate_of_broker_record and CashTransfer must not be swallowed: {:?}",
+            report.excluded
+        );
+    }
+
+    #[test]
+    fn unrelated_bank_debit_does_not_overcount_when_two_broker_deposits_share_a_day() {
+        let tinkoff = AccountId::new_random();
+        let bank = AccountId::new_random();
+        let accounts = vec![
+            account(tinkoff, Some("tinkoff"), true),
+            account(bank, None, false),
+        ];
+
+        // Two broker deposits of 319 RUB on the same day on the same account;
+        // one of them is also recorded as a CashTransfer.
+        let broker_first = event(
+            tinkoff,
+            date!(2024 - 08 - 19),
+            1,
+            EventKind::CashIn {
+                amount: rub(31_900),
+            },
+        );
+        let broker_second = event(
+            tinkoff,
+            date!(2024 - 08 - 19),
+            2,
+            EventKind::CashIn {
+                amount: rub(31_900),
+            },
+        );
+        let cash_transfer = event(
+            bank,
+            date!(2024 - 08 - 19),
+            3,
+            EventKind::CashTransfer {
+                transfer_id: TransferId::new_random(),
+                from: bank,
+                to: tinkoff,
+                amount: rub(31_900),
+            },
+        );
+        // One unrelated bank purchase of 319 RUB becomes a candidate for both CashIn rows.
+        let bank_purchase = event(
+            bank,
+            date!(2024 - 08 - 19),
+            4,
+            EventKind::CashOut {
+                amount: rub(-31_900),
+            },
+        );
+
+        let events = [
+            broker_first.clone(),
+            broker_second.clone(),
+            cash_transfer.clone(),
+            bank_purchase.clone(),
+        ];
+        let candidates = [
+            (bank_purchase.id, broker_first.id),
+            (bank_purchase.id, broker_second.id),
+        ];
+        let refs: Vec<&Event> = events.iter().collect();
+        let report = Contributions::fold(
+            period(
+                date!(2024 - 08 - 01),
+                date!(2024 - 08 - 31),
+                date!(2024 - 09 - 01),
+            ),
+            &accounts,
+            &refs,
+            &candidates,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.totals.gross.get(CurrencyCode::Rub),
+            Some(rub(63_800)),
+            "totals must match origin/main (two units, not three)"
+        );
+        assert_eq!(
+            report.totals.net().unwrap().get(CurrencyCode::Rub),
+            Some(rub(63_800))
+        );
+        assert_eq!(report.totals.withdrawn.get(CurrencyCode::Rub), None);
+        assert_eq!(report.excluded.len(), 1);
+        assert_eq!(report.excluded[0].event, cash_transfer.id);
+        assert_eq!(
+            report.excluded[0].reason,
+            ContributionExclusionReason::DuplicateOfBrokerRecord
+        );
+        assert_eq!(report.excluded[0].paired_with, Some(broker_second.id));
     }
 
     #[test]

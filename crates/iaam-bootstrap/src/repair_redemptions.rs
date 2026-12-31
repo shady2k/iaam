@@ -196,13 +196,16 @@ fn build_confirmed_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn fetch_confirmed_with<F, Fut>(
+struct FetchWindow<'a> {
     account: AccountId,
-    broker_account: &str,
+    broker_account: &'a str,
     from: Date,
     to: Date,
     max_pages: usize,
+}
+
+async fn fetch_confirmed_with<F, Fut>(
+    window: FetchWindow<'_>,
     dictionary: &OperationKindDictionary,
     resolve_instrument: impl Fn(&ChannelOperation, Date) -> Option<InstrumentId>,
     mut fetch_page: F,
@@ -211,8 +214,8 @@ where
     F: FnMut(GetOperationsByCursorRequest) -> Fut,
     Fut: Future<Output = Result<String, RepairError>>,
 {
-    let start = from.saturating_sub(Duration::days(1));
-    let end = to.saturating_add(Duration::days(1));
+    let start = window.from.saturating_sub(Duration::days(1));
+    let end = window.to.saturating_add(Duration::days(1));
     let from_ts = format!("{start}T00:00:00Z");
     let to_ts = format!("{end}T23:59:59.999999999Z");
 
@@ -221,8 +224,8 @@ where
     let mut confirmed = Vec::new();
     let mut completed = false;
 
-    for _ in 0..max_pages {
-        let mut request = GetOperationsByCursorRequest::new(broker_account.to_owned());
+    for _ in 0..window.max_pages {
+        let mut request = GetOperationsByCursorRequest::new(window.broker_account.to_owned());
         request.from = Some(from_ts.clone());
         request.to = Some(to_ts.clone());
         request.limit = Some(OPERATIONS_PAGE_LIMIT);
@@ -236,7 +239,7 @@ where
         let page = parse_operations(&body).map_err(|_| RepairError::Fetch)?;
 
         for op in page.operations {
-            if op.broker_account_id != broker_account {
+            if op.broker_account_id != window.broker_account {
                 continue;
             }
             if op.rejection.is_some() || op.state != ChannelOrderState::Executed {
@@ -244,7 +247,7 @@ where
             }
             if let Some(date) = op.date {
                 confirmed.push(build_confirmed_row(
-                    account,
+                    window.account,
                     op,
                     date,
                     dictionary,
@@ -394,11 +397,13 @@ pub(super) async fn run(
 
             for (account, broker_account, from, to) in to_fetch {
                 let mut rows = fetch_confirmed_with(
-                    account,
-                    &broker_account,
-                    from,
-                    to,
-                    MAX_PAGES_PER_ACCOUNT,
+                    FetchWindow {
+                        account,
+                        broker_account: &broker_account,
+                        from,
+                        to,
+                        max_pages: MAX_PAGES_PER_ACCOUNT,
+                    },
                     &dictionary,
                     |op, date| resolve_operation_instrument(&read_store, op, date),
                     |request| {
@@ -507,11 +512,13 @@ mod tests {
         let mut calls = 0usize;
 
         let result = fetch_confirmed_with(
-            account,
-            "acc-1",
-            date!(2026 - 05 - 01),
-            date!(2026 - 05 - 02),
-            MAX_PAGES_PER_ACCOUNT,
+            FetchWindow {
+                account,
+                broker_account: "acc-1",
+                from: date!(2026 - 05 - 01),
+                to: date!(2026 - 05 - 02),
+                max_pages: MAX_PAGES_PER_ACCOUNT,
+            },
             &dictionary,
             |_, _| None,
             |_request| {
@@ -539,11 +546,13 @@ mod tests {
         let account = AccountId::new_random();
 
         let result = fetch_confirmed_with(
-            account,
-            "acc-1",
-            date!(2026 - 05 - 01),
-            date!(2026 - 05 - 02),
-            MAX_PAGES_PER_ACCOUNT,
+            FetchWindow {
+                account,
+                broker_account: "acc-1",
+                from: date!(2026 - 05 - 01),
+                to: date!(2026 - 05 - 02),
+                max_pages: MAX_PAGES_PER_ACCOUNT,
+            },
             &dictionary,
             |_, _| None,
             |_request| async move {
@@ -630,11 +639,13 @@ mod tests {
         .to_string();
 
         let confirmed = fetch_confirmed_with(
-            account,
-            "acc-1",
-            day,
-            date!(2026 - 08 - 11),
-            MAX_PAGES_PER_ACCOUNT,
+            FetchWindow {
+                account,
+                broker_account: "acc-1",
+                from: day,
+                to: date!(2026 - 08 - 11),
+                max_pages: MAX_PAGES_PER_ACCOUNT,
+            },
             &dictionary,
             |op, on| resolve_operation_instrument(&store, op, on),
             |_request| {

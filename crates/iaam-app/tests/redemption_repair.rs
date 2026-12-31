@@ -110,19 +110,30 @@ fn seed_fixture(
         .expect("seed custody");
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_redemption(
+#[derive(Clone, Copy)]
+struct Fixture {
     owner: OwnerId,
     account: AccountId,
     source: SourceId,
     instrument: InstrumentId,
     custody: CustodyId,
+}
+
+fn make_redemption(
+    f: Fixture,
     day: Date,
     sequence: u32,
     source_op_id: Option<&str>,
     cash_posted: Option<Date>,
     source_time: Option<time::Time>,
 ) -> Event {
+    let Fixture {
+        owner,
+        account,
+        source,
+        instrument,
+        custody,
+    } = f;
     let compensation = Money::new(PostedMinor::new(100_000), CurrencyCode::Rub);
     let mut provenance =
         Provenance::new(source, hash('a'), ParserVersion("tinkoff-api/7".to_owned()));
@@ -167,17 +178,20 @@ fn make_redemption(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn make_coupon(
-    owner: OwnerId,
-    account: AccountId,
-    source: SourceId,
-    instrument: InstrumentId,
+    f: Fixture,
     day: Date,
     sequence: u32,
     source_time: Option<time::Time>,
     op_id: &str,
 ) -> Event {
+    let Fixture {
+        owner,
+        account,
+        source,
+        instrument,
+        ..
+    } = f;
     let amount = Money::new(PostedMinor::new(5_000), CurrencyCode::Rub);
     let order = source_time.map_or_else(
         || EffectiveOrder::new(day, sequence),
@@ -206,17 +220,14 @@ fn make_coupon(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_buy(
-    owner: OwnerId,
-    account: AccountId,
-    source: SourceId,
-    instrument: InstrumentId,
-    custody: CustodyId,
-    day: Date,
-    sequence: u32,
-    op_id: &str,
-) -> Event {
+fn make_buy(f: Fixture, day: Date, sequence: u32, op_id: &str) -> Event {
+    let Fixture {
+        owner,
+        account,
+        source,
+        instrument,
+        custody,
+    } = f;
     let cost = Money::new(PostedMinor::new(-100_000), CurrencyCode::Rub);
     let quantity = Quantity(Dec::new(Decimal::from(10)));
     Event {
@@ -264,11 +275,13 @@ async fn skips_replaced_reversed_dated_unmatched_ambiguous_and_is_idempotent() {
 
     // 1. Valid candidate
     let valid = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 05 - 01),
         1,
         Some("op-valid"),
@@ -277,11 +290,13 @@ async fn skips_replaced_reversed_dated_unmatched_ambiguous_and_is_idempotent() {
     );
     // 2. Already replaced (by a later event far outside a narrow window)
     let replaced_orig = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 01 - 10),
         1,
         Some("op-replaced"),
@@ -289,11 +304,13 @@ async fn skips_replaced_reversed_dated_unmatched_ambiguous_and_is_idempotent() {
         None,
     );
     let mut replacing = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 06 - 20),
         1,
         None,
@@ -306,11 +323,13 @@ async fn skips_replaced_reversed_dated_unmatched_ambiguous_and_is_idempotent() {
     replacing.idempotency_key = Some("prior-replacement".to_owned());
     // 3. Reversed
     let reversed_orig = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 02 - 10),
         1,
         Some("op-reversed"),
@@ -329,11 +348,13 @@ async fn skips_replaced_reversed_dated_unmatched_ambiguous_and_is_idempotent() {
     };
     // 4. Already dated
     let already_dated = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 03 - 01),
         1,
         Some("op-dated"),
@@ -342,11 +363,13 @@ async fn skips_replaced_reversed_dated_unmatched_ambiguous_and_is_idempotent() {
     );
     // 5. Missing source_operation_id
     let missing_op = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 03 - 10),
         1,
         None,
@@ -355,11 +378,13 @@ async fn skips_replaced_reversed_dated_unmatched_ambiguous_and_is_idempotent() {
     );
     // 6. Unmatched
     let unmatched = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 03 - 20),
         1,
         Some("op-unmatched"),
@@ -368,11 +393,13 @@ async fn skips_replaced_reversed_dated_unmatched_ambiguous_and_is_idempotent() {
     );
     // 7. Ambiguous
     let ambiguous = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 04 - 01),
         1,
         Some("op-ambiguous"),
@@ -531,21 +558,26 @@ async fn same_day_order_safe_vs_conflict_and_rollback() {
     // Day 1 (safe): timed coupon comes before untimed redemption in both comparators.
     let safe_day = date!(2026 - 06 - 01);
     let timed_coupon = make_coupon(
-        owner,
-        account,
-        source,
-        instrument,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         safe_day,
         1,
         Some(time!(10:00:00)),
         "op-safe-coupon",
     );
     let safe_redemption = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         safe_day,
         2,
         Some("op-safe-redemption"),
@@ -557,11 +589,13 @@ async fn same_day_order_safe_vs_conflict_and_rollback() {
     // Moving redemption to seq 3 flips order in both compare_for_replay and compare_for_quantity.
     let conflict_day = date!(2026 - 06 - 02);
     let conflict_redemption = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         conflict_day,
         1,
         Some("op-conflict-redemption"),
@@ -569,10 +603,13 @@ async fn same_day_order_safe_vs_conflict_and_rollback() {
         None,
     );
     let untimed_coupon = make_coupon(
-        owner,
-        account,
-        source,
-        instrument,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         conflict_day,
         2,
         None,
@@ -643,10 +680,13 @@ async fn same_day_order_safe_vs_conflict_and_rollback() {
                 true,
                 |tx, _accepted| {
                     let extra = make_coupon(
-                        owner,
-                        account,
-                        source,
-                        instrument,
+                        Fixture {
+                            owner,
+                            account,
+                            source,
+                            instrument,
+                            custody,
+                        },
                         injected_day,
                         99,
                         None,
@@ -680,21 +720,25 @@ async fn repair_clears_payment_date_unknown_and_preserves_projection_invariants(
     seed_fixture(&store, owner, account, instrument, custody);
 
     let buy = make_buy(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 05 - 01),
         1,
         "op-buy",
     );
     let redemption = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 05 - 20),
         1,
         Some("op-redemption"),
@@ -780,11 +824,13 @@ async fn skips_payload_mismatch_for_changed_amount_kind_or_instrument() {
     seed_fixture(&store, owner, account, instrument, custody);
 
     let r_amount = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 05 - 01),
         1,
         Some("op-amount"),
@@ -792,11 +838,13 @@ async fn skips_payload_mismatch_for_changed_amount_kind_or_instrument() {
         None,
     );
     let r_kind = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 05 - 02),
         1,
         Some("op-kind"),
@@ -804,11 +852,13 @@ async fn skips_payload_mismatch_for_changed_amount_kind_or_instrument() {
         None,
     );
     let r_instrument = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 05 - 03),
         1,
         Some("op-instrument"),
@@ -816,11 +866,13 @@ async fn skips_payload_mismatch_for_changed_amount_kind_or_instrument() {
         None,
     );
     let r_other_kind = make_redemption(
-        owner,
-        account,
-        source,
-        instrument,
-        custody,
+        Fixture {
+            owner,
+            account,
+            source,
+            instrument,
+            custody,
+        },
         date!(2026 - 05 - 04),
         1,
         Some("op-non-redemption"),

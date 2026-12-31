@@ -1531,6 +1531,17 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
                     ));
                 }
                 if let DedupDecision::Duplicate { existing, .. } = decision {
+                    maybe_repair_redemption_cash_posted(
+                        &mut journal_read,
+                        tx,
+                        &mut known,
+                        origin,
+                        &channel,
+                        identity_scope,
+                        existing,
+                        pending.cash_posted,
+                        journal_bound.max(pending.effective_date),
+                    )?;
                     duplicates += 1;
                     recorded.push(Verdict::Duplicate { existing });
                     continue;
@@ -1705,6 +1716,17 @@ fn write_sync(tx: &mut dyn StoreTx, write: SyncWrite) -> Result<SyncWritten, App
         );
         match decision {
             DedupDecision::Duplicate { existing, .. } => {
+                maybe_repair_redemption_cash_posted(
+                    &mut journal_read,
+                    tx,
+                    &mut known,
+                    origin,
+                    &channel,
+                    identity_scope,
+                    existing,
+                    submitted.cash_posted,
+                    journal_bound.max(event.order.date()),
+                )?;
                 duplicates += 1;
                 recorded.push(Verdict::Duplicate { existing });
                 continue;
@@ -3133,6 +3155,86 @@ fn known_records(events: &[Event]) -> Vec<KnownRecord> {
         .iter()
         .map(|event| known_record(event, event.id))
         .collect()
+}
+
+/// Repair a previously recorded standing cash corporate action whose
+/// `dates.cash_posted` is `None` by appending a `Relation::Replacement`.
+///
+/// Matches by the defect's own shape (a standing `PartialRedemption`,
+/// `Redemption`, or `UnitRedemption` lacking `cash_posted`), never by parser
+/// version. Idempotent: walks any replacement chain to its standing head and
+/// skips events that already carry `cash_posted` or have been reversed.
+#[allow(clippy::too_many_arguments)]
+fn maybe_repair_redemption_cash_posted(
+    journal_read: &mut SyncJournal,
+    tx: &mut dyn StoreTx,
+    known: &mut Vec<KnownRecord>,
+    origin: SyncOrigin,
+    channel: &SourceChannel,
+    identity_scope: IdentityScope,
+    existing: EventId,
+    cash_posted: Option<Date>,
+    journal_bound: Date,
+) -> Result<Option<EventId>, AppError> {
+    let Some(cash_posted) = cash_posted else {
+        return Ok(None);
+    };
+    journal_read.prepare(journal_bound)?;
+    let mut head_id = existing;
+    loop {
+        match journal_read
+            .supersession
+            .as_ref()
+            .and_then(|resolved| resolved.relations.superseded_by(head_id))
+        {
+            Some(iaam_core::event::correction::SupersededBy::Replacement(next)) => head_id = next,
+            Some(iaam_core::event::correction::SupersededBy::Reversal) => return Ok(None),
+            None => break,
+        }
+    }
+    let Some(current) = journal_read
+        .through(journal_bound)
+        .iter()
+        .find(|event| event.id == head_id)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    if !journal_read.stands(&current) || current.dates.cash_posted.is_some() {
+        return Ok(None);
+    }
+    let is_cash_redemption = matches!(
+        current.kind,
+        iaam_core::event::kind::EventKind::CorporateAction {
+            action: iaam_core::event::corporate_action::CorporateAction::PartialRedemption { .. }
+                | iaam_core::event::corporate_action::CorporateAction::Redemption { .. }
+                | iaam_core::event::corporate_action::CorporateAction::UnitRedemption { .. }
+        }
+    );
+    if !is_cash_redemption {
+        return Ok(None);
+    }
+    let mut replacement = current.clone();
+    replacement.id = EventId::new_random();
+    replacement.dates.cash_posted = Some(iaam_core::dates::CashPostedDate(cash_posted));
+    replacement.relation = Relation::Replacement { target: current.id };
+    replacement.provenance = origin.declare(iaam_core::event::provenance::Provenance::new(
+        channel.source,
+        current.provenance.raw_hash().clone(),
+        channel.parser_version.clone(),
+    ));
+    replacement.idempotency_key = Some(format!("repair/cash-posted/{}", current.id.inner()));
+    let result = crate::scenarios::ingest::append_checked_within(
+        tx,
+        vec![replacement.clone()],
+        identity_scope,
+    )?;
+    if let Some(Recorded::Inserted { id: event_id, .. }) = result.first() {
+        journal_read.appended(&replacement, &result);
+        known.push(known_record(&replacement, *event_id));
+        return Ok(Some(*event_id));
+    }
+    Ok(None)
 }
 
 /// Upgrade a `None -> Some(0)` trade match to a conflict for confirmed bonds,

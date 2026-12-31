@@ -797,7 +797,10 @@ mod tests {
     #[test]
     fn corporate_action_cash_posted_is_forwarded_without_falling_back_to_effective_date() {
         let without = normalized_and_valid(JournalFact::CorporateAction(partial_redemption()));
-        assert_eq!(without.dates.settled, Some(SettledDate(date!(2026 - 05 - 20))));
+        assert_eq!(
+            without.dates.settled,
+            Some(SettledDate(date!(2026 - 05 - 20)))
+        );
         assert_eq!(
             without.dates.cash_posted, None,
             "absent cash_posted must never fall back to effective_date"

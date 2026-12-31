@@ -11811,3 +11811,268 @@ async fn bond_explicit_zero_repeat_with_legacy_hash_remains_duplicate() {
         [Verdict::Duplicate { existing }] if *existing == legacy_id
     ));
 }
+
+#[tokio::test]
+async fn resync_repairs_missing_cash_posted_on_direct_partial_redemption_once() {
+    use iaam_core::dates::CashPostedDate;
+    use iaam_core::event::allocation::BasisAllocation;
+    use iaam_core::event::corporate_action::CorporateAction;
+    use iaam_core::event::correction::resolve_supersession;
+    use iaam_core::money::{Money, PerUnitAmount, Quantity};
+    use iaam_core::projection::income::{IncomeGap, IncomeLedger};
+    use iaam_core::projection::lots::LotKey;
+    use iaam_ingest::{JournalFact, SubmittedJournalEvent};
+
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let custody = CustodyId::new_random();
+    let source = SourceId::new_random();
+    let day = date!(2026 - 03 - 15);
+    let posted = date!(2026 - 03 - 16);
+    let services = services_with(posted, |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTBOND");
+    });
+    seed_custody(&services, owner, custody, "Test Custody").await;
+    let broker = |cash_posted| {
+        let mut broker = api(account, source, trade_without_custody(account, instrument));
+        let parsed = broker.operations.as_mut().unwrap();
+        parsed.accepted.clear();
+        parsed.journal.push(SubmittedJournalEvent {
+            account,
+            fact: JournalFact::CorporateAction(CorporateAction::PartialRedemption {
+                instrument,
+                custody: Some(custody),
+                quantity: Quantity(Dec::one()),
+                principal_returned_per_unit: PerUnitAmount::new(Dec::one(), CurrencyCode::Rub),
+                compensation: Money::new(PostedMinor::new(1_000), CurrencyCode::Rub),
+                effective_date: day,
+                record_date: None,
+                grounds: None,
+                basis_allocation: BasisAllocation::default(),
+            }),
+            cash_posted,
+            idempotency_key: None,
+            source_operation_id: Some("amort-repair-1".to_owned()),
+        });
+        broker
+    };
+    let fold_income = |events: &[iaam_core::event::Event]| {
+        let relations = events
+            .iter()
+            .map(|event| (event.id, event.relation))
+            .collect::<Vec<_>>();
+        let supersession = resolve_supersession(&relations).expect("supersession resolves");
+        let mut ledger = IncomeLedger::default();
+        for event in events {
+            if !matches!(event.relation, iaam_core::event::Relation::Reversal { .. })
+                && supersession.superseded_by(event.id).is_none()
+            {
+                ledger.apply(event).expect("income applies");
+            }
+        }
+        ledger
+    };
+    let key = LotKey {
+        account,
+        instrument,
+    };
+    let principal = principal(owner);
+
+    sync_broker(&services, &principal, &broker(None), account, day, posted)
+        .await
+        .expect("initial sync succeeds");
+    let before = load(&services, owner).await;
+    let before_actions = before
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::CorporateAction { .. }))
+        .count();
+    assert_eq!(before_actions, 1);
+    let ledger_before = fold_income(&before);
+    assert_eq!(ledger_before.gap(&key), Some(IncomeGap::PaymentDateUnknown));
+    assert!(ledger_before.postings(&key).is_empty());
+
+    sync_broker(
+        &services,
+        &principal,
+        &broker(Some(posted)),
+        account,
+        day,
+        posted,
+    )
+    .await
+    .expect("repair re-sync succeeds");
+    let after = load(&services, owner).await;
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "expected original + single replacement"
+    );
+    let standing = after
+        .iter()
+        .find(|event| {
+            matches!(
+                event.relation,
+                iaam_core::event::Relation::Replacement { .. }
+            )
+        })
+        .expect("replacement event exists");
+    assert_eq!(standing.dates.cash_posted, Some(CashPostedDate(posted)));
+    let ledger_after = fold_income(&after);
+    assert_eq!(ledger_after.gap(&key), None);
+    let postings = ledger_after.postings(&key);
+    assert_eq!(postings.len(), 1, "amount must be counted exactly once");
+    assert_eq!(postings[0].date, posted);
+    assert_eq!(postings[0].amount.amount().raw(), 1_000);
+
+    sync_broker(
+        &services,
+        &principal,
+        &broker(Some(posted)),
+        account,
+        day,
+        posted,
+    )
+    .await
+    .expect("third sync succeeds");
+    let third = load(&services, owner).await;
+    assert_eq!(
+        third.len(),
+        after.len(),
+        "repair must be idempotent on third sync"
+    );
+}
+
+#[tokio::test]
+async fn resync_repairs_missing_cash_posted_on_pending_redemption_once() {
+    use iaam_app::ports::PendingFullRedemption;
+    use iaam_core::dates::CashPostedDate;
+    use iaam_core::event::correction::resolve_supersession;
+    use iaam_core::money::Money;
+    use iaam_core::projection::income::{IncomeGap, IncomeLedger};
+    use iaam_core::projection::lots::LotKey;
+
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let instrument = InstrumentId::new_random();
+    let source = SourceId::new_random();
+    let buy_day = date!(2026 - 03 - 01);
+    let day = date!(2026 - 03 - 15);
+    let posted = date!(2026 - 03 - 16);
+    let services = services_with(posted, |store| {
+        seed_account(store, owner, account, "Main");
+        seed_instrument(store, instrument, "TESTBOND2");
+    });
+    let mut buy = trade_without_custody(account, instrument);
+    buy.dates = OperationDates {
+        trade: Some(buy_day),
+        settled: Some(buy_day),
+        cash_posted: Some(buy_day),
+        paid: None,
+    };
+    let broker = |cash_posted| {
+        let mut broker = api(account, source, buy.clone());
+        let parsed = broker.operations.as_mut().unwrap();
+        parsed.pending_redemptions.push(PendingFullRedemption {
+            blocked_tca_flag: false,
+            withdrawn_quantity: None,
+            withdrawal_operation_id: None,
+            withdrawal_date: None,
+            account,
+            instrument,
+            compensation: Money::new(PostedMinor::new(20_000), CurrencyCode::Rub),
+            effective_date: day,
+            cash_posted,
+            idempotency_key: "pending-repair-1".to_owned(),
+            source_operation_id: "pending-repair-1".to_owned(),
+            raw: r#"{"id":"pending-repair-1"}"#.to_owned(),
+        });
+        broker
+    };
+    let fold_income = |events: &[iaam_core::event::Event]| {
+        let relations = events
+            .iter()
+            .map(|event| (event.id, event.relation))
+            .collect::<Vec<_>>();
+        let supersession = resolve_supersession(&relations).expect("supersession resolves");
+        let mut ledger = IncomeLedger::default();
+        for event in events {
+            if !matches!(event.relation, iaam_core::event::Relation::Reversal { .. })
+                && supersession.superseded_by(event.id).is_none()
+            {
+                ledger.apply(event).expect("income applies");
+            }
+        }
+        ledger
+    };
+    let key = LotKey {
+        account,
+        instrument,
+    };
+    let principal = principal(owner);
+
+    sync_broker(
+        &services,
+        &principal,
+        &broker(None),
+        account,
+        buy_day,
+        posted,
+    )
+    .await
+    .expect("initial sync succeeds");
+    let before = load(&services, owner).await;
+    let ledger_before = fold_income(&before);
+    assert_eq!(ledger_before.gap(&key), Some(IncomeGap::PaymentDateUnknown));
+    assert!(ledger_before.postings(&key).is_empty());
+
+    sync_broker(
+        &services,
+        &principal,
+        &broker(Some(posted)),
+        account,
+        buy_day,
+        posted,
+    )
+    .await
+    .expect("repair re-sync succeeds");
+    let after = load(&services, owner).await;
+    let replacements = after
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.relation,
+                iaam_core::event::Relation::Replacement { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(replacements.len(), 1);
+    assert_eq!(
+        replacements[0].dates.cash_posted,
+        Some(CashPostedDate(posted))
+    );
+    let ledger_after = fold_income(&after);
+    assert_eq!(ledger_after.gap(&key), None);
+    let postings = ledger_after.postings(&key);
+    assert_eq!(postings.len(), 1, "amount must be counted exactly once");
+    assert_eq!(postings[0].date, posted);
+    assert_eq!(postings[0].amount.amount().raw(), 20_000);
+
+    sync_broker(
+        &services,
+        &principal,
+        &broker(Some(posted)),
+        account,
+        buy_day,
+        posted,
+    )
+    .await
+    .expect("third sync succeeds");
+    let third = load(&services, owner).await;
+    assert_eq!(
+        third.len(),
+        after.len(),
+        "repair must be idempotent on third sync"
+    );
+}

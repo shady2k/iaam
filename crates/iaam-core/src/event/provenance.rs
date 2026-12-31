@@ -38,13 +38,20 @@ impl ParserVersion {
     /// Whether this parser builds a trade's cash leg from an authoritative
     /// broker payment that already includes accrued coupon interest.
     ///
-    /// T-Invest API orders settle at the broker's `payment` regardless of
-    /// whether `accruedInt` was omitted or reported with an empty currency,
+    /// Starting with `tinkoff-api/8` (commit `59fe741c`), T-Invest API orders
+    /// allocate the broker's `payment` directly into trade cash legs regardless
+    /// of whether `accruedInt` was omitted or reported with an empty currency,
     /// so an absent `accrued_interest` field does not make the cash leg
-    /// unknown. The field itself stays `None` (zero is never substituted).
+    /// unknown. Earlier versions (`<= /7`) and malformed suffixes stay
+    /// non-authoritative, and `accrued_interest` itself always stays `None`
+    /// (zero is never substituted).
     #[must_use]
     pub fn has_authoritative_trade_payment(&self) -> bool {
-        self.0.starts_with("tinkoff-api/")
+        self.0
+            .strip_prefix("tinkoff-api/")
+            .filter(|version| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|version| version.parse::<u32>().ok())
+            .is_some_and(|version| version >= 8)
     }
 }
 

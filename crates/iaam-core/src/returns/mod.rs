@@ -8415,24 +8415,65 @@ mod tests {
             bond_schedules: &BTreeMap::new(),
             accrued_observations: &EMPTY_ACCRUED_OBSERVATIONS,
         };
-        let report = returns_report(&state, &request);
+        let partial_report = returns_report(&state, &request);
 
-        assert!(report.unprojected_cash.is_empty());
+        assert!(partial_report.unprojected_cash.is_empty());
         assert!(matches!(
-            report.partial_terminal_value,
+            partial_report.partial_terminal_value,
             Some(Computed::Value(value)) if value == dec("400.00")
         ));
         assert!(!matches!(
-            report.terminal_value,
+            partial_report.terminal_value,
             Computed::NotComputable {
                 reason: NotComputable::AccruedInterestUnknown { .. }
             }
         ));
         assert!(!matches!(
-            report.xirr,
+            partial_report.xirr,
             Computed::NotComputable {
                 reason: NotComputable::AccruedInterestUnknown { .. }
             }
         ));
+
+        // With a valuation price available, both terminal_value and xirr_pre_tax
+        // compute numerically while accrued_interest on the trade stays None.
+        let market_prices = [PriceCandidate {
+            instrument: bond,
+            price: dec("110"),
+            currency: CurrencyCode::Rub,
+            basis: QuotationBasis::MoneyPerUnit,
+            basis_evidence: "iss:engines/stock/markets/bonds".to_owned(),
+            basis_evidence_contradicts: false,
+            trade_date: as_of,
+            observed_at: None,
+            origin: PriceOrigin::Market {
+                venue: Venue {
+                    board: "TQCB".to_owned(),
+                    session: 1,
+                },
+                kind: CorePriceKind::Close,
+            },
+            executability: SourceExecutability::IndicativePreviousClose,
+        }];
+        let priced_request = ReturnsRequest {
+            market_prices: &market_prices,
+            ..request
+        };
+        let priced_report = returns_report(&state, &priced_request);
+
+        assert!(priced_report.unprojected_cash.is_empty());
+        assert_eq!(priced_report.partial_terminal_value, None);
+        assert_eq!(priced_report.terminal_value, Computed::Value(dec("510.00")));
+        match priced_report.xirr {
+            Computed::Value(outcome) => {
+                let rate = outcome.rate().value();
+                let expected = (510.0_f64 / 500.0).powf(365.0 / 25.0) - 1.0;
+                assert!(
+                    (rate - expected).abs() < 1e-6,
+                    "expected numeric xirr {expected}, got {rate}"
+                );
+            }
+            other => panic!("expected numeric xirr_pre_tax, got {other:?}"),
+        }
     }
 }

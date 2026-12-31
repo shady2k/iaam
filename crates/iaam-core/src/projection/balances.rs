@@ -710,31 +710,81 @@ mod tests {
 
     #[test]
     fn authoritative_tinkoff_bond_trade_keeps_cash_projected_without_substituting_zero() {
-        let account = AccountId::new_random();
         let bond = InstrumentId::new_random();
         let kinds = BTreeMap::from([(bond, InstrumentKind::Bond)]);
-        let mut trade = trade_event(account, bond, None);
-        trade.provenance = Provenance::new(
-            SourceId::new_random(),
-            RawHash::parse(&"d".repeat(64)).unwrap(),
-            ParserVersion("tinkoff-api/14".into()),
-        );
-        assert!(matches!(
-            trade.kind,
-            EventKind::Trade {
-                accrued_interest: None,
-                ..
-            }
-        ));
 
-        let mut balances = Balances::new();
-        balances
-            .apply_with_kinds(&cash_event(account, rub(50_000)), &kinds)
-            .unwrap();
-        balances.apply_with_kinds(&trade, &kinds).unwrap();
+        // Versions >= /8 allocate broker `payment` directly into cash legs.
+        for version in ["tinkoff-api/8", "tinkoff-api/14"] {
+            let account = AccountId::new_random();
+            let mut trade = trade_event(account, bond, None);
+            trade.provenance = Provenance::new(
+                SourceId::new_random(),
+                RawHash::parse(&"d".repeat(64)).unwrap(),
+                ParserVersion(version.into()),
+            );
+            assert!(matches!(
+                trade.kind,
+                EventKind::Trade {
+                    accrued_interest: None,
+                    ..
+                }
+            ));
 
-        assert!(!balances.is_cash_unprojected(account, CurrencyCode::Rub));
-        assert_eq!(balances.unprojected_cash().count(), 0);
-        assert_eq!(balances.cash(account, CurrencyCode::Rub), Some(rub(40_000)));
+            let mut balances = Balances::new();
+            balances
+                .apply_with_kinds(&cash_event(account, rub(50_000)), &kinds)
+                .unwrap();
+            balances.apply_with_kinds(&trade, &kinds).unwrap();
+
+            assert!(
+                !balances.is_cash_unprojected(account, CurrencyCode::Rub),
+                "{version} must stay projected"
+            );
+            assert_eq!(balances.unprojected_cash().count(), 0, "{version}");
+            assert_eq!(
+                balances.cash(account, CurrencyCode::Rub),
+                Some(rub(40_000)),
+                "{version}"
+            );
+        }
+
+        // Earlier versions (<= /7) and non-numeric/empty suffixes stay refused.
+        for version in [
+            "tinkoff-api/0",
+            "tinkoff-api/7",
+            "tinkoff-api/",
+            "tinkoff-api/+8",
+            "tinkoff-api/abc",
+            "tinkoff-api/8-beta",
+            "tinkoff-api/test",
+            "finam-api/3",
+        ] {
+            let account = AccountId::new_random();
+            let mut trade = trade_event(account, bond, None);
+            trade.provenance = Provenance::new(
+                SourceId::new_random(),
+                RawHash::parse(&"e".repeat(64)).unwrap(),
+                ParserVersion(version.into()),
+            );
+
+            let mut balances = Balances::new();
+            balances
+                .apply_with_kinds(&cash_event(account, rub(50_000)), &kinds)
+                .unwrap();
+            balances.apply_with_kinds(&trade, &kinds).unwrap();
+
+            assert!(
+                balances.is_cash_unprojected(account, CurrencyCode::Rub),
+                "{version} must stay unprojected"
+            );
+            assert_eq!(
+                balances
+                    .unprojected_cash_for(account, CurrencyCode::Rub)
+                    .map(|failure| failure.reason),
+                Some(CashFailure::AccruedInterestUnknown),
+                "{version}"
+            );
+            assert_eq!(balances.cash(account, CurrencyCode::Rub), None, "{version}");
+        }
     }
 }

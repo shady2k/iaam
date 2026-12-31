@@ -1776,8 +1776,8 @@ fn bond_scenario(
         Ok(plan) => {
             let prospective =
                 zero_reinvestment::prospective_metric(request.as_of, &plan, c0, &choice);
-            let lifetime = lots.map_or_else(
-                || Computed::NotComputable {
+            let lifetime = lots.map_or(
+                Computed::NotComputable {
                     reason: NotComputable::CohortGap {
                         gap: crate::projection::lots::CohortGap::AcquisitionDateUnknown,
                     },
@@ -8324,11 +8324,19 @@ mod tests {
 
     #[test]
     fn tinkoff_bond_trade_without_accrued_interest_does_not_block_returns() {
+        use crate::event::kind::TradeSide;
+        use crate::event::leg::{Leg, LegKind};
+        use crate::event::provenance::{ParserVersion, Provenance, RawHash};
+        use crate::instrument::InstrumentKind;
+        use crate::projection::ProjectionContext;
+        use crate::rules::RuleRegistry;
+
         let account = AccountId::new_random();
         let bond = InstrumentId::new_random();
+        let rub = |minor| Money::new(PostedMinor::new(minor), CurrencyCode::Rub);
         let as_of = date!(2026 - 08 - 26);
-        let contour = Contour::new([account]);
-        let rules = RuleSet::default();
+        let contour = ContourDefinition::new(ContourId::new_random(), ContourVersion(1), [account]);
+        let rules = RuleRegistry::with_defaults();
         let mut trade = event_with(
             account,
             date!(2026 - 08 - 02),

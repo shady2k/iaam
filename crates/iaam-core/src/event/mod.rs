@@ -185,7 +185,8 @@ pub struct Event {
 
 /// Compare events for replay, preserving source-time semantics and making
 /// equal-time imports independent of their insertion order.
-pub(crate) fn compare_for_replay(left: &Event, right: &Event) -> std::cmp::Ordering {
+#[must_use]
+pub fn compare_for_replay(left: &Event, right: &Event) -> std::cmp::Ordering {
     compare_replay_key(left, right)
         .then_with(|| left.order.sequence().cmp(&right.order.sequence()))
         .then_with(|| left.id.cmp(&right.id))

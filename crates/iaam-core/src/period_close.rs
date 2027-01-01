@@ -362,6 +362,16 @@ mod tests {
         assert!(Period::parse("2026-2").is_err());
         assert!(Period::parse("2026/02").is_err());
         assert!(Period::parse("abcd-02").is_err());
+
+        let parsed: Period = "2026-12".parse().unwrap();
+        assert_eq!(parsed, dec);
+        assert!("2026-99".parse::<Period>().is_err());
+
+        let serialized = serde_json::to_string(&dec).unwrap();
+        assert_eq!(serialized, "\"2026-12\"");
+        let deserialized: Period = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, dec);
+        assert!(serde_json::from_str::<Period>("\"bad\"").is_err());
     }
 
     #[test]

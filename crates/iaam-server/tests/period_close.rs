@@ -682,3 +682,211 @@ async fn gate_two_ignores_import_coverage_gap_on_period_end() {
     assert_eq!(stale[0]["account"], json!(card.inner()));
     assert_eq!(stale[0]["last_effective_date"], json!("2026-12-20"));
 }
+
+#[tokio::test]
+async fn period_close_lists_confirmations_and_rejects_invalid_inputs() {
+    let h = harness();
+    let member = create_account(&h, "Member").await;
+    let outsider = create_account(&h, "Outsider").await;
+    let contour = create_contour(&h, "Scoped", std::slice::from_ref(&member)).await;
+
+    // Invalid period format returns 422 via parse_period_param.
+    let (status, bad_period) = send(
+        &h,
+        Method::GET,
+        &format!("/v1/contours/{contour}/periods/not-a-period/close"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_period}");
+
+    // Account outside the contour cannot receive a no-activity confirmation.
+    let (status, bad_account) = send(
+        &h,
+        Method::PUT,
+        &format!("/v1/contours/{contour}/periods/2026-12/no-activity/{outsider}"),
+        Some(json!({ "note": "wrong contour" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_account}");
+
+    // Record confirmation and read it back via GET /no-activity.
+    let (status, put_ok) = send(
+        &h,
+        Method::PUT,
+        &format!("/v1/contours/{contour}/periods/2026-12/no-activity/{member}"),
+        Some(json!({ "note": "verified quiet" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{put_ok}");
+
+    let (status, listed) = send(
+        &h,
+        Method::GET,
+        &format!("/v1/contours/{contour}/periods/2026-12/no-activity"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let items = listed.as_array().expect("confirmation list");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["account"], json!(member));
+    assert_eq!(items[0]["note"], json!("verified quiet"));
+
+    // Unknown contour returns 404.
+    let (status, missing) = send(
+        &h,
+        Method::GET,
+        &format!(
+            "/v1/contours/{}/periods/2026-12/no-activity",
+            Uuid::new_v4()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}
+
+#[tokio::test]
+async fn gate_two_accepts_control_assertion_through_period_end() {
+    use iaam_app::ingest::dedup::IdentityScope;
+    use iaam_app::storage::AccountRecord;
+    use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
+    use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
+    use iaam_core::event::kind::EventKind;
+    use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
+    use iaam_core::event::{Confidence, Event, Relation};
+    use iaam_core::ids::{AccountId, EventId, SourceId};
+    use iaam_core::money::{CurrencyCode, PostedMinor};
+    use iaam_core::reconciliation::claim::{AssertionPeriod, BalancePoint, ControlClaim};
+
+    let mut store = SqliteStore::open_in_memory().expect("in-memory database");
+    let owner = OwnerId::new_random();
+    let owner_token = "period-close-assertion-token";
+    store
+        .insert_token(
+            &TokenRecord {
+                id: Uuid::new_v4(),
+                owner,
+                label: "owner".into(),
+                scope: TokenScope::Owner,
+                revoked: false,
+            },
+            &hash_token(owner_token),
+        )
+        .expect("owner token");
+
+    let card = AccountId::new_random();
+    let contour = ContourId::new_random();
+    store
+        .upsert_account(&AccountRecord {
+            id: card,
+            owner,
+            title: "Asserted Card".into(),
+            institution: Some("Test Bank".into()),
+        })
+        .expect("insert account");
+    let definition = ContourDefinition::new(contour, ContourVersion(1), [card]);
+    store
+        .insert_contour_version(owner, &definition, "Solo", &[card])
+        .expect("insert contour");
+
+    let dec01 = date!(2026 - 12 - 01);
+    let dec31 = date!(2026 - 12 - 31);
+    let source = SourceId::new_random();
+    let assertion = Event {
+        id: EventId::new_random(),
+        owner,
+        account: card,
+        kind: EventKind::ControlAssertion {
+            period: AssertionPeriod::between(dec01, dec31).expect("valid period"),
+            claim: ControlClaim::CashBalance {
+                currency: CurrencyCode::Rub,
+                amount: PostedMinor::new(10_000),
+                at: BalancePoint::Closing,
+            },
+        },
+        dates: EventDates::for_cash(CashPostedDate(dec31)),
+        order: EffectiveOrder::new(dec31, 0),
+        legs: Vec::new(),
+        provenance: Provenance::new(
+            source,
+            RawHash::parse(&"1".repeat(64)).expect("valid hash"),
+            ParserVersion("test-1".to_owned()),
+        ),
+        relation: Relation::None,
+        confidence: Confidence::Known,
+        idempotency_key: Some("assertion-dec31".to_owned()),
+    };
+    assertion.validate_structure().expect("valid assertion");
+    store
+        .append_event_in_order(&assertion, IdentityScope::Source)
+        .expect("append assertion");
+
+    let adapter = Arc::new(SqliteAdapter::new(store));
+    let services = Arc::new(AppServices {
+        store: adapter.clone(),
+        directory: adapter.clone(),
+        broker: adapter.clone(),
+        tokens: adapter.clone(),
+        clock: Arc::new(FixedClock(date!(2027 - 01 - 02))),
+        channels: adapter.clone(),
+        rules: adapter.clone(),
+        categories: adapter.clone(),
+        http: Arc::new(UnavailableOutboundHttp),
+        broker_dictionary: adapter.clone(),
+        market_store: Arc::new(tokio::sync::Mutex::new(
+            SqliteStore::open_in_memory().expect("market store"),
+        )),
+        profiles: Arc::new(iaam_app::ingest::profile::ProfileCatalogue::bundled()),
+        running_syncs: iaam_app::sync::RunningSyncs::default(),
+    });
+    let (router, _api) = build(ServerState::new(
+        services,
+        Arc::new(RateLimiter::new(1_000, Duration::from_secs(60))),
+    ))
+    .expect("build");
+    let h = Harness {
+        router,
+        owner_token: owner_token.to_owned(),
+    };
+
+    // Last operation is 2026-12-20, but closing balance assertion covers 2026-12-31.
+    let (status, ingest) = send(
+        &h,
+        Method::POST,
+        "/v1/ingest/operations",
+        Some(json!({
+            "source_label": "synthetic-dec20-asserted",
+            "operations": [
+                {
+                    "account": card.inner(),
+                    "type": "deposit",
+                    "amount": "100.00",
+                    "currency": "RUB",
+                    "dates": { "cash_posted": "2026-12-20" },
+                    "idempotency_key": "dec20-asserted"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ingest: {ingest}");
+
+    let (status, status_body) = send(
+        &h,
+        Method::GET,
+        &format!("/v1/contours/{}/periods/2026-12/close", contour.0),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{status_body}");
+    assert!(
+        status_body["blockers"]["stale_accounts"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "ControlAssertion covering Dec 31 must satisfy Gate 2: {status_body}"
+    );
+    assert_eq!(status_body["can_close"], json!(true));
+}

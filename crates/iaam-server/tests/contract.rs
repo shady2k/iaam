@@ -16232,6 +16232,357 @@ async fn the_journal_openapi_describes_category_and_counterparty_filters() {
     }
 }
 
+/// `GET /v1/openapi.json` serves 200 and documents `contour`,
+/// `contour_version`, and `undecomposed` on `GET /v1/journal/events`,
+/// explaining how `undecomposed` differs from `uncategorised`.
+#[tokio::test]
+async fn the_journal_openapi_describes_contour_and_undecomposed_filters() {
+    let harness = harness().await;
+    let (status, spec) = call(&harness.router, get("/v1/openapi.json", None)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let parameters = spec["paths"]["/v1/journal/events"]["get"]["parameters"]
+        .as_array()
+        .unwrap_or_else(|| panic!("/v1/journal/events parameters: {spec}"));
+    for name in [
+        "contour",
+        "contour_version",
+        "undecomposed",
+        "from",
+        "to",
+        "category",
+        "uncategorised",
+    ] {
+        assert!(
+            parameters.iter().any(|parameter| parameter["name"] == name),
+            "/v1/journal/events must publish {name}: {spec}"
+        );
+    }
+    let undecomposed_desc = parameters
+        .iter()
+        .find(|parameter| parameter["name"] == "undecomposed")
+        .and_then(|parameter| parameter["description"].as_str())
+        .unwrap_or_default();
+    assert!(
+        undecomposed_desc.contains("not_decomposed") && undecomposed_desc.contains("uncategorised"),
+        "undecomposed description must document its relation to not_decomposed and uncategorised: {undecomposed_desc}"
+    );
+}
+
+/// `GET /v1/journal/events` filters by `contour`, `from`/`to`, `category`,
+/// and `undecomposed=true`, matching `/v1/reports/flow`'s `not_decomposed`
+/// count and paginating cleanly across filtered rows.
+#[tokio::test]
+async fn the_journal_filters_by_contour_and_undecomposed() {
+    let harness = harness().await;
+
+    let (status, other_inside) = call(
+        &harness.router,
+        post(
+            "/v1/accounts",
+            &harness.owner_token,
+            &json!({ "title": "Other inside account" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_inside}");
+    let other_inside_id = other_inside["id"].as_str().expect("other inside id");
+
+    let (status, outside) = call(
+        &harness.router,
+        post(
+            "/v1/accounts",
+            &harness.owner_token,
+            &json!({ "title": "Outside account" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{outside}");
+    let outside_id = outside["id"].as_str().expect("outside id");
+
+    let (status, contour) = call(
+        &harness.router,
+        post(
+            "/v1/contours",
+            &harness.owner_token,
+            &json!({
+                "title": "Household",
+                "accounts": [harness.account.inner(), other_inside_id],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{contour}");
+    let contour_id = contour["contour"].as_str().expect("contour id");
+
+    let (status, group) = call(
+        &harness.router,
+        post(
+            "/v1/category-groups",
+            &harness.owner_token,
+            &json!({"title": "Spending"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let group_id = group["id"].as_str().expect("group id");
+
+    let (status, category) = call(
+        &harness.router,
+        post(
+            "/v1/categories",
+            &harness.owner_token,
+            &json!({"group": group_id, "title": "Groceries"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{category}");
+    let category_id = category["id"].as_str().expect("category id");
+
+    let (status, rule) = call(
+        &harness.router,
+        post(
+            "/v1/category-rules",
+            &harness.owner_token,
+            &json!({
+                "matcher": {"description_contains": "Corner Shop"},
+                "category": category_id,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source_label": "contour-filter fixture",
+                "operations": [
+                    {
+                        "account": harness.account.inner(),
+                        "type": "withdrawal",
+                        "amount": "45.00",
+                        "currency": "RUB",
+                        "dates": {"cash_posted": "2026-05-02"},
+                        "description": "Corner Shop",
+                        "idempotency_key": "categorised-in-contour",
+                    },
+                    {
+                        "account": harness.account.inner(),
+                        "type": "withdrawal",
+                        "amount": "12.00",
+                        "currency": "RUB",
+                        "dates": {"cash_posted": "2026-05-03"},
+                        "description": "Mystery Shop",
+                        "idempotency_key": "undecomposed-withdrawal",
+                    },
+                    {
+                        "account": harness.account.inner(),
+                        "type": "transfer",
+                        "to_account": outside_id,
+                        "amount": "100.00",
+                        "currency": "RUB",
+                        "dates": {"cash_posted": "2026-05-04"},
+                        "idempotency_key": "external-transfer",
+                    },
+                    {
+                        "account": harness.account.inner(),
+                        "type": "transfer",
+                        "to_account": other_inside_id,
+                        "amount": "25.00",
+                        "currency": "RUB",
+                        "dates": {"cash_posted": "2026-05-05"},
+                        "idempotency_key": "internal-transfer",
+                    },
+                    {
+                        "account": outside_id,
+                        "type": "withdrawal",
+                        "amount": "99.00",
+                        "currency": "RUB",
+                        "dates": {"cash_posted": "2026-05-06"},
+                        "description": "Outside Shop",
+                        "idempotency_key": "outside-withdrawal",
+                    },
+                    {
+                        "account": harness.account.inner(),
+                        "type": "withdrawal",
+                        "amount": "77.00",
+                        "currency": "RUB",
+                        "dates": {"cash_posted": "2026-06-10"},
+                        "description": "Late Mystery",
+                        "idempotency_key": "out-of-window-withdrawal",
+                    },
+                ],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+
+    let (status, in_contour) = call(
+        &harness.router,
+        get(
+            &format!("/v1/journal/events?contour={contour_id}&from=2026-05-01&to=2026-05-31"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{in_contour}");
+    let keys: Vec<&str> = in_contour["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["idempotency_key"].as_str().expect("key"))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            "categorised-in-contour",
+            "undecomposed-withdrawal",
+            "external-transfer",
+            "internal-transfer",
+        ],
+        "{in_contour}"
+    );
+
+    let (status, undecomposed) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/journal/events?contour={contour_id}&from=2026-05-01&to=2026-05-31&undecomposed=true"
+            ),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{undecomposed}");
+    let undecomposed_keys: Vec<&str> = undecomposed["rows"]
+        .as_array()
+        .expect("undecomposed rows")
+        .iter()
+        .map(|row| row["idempotency_key"].as_str().expect("key"))
+        .collect();
+    assert_eq!(
+        undecomposed_keys,
+        vec!["undecomposed-withdrawal", "external-transfer"],
+        "{undecomposed}"
+    );
+
+    let (status, flow) = call(
+        &harness.router,
+        get(
+            &format!("/v1/reports/flow?contour={contour_id}&from=2026-05-01&to=2026-05-31"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{flow}");
+    let rub = flow["currencies"]
+        .as_array()
+        .expect("currencies")
+        .iter()
+        .find(|entry| entry["currency"] == "RUB")
+        .expect("RUB flow");
+    assert_eq!(
+        rub["not_decomposed"]["count"],
+        undecomposed_keys.len(),
+        "{flow}"
+    );
+
+    let (status, categorised) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/journal/events?contour={contour_id}&from=2026-05-01&to=2026-05-31&category={category_id}"
+            ),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{categorised}");
+    let categorised_keys: Vec<&str> = categorised["rows"]
+        .as_array()
+        .expect("categorised rows")
+        .iter()
+        .map(|row| row["idempotency_key"].as_str().expect("key"))
+        .collect();
+    assert_eq!(categorised_keys, vec!["categorised-in-contour"]);
+
+    // Pagination over undecomposed rows yields exactly one row per page with `next`.
+    let (status, page1) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/journal/events?contour={contour_id}&from=2026-05-01&to=2026-05-31&undecomposed=true&limit=1"
+            ),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page1}");
+    assert_eq!(page1["rows"].as_array().expect("page1").len(), 1);
+    assert_eq!(
+        page1["rows"][0]["idempotency_key"],
+        "undecomposed-withdrawal"
+    );
+    let cursor = page1["next"].as_str().expect("page1 next");
+
+    let (status, page2) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/journal/events?contour={contour_id}&from=2026-05-01&to=2026-05-31&undecomposed=true&limit=1&after={cursor}"
+            ),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page2}");
+    assert_eq!(page2["rows"].as_array().expect("page2").len(), 1);
+    assert_eq!(page2["rows"][0]["idempotency_key"], "external-transfer");
+    assert!(page2["next"].is_null(), "{page2}");
+}
+
+/// Incompatible `contour` / `contour_version` / `undecomposed` combinations
+/// are refused with 422 and name the offending field.
+#[tokio::test]
+async fn contour_and_undecomposed_filter_conflicts_are_refused() {
+    let harness = harness().await;
+    let contour_id = Uuid::new_v4();
+    let category_id = Uuid::new_v4();
+
+    let cases = [
+        ("/v1/journal/events?undecomposed=true".to_owned(), "contour"),
+        (
+            "/v1/journal/events?contour_version=1".to_owned(),
+            "contour_version",
+        ),
+        (
+            format!(
+                "/v1/journal/events?contour={contour_id}&category={category_id}&undecomposed=true"
+            ),
+            "undecomposed",
+        ),
+        (
+            format!("/v1/journal/events?contour={contour_id}&uncategorised=true&undecomposed=true"),
+            "undecomposed",
+        ),
+        (
+            format!("/v1/journal/events?contour={contour_id}&stands=false&undecomposed=true"),
+            "stands",
+        ),
+    ];
+
+    for (path, expected_field) in cases {
+        let (status, body) = call(&harness.router, get(&path, Some(&harness.agent_token))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {body}");
+        assert_eq!(body["field"], expected_field, "{path}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn the_journal_narrows_by_the_source_the_caller_declared() {
     // The identity of a declared source is derived, never handed out, so the

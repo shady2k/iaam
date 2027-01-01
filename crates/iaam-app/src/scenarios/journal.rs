@@ -15,6 +15,7 @@
 //! leaving an agent to discover it from the field names.
 
 use iaam_core::category::row_key;
+use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion, FlowClass, classify};
 use iaam_core::dates::EventDates;
 use iaam_core::event::correction::{
     SupersededBy, Supersession, resolve_supersession, resolve_with_unheld_targets,
@@ -31,6 +32,7 @@ use iaam_core::ids::{
 };
 use iaam_core::money::CurrencyCode;
 use iaam_core::money::{CalcMoney, Money, PerUnitAmount, Quantity};
+use iaam_core::projection::money_flow::{CategoryIndex, undecomposed_cause};
 use iaam_core::report::journal::{self as journal_aggregate, JournalAggregateError};
 pub use iaam_core::report::journal::{
     JournalAggregate, JournalAggregateGroup, JournalAggregateGroupBy,
@@ -38,9 +40,11 @@ pub use iaam_core::report::journal::{
 use iaam_core::valuation::PriceQuality;
 use time::{Date, Time};
 
+use crate::AppServices;
 use crate::error::AppError;
 use crate::ports::{
-    JournalCursor, JournalQuery, JournalSourceCategoryQuery, JournalStore, RecordedEvent, Store,
+    JournalCursor, JournalQuery, JournalSourceCategoryQuery, JournalStore, Principal,
+    RecordedEvent, Store,
 };
 
 /// Rows returned when the caller names no size.
@@ -123,8 +127,25 @@ pub struct JournalReadQuery {
     pub category: Option<CategoryId>,
     /// Only events with no row in the category projection at all —
     /// `NotDecomposed`, the honest absence, never a sentinel category.
-    /// Mutually exclusive with [`Self::category`].
+    /// Mutually exclusive with [`Self::category`] and [`Self::undecomposed`].
     pub uncategorised: bool,
+    /// Only events relevant to this contour (where
+    /// `iaam_core::contour::classify` is not `FlowClass::Irrelevant`).
+    pub contour: Option<ContourId>,
+    /// Version of [`Self::contour`]. When omitted, the latest version is
+    /// resolved. Refused without [`Self::contour`].
+    pub contour_version: Option<ContourVersion>,
+    /// Only standing events that contribute to `MoneyFlow::not_decomposed` for
+    /// [`Self::contour`]: `CashOut`/`Refund` with no matched category rule
+    /// (`NoRuleMatched`), or `CashTransfer` leaving the contour
+    /// (`ExternalTransfer`), with at least one cash leg inside the contour.
+    ///
+    /// Distinct from [`Self::uncategorised`], which checks only the absence of
+    /// a row in `event_category_assignments` regardless of contour, direction,
+    /// event kind, or supersession. Requires [`Self::contour`]; mutually
+    /// exclusive with [`Self::category`], [`Self::uncategorised`], and
+    /// `stands = Some(false)`.
+    pub undecomposed: bool,
     /// Only events that are a movement whose **far** endpoint is this
     /// account: a transfer read from one of its own two ends, naming the
     /// other. Deliberately narrower than [`Self::touching`], which is
@@ -342,6 +363,22 @@ pub async fn read_journal<S: JournalStore + ?Sized>(
     let range = date_range(query.from, query.to)?;
     let after = query.after.as_deref().map(parse_cursor).transpose()?;
     category_filter(query.category, query.uncategorised)?;
+    contour_filter(
+        query.contour,
+        query.contour_version,
+        query.category,
+        query.uncategorised,
+        query.undecomposed,
+        query.stands,
+    )?;
+    if query.contour.is_some() || query.undecomposed {
+        return Err(AppError::Invalid {
+            field: "contour".to_owned(),
+            expected: "read_journal_with_services when filtering by contour or undecomposed"
+                .to_owned(),
+            actual: "read_journal".to_owned(),
+        });
+    }
     let declared_source = query
         .source
         .as_ref()
@@ -403,6 +440,170 @@ pub async fn read_journal<S: JournalStore + ?Sized>(
         .collect();
     let next = has_more.then_some(next).flatten();
     Ok(JournalPage { rows, next })
+}
+
+/// Read one page of the owner's journal with optional `contour` and
+/// `undecomposed` filters resolved through the contour store and category
+/// index.
+///
+/// Delegates to [`read_journal`] when neither `contour` nor `undecomposed` is
+/// requested. When either is requested, rows are filtered through
+/// `iaam_core::contour::classify` and
+/// `iaam_core::projection::money_flow::undecomposed_cause`, advancing the store
+/// cursor across batches until `limit` matching rows are collected or the
+/// journal ends.
+pub async fn read_journal_with_services(
+    services: &AppServices,
+    principal: &Principal,
+    query: JournalReadQuery,
+) -> Result<JournalPage, AppError> {
+    contour_filter(
+        query.contour,
+        query.contour_version,
+        query.category,
+        query.uncategorised,
+        query.undecomposed,
+        query.stands,
+    )?;
+    let Some(contour_id) = query.contour else {
+        return read_journal(services.store.as_ref(), principal.owner, query).await;
+    };
+
+    let limit = page_size(query.limit)?;
+    let range = date_range(query.from, query.to)?;
+    let mut cursor = query.after.as_deref().map(parse_cursor).transpose()?;
+    category_filter(query.category, query.uncategorised)?;
+    let declared_source = query
+        .source
+        .as_ref()
+        .map(|declared| declared_source(principal.owner, declared))
+        .transpose()?;
+    let (_version, contour_def) =
+        super::reports::resolve_contour(services, principal, contour_id, query.contour_version)
+            .await?;
+    let categories = if query.undecomposed {
+        Some(super::categories::load_index(services, principal).await?)
+    } else {
+        None
+    };
+    let relations = services
+        .store
+        .list_journal_event_relations(principal.owner)
+        .await?;
+    let supersession = resolve_supersession(&relations).map_err(AppError::Correction)?;
+
+    let batch_size = limit.saturating_add(1).max(256);
+    let mut matched = Vec::with_capacity(limit.saturating_add(1) as usize);
+    let mut saw_any = false;
+
+    loop {
+        let batch = services
+            .store
+            .list_journal_events(
+                principal.owner,
+                JournalQuery {
+                    event: None,
+                    idempotency_key: query.idempotency_key.clone(),
+                    account: query.account,
+                    touching: query.touching,
+                    kinds: query.kinds.clone(),
+                    currencies: query.currencies.clone(),
+                    source: query.source_id,
+                    declared_source,
+                    reader: query.reader.clone(),
+                    import: query.import,
+                    import_session: query.import_session,
+                    settled_by_rule: query.settled_by_rule,
+                    category: query.category,
+                    uncategorised: query.uncategorised,
+                    counterparty: query.counterparty,
+                    from: range.0,
+                    to: range.1,
+                    after: cursor,
+                    limit: batch_size,
+                },
+            )
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let fetched = batch.len();
+        let last_order = batch.last().map(|event| event.order);
+        for event in batch {
+            if !event_matches_contour_filters(
+                &event,
+                &contour_def,
+                categories.as_ref().map(|index| index as &dyn CategoryIndex),
+                &supersession,
+                query.stands,
+                query.undecomposed,
+            ) {
+                continue;
+            }
+            matched.push(event);
+            if matched.len() > limit as usize {
+                break;
+            }
+        }
+        if matched.len() > limit as usize || fetched < batch_size as usize {
+            break;
+        }
+        cursor = last_order.map(|order| JournalCursor {
+            effective_date: order.date(),
+            sequence: order.sequence(),
+        });
+    }
+
+    if !saw_any || matched.is_empty() {
+        if let Some(key) = query.idempotency_key {
+            return Err(AppError::NotFound {
+                what: "journal event by idempotency key",
+                id: key,
+            });
+        }
+    }
+
+    let has_more = matched.len() > limit as usize;
+    let next = matched
+        .iter()
+        .take(limit as usize)
+        .next_back()
+        .map(|event| format_cursor(event.order.date(), event.order.sequence()));
+    let rows = matched
+        .iter()
+        .take(limit as usize)
+        .map(|event| journal_event_view(event, &supersession))
+        .collect();
+    let next = has_more.then_some(next).flatten();
+    Ok(JournalPage { rows, next })
+}
+
+fn event_matches_contour_filters(
+    event: &Event,
+    contour: &ContourDefinition,
+    categories: Option<&dyn CategoryIndex>,
+    supersession: &Supersession,
+    stands: Option<bool>,
+    undecomposed: bool,
+) -> bool {
+    let event_stands = supersession.stands(event.id);
+    if stands.is_some_and(|want| event_stands != want) {
+        return false;
+    }
+    if matches!(classify(contour, event), FlowClass::Irrelevant) {
+        return false;
+    }
+    if undecomposed {
+        if !event_stands {
+            return false;
+        }
+        let Some(index) = categories else {
+            return false;
+        };
+        return undecomposed_cause(event, contour, index).is_some();
+    }
+    true
 }
 
 /// Maximum number of groups returned by one aggregate request.
@@ -1293,6 +1494,56 @@ fn category_filter(category: Option<CategoryId>, uncategorised: bool) -> Result<
             expected: "not combined with category".to_owned(),
             actual: "true".to_owned(),
         });
+    }
+    Ok(())
+}
+
+fn contour_filter(
+    contour: Option<ContourId>,
+    contour_version: Option<ContourVersion>,
+    category: Option<CategoryId>,
+    uncategorised: bool,
+    undecomposed: bool,
+    stands: Option<bool>,
+) -> Result<(), AppError> {
+    if let Some(version) = contour_version {
+        if contour.is_none() {
+            return Err(AppError::Invalid {
+                field: "contour_version".to_owned(),
+                expected: "supplied together with contour".to_owned(),
+                actual: version.0.to_string(),
+            });
+        }
+    }
+    if undecomposed {
+        if contour.is_none() {
+            return Err(AppError::Invalid {
+                field: "contour".to_owned(),
+                expected: "required when undecomposed is true".to_owned(),
+                actual: "absent".to_owned(),
+            });
+        }
+        if category.is_some() {
+            return Err(AppError::Invalid {
+                field: "undecomposed".to_owned(),
+                expected: "not combined with category".to_owned(),
+                actual: "true".to_owned(),
+            });
+        }
+        if uncategorised {
+            return Err(AppError::Invalid {
+                field: "undecomposed".to_owned(),
+                expected: "not combined with uncategorised".to_owned(),
+                actual: "true".to_owned(),
+            });
+        }
+        if stands == Some(false) {
+            return Err(AppError::Invalid {
+                field: "stands".to_owned(),
+                expected: "not false when undecomposed is true".to_owned(),
+                actual: "false".to_owned(),
+            });
+        }
     }
     Ok(())
 }

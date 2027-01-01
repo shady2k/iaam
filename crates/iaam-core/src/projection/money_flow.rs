@@ -122,6 +122,44 @@ pub enum UndecomposedCause {
     ExternalTransfer,
 }
 
+/// Returns the cause if `event` contributes to `MoneyFlow::not_decomposed` for
+/// `contour`, assuming the event stands in the effective set and lies inside
+/// the report window.
+///
+/// This is the single definition shared between the report projection and the
+/// journal's `undecomposed=true` filter. It matches only `CashOut`, `Refund`
+/// (when `categories` returns [`CategoryAssignment::NotDecomposed`]) and
+/// `CashTransfer` classified as [`FlowClass::ExternalOut`], and only when at
+/// least one `LegKind::Cash` leg with a cash effect sits on an account in
+/// `contour`.
+#[must_use]
+pub fn undecomposed_cause(
+    event: &Event,
+    contour: &ContourDefinition,
+    categories: &dyn CategoryIndex,
+) -> Option<UndecomposedCause> {
+    let flow_class = classify(contour, event);
+    if matches!(flow_class, FlowClass::Irrelevant) {
+        return None;
+    }
+    let has_contour_cash_leg = event.legs.iter().any(|leg| {
+        contour.contains(leg.account) && leg.kind == LegKind::Cash && leg.cash_effect().is_some()
+    });
+    if !has_contour_cash_leg {
+        return None;
+    }
+    match &event.kind {
+        EventKind::CashOut { .. } | EventKind::Refund { .. } => matches!(
+            categories.assignment(event),
+            CategoryAssignment::NotDecomposed
+        )
+        .then_some(UndecomposedCause::NoRuleMatched),
+        EventKind::CashTransfer { .. } => matches!(flow_class, FlowClass::ExternalOut { .. })
+            .then_some(UndecomposedCause::ExternalTransfer),
+        _ => None,
+    }
+}
+
 /// What produced an earning.
 ///
 /// The account answers "which deposit or which card", the instrument "which

@@ -40,24 +40,34 @@ struct Harness {
     services: Arc<AppServices>,
     owner: OwnerId,
     owner_token: String,
+    agent_token: String,
+    read_only_token: String,
 }
 
 fn harness() -> Harness {
     let store = SqliteStore::open_in_memory().expect("in-memory database");
     let owner = OwnerId::new_random();
     let owner_token = "owner-secret-token";
-    store
-        .insert_token(
-            &TokenRecord {
-                id: Uuid::new_v4(),
-                owner,
-                label: "owner".into(),
-                scope: TokenScope::Owner,
-                revoked: false,
-            },
-            &hash_token(owner_token),
-        )
-        .expect("owner token");
+    let agent_token = "agent-secret-token";
+    let read_only_token = "read-only-secret-token";
+    for (label, scope, token) in [
+        ("owner", TokenScope::Owner, owner_token),
+        ("agent", TokenScope::Agent, agent_token),
+        ("read-only", TokenScope::ReadOnly, read_only_token),
+    ] {
+        store
+            .insert_token(
+                &TokenRecord {
+                    id: Uuid::new_v4(),
+                    owner,
+                    label: label.into(),
+                    scope,
+                    revoked: false,
+                },
+                &hash_token(token),
+            )
+            .expect("token");
+    }
 
     let adapter = Arc::new(SqliteAdapter::new(store));
     let services = Arc::new(AppServices {
@@ -88,6 +98,8 @@ fn harness() -> Harness {
         services,
         owner,
         owner_token: owner_token.to_owned(),
+        agent_token: agent_token.to_owned(),
+        read_only_token: read_only_token.to_owned(),
     }
 }
 
@@ -436,4 +448,217 @@ async fn category_split_http_crud_and_flow_report() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn category_split_agent_cycle_and_permission_boundaries() {
+    let h = harness();
+    let card = AccountId::new_random();
+    h.services
+        .store
+        .upsert_account(
+            h.owner,
+            AccountView {
+                id: card,
+                title: "Card".into(),
+                institution: None,
+            },
+        )
+        .await
+        .expect("account");
+    let contour = ContourId::new_random();
+    let def = ContourDefinition::new(contour, ContourVersion(1), [card]);
+    h.services
+        .store
+        .insert_contour_version(h.owner, def, "Default".into(), vec![card])
+        .await
+        .expect("contour");
+
+    let (status, group) = call(
+        &h.router,
+        json_req(
+            Method::POST,
+            "/v1/category-groups",
+            &h.owner_token,
+            Some(json!({ "title": "Expenses", "is_income": false })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "group: {group}");
+    let group_id = group["id"].as_str().expect("group id");
+
+    let create_cat = |title: &'static str| {
+        let router = h.router.clone();
+        let token = h.owner_token.clone();
+        let group_id = group_id.to_owned();
+        async move {
+            let (status, body) = call(
+                &router,
+                json_req(
+                    Method::POST,
+                    "/v1/categories",
+                    &token,
+                    Some(json!({ "group": group_id, "title": title })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "cat {title}: {body}");
+            body["id"].as_str().expect("category id").to_owned()
+        }
+    };
+    let groceries = create_cat("Продукты").await;
+    let electronics = create_cat("Быт и техника").await;
+
+    let cash_out_id = append_op(
+        &h,
+        card,
+        OperationKind::Withdrawal {
+            amount_minor: 10_000,
+            currency: CurrencyCode::Rub,
+        },
+        date!(2026 - 08 - 10),
+        None,
+    )
+    .await;
+
+    let before_event = h
+        .services
+        .store
+        .load_event(h.owner, iaam_core::ids::EventId(cash_out_id))
+        .await
+        .expect("load before")
+        .expect("exists");
+
+    // Read-only token cannot PUT or DELETE a category split.
+    let (status, _) = call(
+        &h.router,
+        json_req(
+            Method::PUT,
+            &format!("/v1/events/{cash_out_id}/category-split"),
+            &h.read_only_token,
+            Some(json!({
+                "lines": [
+                    { "category": groceries, "amount_minor": 6000 },
+                    { "category": electronics, "amount_minor": 4000 }
+                ]
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = call(
+        &h.router,
+        json_req(
+            Method::DELETE,
+            &format!("/v1/events/{cash_out_id}/category-split"),
+            &h.read_only_token,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Agent completes the full reversible cycle: PUT -> GET -> /v1/reports/flow -> DELETE.
+    let (status, saved) = call(
+        &h.router,
+        json_req(
+            Method::PUT,
+            &format!("/v1/events/{cash_out_id}/category-split"),
+            &h.agent_token,
+            Some(json!({
+                "lines": [
+                    { "category": groceries, "amount_minor": 6000 },
+                    { "category": electronics, "amount_minor": 4000 }
+                ]
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "agent put: {saved}");
+
+    let (status, fetched) = call(
+        &h.router,
+        json_req(
+            Method::GET,
+            &format!("/v1/events/{cash_out_id}/category-split"),
+            &h.agent_token,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "agent get: {fetched}");
+    assert_eq!(fetched["lines"].as_array().expect("lines").len(), 2);
+
+    let (status, report) = call(
+        &h.router,
+        json_req(
+            Method::GET,
+            &format!(
+                "/v1/reports/flow?contour={}&from=2026-08-01&to=2026-08-31",
+                contour.0
+            ),
+            &h.agent_token,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "agent flow report: {report}");
+    let rub = &report["currencies"][0];
+    assert_eq!(rub["not_decomposed"]["count"], 0);
+    assert_eq!(rub["residual"], "0.00");
+    assert_eq!(
+        rub["went_out_by_category"]
+            .as_array()
+            .expect("went_out_by_category")
+            .len(),
+        2
+    );
+
+    let (status, _) = call(
+        &h.router,
+        json_req(
+            Method::DELETE,
+            &format!("/v1/events/{cash_out_id}/category-split"),
+            &h.agent_token,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = call(
+        &h.router,
+        json_req(
+            Method::GET,
+            &format!("/v1/events/{cash_out_id}/category-split"),
+            &h.agent_token,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Underlying journal event is untouched by the agent cycle.
+    let after_event = h
+        .services
+        .store
+        .load_event(h.owner, iaam_core::ids::EventId(cash_out_id))
+        .await
+        .expect("load after")
+        .expect("exists");
+    assert_eq!(before_event, after_event);
+
+    // Owner-only delete operations remain forbidden for agent tokens.
+    let (status, _) = call(
+        &h.router,
+        json_req(
+            Method::DELETE,
+            &format!("/v1/categories/{groceries}"),
+            &h.agent_token,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

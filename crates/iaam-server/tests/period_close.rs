@@ -404,12 +404,7 @@ async fn gate_two_uses_full_effective_history_beyond_pairing_window() {
     let h = harness();
     let covered_jan4 = create_account(&h, "Card Jan4").await;
     let stale_dec20 = create_account(&h, "Card Dec20").await;
-    let contour = create_contour(
-        &h,
-        "Cards",
-        &[covered_jan4.clone(), stale_dec20.clone()],
-    )
-    .await;
+    let contour = create_contour(&h, "Cards", &[covered_jan4.clone(), stale_dec20.clone()]).await;
 
     let (status, ingest) = send(
         &h,
@@ -459,7 +454,11 @@ async fn gate_two_uses_full_effective_history_beyond_pairing_window() {
     let stale = status_body["blockers"]["stale_accounts"]
         .as_array()
         .expect("stale_accounts array");
-    assert_eq!(stale.len(), 1, "only stale_dec20 should block: {status_body}");
+    assert_eq!(
+        stale.len(),
+        1,
+        "only stale_dec20 should block: {status_body}"
+    );
     assert_eq!(stale[0]["account"], json!(stale_dec20));
 }
 

@@ -719,7 +719,10 @@ fn a_split_boundary_refusal_survives_the_same_v8_bundle_as_plain_refused_rows() 
     }
 
     let encoded = serde_json::to_value(source.export_bundle(owner).unwrap()).unwrap();
-    assert_eq!(encoded["bundle_version"], iaam_store::bundle::BUNDLE_VERSION);
+    assert_eq!(
+        encoded["bundle_version"],
+        iaam_store::bundle::BUNDLE_VERSION
+    );
     let gap_rows: Vec<_> = encoded["events"]
         .as_array()
         .unwrap()

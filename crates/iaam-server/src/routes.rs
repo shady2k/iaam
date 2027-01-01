@@ -5252,12 +5252,10 @@ pub async fn close_period(
     )
     .await?;
     match outcome {
-        iaam_app::scenarios::period_close::ClosePeriodOutcome::Closed(status) => {
-            Ok((
-                StatusCode::OK,
-                Json(crate::dto::PeriodCloseStatusDto::from_domain(&status)),
-            ))
-        }
+        iaam_app::scenarios::period_close::ClosePeriodOutcome::Closed(status) => Ok((
+            StatusCode::OK,
+            Json(crate::dto::PeriodCloseStatusDto::from_domain(&status)),
+        )),
         iaam_app::scenarios::period_close::ClosePeriodOutcome::Blocked(status)
         | iaam_app::scenarios::period_close::ClosePeriodOutcome::AlreadyClosed(status) => Ok((
             StatusCode::CONFLICT,

@@ -1431,7 +1431,10 @@ pub const TABLE_DISPOSITIONS: &[(&str, TableDisposition)] = &[
     ("contour_report_defaults", TableDisposition::Carried),
     // Month-end close state and per-account confirmations (ALX-5813).
     ("period_closes", TableDisposition::Carried),
-    ("period_no_activity_confirmations", TableDisposition::Carried),
+    (
+        "period_no_activity_confirmations",
+        TableDisposition::Carried,
+    ),
     // The owner's word about which of the broker's accounts is an account of
     // his. A restore that dropped it would send the next sync back to the
     // broker with no number to name — the exact defect the binding exists to

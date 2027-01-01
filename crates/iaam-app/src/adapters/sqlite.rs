@@ -2247,8 +2247,12 @@ impl Store for SqliteAdapter {
         owner: OwnerId,
         contour: ContourId,
     ) -> Result<Vec<iaam_core::period_close::ClosedPeriod>, AppError> {
-        self.blocking(move |store| store.list_period_closes(owner, contour).map_err(store_error))
-            .await
+        self.blocking(move |store| {
+            store
+                .list_period_closes(owner, contour)
+                .map_err(store_error)
+        })
+        .await
     }
 
     async fn record_period_close(

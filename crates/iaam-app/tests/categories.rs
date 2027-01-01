@@ -5,11 +5,15 @@ use iaam_app::adapters::sqlite::SqliteAdapter;
 use iaam_app::error::AppError;
 use iaam_app::ports::{AccountView, Clock, Principal, Scope};
 use iaam_app::scenarios::categories::{
-    CategoryRuleInput, create_category, create_category_rule, create_group, preview_category_rule,
-    retire_category, retire_category_rule, retire_group,
+    CategoryRuleInput, create_category, create_category_rule, create_group,
+    delete_event_category_split, get_event_category_split, preview_category_rule,
+    put_event_category_split, retire_category, retire_category_rule, retire_group,
 };
 use iaam_app::scenarios::reports::{HeldScope, MoneyFlowQuery, money_flow};
-use iaam_core::category::{CategoryInterval, CategoryMatcher, CategoryRuleProposal};
+use iaam_core::category::{
+    CategoryInterval, CategoryMatcher, CategoryRuleProposal, CategorySplitInput, CategorySplitLine,
+    CategorySplitShare,
+};
 use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
 use iaam_core::event::provenance::ParserVersion;
 use iaam_core::ids::{AccountId, CategoryGroupId, CategoryId, CategoryRuleId, OwnerId, SourceId};
@@ -524,4 +528,299 @@ async fn category_creation_and_rule_retirement_preserve_actionable_errors() {
     retire_category(&ctx.services, &ctx.principal, category)
         .await
         .expect("category retires");
+}
+
+#[tokio::test]
+async fn event_category_split_overrides_assignment_closes_not_decomposed_and_leaves_event_intact() {
+    let ctx = harness();
+    let card = ctx.account("Card").await;
+    let contour = ctx.contour(&[card]).await;
+
+    let append_op = |kind: OperationKind, on: Date, source_category: Option<&str>| {
+        let services = &ctx.services;
+        let owner = ctx.principal.owner;
+        let source_category = source_category.map(str::to_owned);
+        async move {
+            let operation = SubmittedOperation {
+                account: card,
+                kind,
+                dates: OperationDates {
+                    trade: Some(on),
+                    settled: Some(on),
+                    cash_posted: Some(on),
+                    paid: None,
+                },
+                source_time: None,
+                idempotency_key: Some(Uuid::new_v4().to_string()),
+                source_operation_id: None,
+                source_position_id: None,
+                source_category,
+                owner_category: None,
+                source_code: None,
+                source_kind: None,
+                description: None,
+                counterparty: None,
+            };
+            let event = normalize(
+                &operation,
+                &iaam_ingest::operation::NormalizationContext {
+                    owner,
+                    source: SourceId::new_random(),
+                    parser_version: ParserVersion(PARSER_VERSION.to_owned()),
+                },
+            )
+            .unwrap_or_else(|error| panic!("normalize operation: {error:?}"))
+            .event;
+            let event_id = event.id;
+            services
+                .store
+                .append_events(vec![event], IdentityScope::Source)
+                .await
+                .unwrap_or_else(|error| panic!("append operation: {error}"));
+            event_id
+        }
+    };
+
+    let cash_out_id = append_op(
+        OperationKind::Withdrawal {
+            amount_minor: 10_000,
+            currency: CurrencyCode::Rub,
+        },
+        date!(2026 - 08 - 10),
+        Some("Маркетплейсы"),
+    )
+    .await;
+    let refund_id = append_op(
+        OperationKind::Refund {
+            amount_minor: 2_000,
+            currency: CurrencyCode::Rub,
+        },
+        date!(2026 - 08 - 12),
+        None,
+    )
+    .await;
+    let income_id = append_op(
+        OperationKind::Income {
+            gross_minor: 1_001,
+            currency: CurrencyCode::Rub,
+            instrument: None,
+            kind: None,
+        },
+        date!(2026 - 08 - 15),
+        None,
+    )
+    .await;
+    let cash_in_id = append_op(
+        OperationKind::Deposit {
+            amount_minor: 50_000,
+            currency: CurrencyCode::Rub,
+        },
+        date!(2026 - 08 - 01),
+        None,
+    )
+    .await;
+
+    let group = ctx.create_group("Expenses").await;
+    let groceries = ctx.create_category(group, "Продукты").await;
+    let electronics = ctx.create_category(group, "Быт и техника").await;
+    let marketplace = ctx.create_category(group, "Маркетплейсы").await;
+    ctx.create_rule_on_source_category("Маркетплейсы", marketplace, None, None)
+        .await;
+
+    let event_before = ctx
+        .services
+        .store
+        .load_event(ctx.principal.owner, cash_out_id)
+        .await
+        .expect("load before")
+        .expect("event exists");
+
+    // Reject unsupported event kind.
+    let err = put_event_category_split(
+        &ctx.services,
+        &ctx.principal,
+        cash_in_id,
+        CategorySplitInput::Amounts(vec![CategorySplitLine {
+            category: groceries,
+            amount: PostedMinor::new(50_000),
+        }]),
+    )
+    .await
+    .expect_err("CashIn must be rejected");
+    assert!(matches!(err, AppError::Invalid { ref field, .. } if field == "event"));
+
+    // Reject mismatched amount total.
+    let err = put_event_category_split(
+        &ctx.services,
+        &ctx.principal,
+        cash_out_id,
+        CategorySplitInput::Amounts(vec![
+            CategorySplitLine {
+                category: groceries,
+                amount: PostedMinor::new(6_000),
+            },
+            CategorySplitLine {
+                category: electronics,
+                amount: PostedMinor::new(3_999),
+            },
+        ]),
+    )
+    .await
+    .expect_err("mismatched split must be rejected");
+    assert!(matches!(err, AppError::Invalid { ref field, .. } if field == "split"));
+
+    // Exact minor-unit split for CashOut (overrides Маркетплейсы rule).
+    put_event_category_split(
+        &ctx.services,
+        &ctx.principal,
+        cash_out_id,
+        CategorySplitInput::Amounts(vec![
+            CategorySplitLine {
+                category: groceries,
+                amount: PostedMinor::new(6_000),
+            },
+            CategorySplitLine {
+                category: electronics,
+                amount: PostedMinor::new(4_000),
+            },
+        ]),
+    )
+    .await
+    .expect("cash_out split saved");
+
+    // Exact minor-unit split for Refund (closes not_decomposed).
+    put_event_category_split(
+        &ctx.services,
+        &ctx.principal,
+        refund_id,
+        CategorySplitInput::Amounts(vec![
+            CategorySplitLine {
+                category: groceries,
+                amount: PostedMinor::new(1_200),
+            },
+            CategorySplitLine {
+                category: electronics,
+                amount: PostedMinor::new(800),
+            },
+        ]),
+    )
+    .await
+    .expect("refund split saved");
+
+    // Share-based split for Income (1001 minor units, 60/40 -> 601 and 400).
+    let income_split = put_event_category_split(
+        &ctx.services,
+        &ctx.principal,
+        income_id,
+        CategorySplitInput::Shares(vec![
+            CategorySplitShare {
+                category: groceries,
+                share_bps: 6_000,
+            },
+            CategorySplitShare {
+                category: electronics,
+                share_bps: 4_000,
+            },
+        ]),
+    )
+    .await
+    .expect("income share split saved");
+    assert_eq!(income_split.lines[0].amount, PostedMinor::new(601));
+    assert_eq!(income_split.lines[1].amount, PostedMinor::new(400));
+
+    // Underlying journal event is completely unchanged.
+    let event_after = ctx
+        .services
+        .store
+        .load_event(ctx.principal.owner, cash_out_id)
+        .await
+        .expect("load after")
+        .expect("event exists");
+    assert_eq!(event_before, event_after);
+
+    let report = money_flow(
+        &ctx.services,
+        &ctx.principal,
+        &MoneyFlowQuery {
+            contour,
+            contour_version: None,
+            from: date!(2026 - 08 - 01),
+            to: date!(2026 - 08 - 31),
+            held: HeldScope::None,
+        },
+    )
+    .await
+    .expect("money flow");
+    let cats = report
+        .report
+        .flow
+        .went_out_by_category(CurrencyCode::Rub)
+        .expect("went_out_by_category");
+    assert_eq!(cats.len(), 2);
+    assert!(cats.contains(&(
+        groceries,
+        Money::new(PostedMinor::new(4_800), CurrencyCode::Rub)
+    )));
+    assert!(cats.contains(&(
+        electronics,
+        Money::new(PostedMinor::new(3_200), CurrencyCode::Rub)
+    )));
+    let (undecomp_count, undecomp_amount) = report
+        .report
+        .flow
+        .not_decomposed(CurrencyCode::Rub)
+        .expect("not_decomposed");
+    assert_eq!(undecomp_count, 0);
+    assert_eq!(
+        undecomp_amount,
+        Money::new(PostedMinor::new(0), CurrencyCode::Rub)
+    );
+    assert_eq!(
+        report
+            .report
+            .flow
+            .residual(CurrencyCode::Rub)
+            .expect("residual"),
+        Money::new(PostedMinor::new(0), CurrencyCode::Rub)
+    );
+    let earned = report
+        .report
+        .flow
+        .earned_by_capital_by_source(CurrencyCode::Rub)
+        .expect("earned_by_capital_by_source");
+    assert_eq!(earned.len(), 2);
+
+    // Previewing a new rule on the same source category excludes the split CashOut.
+    let preview = preview_category_rule(
+        &ctx.services,
+        &ctx.principal,
+        &CategoryRuleProposal {
+            id: CategoryRuleId::new_random(),
+            interval: CategoryInterval {
+                from: None,
+                to: None,
+            },
+            matcher: CategoryMatcher::SourceCategory {
+                value: "Маркетплейсы".to_owned(),
+            },
+            category: electronics,
+        },
+    )
+    .await
+    .expect("preview with active split");
+    assert!(preview.months.is_empty());
+    assert!(preview.preview_rows.is_empty());
+
+    // Get and delete split; after delete, rule assignment takes effect again.
+    let loaded = get_event_category_split(&ctx.services, &ctx.principal, cash_out_id)
+        .await
+        .expect("get split");
+    assert_eq!(loaded.lines.len(), 2);
+    delete_event_category_split(&ctx.services, &ctx.principal, cash_out_id)
+        .await
+        .expect("delete split");
+    assert!(matches!(
+        get_event_category_split(&ctx.services, &ctx.principal, cash_out_id).await,
+        Err(AppError::NotFound { .. })
+    ));
 }

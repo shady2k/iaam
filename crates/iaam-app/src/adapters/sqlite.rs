@@ -1561,6 +1561,15 @@ impl Store for SqliteAdapter {
         .await
     }
 
+    async fn load_event(
+        &self,
+        owner: OwnerId,
+        event: iaam_core::ids::EventId,
+    ) -> Result<Option<Event>, AppError> {
+        self.blocking(move |store| store.event_by_id(owner, event).map_err(store_error))
+            .await
+    }
+
     async fn removal_of(
         &self,
         owner: OwnerId,
@@ -2365,7 +2374,8 @@ impl Store for SqliteAdapter {
                     .into_iter()
                     .map(category_rule_view)
                     .collect();
-                let categories = index_from_stored(categories, rules)?;
+                let splits = tx.list_event_category_splits(owner).map_err(store_error)?;
+                let categories = index_from_stored(categories, rules, splits)?;
                 use time::Date;
                 let events = tx
                     .load_events_through(owner, Date::MAX)
@@ -3765,6 +3775,81 @@ impl CategoryStore for SqliteAdapter {
         self.blocking(move |store| {
             store
                 .rebuild_category_index(owner)
+                .map_err(category_store_error)
+        })
+        .await
+    }
+
+    async fn put_event_category_split(
+        &self,
+        owner: OwnerId,
+        event: iaam_core::ids::EventId,
+        currency: CurrencyCode,
+        lines: Vec<iaam_core::category::CategorySplitLine>,
+    ) -> Result<(), AppError> {
+        self.blocking(move |store| {
+            store
+                .put_event_category_split(owner, event, currency, &lines)
+                .map_err(category_store_error)
+        })
+        .await
+    }
+
+    async fn get_event_category_split(
+        &self,
+        owner: OwnerId,
+        event: iaam_core::ids::EventId,
+    ) -> Result<Option<crate::ports::EventCategorySplitView>, AppError> {
+        self.blocking(move |store| {
+            let rows = store
+                .get_event_category_split(owner, event)
+                .map_err(category_store_error)?;
+            let Some(first) = rows.first() else {
+                return Ok(None);
+            };
+            let currency = first.currency;
+            let lines = rows
+                .into_iter()
+                .map(|row| iaam_core::category::CategorySplitLine {
+                    category: row.category,
+                    amount: row.amount,
+                })
+                .collect();
+            Ok(Some(crate::ports::EventCategorySplitView {
+                event,
+                currency,
+                lines,
+            }))
+        })
+        .await
+    }
+
+    async fn delete_event_category_split(
+        &self,
+        owner: OwnerId,
+        event: iaam_core::ids::EventId,
+    ) -> Result<bool, AppError> {
+        self.blocking(move |store| {
+            store
+                .delete_event_category_split(owner, event)
+                .map_err(category_store_error)
+        })
+        .await
+    }
+
+    async fn list_event_category_splits(
+        &self,
+        owner: OwnerId,
+    ) -> Result<
+        std::collections::BTreeMap<
+            iaam_core::ids::EventId,
+            Vec<iaam_core::category::CategorySplitLine>,
+        >,
+        AppError,
+    > {
+        self.blocking(move |store| {
+            store
+                .list_event_category_splits(owner)
                 .map_err(category_store_error)
         })
         .await

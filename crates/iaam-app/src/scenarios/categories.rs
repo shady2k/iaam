@@ -1,21 +1,24 @@
 //! Scenarios for the owner's category reference and assignment rules.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use iaam_core::category::{
     CategoryAssignment, CategoryImpactRow, CategoryInterval, CategoryMatcher, CategoryRule,
-    CategoryRuleProposal, CategorySubject, assign_with_proposed, group_category_impacts,
-    row_key as category_row_key,
+    CategoryRuleProposal, CategorySplitInput, CategorySplitLine, CategorySubject,
+    assign_with_proposed, event_split_target_amount, group_category_impacts,
+    resolve_category_split, row_key as category_row_key,
 };
 use iaam_core::event::Event;
 use iaam_core::event::kind::EventKind;
-use iaam_core::ids::{CategoryGroupId, CategoryId, CategoryRuleId};
+use iaam_core::ids::{CategoryGroupId, CategoryId, CategoryRuleId, EventId};
 use iaam_core::money::Money;
 use iaam_core::projection::money_flow::CategoryIndex;
 
 use crate::AppServices;
 use crate::error::AppError;
 use crate::ports::{
-    CategoryGroupView, CategoryRuleUpsert, CategoryRuleView, CategoryView, Principal, StoreTx,
-    TxResult,
+    CategoryGroupView, CategoryRuleUpsert, CategoryRuleView, CategoryView, EventCategorySplitView,
+    Principal, StoreTx, TxResult,
 };
 
 #[derive(Debug, Clone)]
@@ -215,16 +218,21 @@ pub async fn preview_category_rules(
         .store
         .load_events_through(principal.owner, time::Date::MAX)
         .await?;
+    let splits = services
+        .categories
+        .list_event_category_splits(principal.owner)
+        .await?;
 
     proposed
         .iter()
-        .map(|proposal| preview_category_rule_from(&events, &active_rules, proposal))
+        .map(|proposal| preview_category_rule_from(&events, &active_rules, &splits, proposal))
         .collect()
 }
 
 fn preview_category_rule_from(
     events: &[Event],
     active_rules: &[CategoryRule],
+    splits: &BTreeMap<EventId, Vec<CategorySplitLine>>,
     proposed: &CategoryRuleProposal,
 ) -> Result<CategoryRuleImpact, AppError> {
     let current = LoadedCategoryIndex {
@@ -233,6 +241,7 @@ fn preview_category_rule_from(
         categories: Vec::new(),
         category_count: 0,
         proposed: None,
+        splits: splits.clone(),
     };
     let proposed_index = LoadedCategoryIndex {
         rules: active_rules.to_vec(),
@@ -240,11 +249,24 @@ fn preview_category_rule_from(
         categories: Vec::new(),
         category_count: 0,
         proposed: Some(proposed.clone()),
+        splits: splits.clone(),
     };
     let mut moved = Vec::new();
     let mut preview_rows = Vec::new();
     for event in events {
         if !matches!(event.kind, EventKind::CashOut { .. }) {
+            continue;
+        }
+        // An explicit valid 100% split overrides category rules in MoneyFlow,
+        // so preview must not promise that a new rule will move it.
+        if let Some(lines) = current.split(event)
+            && let Ok(target) = event_split_target_amount(event)
+            && resolve_category_split(
+                target.amount().raw(),
+                CategorySplitInput::Amounts(lines.to_vec()),
+            )
+            .is_ok()
+        {
             continue;
         }
 
@@ -354,6 +376,7 @@ pub(crate) struct LoadedCategoryIndex {
     /// a row referencing a retired one still has to be nameable.
     category_count: usize,
     proposed: Option<CategoryRuleProposal>,
+    splits: BTreeMap<EventId, Vec<CategorySplitLine>>,
 }
 
 impl LoadedCategoryIndex {
@@ -386,6 +409,10 @@ impl CategoryIndex for LoadedCategoryIndex {
             None => iaam_core::category::assign(&subject, &self.rules),
         }
     }
+
+    fn split(&self, event: &Event) -> Option<&[CategorySplitLine]> {
+        self.splits.get(&event.id).map(Vec::as_slice)
+    }
 }
 
 pub(crate) async fn load_index(
@@ -397,12 +424,17 @@ pub(crate) async fn load_index(
         .categories
         .list_category_rules(principal.owner)
         .await?;
-    index_from_stored(categories, stored)
+    let splits = services
+        .categories
+        .list_event_category_splits(principal.owner)
+        .await?;
+    index_from_stored(categories, stored, splits)
 }
 
 pub(crate) fn index_from_stored(
     categories: Vec<CategoryView>,
     stored: Vec<CategoryRuleView>,
+    splits: BTreeMap<EventId, Vec<CategorySplitLine>>,
 ) -> Result<LoadedCategoryIndex, AppError> {
     let category_count = categories
         .iter()
@@ -420,7 +452,100 @@ pub(crate) fn index_from_stored(
         categories,
         category_count,
         proposed: None,
+        splits,
     })
+}
+
+/// Defines or replaces an analytical category split for one event without
+/// modifying the underlying journal record.
+pub async fn put_event_category_split(
+    services: &AppServices,
+    principal: &Principal,
+    event_id: EventId,
+    input: CategorySplitInput,
+) -> Result<EventCategorySplitView, AppError> {
+    let event = services
+        .store
+        .load_event(principal.owner, event_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound {
+            what: "event",
+            id: event_id.inner().to_string(),
+        })?;
+    let target = event_split_target_amount(&event).map_err(|err| AppError::Invalid {
+        field: "event".to_owned(),
+        expected: "CashOut, Refund, or Income event with a single non-zero cash leg".to_owned(),
+        actual: err.to_string(),
+    })?;
+    let lines =
+        resolve_category_split(target.amount().raw(), input).map_err(|err| AppError::Invalid {
+            field: "split".to_owned(),
+            expected: format!(
+                "positive unique categories covering 100% of {} {}",
+                target.amount().raw(),
+                target.currency().code()
+            ),
+            actual: err.to_string(),
+        })?;
+    let known: BTreeSet<CategoryId> = services
+        .categories
+        .list_categories(principal.owner)
+        .await?
+        .into_iter()
+        .map(|category| category.id)
+        .collect();
+    for line in &lines {
+        if !known.contains(&line.category) {
+            return Err(AppError::NotFound {
+                what: "category",
+                id: line.category.inner().to_string(),
+            });
+        }
+    }
+    services
+        .categories
+        .put_event_category_split(principal.owner, event_id, target.currency(), lines.clone())
+        .await?;
+    Ok(EventCategorySplitView {
+        event: event_id,
+        currency: target.currency(),
+        lines,
+    })
+}
+
+/// Reads an event's analytical category split, if one is defined.
+pub async fn get_event_category_split(
+    services: &AppServices,
+    principal: &Principal,
+    event_id: EventId,
+) -> Result<EventCategorySplitView, AppError> {
+    services
+        .categories
+        .get_event_category_split(principal.owner, event_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound {
+            what: "event category split",
+            id: event_id.inner().to_string(),
+        })
+}
+
+/// Removes an event's analytical category split.
+pub async fn delete_event_category_split(
+    services: &AppServices,
+    principal: &Principal,
+    event_id: EventId,
+) -> Result<(), AppError> {
+    let deleted = services
+        .categories
+        .delete_event_category_split(principal.owner, event_id)
+        .await?;
+    if !deleted {
+        return Err(AppError::NotFound {
+            what: "event category split",
+            id: event_id.inner().to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn domain_rule(rule: CategoryRuleView) -> Result<CategoryRule, AppError> {

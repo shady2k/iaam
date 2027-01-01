@@ -4,8 +4,11 @@
 //! reorganized without rewriting the append-only journal, while retirement
 //! keeps the records needed to explain historical reports.
 
-use iaam_core::category::{CategoryMatcher, DescriptionMatchMode};
-use iaam_core::ids::{CategoryId, CategoryRuleId, OwnerId};
+use std::collections::BTreeMap;
+
+use iaam_core::category::{CategoryMatcher, CategorySplitLine, DescriptionMatchMode};
+use iaam_core::ids::{CategoryId, CategoryRuleId, EventId, OwnerId};
+use iaam_core::money::{CurrencyCode, PostedMinor};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use time::Date;
 use time::format_description::well_known::Iso8601;
@@ -597,4 +600,147 @@ pub(crate) fn parse_uuid(value: &str, what: &'static str) -> Result<Uuid, StoreE
         what,
         id: value.to_owned(),
     })
+}
+
+/// One stored line of an analytical category split for an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventCategorySplitRow {
+    pub event: EventId,
+    pub category: CategoryId,
+    pub amount: PostedMinor,
+    pub currency: CurrencyCode,
+    pub position: u32,
+}
+
+impl SqliteStore {
+    /// Replaces an event's analytical category split inside one transaction.
+    ///
+    /// The underlying journal `events` row is never touched.
+    pub fn put_event_category_split(
+        &mut self,
+        owner: OwnerId,
+        event: EventId,
+        currency: CurrencyCode,
+        lines: &[CategorySplitLine],
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner_text = owner.inner().to_string();
+        let event_text = event.inner().to_string();
+        let created_at = now();
+        tx.execute(
+            "DELETE FROM event_category_splits WHERE owner = ?1 AND event = ?2",
+            params![owner_text, event_text],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO event_category_splits (owner, event, category, amount, currency, position, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for (position, line) in lines.iter().enumerate() {
+                let position = i64::try_from(position).map_err(|_| StoreError::InvalidValue {
+                    field: "position",
+                    value: position.to_string(),
+                })?;
+                stmt.execute(params![
+                    owner_text,
+                    event_text,
+                    line.category.inner().to_string(),
+                    line.amount.raw(),
+                    currency.code(),
+                    position,
+                    created_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads the stored analytical category split lines for one event, ordered by position.
+    pub fn get_event_category_split(
+        &self,
+        owner: OwnerId,
+        event: EventId,
+    ) -> Result<Vec<EventCategorySplitRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT category, amount, currency, position
+             FROM event_category_splits
+             WHERE owner = ?1 AND event = ?2
+             ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![owner.inner().to_string(), event.inner().to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, u32>(3)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (category, amount, currency, position) = row?;
+            let category = CategoryId(parse_uuid(&category, "category")?);
+            let currency = CurrencyCode::from_code(&currency).ok_or(StoreError::InvalidValue {
+                field: "currency",
+                value: currency,
+            })?;
+            out.push(EventCategorySplitRow {
+                event,
+                category,
+                amount: PostedMinor::new(amount),
+                currency,
+                position,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Removes an event's analytical category split. Returns `true` if rows existed.
+    pub fn delete_event_category_split(
+        &mut self,
+        owner: OwnerId,
+        event: EventId,
+    ) -> Result<bool, StoreError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM event_category_splits WHERE owner = ?1 AND event = ?2",
+            params![owner.inner().to_string(), event.inner().to_string()],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Lists all analytical category splits owned by `owner`, grouped by event.
+    pub fn list_event_category_splits(
+        &self,
+        owner: OwnerId,
+    ) -> Result<BTreeMap<EventId, Vec<CategorySplitLine>>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT event, category, amount
+             FROM event_category_splits
+             WHERE owner = ?1
+             ORDER BY event ASC, position ASC",
+        )?;
+        let rows = stmt.query_map([owner.inner().to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut grouped: BTreeMap<EventId, Vec<CategorySplitLine>> = BTreeMap::new();
+        for row in rows {
+            let (event, category, amount) = row?;
+            let event = EventId(parse_uuid(&event, "event")?);
+            let category = CategoryId(parse_uuid(&category, "category")?);
+            grouped.entry(event).or_default().push(CategorySplitLine {
+                category,
+                amount: PostedMinor::new(amount),
+            });
+        }
+        Ok(grouped)
+    }
 }

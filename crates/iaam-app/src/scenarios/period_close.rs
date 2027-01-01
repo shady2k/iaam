@@ -99,20 +99,27 @@ pub(crate) fn compute_period_close_status(
         flow.apply(event, &definition, window, &categories)?;
 
         // Update effective coverage date for Gate 2.
-        if definition.contains(event.account) {
-            if let EventKind::ControlAssertion { period: covered, .. } = &event.kind {
-                let entry = last_effective_dates.entry(event.account).or_insert(None);
-                *entry = Some(entry.map_or(covered.to, |prev| prev.max(covered.to)));
-            } else if let Some(date) = event.dates.effective_date() {
-                let entry = last_effective_dates.entry(event.account).or_insert(None);
-                *entry = Some(entry.map_or(date, |prev| prev.max(date)));
-            }
-        }
-        if let Some(date) = event.dates.effective_date() {
-            for leg in &event.legs {
-                if definition.contains(leg.account) {
-                    let entry = last_effective_dates.entry(leg.account).or_insert(None);
+        // Incomplete import records (`ImportCoverageGap`) never establish
+        // statement coverage.
+        if !matches!(&event.kind, EventKind::ImportCoverageGap { .. }) {
+            if definition.contains(event.account) {
+                if let EventKind::ControlAssertion {
+                    period: covered, ..
+                } = &event.kind
+                {
+                    let entry = last_effective_dates.entry(event.account).or_insert(None);
+                    *entry = Some(entry.map_or(covered.to, |prev| prev.max(covered.to)));
+                } else if let Some(date) = event.dates.effective_date() {
+                    let entry = last_effective_dates.entry(event.account).or_insert(None);
                     *entry = Some(entry.map_or(date, |prev| prev.max(date)));
+                }
+            }
+            if let Some(date) = event.dates.effective_date() {
+                for leg in &event.legs {
+                    if definition.contains(leg.account) {
+                        let entry = last_effective_dates.entry(leg.account).or_insert(None);
+                        *entry = Some(entry.map_or(date, |prev| prev.max(date)));
+                    }
                 }
             }
         }
@@ -216,11 +223,12 @@ pub async fn period_close_status(
     period: Period,
 ) -> Result<PeriodCloseStatus, AppError> {
     let (contour_version, definition) = resolve_contour(services, principal, contour, None).await?;
-    let read_to = period.end_date() + Duration::days(MATCH_WINDOW_DAYS);
     let categories = load_index(services, principal).await?;
+    // Load through Date::MAX so Gate 2 sees effective operations after the
+    // 3-day transfer-pairing window (e.g. Jan 4 covering a December close).
     let events = services
         .store
-        .load_events_through(principal.owner, read_to)
+        .load_events_through(principal.owner, Date::MAX)
         .await?;
     let retractions = services
         .store
@@ -313,19 +321,6 @@ pub async fn record_no_activity_confirmation(
             actual: account.inner().to_string(),
         });
     }
-    if services
-        .store
-        .get_period_close(principal.owner, contour, period)
-        .await?
-        .is_some()
-    {
-        return Err(AppError::Conflict {
-            what: format!(
-                "period {period} for contour {} is already closed",
-                contour.0
-            ),
-        });
-    }
     let confirmation = NoActivityConfirmation {
         contour,
         account,
@@ -349,19 +344,6 @@ pub async fn revoke_no_activity_confirmation(
     period: Period,
 ) -> Result<bool, AppError> {
     resolve_contour(services, principal, contour, None).await?;
-    if services
-        .store
-        .get_period_close(principal.owner, contour, period)
-        .await?
-        .is_some()
-    {
-        return Err(AppError::Conflict {
-            what: format!(
-                "period {period} for contour {} is already closed",
-                contour.0
-            ),
-        });
-    }
     services
         .store
         .delete_no_activity_confirmation(principal.owner, contour, account, period)

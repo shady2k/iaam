@@ -2285,7 +2285,7 @@ impl Store for SqliteAdapter {
     ) -> Result<(), AppError> {
         self.blocking(move |store| {
             store
-                .record_no_activity_confirmation(owner, &confirmation)
+                .record_no_activity_confirmation_if_open(owner, &confirmation)
                 .map_err(store_error)
         })
         .await
@@ -2300,7 +2300,7 @@ impl Store for SqliteAdapter {
     ) -> Result<bool, AppError> {
         self.blocking(move |store| {
             store
-                .delete_no_activity_confirmation(owner, contour, account, period)
+                .delete_no_activity_confirmation_if_open(owner, contour, account, period)
                 .map_err(store_error)
         })
         .await
@@ -2317,9 +2317,8 @@ impl Store for SqliteAdapter {
         use crate::scenarios::period_close::{
             ClosePeriodOutcome, PeriodCloseSnapshot, compute_period_close_status,
         };
-        use crate::scenarios::transfer_pairing::MATCH_WINDOW_DAYS;
         use iaam_core::period_close::ClosedPeriod;
-        use time::{Duration, OffsetDateTime};
+        use time::OffsetDateTime;
 
         self.blocking(move |store| {
             store.with_immediate_transaction(store_error, |tx| {
@@ -2350,9 +2349,9 @@ impl Store for SqliteAdapter {
                     .map(category_rule_view)
                     .collect();
                 let categories = index_from_stored(categories, rules)?;
-                let read_to = period.end_date() + Duration::days(MATCH_WINDOW_DAYS);
+                use time::Date;
                 let events = tx
-                    .load_events_through(owner, read_to)
+                    .load_events_through(owner, Date::MAX)
                     .map_err(store_error)?;
                 let retractions = tx.list_account_retractions(owner).map_err(store_error)?;
                 let held_retirements = tx

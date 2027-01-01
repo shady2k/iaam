@@ -183,3 +183,56 @@ fn bundle_round_trip_preserves_period_closes_and_no_activity_confirmations() {
         Some("No spend after Dec 15")
     );
 }
+
+#[test]
+fn confirmations_cannot_be_recorded_or_deleted_after_close() {
+    let (mut store, owner, account, contour) = setup();
+    let dec = Period::parse("2026-12").unwrap();
+    let now = OffsetDateTime::now_utc();
+
+    let confirmation = NoActivityConfirmation {
+        contour,
+        account,
+        period: dec,
+        recorded_at: now,
+        note: Some("pre-close confirmation".into()),
+    };
+    store
+        .record_no_activity_confirmation_if_open(owner, &confirmation)
+        .unwrap();
+
+    store
+        .record_period_close(
+            owner,
+            &ClosedPeriod {
+                contour,
+                contour_version: ContourVersion(1),
+                period: dec,
+                closed_at: now,
+                note: None,
+            },
+        )
+        .unwrap();
+
+    let err = store
+        .record_no_activity_confirmation_if_open(
+            owner,
+            &NoActivityConfirmation {
+                note: Some("mutated after close".into()),
+                ..confirmation
+            },
+        )
+        .expect_err("PUT confirmation after close must fail");
+    assert!(matches!(err, StoreError::AlreadyExists { .. }));
+
+    let err = store
+        .delete_no_activity_confirmation_if_open(owner, contour, account, dec)
+        .expect_err("DELETE confirmation after close must fail");
+    assert!(matches!(err, StoreError::AlreadyExists { .. }));
+
+    let standing = store
+        .list_no_activity_confirmations(owner, contour, dec)
+        .unwrap();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].note.as_deref(), Some("pre-close confirmation"));
+}

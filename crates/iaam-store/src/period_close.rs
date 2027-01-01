@@ -209,6 +209,46 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Atomically checks that `(owner, contour, period)` is not closed and
+    /// records or updates a no-activity confirmation inside `BEGIN IMMEDIATE`
+    /// (ALX-5813).
+    pub fn record_no_activity_confirmation_if_open(
+        &mut self,
+        owner: OwnerId,
+        confirmation: &NoActivityConfirmation,
+    ) -> Result<(), StoreError> {
+        self.with_immediate_transaction(std::convert::identity, |tx| {
+            if tx
+                .get_period_close(owner, confirmation.contour, confirmation.period)?
+                .is_some()
+            {
+                return Err(StoreError::AlreadyExists {
+                    what: "period close",
+                });
+            }
+            tx.record_no_activity_confirmation(owner, confirmation)
+        })
+    }
+
+    /// Atomically checks that `(owner, contour, period)` is not closed and
+    /// deletes a no-activity confirmation inside `BEGIN IMMEDIATE` (ALX-5813).
+    pub fn delete_no_activity_confirmation_if_open(
+        &mut self,
+        owner: OwnerId,
+        contour: ContourId,
+        account: AccountId,
+        period: Period,
+    ) -> Result<bool, StoreError> {
+        self.with_immediate_transaction(std::convert::identity, |tx| {
+            if tx.get_period_close(owner, contour, period)?.is_some() {
+                return Err(StoreError::AlreadyExists {
+                    what: "period close",
+                });
+            }
+            tx.delete_no_activity_confirmation(owner, contour, account, period)
+        })
+    }
+
     /// Revokes a no-activity confirmation for `(owner, contour, account, period)`.
     ///
     /// Returns `true` if a row existed and was deleted.

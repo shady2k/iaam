@@ -374,4 +374,160 @@ async fn period_close_blocks_on_all_three_gates_and_closes_once_cleared() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "duplicate close: {dup}");
+
+    // Mutating or deleting no-activity confirmations after close is refused with 409.
+    let (status, put_after) = send(
+        &h,
+        Method::PUT,
+        &format!("/v1/contours/{contour}/periods/{period}/no-activity/{savings}"),
+        Some(json!({ "note": "late edit" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "PUT after close: {put_after}");
+
+    let (status, del_after) = send(
+        &h,
+        Method::DELETE,
+        &format!("/v1/contours/{contour}/periods/{period}/no-activity/{savings}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "DELETE after close: {del_after}"
+    );
+}
+
+#[tokio::test]
+async fn gate_two_uses_full_effective_history_beyond_pairing_window() {
+    let h = harness();
+    let covered_jan4 = create_account(&h, "Card Jan4").await;
+    let stale_dec20 = create_account(&h, "Card Dec20").await;
+    let contour = create_contour(
+        &h,
+        "Cards",
+        &[covered_jan4.clone(), stale_dec20.clone()],
+    )
+    .await;
+
+    let (status, ingest) = send(
+        &h,
+        Method::POST,
+        "/v1/ingest/operations",
+        Some(json!({
+            "source_label": "synthetic-jan-4",
+            "operations": [
+                {
+                    "account": covered_jan4,
+                    "type": "deposit",
+                    "amount": "10.00",
+                    "currency": "RUB",
+                    "dates": { "cash_posted": "2026-12-20" },
+                    "idempotency_key": "jan4-dec20"
+                },
+                {
+                    "account": covered_jan4,
+                    "type": "deposit",
+                    "amount": "10.00",
+                    "currency": "RUB",
+                    "dates": { "cash_posted": "2027-01-04" },
+                    "idempotency_key": "jan4-next"
+                },
+                {
+                    "account": stale_dec20,
+                    "type": "deposit",
+                    "amount": "10.00",
+                    "currency": "RUB",
+                    "dates": { "cash_posted": "2026-12-20" },
+                    "idempotency_key": "dec20-only"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ingest: {ingest}");
+
+    let (status, status_body) = send(
+        &h,
+        Method::GET,
+        &format!("/v1/contours/{contour}/periods/2026-12/close"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "status: {status_body}");
+    let stale = status_body["blockers"]["stale_accounts"]
+        .as_array()
+        .expect("stale_accounts array");
+    assert_eq!(stale.len(), 1, "only stale_dec20 should block: {status_body}");
+    assert_eq!(stale[0]["account"], json!(stale_dec20));
+}
+
+#[tokio::test]
+async fn gate_two_ignores_reversed_event_on_period_end() {
+    let h = harness();
+    let card = create_account(&h, "Card").await;
+    let contour = create_contour(&h, "Solo", std::slice::from_ref(&card)).await;
+
+    let (status, ingest) = send(
+        &h,
+        Method::POST,
+        "/v1/ingest/operations",
+        Some(json!({
+            "source_label": "synthetic-reversal",
+            "operations": [
+                {
+                    "account": card,
+                    "type": "deposit",
+                    "amount": "100.00",
+                    "currency": "RUB",
+                    "dates": { "cash_posted": "2026-12-20" },
+                    "idempotency_key": "keep-dec20"
+                },
+                {
+                    "account": card,
+                    "type": "deposit",
+                    "amount": "50.00",
+                    "currency": "RUB",
+                    "dates": { "cash_posted": "2026-12-31" },
+                    "idempotency_key": "reverse-dec31"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ingest: {ingest}");
+    let dec31_event = ingest[1]["event_id"].as_str().expect("dec31 event id");
+
+    let (status, rev) = send(
+        &h,
+        Method::POST,
+        "/v1/corrections",
+        Some(json!({
+            "acknowledge_retraction": true,
+            "corrections": [
+                { "relation": "reversal", "target": dec31_event }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reversal: {rev}");
+
+    let (status, status_body) = send(
+        &h,
+        Method::GET,
+        &format!("/v1/contours/{contour}/periods/2026-12/close"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "status: {status_body}");
+    let stale = status_body["blockers"]["stale_accounts"]
+        .as_array()
+        .expect("stale_accounts array");
+    assert_eq!(
+        stale.len(),
+        1,
+        "reversed Dec 31 event must not satisfy Gate 2: {status_body}"
+    );
+    assert_eq!(stale[0]["last_effective_date"], json!("2026-12-20"));
 }

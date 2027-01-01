@@ -50,7 +50,8 @@ use iaam_app::scenarios::ingest::RowOrigin;
 use iaam_app::scenarios::ingest::{SubmissionRoute, submit_journal_events, submit_operations};
 use iaam_app::scenarios::journal::{
     DeclaredSource, JournalAggregateGroupBy, JournalAggregateQuery, JournalReadQuery,
-    aggregate_journal, list_journal_source_categories, read_journal, read_operation_history,
+    aggregate_journal, list_journal_source_categories, read_journal_with_services,
+    read_operation_history,
 };
 use iaam_app::scenarios::market_batch::{
     MarketTarget, PortfolioMarketSyncRequest, sync_portfolio_market as run_portfolio_market_sync,
@@ -7460,6 +7461,32 @@ journal_params!(
     #[serde(deny_unknown_fields)]
     #[into_params(parameter_in = Query)]
     ; JournalParams {
+        /// Only events relevant to this contour (where contour classification is
+        /// not `Irrelevant`). Defaults to the contour's latest version when
+        /// `contour_version` is omitted. Filtering happens after reading one
+        /// bounded store page (`limit` rows), so a filtered page may be short
+        /// or empty while `next` is present; callers must follow `next` until
+        /// it is absent.
+        #[serde(default)]
+        pub contour: Option<Uuid>,
+        /// Version of `contour` to classify against. Refused without `contour`.
+        #[serde(default)]
+        pub contour_version: Option<u32>,
+        /// Only standing events that contribute to `MoneyFlow::not_decomposed`
+        /// in `/v1/reports/flow` for `contour`: `CashOut`/`Refund` with no
+        /// matched category rule (`NoRuleMatched`), or `CashTransfer` leaving
+        /// the contour (`ExternalTransfer`), with a cash leg inside the contour.
+        ///
+        /// Distinct from `uncategorised=true`, which checks only the absence of
+        /// a row in `event_category_assignments` regardless of contour,
+        /// direction, event kind, or supersession. When `to` is supplied,
+        /// supersession is resolved through `to` to match `/v1/reports/flow`.
+        /// Filtering happens after reading one bounded store page (`limit`
+        /// rows), so a filtered page may be short or empty while `next` is
+        /// present; follow `next` until absent. Requires `contour`; mutually
+        /// exclusive with `category`, `uncategorised`, and `stands=false`.
+        #[serde(default)]
+        pub undecomposed: Option<bool>,
         /// Whether to include only rows in the effective set (`true`) or only
         /// withdrawn rows and correction markers (`false`). Omitted returns every
         /// row. Filtering happens after resolution, so a filtered page may contain
@@ -7598,9 +7625,9 @@ pub async fn list_journal_events(
     let source = declared_source_filter(params.source_account, params.source_channel)?;
     let declared_import =
         declared_import_filter(principal.owner, source.as_ref(), params.source_label)?;
-    let page = read_journal(
-        state.services.store.as_ref(),
-        principal.owner,
+    let page = read_journal_with_services(
+        &state.services,
+        &principal,
         JournalReadQuery {
             idempotency_key: params.idempotency_key,
             account: params.account.map(AccountId),
@@ -7615,6 +7642,9 @@ pub async fn list_journal_events(
             settled_by_rule: params.settled_by_rule.map(ClassificationRuleId),
             category: params.category.map(CategoryId),
             uncategorised: params.uncategorised.unwrap_or(false),
+            contour: params.contour.map(ContourId),
+            contour_version: params.contour_version.map(ContourVersion),
+            undecomposed: params.undecomposed.unwrap_or(false),
             counterparty: params.counterparty.map(AccountId),
             stands: params.stands,
             from,

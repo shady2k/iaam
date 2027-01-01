@@ -122,6 +122,62 @@ pub enum UndecomposedCause {
     ExternalTransfer,
 }
 
+/// Returns the cause if `event` contributes to `MoneyFlow::not_decomposed` for
+/// `contour`, assuming the event stands in the effective set and lies inside
+/// the report window.
+///
+/// This is the single definition shared between the report projection and the
+/// journal's `undecomposed=true` filter. It matches only `CashOut`, `Refund`
+/// (when `categories` returns [`CategoryAssignment::NotDecomposed`]) and
+/// `CashTransfer` classified as [`FlowClass::ExternalOut`], and only when at
+/// least one `LegKind::Cash` leg with a cash effect sits on an account in
+/// `contour`.
+#[must_use]
+pub fn undecomposed_cause(
+    event: &Event,
+    contour: &ContourDefinition,
+    categories: &dyn CategoryIndex,
+) -> Option<UndecomposedCause> {
+    let flow_class = classify(contour, event);
+    if matches!(flow_class, FlowClass::Irrelevant) {
+        return None;
+    }
+    let has_contour_cash_leg = event.legs.iter().any(|leg| {
+        contour.contains(leg.account) && leg.kind == LegKind::Cash && leg.cash_effect().is_some()
+    });
+    if !has_contour_cash_leg {
+        return None;
+    }
+    let category_assignment = if matches!(
+        &event.kind,
+        EventKind::CashOut { .. } | EventKind::Refund { .. } | EventKind::Income { .. }
+    ) {
+        Some(categories.assignment(event))
+    } else {
+        None
+    };
+    undecomposed_cause_for(event, flow_class, category_assignment)
+}
+
+/// Shared classification for both `MoneyFlow::apply_with_kinds` and
+/// [`undecomposed_cause`], so the report and journal never diverge.
+fn undecomposed_cause_for(
+    event: &Event,
+    flow_class: FlowClass,
+    category_assignment: Option<CategoryAssignment>,
+) -> Option<UndecomposedCause> {
+    match &event.kind {
+        EventKind::CashOut { .. } | EventKind::Refund { .. } => matches!(
+            category_assignment,
+            Some(CategoryAssignment::NotDecomposed) | None
+        )
+        .then_some(UndecomposedCause::NoRuleMatched),
+        EventKind::CashTransfer { .. } => matches!(flow_class, FlowClass::ExternalOut { .. })
+            .then_some(UndecomposedCause::ExternalTransfer),
+        _ => None,
+    }
+}
+
 /// What produced an earning.
 ///
 /// The account answers "which deposit or which card", the instrument "which
@@ -362,14 +418,18 @@ impl MoneyFlow {
                                 )?;
                             }
                             Some(CategoryAssignment::NotDecomposed) | None => {
-                                add_not_decomposed(
-                                    &mut self.not_decomposed,
-                                    &mut not_decomposed_keys,
-                                    leg.account,
-                                    amount,
-                                    UndecomposedCause::NoRuleMatched,
-                                    event.id,
-                                )?;
+                                if let Some(cause) =
+                                    undecomposed_cause_for(event, flow_class, category_assignment)
+                                {
+                                    add_not_decomposed(
+                                        &mut self.not_decomposed,
+                                        &mut not_decomposed_keys,
+                                        leg.account,
+                                        amount,
+                                        cause,
+                                        event.id,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -392,14 +452,18 @@ impl MoneyFlow {
                                 )?;
                             }
                             Some(CategoryAssignment::NotDecomposed) | None => {
-                                add_not_decomposed(
-                                    &mut self.not_decomposed,
-                                    &mut not_decomposed_keys,
-                                    leg.account,
-                                    amount,
-                                    UndecomposedCause::NoRuleMatched,
-                                    event.id,
-                                )?;
+                                if let Some(cause) =
+                                    undecomposed_cause_for(event, flow_class, category_assignment)
+                                {
+                                    add_not_decomposed(
+                                        &mut self.not_decomposed,
+                                        &mut not_decomposed_keys,
+                                        leg.account,
+                                        amount,
+                                        cause,
+                                        event.id,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -446,14 +510,18 @@ impl MoneyFlow {
                                 "went_out",
                                 event.id,
                             )?;
-                            add_not_decomposed(
-                                &mut self.not_decomposed,
-                                &mut not_decomposed_keys,
-                                leg.account,
-                                amount,
-                                UndecomposedCause::ExternalTransfer,
-                                event.id,
-                            )?;
+                            if let Some(cause) =
+                                undecomposed_cause_for(event, flow_class, category_assignment)
+                            {
+                                add_not_decomposed(
+                                    &mut self.not_decomposed,
+                                    &mut not_decomposed_keys,
+                                    leg.account,
+                                    amount,
+                                    cause,
+                                    event.id,
+                                )?;
+                            }
                         }
                         FlowClass::Indeterminate { .. } => {
                             // A `CashTransfer` names both accounts, so nothing

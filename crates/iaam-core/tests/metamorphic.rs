@@ -146,6 +146,7 @@ fn report(events: &[Event], accounts: &[AccountId], as_of: Date) -> ReturnsRepor
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         },
     )
     .expect("projection builds successfully");

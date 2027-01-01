@@ -375,6 +375,7 @@ impl Case {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         project_through(events, &context, through).expect("project committed history")
     }

@@ -1,7 +1,7 @@
 -- Month-end period close per contour (`YYYY-MM`) and per-account confirmations
 -- that no operations occurred for the remainder of the period (ALX-5813).
 
-CREATE TABLE period_closes (
+CREATE TABLE IF NOT EXISTS period_closes (
     owner           TEXT NOT NULL,
     contour         TEXT NOT NULL,
     contour_version INTEGER NOT NULL CHECK (contour_version >= 1),
@@ -12,7 +12,7 @@ CREATE TABLE period_closes (
     FOREIGN KEY (owner, contour, contour_version) REFERENCES contour_versions (owner, contour, version)
 ) STRICT;
 
-CREATE TABLE period_no_activity_confirmations (
+CREATE TABLE IF NOT EXISTS period_no_activity_confirmations (
     owner       TEXT NOT NULL,
     contour     TEXT NOT NULL,
     account     TEXT NOT NULL,
@@ -23,7 +23,7 @@ CREATE TABLE period_no_activity_confirmations (
     FOREIGN KEY (owner, account) REFERENCES accounts (owner, id)
 ) STRICT;
 
-CREATE TRIGGER period_no_activity_confirmations_name_a_held_contour
+CREATE TRIGGER IF NOT EXISTS period_no_activity_confirmations_name_a_held_contour
 BEFORE INSERT ON period_no_activity_confirmations
 WHEN NOT EXISTS (
     SELECT 1 FROM contour_versions
@@ -33,7 +33,7 @@ BEGIN
     SELECT RAISE(ABORT, 'a no-activity confirmation must name a contour this owner holds');
 END;
 
-CREATE TRIGGER period_no_activity_confirmations_stay_on_a_held_contour
+CREATE TRIGGER IF NOT EXISTS period_no_activity_confirmations_stay_on_a_held_contour
 BEFORE UPDATE ON period_no_activity_confirmations
 WHEN NOT EXISTS (
     SELECT 1 FROM contour_versions

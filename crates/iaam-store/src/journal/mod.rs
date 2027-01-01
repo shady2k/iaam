@@ -409,6 +409,19 @@ impl SqliteStore {
         Ok(decomposed)
     }
 
+    /// Recomputes the owner's `event_category_assignments` projection inside
+    /// the caller's transaction (ADR 0042 point 1).
+    ///
+    /// Refuses to run outside `with_immediate_transaction`, so a rule change
+    /// and its projection rebuild commit or roll back together.
+    pub fn rebuild_category_index_within(&mut self, owner: OwnerId) -> Result<u32, StoreError> {
+        self.require_transaction("rebuild_category_index_within")?;
+        let decomposed = category_index::rebuild(&self.conn, owner)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::write_completed();
+        Ok(decomposed)
+    }
+
     /// The revision a stored `event_category_assignments` row must match to
     /// still be current: the highest active `category_rules.version` the
     /// owner has right now, or `0` with none (spec §4.7).

@@ -132,3 +132,54 @@ fn no_activity_confirmations_upsert_list_and_revoke() {
             .is_empty()
     );
 }
+
+#[test]
+fn bundle_round_trip_preserves_period_closes_and_no_activity_confirmations() {
+    let (store, owner, account, contour) = setup();
+    let nov = Period::parse("2026-11").unwrap();
+    let dec = Period::parse("2026-12").unwrap();
+    let now = OffsetDateTime::now_utc();
+
+    let close = ClosedPeriod {
+        contour,
+        contour_version: ContourVersion(1),
+        period: nov,
+        closed_at: now,
+        note: Some("November archived".into()),
+    };
+    let confirmation = NoActivityConfirmation {
+        contour,
+        account,
+        period: dec,
+        recorded_at: now,
+        note: Some("No spend after Dec 15".into()),
+    };
+    store.record_period_close(owner, &close).unwrap();
+    store
+        .record_no_activity_confirmation(owner, &confirmation)
+        .unwrap();
+
+    let exported = store.export_bundle(owner).unwrap();
+    assert_eq!(exported.period_closes.len(), 1);
+    assert_eq!(exported.period_no_activity_confirmations.len(), 1);
+
+    let mut restored = SqliteStore::open_in_memory().unwrap();
+    restored.import_bundle(&exported).unwrap();
+
+    let restored_close = restored
+        .get_period_close(owner, contour, nov)
+        .unwrap()
+        .expect("closed period restored");
+    assert_eq!(restored_close.period, nov);
+    assert_eq!(restored_close.note.as_deref(), Some("November archived"));
+
+    let restored_confirmations = restored
+        .list_no_activity_confirmations(owner, contour, dec)
+        .unwrap();
+    assert_eq!(restored_confirmations.len(), 1);
+    assert_eq!(restored_confirmations[0].account, account);
+    assert_eq!(
+        restored_confirmations[0].note.as_deref(),
+        Some("No spend after Dec 15")
+    );
+}

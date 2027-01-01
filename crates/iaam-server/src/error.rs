@@ -582,12 +582,12 @@ impl ApiFailure {
             // The remedy is the owner's binding, which the 409 names in
             // prose — the candidates in an ambiguity are exactly what he
             // needs to choose from.
-            AppError::BrokerAccountUnseen { .. } | AppError::BrokerAccountAmbiguous { .. } => {
-                Self::new(
-                    StatusCode::CONFLICT,
-                    ApiError::simple(error.code(), error.to_string()),
-                )
-            }
+            AppError::BrokerAccountUnseen { .. }
+            | AppError::BrokerAccountAmbiguous { .. }
+            | AppError::IdempotencyKeyReused { .. } => Self::new(
+                StatusCode::CONFLICT,
+                ApiError::simple(error.code(), error.to_string()),
+            ),
             AppError::Store(_)
             | AppError::Projection(_)
             // Money-flow arithmetic overflow makes the journal slice unusable:
@@ -617,6 +617,7 @@ impl ApiFailure {
             // the caller sent amounts the currency admits, and their sum does
             // not fit. Nothing it could send instead would help.
             | AppError::BatchTotal(_)
+            | AppError::Contribution(_)
             // Failure of the randomness source is also a `500`: no secret was issued,
             // and this is a server failure, not a request error. Retrying the request
             // makes sense, but substituting a fallback generator does not,

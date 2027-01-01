@@ -154,7 +154,7 @@ use crate::{SqliteStore, StoreError};
 /// not in the row a restore writes: an older archive restores to no binding
 /// and so does one that states he has none, but only `bundle_version` tells
 /// a reader which of the two the archive meant.
-pub const BUNDLE_VERSION: u32 = 8;
+pub const BUNDLE_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContourSection {
@@ -358,6 +358,29 @@ pub struct ContourReportDefaultSection {
     pub recorded_at: String,
 }
 
+/// Recorded month-end closure for a contour (ALX-5813, `iaam-1rr51.16`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeriodCloseSection {
+    pub contour: uuid::Uuid,
+    pub contour_version: u32,
+    pub period: String,
+    pub closed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Explicit confirmation that an account had no operations for the remainder
+/// of a month (ALX-5813, `iaam-1rr51.16`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeriodNoActivityConfirmationSection {
+    pub contour: uuid::Uuid,
+    pub account: uuid::Uuid,
+    pub period: String,
+    pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// The broker's own account number one of the owner's accounts is bound to,
 /// carried the way `broker_account_bindings` stores it (`iaam-xzz5.3.2`).
 ///
@@ -483,6 +506,13 @@ pub struct IssueTermsSection {
     pub effective_from: Option<String>,
     pub maturity_date: Option<String>,
     pub initial_face_value: Option<String>,
+    /// `skip_serializing_if` is mandatory beside `default`: [`Bundle::compute_checksum`]
+    /// re-serializes this struct, so serializing absent fields as `null` would break
+    /// the checksum of every schema-26 archive carrying `issue_terms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_face_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_value_type: Option<String>,
     pub face_currency_code: Option<String>,
     pub coupon_periods_per_year: Option<i64>,
     pub day_count: Option<String>,
@@ -947,6 +977,12 @@ pub struct Bundle {
     /// as the owner's answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contour_report_defaults: Vec<ContourReportDefaultSection>,
+    /// Month-end period closes per contour (ALX-5813).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub period_closes: Vec<PeriodCloseSection>,
+    /// Per-account no-activity confirmations for period close (ALX-5813).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub period_no_activity_confirmations: Vec<PeriodNoActivityConfirmationSection>,
     /// Every account alias.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_aliases: Vec<AccountAliasSection>,
@@ -1050,6 +1086,10 @@ struct BundleContent<'a> {
     account_retractions: &'a [AccountRetractionSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     contour_report_defaults: &'a [ContourReportDefaultSection],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    period_closes: &'a [PeriodCloseSection],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    period_no_activity_confirmations: &'a [PeriodNoActivityConfirmationSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     account_aliases: &'a [AccountAliasSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -1175,6 +1215,8 @@ impl Bundle {
             account_retirements: &self.account_retirements,
             account_retractions: &self.account_retractions,
             contour_report_defaults: &self.contour_report_defaults,
+            period_closes: &self.period_closes,
+            period_no_activity_confirmations: &self.period_no_activity_confirmations,
             account_aliases: &self.account_aliases,
             declined_account_names: &self.declined_account_names,
             decision_history: &self.decision_history,
@@ -1388,11 +1430,8 @@ pub const TABLE_DISPOSITIONS: &[(&str, TableDisposition)] = &[
     // no response records (`iaam-14is`).
     ("contour_report_defaults", TableDisposition::Carried),
     // Month-end close state and per-account confirmations (ALX-5813).
-    ("period_closes", TableDisposition::Pending("ALX-5813")),
-    (
-        "period_no_activity_confirmations",
-        TableDisposition::Pending("ALX-5813"),
-    ),
+    ("period_closes", TableDisposition::Carried),
+    ("period_no_activity_confirmations", TableDisposition::Carried),
     // The owner's word about which of the broker's accounts is an account of
     // his. A restore that dropped it would send the next sync back to the
     // broker with no number to name — the exact defect the binding exists to
@@ -1464,6 +1503,10 @@ pub const TABLE_DISPOSITIONS: &[(&str, TableDisposition)] = &[
     // See `TableDisposition::InstanceLocal` for why it stays behind when a
     // bundle moves (iaam-h0b8i.1.2).
     ("broker_egress", TableDisposition::InstanceLocal),
+    // HTTP retry receipts for routes without a natural key (ADR 0042 point 4):
+    // each row holds one response sent by this instance for a caller retrying
+    // after a lost response, not portfolio state to restore onto another one.
+    ("request_receipts", TableDisposition::InstanceLocal),
     // --- Credentials: must not travel in a file the owner copies between
     // machines (see the module doc above `Bundle`). ---
     ("api_tokens", TableDisposition::Credential),
@@ -1914,6 +1957,60 @@ impl SqliteStore {
             });
         }
 
+        let mut statement = self.conn.prepare(
+            "SELECT contour, contour_version, period, closed_at, note
+             FROM period_closes
+             WHERE owner = ?1
+             ORDER BY contour, period",
+        )?;
+        let rows = statement.query_map([owner.inner().to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut period_closes = Vec::new();
+        for row in rows {
+            let (contour, contour_version, period, closed_at, note) = row?;
+            period_closes.push(PeriodCloseSection {
+                contour: parse(&contour, "contour")?,
+                contour_version,
+                period,
+                closed_at,
+                note,
+            });
+        }
+
+        let mut statement = self.conn.prepare(
+            "SELECT contour, account, period, recorded_at, note
+             FROM period_no_activity_confirmations
+             WHERE owner = ?1
+             ORDER BY contour, account, period",
+        )?;
+        let rows = statement.query_map([owner.inner().to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut period_no_activity_confirmations = Vec::new();
+        for row in rows {
+            let (contour, account, period, recorded_at, note) = row?;
+            period_no_activity_confirmations.push(PeriodNoActivityConfirmationSection {
+                contour: parse(&contour, "contour")?,
+                account: parse(&account, "account")?,
+                period,
+                recorded_at,
+                note,
+            });
+        }
+
         // `ORDER BY` on the primary key's columns: a binding per account and
         // broker, and the fixed order is what makes two exports of one state
         // byte-comparable.
@@ -2067,7 +2164,8 @@ impl SqliteStore {
         if !instrument_ids.is_empty() {
             let sql = format!(
                 "SELECT instrument_id, source_id, observed_at, effective_from, maturity_date,
-                        initial_face_value, face_currency_code, coupon_periods_per_year,
+                        initial_face_value, current_face_value, face_value_type,
+                        face_currency_code, coupon_periods_per_year,
                         day_count, calendar, default_declared, default_technical, recorded_at
                  FROM issue_terms
                  WHERE instrument_id IN ({})
@@ -2084,12 +2182,14 @@ impl SqliteStore {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, i64>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, String>(12)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, i64>(12)?,
+                    row.get::<_, i64>(13)?,
+                    row.get::<_, String>(14)?,
                 ))
             })?;
             for row in rows {
@@ -2100,6 +2200,8 @@ impl SqliteStore {
                     effective_from,
                     maturity_date,
                     initial_face_value,
+                    current_face_value,
+                    face_value_type,
                     face_currency_code,
                     coupon_periods_per_year,
                     day_count,
@@ -2115,6 +2217,8 @@ impl SqliteStore {
                     effective_from,
                     maturity_date,
                     initial_face_value,
+                    current_face_value,
+                    face_value_type,
                     face_currency_code,
                     coupon_periods_per_year,
                     day_count,
@@ -2832,6 +2936,8 @@ impl SqliteStore {
             account_retirements,
             account_retractions,
             contour_report_defaults,
+            period_closes,
+            period_no_activity_confirmations,
             broker_account_bindings,
             account_aliases,
             declined_account_names,
@@ -3372,9 +3478,10 @@ impl SqliteStore {
             transaction.execute(
                 "INSERT INTO issue_terms (
                      instrument_id, source_id, observed_at, effective_from, maturity_date,
-                     initial_face_value, face_currency_code, coupon_periods_per_year,
+                     initial_face_value, current_face_value, face_value_type,
+                     face_currency_code, coupon_periods_per_year,
                      day_count, calendar, default_declared, default_technical, recorded_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT (instrument_id, source_id, observed_at) DO NOTHING",
                 params![
                     terms.instrument_id.to_string(),
@@ -3383,6 +3490,8 @@ impl SqliteStore {
                     terms.effective_from,
                     terms.maturity_date,
                     terms.initial_face_value,
+                    terms.current_face_value,
+                    terms.face_value_type,
                     terms.face_currency_code,
                     terms.coupon_periods_per_year,
                     terms.day_count,
@@ -3468,6 +3577,40 @@ impl SqliteStore {
                     owner.inner().to_string(),
                     declaration.contour.to_string(),
                     declaration.recorded_at,
+                ],
+            )?;
+        }
+
+        for close in &bundle.period_closes {
+            transaction.execute(
+                "INSERT INTO period_closes
+                    (owner, contour, contour_version, period, closed_at, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (owner, contour, period) DO NOTHING",
+                params![
+                    owner.inner().to_string(),
+                    close.contour.to_string(),
+                    close.contour_version,
+                    close.period,
+                    close.closed_at,
+                    close.note,
+                ],
+            )?;
+        }
+
+        for confirmation in &bundle.period_no_activity_confirmations {
+            transaction.execute(
+                "INSERT INTO period_no_activity_confirmations
+                    (owner, contour, account, period, recorded_at, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (owner, contour, account, period) DO NOTHING",
+                params![
+                    owner.inner().to_string(),
+                    confirmation.contour.to_string(),
+                    confirmation.account.to_string(),
+                    confirmation.period,
+                    confirmation.recorded_at,
+                    confirmation.note,
                 ],
             )?;
         }

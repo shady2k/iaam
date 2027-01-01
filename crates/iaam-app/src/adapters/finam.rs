@@ -555,10 +555,10 @@ async fn adapt_operations(
             });
             continue;
         }
-        // INCOME is a source category, not one economic kind. Only its
-        // exact transaction name establishes which fact can be recorded.
+        // INCOME is a source category, not one economic kind. Its exact
+        // transaction name selects the entry in the channel dictionary.
         let named_income = if operation.source_kind == "INCOME" {
-            match income_kind(&operation) {
+            match income_kind(dictionary, &operation) {
                 Ok(kind) => Some(kind),
                 Err(reason) => {
                     quarantined.push(Quarantined {
@@ -572,13 +572,15 @@ async fn adapt_operations(
         } else {
             None
         };
-        if let Some(reason) = securities_transfer_reason(&kind) {
-            quarantined.push(Quarantined {
-                raw,
-                reason: reason.to_owned(),
-                dimensions: dimensions_for_kind(&kind),
-            });
-            continue;
+        if named_income.is_none() {
+            if let Some(reason) = securities_transfer_reason(&kind) {
+                quarantined.push(Quarantined {
+                    raw,
+                    reason: reason.to_owned(),
+                    dimensions: dimensions_for_kind(&kind),
+                });
+                continue;
+            }
         }
         let dimensions = if named_income.is_some() {
             [Dimension::Cash, Dimension::Income].into_iter().collect()
@@ -622,16 +624,23 @@ async fn adapt_operations(
     })
 }
 
-/// Finam's generic income category needs the source's exact economic name.
-fn income_kind(operation: &ChannelOperation) -> Result<IncomeKind, String> {
-    match operation.transaction_name.as_deref() {
-        Some("Купонный доход") => Ok(IncomeKind::Coupon),
-        Some("Дивиденды") => Ok(IncomeKind::Dividend),
-        Some("Доход по предоставлениям займа") => {
-            Ok(IncomeKind::SecuritiesLendingIncome)
-        }
-        Some(name) => Err(format!("unsupported Finam INCOME transaction_name: {name}")),
-        None => Err("Finam INCOME does not contain transaction_name".to_owned()),
+/// Finam's generic income category needs the source's exact economic name,
+/// and the dictionary carries which income kind each name means.
+fn income_kind(
+    dictionary: &OperationKindDictionary,
+    operation: &ChannelOperation,
+) -> Result<IncomeKind, String> {
+    let Some(name) = operation.transaction_name.as_deref() else {
+        return Err("Finam INCOME does not contain transaction_name".to_owned());
+    };
+    let kind = dictionary
+        .kind_of_named(&operation.source_kind, name)
+        .ok_or_else(|| format!("unsupported Finam INCOME transaction_name: {name}"))?;
+    match kind {
+        ChannelOperationKind::Coupon => Ok(IncomeKind::Coupon),
+        ChannelOperationKind::Dividend => Ok(IncomeKind::Dividend),
+        ChannelOperationKind::SecuritiesLendingIncome => Ok(IncomeKind::SecuritiesLendingIncome),
+        _ => Err(format!("unsupported Finam INCOME transaction_name: {name}")),
     }
 }
 
@@ -870,7 +879,9 @@ fn cash_positions() -> BTreeSet<Dimension> {
 fn dimensions_for_kind(kind: &ChannelOperationKind) -> BTreeSet<Dimension> {
     match kind {
         ChannelOperationKind::Buy | ChannelOperationKind::Sell => cash_positions(),
-        ChannelOperationKind::Dividend | ChannelOperationKind::Coupon => {
+        ChannelOperationKind::Dividend
+        | ChannelOperationKind::Coupon
+        | ChannelOperationKind::SecuritiesLendingIncome => {
             [Dimension::Cash, Dimension::Income].into_iter().collect()
         }
         ChannelOperationKind::Commission
@@ -1119,7 +1130,9 @@ async fn execution_to_submitted(
     }
     // ALX-2965: the published `accrued_interest` is the trade's whole interest.
     // It is posted as one amount, never multiplied by the size.
-    let accrued_interest_minor = match trade.accrued_interest.filter(|accrued| !accrued.is_zero()) {
+    // Explicit zero stays `Some(0)` (docs/irreversible-core.md); only absence is `None`.
+    let accrued_interest_minor = match trade.accrued_interest {
+        Some(accrued) if accrued.is_zero() => Some(0),
         Some(accrued) if accrued.is_positive() => Some(
             CalcMoney::new(accrued, currency)
                 .rounded_minor()
@@ -1213,20 +1226,21 @@ async fn trade_operation(
     // recorded settlement is built as the gross plus the accrued
     // interest. Keeping both would guess the equation between them, so
     // the trade waits in quarantine until the relationship is
-    // established. A zero interest carries nothing to relate, and a trade
-    // without the field never did.
-    if let Some(accrued) = operation
-        .accrued_interest
-        .filter(|accrued| !accrued.is_zero())
-    {
-        return Err(row_unparsable(format!(
-            "trade carries accrued interest {}: whether Finam's change_original already \
-             contains it is an unestablished relationship, and recording both could count \
-             it twice — establish the relationship between change_original and accrued \
-             interest before importing this trade",
-            accrued.inner()
-        )));
-    }
+    // established. Explicit zero stays `Some(0)` (docs/irreversible-core.md),
+    // and an absent field stays `None`.
+    let accrued_interest_minor = match operation.accrued_interest {
+        Some(accrued) if accrued.is_zero() => Some(0),
+        Some(accrued) => {
+            return Err(row_unparsable(format!(
+                "trade carries accrued interest {}: whether Finam's change_original already \
+                 contains it is an unestablished relationship, and recording both could count \
+                 it twice — establish the relationship between change_original and accrued \
+                 interest before importing this trade",
+                accrued.inner()
+            )));
+        }
+        None => None,
+    };
     // The gross is the money Finam itself states for the trade:
     // `change_original`, the change in the instrument's own currency.
     // Computing a gross from the price would have to assume the price's
@@ -1244,9 +1258,8 @@ async fn trade_operation(
     // this channel could not record anyway spends no asset read.
     let instrument = symbols.required(&operation).await?;
     // The commission arrives as its own COMMISSION/FEE row and becomes a Fee;
-    // a fee inside the trade as well would charge the account twice. The
-    // interest-bearing trades were refused above, so the recorded fact
-    // carries no accrued interest of its own.
+    // a fee inside the trade as well would charge the account twice. Non-zero
+    // accrued interest was refused above; explicit zero stays `Some(0)`.
     let operation_kind = if buy {
         OperationKind::Buy {
             instrument,
@@ -1256,7 +1269,7 @@ async fn trade_operation(
             gross_minor,
             fee_minor: None,
             basis_fee: None,
-            accrued_interest_minor: None,
+            accrued_interest_minor,
             currency,
         }
     } else {
@@ -1267,7 +1280,7 @@ async fn trade_operation(
             gross_minor,
             fee_minor: None,
             basis_fee: None,
-            accrued_interest_minor: None,
+            accrued_interest_minor,
             currency,
         }
     };
@@ -1350,6 +1363,18 @@ async fn operation_to_submitted(
                     kind: Some(income_kind),
                 }
             }
+            ChannelOperationKind::SecuritiesLendingIncome => {
+                let (gross_minor, currency) = required_money(operation.payment, "change")?;
+                if gross_minor <= 0 {
+                    return Err(row_unparsable("income requires positive change"));
+                }
+                OperationKind::Income {
+                    instrument: None,
+                    gross_minor,
+                    currency,
+                    kind: Some(IncomeKind::SecuritiesLendingIncome),
+                }
+            }
             ChannelOperationKind::Tax => {
                 let payment = operation
                     .payment
@@ -1429,11 +1454,22 @@ async fn operation_to_submitted(
         }
     };
 
+    // For deposits and withdrawals Finam's transaction timestamp dates the
+    // cash movement itself; other transaction kinds keep `cash_posted` empty.
+    let cash_posted = if matches!(
+        kind,
+        OperationKind::Deposit { .. } | OperationKind::Withdrawal { .. }
+    ) {
+        operation.date
+    } else {
+        None
+    };
     Ok(SubmittedOperation {
         account,
         kind,
         dates: OperationDates {
             trade: operation.date,
+            cash_posted,
             ..OperationDates::default()
         },
         source_time: None,
@@ -1783,6 +1819,7 @@ mod tests {
             Some(date!(2025 - 06 - 10)),
             "a non-trade row still carries the day Finam stamped on it"
         );
+        assert_eq!(parsed.accepted[0].dates.cash_posted, None);
         assert_eq!(*currency, iaam_core::money::CurrencyCode::Rub);
         assert_eq!(*kind, Some(IncomeKind::Dividend));
         // The symbol resolved through the asset description to the ISIN,
@@ -1815,6 +1852,7 @@ mod tests {
         );
         assert_eq!(*currency, iaam_core::money::CurrencyCode::Rub);
         assert_eq!(parsed.accepted[1].dates.trade, Some(date!(2025 - 06 - 12)));
+        assert_eq!(parsed.accepted[1].dates.cash_posted, None);
         assert_eq!(parsed.accepted[1].source_kind.as_deref(), Some("TRADE_BUY"));
         assert_eq!(parsed.accepted[1].source_category.as_deref(), Some("TRADE"));
         assert_eq!(
@@ -1835,6 +1873,73 @@ mod tests {
         // The fee row printed no grouping of its own: absence stays absent.
         assert_eq!(parsed.accepted[2].source_category, None);
         assert_eq!(parsed.accepted[2].source_kind.as_deref(), Some("FEE"));
+        assert_eq!(parsed.accepted[2].dates.cash_posted, None);
+    }
+
+    #[tokio::test]
+    async fn deposit_and_withdrawal_populate_cash_posted_while_other_kinds_leave_it_empty() {
+        let body = json!({
+            "transactions": [
+                {
+                    "id": "invented-deposit",
+                    "timestamp": "2025-06-10T10:00:00Z",
+                    "category": "DEPOSIT",
+                    "change": { "units": "1000", "nanos": 0, "currencyCode": "rub" },
+                },
+                {
+                    "id": "invented-withdrawal",
+                    "timestamp": "2025-06-11T10:00:00Z",
+                    "category": "WITHDRAWAL",
+                    "change": { "units": "-500", "nanos": 0, "currencyCode": "rub" },
+                },
+                {
+                    "id": "invented-fee",
+                    "timestamp": "2025-06-12T10:00:00Z",
+                    "category": "FEE",
+                    "change": { "units": "-15", "nanos": 0, "currencyCode": "rub" },
+                },
+            ],
+        })
+        .to_string();
+        let channel = channel(
+            fake::gateway(vec![session_answer(), page(&body), trades_answer()], None).0,
+            directory(&[]).await.0,
+        );
+
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                account().inner().to_string().as_str(),
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("the page is parsed");
+
+        assert!(parsed.quarantined.is_empty(), "{:?}", parsed.quarantined);
+        assert_eq!(parsed.accepted.len(), 3, "{:?}", parsed.accepted);
+        assert!(matches!(
+            parsed.accepted[0].kind,
+            OperationKind::Deposit { .. }
+        ));
+        assert_eq!(parsed.accepted[0].dates.trade, Some(date!(2025 - 06 - 10)));
+        assert_eq!(
+            parsed.accepted[0].dates.cash_posted,
+            Some(date!(2025 - 06 - 10))
+        );
+        assert!(matches!(
+            parsed.accepted[1].kind,
+            OperationKind::Withdrawal { .. }
+        ));
+        assert_eq!(parsed.accepted[1].dates.trade, Some(date!(2025 - 06 - 11)));
+        assert_eq!(
+            parsed.accepted[1].dates.cash_posted,
+            Some(date!(2025 - 06 - 11))
+        );
+        assert!(matches!(parsed.accepted[2].kind, OperationKind::Fee { .. }));
+        assert_eq!(parsed.accepted[2].dates.trade, Some(date!(2025 - 06 - 12)));
+        assert_eq!(parsed.accepted[2].dates.cash_posted, None);
     }
 
     #[tokio::test]
@@ -2012,6 +2117,76 @@ mod tests {
         }
         assert!(parsed.quarantined[2].reason.contains("symbol"));
         assert!(parsed.quarantined[3].reason.contains("no ISIN"));
+    }
+
+    #[tokio::test]
+    async fn the_income_fixture_maps_every_live_income_name_and_refuses_an_unknown_one() {
+        let body = include_str!("../../tests/fixtures/finam-income.json");
+        let (instruments, expected) = directory(&[ISIN]).await;
+        let channel = channel(
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(body),
+                    trades_answer(),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
+            instruments,
+        );
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                "invented-account",
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("the INCOME fixture parses");
+        assert_eq!(parsed.accepted.len(), 3, "{:?}", parsed.quarantined);
+        let kinds: Vec<_> = parsed
+            .accepted
+            .iter()
+            .map(|operation| match &operation.kind {
+                OperationKind::Income {
+                    instrument,
+                    gross_minor,
+                    currency,
+                    kind,
+                } => (
+                    *instrument == Some(expected[0]),
+                    *gross_minor,
+                    *currency,
+                    *kind,
+                ),
+                other => panic!("not income: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (true, 1_725, CurrencyCode::Rub, Some(IncomeKind::Coupon)),
+                (true, 1_725, CurrencyCode::Rub, Some(IncomeKind::Dividend)),
+                (
+                    false,
+                    2_300,
+                    CurrencyCode::Rub,
+                    Some(IncomeKind::SecuritiesLendingIncome)
+                ),
+            ]
+        );
+        assert_eq!(parsed.quarantined.len(), 1, "{:?}", parsed.quarantined);
+        assert!(
+            parsed.quarantined[0]
+                .reason
+                .contains("unsupported Finam INCOME transaction_name: Invented income"),
+            "{:?}",
+            parsed.quarantined[0].reason
+        );
+        assert_eq!(parsed.quarantined[0].raw["id"], "invented-income-unknown");
     }
 
     #[tokio::test]
@@ -2468,8 +2643,9 @@ mod tests {
         };
         assert_eq!(*gross_minor, 985_000, "9_850.00 RUB in minor units");
         assert_eq!(
-            *accrued_interest_minor, None,
-            "zero interest is no interest to record"
+            *accrued_interest_minor,
+            Some(0),
+            "explicit zero interest is preserved as Some(0)"
         );
     }
 
@@ -2703,6 +2879,78 @@ mod tests {
         assert_eq!(*gross_minor, 20_200);
         assert_eq!(*accrued_interest_minor, None);
         assert_eq!(parsed.accepted[1].source_kind.as_deref(), Some("SELL"));
+    }
+
+    #[tokio::test]
+    async fn executions_from_trades_preserve_explicit_zero_accrued_interest() {
+        const SELL_ID: &str = "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e";
+        let trades = json!({
+            "trades": [
+                {
+                    "tradeId": BUY_ID,
+                    "timestamp": "2025-06-12T10:00:00Z",
+                    "symbol": SYMBOL,
+                    "side": "SIDE_BUY",
+                    "size": { "value": "1" },
+                    "price": { "value": "100.00" },
+                    "accruedInterest": { "value": "0" },
+                    "currency": "RUB",
+                },
+                {
+                    "tradeId": SELL_ID,
+                    "timestamp": "2025-06-13T10:00:00Z",
+                    "symbol": SYMBOL,
+                    "side": "SIDE_SELL",
+                    "size": { "value": "1" },
+                    "price": { "value": "101.00" },
+                    "currency": "RUB",
+                },
+            ],
+        })
+        .to_string();
+        let channel = channel(
+            fake::gateway(
+                vec![
+                    session_answer(),
+                    page(r#"{"transactions":[]}"#),
+                    page(&trades),
+                    asset_answer(),
+                ],
+                None,
+            )
+            .0,
+            directory(&[ISIN]).await.0,
+        );
+
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                account().inner().to_string().as_str(),
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("the trades are parsed");
+
+        assert!(parsed.quarantined.is_empty(), "{:?}", parsed.quarantined);
+        assert_eq!(parsed.accepted.len(), 2, "{:?}", parsed.accepted);
+        let OperationKind::Buy {
+            accrued_interest_minor: buy_accrued,
+            ..
+        } = &parsed.accepted[0].kind
+        else {
+            panic!("expected buy");
+        };
+        let OperationKind::Sell {
+            accrued_interest_minor: sell_accrued,
+            ..
+        } = &parsed.accepted[1].kind
+        else {
+            panic!("expected sell");
+        };
+        assert_eq!(*buy_accrued, Some(0), "explicit zero stays Some(0)");
+        assert_eq!(*sell_accrued, None, "absent field stays None");
     }
 
     /// Finam omits `trade_id` on some executions. Such a row must still become
@@ -3943,6 +4191,151 @@ mod tests {
             "symbol FIXT@MISX is not resolved to an instrument: Finam refused its asset \
              description: Finam token is invalid — record the instrument with the ISIN \
              it actually carries, then sync this range again"
+        );
+    }
+
+    #[test]
+    fn named_income_mapped_to_non_income_kind_is_refused() {
+        let (dictionary, unreadable) =
+            OperationKindDictionary::build([("INCOME:Invented deposit", "deposit")]);
+        assert!(unreadable.is_empty());
+        let body = json!({
+            "transactions": [{
+                "id": "invented-income-deposit",
+                "timestamp": "2025-06-10T10:00:00Z",
+                "category": "INCOME",
+                "change": { "units": "10", "nanos": 0, "currencyCode": "rub" },
+                "transaction_name": "Invented deposit"
+            }]
+        })
+        .to_string();
+        let operation = parse_operations(&body)
+            .expect("parses")
+            .into_iter()
+            .next()
+            .expect("one row");
+        let reason =
+            income_kind(&dictionary, &operation).expect_err("non-income mapping is refused");
+        assert_eq!(
+            reason,
+            "unsupported Finam INCOME transaction_name: Invented deposit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_income_ignores_a_bare_income_transfer_override() {
+        let (dictionary, unreadable) = OperationKindDictionary::build([
+            ("INCOME", "securities_transfer_in"),
+            ("INCOME:Купонный доход", "coupon"),
+        ]);
+        assert!(unreadable.is_empty());
+        let row = json!({
+            "id": "invented-named-coupon",
+            "timestamp": "2025-06-10T10:00:00Z",
+            "category": "INCOME",
+            "symbol": SYMBOL,
+            "change": { "units": "17", "nanos": 250_000_000, "currencyCode": "rub" },
+            "transaction_name": "Купонный доход"
+        });
+        let body = json!({"transactions": [row]}).to_string();
+        let (instruments, _) = directory(&[ISIN]).await;
+        let channel = FinamChannel::new(
+            FinamClient::new(
+                token(),
+                fake::gateway(
+                    vec![
+                        session_answer(),
+                        page(&body),
+                        trades_answer(),
+                        asset_answer(),
+                    ],
+                    None,
+                )
+                .0,
+            ),
+            SourceId::new_random(),
+            dictionary,
+            instruments,
+        );
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                "invented-account",
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("named coupon parses");
+        assert!(parsed.quarantined.is_empty(), "{:?}", parsed.quarantined);
+        assert_eq!(parsed.accepted.len(), 1);
+        assert!(matches!(
+            parsed.accepted[0].kind,
+            OperationKind::Income {
+                instrument: Some(_),
+                gross_minor: 1725,
+                currency: CurrencyCode::Rub,
+                kind: Some(IncomeKind::Coupon),
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_non_income_source_mapped_to_lending_income_becomes_cash_income_without_symbol() {
+        let (dictionary, unreadable) =
+            OperationKindDictionary::build([("DEPOSIT", "securities_lending_income")]);
+        assert!(unreadable.is_empty());
+        let body = json!({"transactions": [
+            {
+                "id": "invented-lending-deposit",
+                "timestamp": "2025-06-10T10:00:00Z",
+                "category": "DEPOSIT",
+                "change": { "units": "23", "nanos": 0, "currencyCode": "rub" }
+            },
+            {
+                "id": "invented-lending-zero",
+                "timestamp": "2025-06-11T10:00:00Z",
+                "category": "DEPOSIT",
+                "change": { "units": "0", "nanos": 0, "currencyCode": "rub" }
+            }
+        ]})
+        .to_string();
+        let channel = FinamChannel::new(
+            FinamClient::new(
+                token(),
+                fake::gateway(vec![session_answer(), page(&body), trades_answer()], None).0,
+            ),
+            SourceId::new_random(),
+            dictionary,
+            directory(&[]).await.0,
+        );
+        let parsed = channel
+            .fetch_operations(
+                account(),
+                "invented-account",
+                date!(2025 - 06 - 01),
+                date!(2025 - 06 - 30),
+                broker_context(None),
+            )
+            .await
+            .expect("lending income parses");
+        assert_eq!(parsed.accepted.len(), 1, "{:?}", parsed.quarantined);
+        assert!(matches!(
+            parsed.accepted[0].kind,
+            OperationKind::Income {
+                instrument: None,
+                gross_minor: 2300,
+                currency: CurrencyCode::Rub,
+                kind: Some(IncomeKind::SecuritiesLendingIncome),
+            }
+        ));
+        assert_eq!(parsed.quarantined.len(), 1, "{:?}", parsed.quarantined);
+        assert!(
+            parsed.quarantined[0]
+                .reason
+                .contains("income requires positive change"),
+            "{:?}",
+            parsed.quarantined[0].reason
         );
     }
 }

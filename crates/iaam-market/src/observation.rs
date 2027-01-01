@@ -101,7 +101,7 @@ pub struct AccruedInterestObservation {
     pub venue: Venue,
     pub trade_date: TradeDate,
     pub observed_at: ObservedAt,
-    /// Per ONE security, with the currency from `FACEUNIT`.
+    /// Per ONE security, with the currency from `CURRENCYID`.
     pub per_unit: PerUnitAmount,
 }
 

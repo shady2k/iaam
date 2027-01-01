@@ -3,31 +3,34 @@
 //! Reuses existing domain and scenario building blocks rather than duplicating
 //! them:
 //! - Gate 1 (`undecomposed_outflows`): [`iaam_core::projection::money_flow::MoneyFlow`]
-//!   with [`crate::scenarios::categories::load_index`].
-//! - Gate 2 (`stale_accounts`): `account_activity`, `list_account_retractions`,
-//!   `list_account_retirements`, and per-account no-activity confirmations.
-//! - Gate 3 (`unpaired_transfers`): `EventKind::OwnAccountMovement`,
-//!   `EventKind::UnresolvedOwnAccountMovement`, and
-//!   [`crate::scenarios::transfer_pairing::propose`].
+//!   with [`crate::scenarios::categories::LoadedCategoryIndex`].
+//! - Gate 2 (`stale_accounts`): effective (resolved) event dates including
+//!   `EventKind::ControlAssertion` coverage dates, excluding retracted accounts
+//!   and accounts retired on or before period end, honoring explicit per-account
+//!   no-activity confirmations.
+//! - Gate 3 (`unpaired_transfers`): [`crate::scenarios::transfer_pairing::propose`]
+//!   over legs already restricted to the contour's accounts, reporting only
+//!   candidate pairs where **both** accounts belong to the contour.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iaam_core::contour::ContourId;
+use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
+use iaam_core::event::Event;
 use iaam_core::event::correction::resolve;
 use iaam_core::event::kind::EventKind;
 use iaam_core::ids::AccountId;
 use iaam_core::money::{Money, PostedMinor};
 use iaam_core::period_close::{
     ClosedPeriod, NoActivityConfirmation, Period, PeriodCloseInputs, PeriodCloseStatus,
-    UnpairedLegKind, UnpairedTransferBlocker, evaluate_period_close,
+    UnpairedTransferBlocker, evaluate_period_close,
 };
 use iaam_core::projection::money_flow::MoneyFlow;
 use time::{Date, Duration, OffsetDateTime};
 
 use crate::AppServices;
 use crate::error::AppError;
-use crate::ports::Principal;
-use crate::scenarios::categories::load_index;
+use crate::ports::{AccountRetirementsView, Principal};
+use crate::scenarios::categories::{LoadedCategoryIndex, load_index};
 use crate::scenarios::reports::resolve_contour;
 use crate::scenarios::transfer_pairing::{LegOrigin, MATCH_WINDOW_DAYS, leg_of_event, propose};
 
@@ -42,128 +45,130 @@ pub enum ClosePeriodOutcome {
     AlreadyClosed(PeriodCloseStatus),
 }
 
-/// Evaluates period-close readiness for `(contour, period)`.
-pub async fn period_close_status(
-    services: &AppServices,
-    principal: &Principal,
-    contour: ContourId,
-    period: Period,
+/// Consistent read snapshot used to evaluate all three gates in one place.
+pub(crate) struct PeriodCloseSnapshot {
+    pub contour: ContourId,
+    pub contour_version: ContourVersion,
+    pub definition: ContourDefinition,
+    pub period: Period,
+    pub categories: LoadedCategoryIndex,
+    pub events: Vec<Event>,
+    pub retractions: Vec<AccountId>,
+    pub retirements: AccountRetirementsView,
+    pub no_activity_confirmations: Vec<NoActivityConfirmation>,
+    pub closed: Option<ClosedPeriod>,
+}
+
+/// Pure evaluation shared by both `period_close_status` and the atomic
+/// `close_period_atomically` transaction so the two can never drift.
+pub(crate) fn compute_period_close_status(
+    snapshot: PeriodCloseSnapshot,
 ) -> Result<PeriodCloseStatus, AppError> {
-    let (contour_version, definition) = resolve_contour(services, principal, contour, None).await?;
+    let PeriodCloseSnapshot {
+        contour,
+        contour_version,
+        definition,
+        period,
+        categories,
+        events,
+        retractions,
+        retirements,
+        no_activity_confirmations,
+        closed,
+    } = snapshot;
+
     let window = period.window();
     let margin = Duration::days(MATCH_WINDOW_DAYS);
     let read_from = window.from - margin;
     let read_to = window.to + margin;
 
-    let categories = load_index(services, principal).await?;
-    let events = services
-        .store
-        .load_events_through(principal.owner, read_to)
-        .await?;
     let effective = resolve(&events).map_err(AppError::Correction)?;
 
     // Gate 1: reuse MoneyFlow fold over the exact calendar month window.
+    // Gate 2: derive last effective date strictly from resolved (non-retracted)
+    //   events, including `ControlAssertion::period.to` so a statement closing
+    //   balance assertion covers the account through its period end.
+    // Gate 3: pre-filter pairing legs to the contour before calling quadratic
+    //   `propose`, and skip pairing altogether for contours with < 2 accounts.
     let mut flow = MoneyFlow::new();
-    let mut unpaired_transfers = Vec::new();
+    let mut last_effective_dates: BTreeMap<AccountId, Option<Date>> = BTreeMap::new();
     let mut pairing_legs = Vec::new();
+    let can_have_internal_pair = definition.accounts().len() >= 2;
 
     for event in effective {
         flow.apply(event, &definition, window, &categories)?;
 
-        let Some(date) = event.dates.effective_date() else {
-            continue;
-        };
+        // Update effective coverage date for Gate 2.
+        if definition.contains(event.account) {
+            if let EventKind::ControlAssertion { period: covered, .. } = &event.kind {
+                let entry = last_effective_dates.entry(event.account).or_insert(None);
+                *entry = Some(entry.map_or(covered.to, |prev| prev.max(covered.to)));
+            } else if let Some(date) = event.dates.effective_date() {
+                let entry = last_effective_dates.entry(event.account).or_insert(None);
+                *entry = Some(entry.map_or(date, |prev| prev.max(date)));
+            }
+        }
+        if let Some(date) = event.dates.effective_date() {
+            for leg in &event.legs {
+                if definition.contains(leg.account) {
+                    let entry = last_effective_dates.entry(leg.account).or_insert(None);
+                    *entry = Some(entry.map_or(date, |prev| prev.max(date)));
+                }
+            }
+        }
 
-        if date >= read_from
+        // Collect candidate legs for Gate 3 strictly inside the contour.
+        if can_have_internal_pair
+            && definition.contains(event.account)
+            && let Some(date) = event.dates.effective_date()
+            && date >= read_from
             && date <= read_to
             && let Some(leg) = leg_of_event(event)
+            && definition.contains(leg.account)
         {
             pairing_legs.push(leg);
         }
+    }
 
-        if window.covers(date) && definition.contains(event.account) {
-            match &event.kind {
-                EventKind::OwnAccountMovement { amount } => {
-                    unpaired_transfers.push(UnpairedTransferBlocker::UnpairedLeg {
-                        event: event.id,
-                        account: event.account,
-                        date,
-                        kind: UnpairedLegKind::OwnAccountMovement,
-                        amount: *amount,
-                    });
-                }
-                EventKind::UnresolvedOwnAccountMovement { amount } => {
-                    unpaired_transfers.push(UnpairedTransferBlocker::UnpairedLeg {
-                        event: event.id,
-                        account: event.account,
-                        date,
-                        kind: UnpairedLegKind::UnresolvedOwnAccountMovement,
-                        amount: *amount,
-                    });
-                }
-                _ => {}
+    let mut unpaired_transfers = Vec::new();
+    if can_have_internal_pair {
+        let proposals = propose(&pairing_legs);
+        for candidate in proposals.candidates {
+            let LegOrigin::Recorded {
+                event: outgoing_event,
+            } = candidate.outgoing.origin
+            else {
+                continue;
+            };
+            let LegOrigin::Recorded {
+                event: incoming_event,
+            } = candidate.incoming.origin
+            else {
+                continue;
+            };
+            if !definition.contains(candidate.outgoing.account)
+                || !definition.contains(candidate.incoming.account)
+            {
+                continue;
             }
+            if !window.covers(candidate.outgoing.date) && !window.covers(candidate.incoming.date) {
+                continue;
+            }
+            unpaired_transfers.push(UnpairedTransferBlocker::CandidatePair {
+                outgoing_event,
+                incoming_event,
+                from_account: candidate.outgoing.account,
+                to_account: candidate.incoming.account,
+                outgoing_date: candidate.outgoing.date,
+                incoming_date: candidate.incoming.date,
+                amount: Money::new(
+                    PostedMinor::new(candidate.outgoing.amount_minor),
+                    candidate.outgoing.currency,
+                ),
+            });
         }
     }
 
-    // Gate 3 (second half): reuse transfer_pairing::propose for candidate pairs
-    // where both accounts sit inside the contour and at least one leg falls in
-    // the closing month.
-    let proposals = propose(&pairing_legs);
-    for candidate in proposals.candidates {
-        let LegOrigin::Recorded {
-            event: outgoing_event,
-        } = candidate.outgoing.origin
-        else {
-            continue;
-        };
-        let LegOrigin::Recorded {
-            event: incoming_event,
-        } = candidate.incoming.origin
-        else {
-            continue;
-        };
-        if !definition.contains(candidate.outgoing.account)
-            || !definition.contains(candidate.incoming.account)
-        {
-            continue;
-        }
-        if !window.covers(candidate.outgoing.date) && !window.covers(candidate.incoming.date) {
-            continue;
-        }
-        unpaired_transfers.push(UnpairedTransferBlocker::CandidatePair {
-            outgoing_event,
-            incoming_event,
-            from_account: candidate.outgoing.account,
-            to_account: candidate.incoming.account,
-            outgoing_date: candidate.outgoing.date,
-            incoming_date: candidate.incoming.date,
-            amount: Money::new(
-                PostedMinor::new(candidate.outgoing.amount_minor),
-                candidate.outgoing.currency,
-            ),
-        });
-    }
-
-    // Gate 2: active contour accounts whose last effective date is earlier than
-    // the end of the period, unless explicitly confirmed as no-activity.
-    let activity = services
-        .store
-        .list_account_activity(principal.owner)
-        .await?;
-    let mut last_effective_dates: BTreeMap<AccountId, Option<Date>> = BTreeMap::new();
-    for entry in activity {
-        last_effective_dates.insert(entry.account, entry.last_effective_date);
-    }
-
-    let retractions = services
-        .store
-        .list_account_retractions(principal.owner)
-        .await?;
-    let retirements = services
-        .store
-        .list_account_retirements(principal.owner)
-        .await?;
     let mut inactive_accounts: BTreeSet<AccountId> = BTreeSet::new();
     for account in definition.accounts() {
         let is_retracted = retractions.contains(&account);
@@ -175,19 +180,10 @@ pub async fn period_close_status(
         }
     }
 
-    let no_activity_confirmations = services
-        .store
-        .list_no_activity_confirmations(principal.owner, contour, period)
-        .await?;
     let confirmed_set: BTreeSet<AccountId> = no_activity_confirmations
         .iter()
         .map(|c| c.account)
         .collect();
-
-    let closed = services
-        .store
-        .get_period_close(principal.owner, contour, period)
-        .await?;
 
     let blockers = evaluate_period_close(PeriodCloseInputs {
         contour: &definition,
@@ -212,8 +208,53 @@ pub async fn period_close_status(
     })
 }
 
-/// Attempts to close `(contour, period)`. Refuses with structured blockers if
-/// any gate fails or if the period is already closed.
+/// Evaluates period-close readiness for `(contour, period)`.
+pub async fn period_close_status(
+    services: &AppServices,
+    principal: &Principal,
+    contour: ContourId,
+    period: Period,
+) -> Result<PeriodCloseStatus, AppError> {
+    let (contour_version, definition) = resolve_contour(services, principal, contour, None).await?;
+    let read_to = period.end_date() + Duration::days(MATCH_WINDOW_DAYS);
+    let categories = load_index(services, principal).await?;
+    let events = services
+        .store
+        .load_events_through(principal.owner, read_to)
+        .await?;
+    let retractions = services
+        .store
+        .list_account_retractions(principal.owner)
+        .await?;
+    let retirements = services
+        .store
+        .list_account_retirements(principal.owner)
+        .await?;
+    let no_activity_confirmations = services
+        .store
+        .list_no_activity_confirmations(principal.owner, contour, period)
+        .await?;
+    let closed = services
+        .store
+        .get_period_close(principal.owner, contour, period)
+        .await?;
+
+    compute_period_close_status(PeriodCloseSnapshot {
+        contour,
+        contour_version,
+        definition,
+        period,
+        categories,
+        events,
+        retractions,
+        retirements,
+        no_activity_confirmations,
+        closed,
+    })
+}
+
+/// Atomically evaluates all three gates and persists the closure of
+/// `(contour, period)` inside a single SQLite `BEGIN IMMEDIATE` transaction.
 pub async fn close_period(
     services: &AppServices,
     principal: &Principal,
@@ -221,27 +262,10 @@ pub async fn close_period(
     period: Period,
     note: Option<String>,
 ) -> Result<ClosePeriodOutcome, AppError> {
-    let mut status = period_close_status(services, principal, contour, period).await?;
-    if status.closed.is_some() {
-        return Ok(ClosePeriodOutcome::AlreadyClosed(status));
-    }
-    if !status.blockers.is_empty() {
-        return Ok(ClosePeriodOutcome::Blocked(status));
-    }
-    let closed = ClosedPeriod {
-        contour,
-        contour_version: status.contour_version,
-        period,
-        closed_at: OffsetDateTime::now_utc(),
-        note,
-    };
     services
         .store
-        .record_period_close(principal.owner, closed.clone())
-        .await?;
-    status.closed = Some(closed);
-    status.can_close = false;
-    Ok(ClosePeriodOutcome::Closed(status))
+        .close_period_atomically(principal.owner, contour, period, note)
+        .await
 }
 
 /// Lists closed periods for a contour, newest period first.
@@ -250,7 +274,6 @@ pub async fn list_closed_periods(
     principal: &Principal,
     contour: ContourId,
 ) -> Result<Vec<ClosedPeriod>, AppError> {
-    // Verify the contour exists and belongs to the owner.
     resolve_contour(services, principal, contour, None).await?;
     services
         .store

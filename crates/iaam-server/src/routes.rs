@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use iaam_app::AppServices;
 use iaam_app::actions::{
@@ -28,6 +28,11 @@ use iaam_app::ports::{
     AccountScopeExclusionView, AccountTransferStatementView, AccountView, ContourView,
     DecisionQuery, Declared, DeclinedAccountNameView, Principal, Scope, required_scope,
 };
+use iaam_app::scenarios::accounts::{
+    BatchAccountInput, BatchAccountOutcome, CreatedAccountOutcome, IdempotencyRequest,
+    IdempotentResponse, create_account as create_account_scenario,
+    create_accounts_batch as create_accounts_batch_scenario,
+};
 use iaam_app::scenarios::categories::{
     CategoryRuleInput, create_category, create_category_rule, create_group, list_categories,
     list_category_rules, list_groups, preview_category_rule, preview_category_rules,
@@ -36,11 +41,13 @@ use iaam_app::scenarios::categories::{
 use iaam_app::scenarios::classification::{
     RuleBatchRow, create_rule, create_rules_batch, list_rules, recompute_history, retire_rule,
 };
-use iaam_app::scenarios::correction::{ImportTarget, correct_events};
+use iaam_app::scenarios::correction::{
+    ImportCorrectionOutcome, ImportCorrectionRequest, ImportCorrectionTarget, correct_events,
+};
 use iaam_app::scenarios::documents::{reparse_report, upload_report};
 use iaam_app::scenarios::import_session::{IntakeOutcome, SessionContents, submit_intake};
 use iaam_app::scenarios::ingest::RowOrigin;
-use iaam_app::scenarios::ingest::{submit_journal_events, submit_operations};
+use iaam_app::scenarios::ingest::{SubmissionRoute, submit_journal_events, submit_operations};
 use iaam_app::scenarios::journal::{
     DeclaredSource, JournalAggregateGroupBy, JournalAggregateQuery, JournalReadQuery,
     aggregate_journal, list_journal_source_categories, read_journal, read_operation_history,
@@ -54,7 +61,8 @@ use iaam_app::scenarios::market_reference::{
 };
 use iaam_app::scenarios::reconciliation::{OwnerBalance, record_owner_balance, report, statuses};
 use iaam_app::scenarios::reports::{
-    HeldScope, MoneyFlowQuery, ReturnsQuery, account_balances, asset_snapshot, money_flow, returns,
+    ContributionQuery, HeldScope, MoneyFlowQuery, ReturnsQuery, account_balances, asset_snapshot,
+    contributions, money_flow, returns,
 };
 use iaam_app::storage::BrokerCode;
 use iaam_app::sync::{
@@ -101,8 +109,8 @@ use crate::dto::{
     CategoryDto, CategoryGroupDto, CategoryGroupRequest, CategoryMatcherDto, CategoryRequest,
     CategoryRuleBatchRequest, CategoryRuleDto, CategoryRuleImpactDto, CategoryRuleRequest,
     ClassificationRuleBatchRequest, ClassificationRuleChangeDto, ClassificationRuleDto,
-    ClassificationRuleRequest, ContourDto, ContourVersionDto, CorrectImportRequest,
-    CorrectionVerdictDto, CreateAccountRequest, CreateAccountsBatchRequest,
+    ClassificationRuleRequest, ContourDto, ContourVersionDto, ContributionsReportDto,
+    CorrectImportRequest, CorrectionVerdictDto, CreateAccountRequest, CreateAccountsBatchRequest,
     CreateContourVersionRequest, CreateInstrumentRequest, CreateTokenRequest, CurrencyDto,
     DecisionDto, DeclaredAccountDto, DeclaredSourceDto, DocumentDto, DocumentParams, FxRateDto,
     HealthDto, ImportCorrectionDto, InputAlternativeDto, InstrumentDto, InstrumentListDto,
@@ -709,8 +717,9 @@ pub async fn create_instrument(
     params(DocumentParams),
     request_body(content = String, description = "Binary XLSX/XLS workbook"),
     responses(
-        (status = 200, description = "Outcome for each row", body = DocumentDto),
+        (status = 200, description = "Outcome for each row; an identical retry returns the first answer", body = DocumentDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 409, description = "Document already recorded under another account or parser version, or directory changed while parsing", body = ApiError),
         (status = 422, description = "Document unrecognised or invalid", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError)
@@ -723,12 +732,10 @@ pub async fn upload_document(
     ApiQuery(params): ApiQuery<DocumentParams>,
     ApiBytes(body): ApiBytes,
 ) -> Result<Json<DocumentDto>, ApiFailure> {
-    let directory = build_directory(&state.services, &principal).await?;
     let result = upload_report(
         &state.services,
         &principal,
         &body,
-        &directory,
         params.account.map(AccountId),
     )
     .await?;
@@ -753,8 +760,9 @@ pub async fn upload_document(
                        reparse of that document needs no body."
     ),
     responses(
-        (status = 200, description = "Outcome for each row", body = DocumentDto),
+        (status = 200, description = "Outcome for each row from re-parsing with the current directory and parser; existing rows and control assertions are deduplicated so repeating it writes no duplicates", body = DocumentDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 409, description = "Directory changed while parsing, or a row/control assertion key conflicts with an existing event", body = ApiError),
         (status = 422, description = "Hash invalid, document invalid, or no stored document and no body", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError)
@@ -768,7 +776,6 @@ pub async fn reparse_document(
     ApiQuery(params): ApiQuery<DocumentParams>,
     ApiBytes(body): ApiBytes,
 ) -> Result<Json<DocumentDto>, ApiFailure> {
-    let directory = build_directory(&state.services, &principal).await?;
     // An empty body means «parse what you kept», not «parse an empty workbook»:
     // the second is never a valid report, so nothing legitimate is lost by
     // reading the absence this way, and the founding constraint is served — the
@@ -779,7 +786,6 @@ pub async fn reparse_document(
         &principal,
         &document_hash,
         supplied,
-        &directory,
         params.account.map(AccountId),
     )
     .await?;
@@ -879,6 +885,9 @@ pub async fn submit_corrections(
 #[utoipa::path(
     post,
     path = "/v1/corrections/imports",
+    params(
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional client-chosen key making retries safe: repeating the same key with the same body returns the first response without writing again; reusing it with a different body is refused with 409 idempotency_key_reused")
+    ),
     description = "Retract one import: the rows submitted under the account, \
                    channel and label named here. Other imports through the same \
                    account and channel, under other labels, keep counting. A \
@@ -890,14 +899,16 @@ pub async fn submit_corrections(
                    retract any import. An agent may retract only one it declared \
                    itself, under the label it submitted under, and only while \
                    every row of it is still effective and no control assertion \
-                   covers them; anything else is refused and the refusal says \
+                   outside the target covers a row's effective date on an account \
+                   that row moves unless recorded strictly before that row; \
+                   anything else is refused and the refusal says \
                    which of those it was.",
     request_body = CorrectImportRequest,
     responses(
         (status = 200, description = "What the correction retracted", body = ImportCorrectionDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
-        (status = 409, description = "A correction key is held by an unrelated event", body = ApiError),
-        (status = 422, description = "Invalid source, the acknowledgement is missing, or this import is not the caller's to retract", body = ApiError),
+        (status = 409, description = "A correction key is held by an unrelated event, or the Idempotency-Key was already used on this route with a different request body (code `idempotency_key_reused`)", body = ApiError),
+        (status = 422, description = "Invalid source, invalid Idempotency-Key header, the acknowledgement is missing, or this import is not the caller's to retract", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError)
     ),
@@ -906,8 +917,9 @@ pub async fn submit_corrections(
 pub async fn correct_import(
     State(state): State<ServerState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     ApiBytes(body): ApiBytes,
-) -> Result<Json<ImportCorrectionDto>, ApiFailure> {
+) -> Result<Response, ApiFailure> {
     // Only the floor is checked here. What an agent may retract depends on what
     // the journal says it declared, and the transport has no journal: the
     // scenario decides it against the same read the reversal is computed from.
@@ -917,23 +929,42 @@ pub async fn correct_import(
     let request: CorrectImportRequest = serde_json::from_slice(&body).map_err(|error| {
         invalid_field("body", "import correction JSON object", error.to_string())
     })?;
-    let account = declared_account(&state, &principal, &request.source)
-        .await?
-        .id;
-    let source = declared_source(principal.owner, account, &request.source)?;
-    let target = match declared_import(principal.owner, account, &request.source)? {
-        Some(import) => ImportTarget::Named { source, import },
-        None => ImportTarget::Unnamed { source },
-    };
-    let outcome = iaam_app::scenarios::correction::correct_import(
+    let idempotency = idempotency_request(&headers, &request)?;
+    let response = iaam_app::scenarios::correction::correct_import(
         &state.services,
         &principal,
-        request.acknowledge_retraction,
-        request.dry_run,
-        target,
+        ImportCorrectionRequest {
+            acknowledge_retraction: request.acknowledge_retraction,
+            dry_run: request.dry_run,
+            target: ImportCorrectionTarget::Declared {
+                account: request.source.account,
+                channel: request.source.channel,
+                label: request.source.label,
+            },
+        },
+        idempotency,
+        encode_import_correction,
     )
     .await?;
-    Ok(Json(ImportCorrectionDto::from_domain(outcome)))
+    let (status, body) = match response {
+        IdempotentResponse::Executed(outcome) => encode_import_correction(&outcome)?,
+        IdempotentResponse::Replayed { status, body } => (status, body),
+    };
+    let status = StatusCode::from_u16(status).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::simple("store_unavailable", "stored receipt status is invalid"),
+        )
+    })?;
+    Ok(json_response(status, body))
+}
+
+fn encode_import_correction(
+    outcome: &ImportCorrectionOutcome,
+) -> Result<(u16, String), iaam_app::error::AppError> {
+    let body = serde_json::to_string(&ImportCorrectionDto::from_domain(outcome.clone()))
+        .map_err(|error| iaam_app::error::AppError::Store(error.to_string()))?;
+    Ok((StatusCode::OK.as_u16(), body))
 }
 
 /// Reconciliation statuses with grounds and assertion outcomes.
@@ -2583,11 +2614,104 @@ async fn retracted_accounts(
         .collect())
 }
 
+const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+
+fn idempotency_request<T: serde::Serialize>(
+    headers: &HeaderMap,
+    request: &T,
+) -> Result<Option<IdempotencyRequest>, ApiFailure> {
+    let mut values = headers.get_all(IDEMPOTENCY_KEY_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(unprocessable(
+            "Idempotency-Key",
+            "at most one Idempotency-Key header",
+            "multiple values",
+            "a request may carry only one idempotency key",
+        ));
+    }
+    let key = first.to_str().map_err(|_| {
+        unprocessable(
+            "Idempotency-Key",
+            "a non-empty UTF-8 string",
+            "non-UTF-8 header value",
+            "the Idempotency-Key header must be valid UTF-8",
+        )
+    })?;
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(unprocessable(
+            "Idempotency-Key",
+            "a non-empty UTF-8 string",
+            "blank header value",
+            "an empty Idempotency-Key cannot distinguish one request from another",
+        ));
+    }
+    let canonical = serde_json::to_vec(request).map_err(|error| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::simple("store_unavailable", error.to_string()),
+        )
+    })?;
+    Ok(Some(IdempotencyRequest::from_canonical_json(
+        trimmed.to_owned(),
+        &canonical,
+    )))
+}
+
+fn json_response(status: StatusCode, body: String) -> Response {
+    (status, [(CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+fn encode_created_account(
+    outcome: &CreatedAccountOutcome,
+) -> Result<(u16, String), iaam_app::error::AppError> {
+    let (status, account) = match outcome.created.clone() {
+        AccountCreated::Created(account) => (StatusCode::CREATED, account),
+        AccountCreated::Existing(account) => (StatusCode::OK, account),
+    };
+    let body = serde_json::to_string(&account_dto(account, outcome.retracted))
+        .map_err(|error| iaam_app::error::AppError::Store(error.to_string()))?;
+    Ok((status.as_u16(), body))
+}
+
+fn encode_account_batch(
+    outcomes: &[BatchAccountOutcome<ApiError>],
+) -> Result<(u16, String), iaam_app::error::AppError> {
+    let rows: Vec<AccountBatchResultDto> = outcomes
+        .iter()
+        .map(|entry| match entry {
+            BatchAccountOutcome::Rejected { row, rejection } => {
+                AccountBatchResultDto::rejected(*row, rejection.clone())
+            }
+            BatchAccountOutcome::Accepted {
+                row,
+                created,
+                retracted,
+            } => {
+                let (label, account) = match created.clone() {
+                    AccountCreated::Created(account) => ("created", account),
+                    AccountCreated::Existing(account) => ("existing", account),
+                };
+                AccountBatchResultDto::accepted(*row, label, account_dto(account, *retracted))
+            }
+        })
+        .collect();
+    let body = serde_json::to_string(&rows)
+        .map_err(|error| iaam_app::error::AppError::Store(error.to_string()))?;
+    Ok((StatusCode::OK.as_u16(), body))
+}
+
 /// Create an account.
 #[utoipa::path(
     post,
     path = "/v1/accounts",
     operation_id = CREATE_ACCOUNT_OPERATION_ID,
+    params(
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional client-chosen key making retries safe: repeating the same key with the same body returns the first response without writing again; reusing it with a different body is refused with 409 idempotency_key_reused")
+    ),
     request_body = CreateAccountRequest,
     responses(
         (status = 201, description = "Account created", body = AccountDto),
@@ -2595,6 +2719,7 @@ async fn retracted_accounts(
                                       account created last time, unchanged", body = AccountDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
+        (status = 409, description = "The Idempotency-Key was already used on this route with a different request body (code `idempotency_key_reused`)", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError),
         (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError),
         (status = 422, description = "Request could not be read", body = ApiError)
@@ -2604,74 +2729,31 @@ async fn retracted_accounts(
 pub async fn create_account(
     State(state): State<ServerState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     ApiJson(request): ApiJson<CreateAccountRequest>,
-) -> Result<(StatusCode, Json<AccountDto>), ApiFailure> {
+) -> Result<Response, ApiFailure> {
     require(&principal, OperationKey::CreateAccount)?;
-    // The pair is the identity, so half of it is refused rather than silently
-    // stored as no identity at all. This is a check on the shape of the pair and
-    // never on the value: `provider_account_id` stays opaque, and the refusal
-    // does not echo it back.
-    let (provider, provider_account_id) =
-        external_identity_pair(request.provider, request.provider_account_id)?;
-
-    let aliases = alias_views(request.aliases)?;
-
-    let account = AccountDetailView {
-        id: AccountId::new_random(),
-        title: request.title,
-        institution: request.institution,
-        provider,
-        provider_account_id,
-        cash_class: request.cash_class.map(CashAssetClassDto::to_domain),
-        negative_balance_expectation: request
-            .negative_balance_expectation
-            .map(NegativeBalanceExpectationDto::to_domain),
-        aliases,
-        // Written from the credential that called, never from anything the
-        // request body carries — `CreateAccountRequest` has no field a caller
-        // could use to state this instead, the same way a caller cannot state
-        // a fact's own source.
-        declared_by: Some(PrincipalId(principal.token_id)),
+    let idempotency = idempotency_request(&headers, &request)?;
+    let account = account_detail_from_request(request, principal.token_id)?;
+    let response = create_account_scenario(
+        &state.services,
+        &principal,
+        account,
+        idempotency,
+        encode_created_account,
+    )
+    .await?;
+    let (status, body) = match response {
+        IdempotentResponse::Executed(outcome) => encode_created_account(&outcome)?,
+        IdempotentResponse::Replayed { status, body } => (status, body),
     };
-    let created = state
-        .services
-        .store
-        .create_account(principal.owner, account)
-        .await?;
-
-    // `200 OK` when the identity was already known: nothing was created, and
-    // reporting `201` for an account minted on an earlier call would be a lie a
-    // client cannot check.
-    //
-    // A decision is recorded only for `Created`: `Existing` means the call
-    // matched an account that was already there, and a decision trail
-    // carrying an entry for it would claim a creation that did not happen —
-    // the account itself already carries who created it (`declared_by`), so
-    // the trail has nothing left to add for a call that minted nothing.
-    let (status, account) = match created {
-        AccountCreated::Created(account) => {
-            record_decision(
-                &state,
-                &principal,
-                OperationKey::CreateAccount,
-                account.id.inner().to_string(),
-                serde_json::json!({"account": account.id.inner()}),
-                "retire the account; an account carrying no facts is inert",
-            )
-            .await?;
-            (StatusCode::CREATED, account)
-        }
-        AccountCreated::Existing(account) => (StatusCode::OK, account),
-    };
-    // `Created` never has: the account did not exist a moment ago, so it
-    // cannot be in anyone's declared set yet. `Existing` might — the matched
-    // identity could name an account retracted since the call that first
-    // minted it — so the membership test runs either way rather than
-    // special-casing the branch that is usually `false`.
-    let retracted = retracted_accounts(&state, principal.owner)
-        .await?
-        .contains(&account.id);
-    Ok((status, Json(account_dto(account, retracted))))
+    let status = StatusCode::from_u16(status).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::simple("store_unavailable", "stored receipt status is invalid"),
+        )
+    })?;
+    Ok(json_response(status, body))
 }
 
 /// Validate the external identity pair used by account creation and declaration
@@ -2706,10 +2788,12 @@ fn external_identity_pair(
 
 /// Create several accounts, returning one outcome per request row.
 ///
-/// Account creation is per-element: each row is an independent account or an
-/// idempotent upsert, so a malformed identity on one row is not something the
-/// owner meant to apply to the other accounts in the batch. The response keeps
-/// the distinction between `created` and `existing` from the single route.
+/// Account creation validation is per-element: a malformed identity or alias on
+/// one row is reported as `rejected` without aborting the other rows. All
+/// accepted rows, their `decision_history` entries, and any `Idempotency-Key`
+/// receipt commit in one transaction, so a store failure rejects the whole
+/// batch. The response keeps the distinction between `created` and `existing`
+/// from the single route.
 ///
 /// `/v1/accounts/batch` is deliberate rather than `/v1/accounts`: the latter
 /// already names the single-account create operation, and changing its body
@@ -2718,104 +2802,80 @@ fn external_identity_pair(
     post,
     path = "/v1/accounts/batch",
     operation_id = CREATE_ACCOUNTS_BATCH_OPERATION_ID,
+    params(
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional client-chosen key making retries safe: repeating the same key with the same body returns the first response without writing again; reusing it with a different body is refused with 409 idempotency_key_reused")
+    ),
     request_body = CreateAccountsBatchRequest,
     responses(
         (status = 200, description = "One account outcome per request row", body = Vec<AccountBatchResultDto>),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
+        (status = 409, description = "The Idempotency-Key was already used on this route with a different request body (code `idempotency_key_reused`)", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError),
-        (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError)
+        (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError),
+        (status = 422, description = "Idempotency-Key header could not be read", body = ApiError)
     ),
     security(("bearer" = []))
 )]
 pub async fn create_accounts_batch(
     State(state): State<ServerState>,
     Extension(principal): Extension<Principal>,
-    Extension(catalog): Extension<Arc<ActionCatalog>>,
+    headers: HeaderMap,
     ApiJson(request): ApiJson<CreateAccountsBatchRequest>,
-) -> Result<Json<Vec<AccountBatchResultDto>>, ApiFailure> {
+) -> Result<Response, ApiFailure> {
     require(&principal, OperationKey::CreateAccount)?;
-    let mut outcomes = Vec::with_capacity(request.accounts.len());
-    // One read for the whole batch, not one per row — see [`retracted_accounts`].
-    // Mostly answers `false` here, since a row usually mints a fresh account,
-    // but the `Existing` branch can match an account retracted since it was
-    // first created.
-    let retracted = retracted_accounts(&state, principal.owner).await?;
-    for (index, request) in request.accounts.into_iter().enumerate() {
-        let row = index + 1;
-        let (provider, provider_account_id) =
-            match external_identity_pair(request.provider, request.provider_account_id) {
-                Ok(identity) => identity,
-                Err(error) => {
-                    outcomes.push(AccountBatchResultDto::rejected(row, error.into_error()));
-                    continue;
-                }
-            };
-        let aliases = match alias_views(request.aliases) {
-            Ok(aliases) => aliases,
-            Err(error) => {
-                outcomes.push(AccountBatchResultDto::rejected(row, error.into_error()));
-                continue;
-            }
-        };
-        let account = AccountDetailView {
-            id: AccountId::new_random(),
-            title: request.title,
-            institution: request.institution,
-            provider,
-            provider_account_id,
-            cash_class: request.cash_class.map(CashAssetClassDto::to_domain),
-            negative_balance_expectation: request
-                .negative_balance_expectation
-                .map(NegativeBalanceExpectationDto::to_domain),
-            aliases,
-            // See the single-account route's own comment: written from the
-            // credential that called, never from the request body.
-            declared_by: Some(PrincipalId(principal.token_id)),
-        };
-        let created = match state
-            .services
-            .store
-            .create_account(principal.owner, account)
-            .await
-        {
-            Ok(created) => created,
-            Err(error) => {
-                outcomes.push(AccountBatchResultDto::rejected(
-                    row,
-                    ApiFailure::body_from_app(error, &catalog),
-                ));
-                continue;
-            }
-        };
-        // A decision is recorded only for a row that minted an account — see
-        // the single-account route's own comment for why `Existing` gets
-        // none: the account already names its own creator, and a decision
-        // entry for a row that created nothing would claim a creation that
-        // did not happen.
-        let (outcome, account) = match created {
-            AccountCreated::Created(account) => {
-                record_decision(
-                    &state,
-                    &principal,
-                    OperationKey::CreateAccount,
-                    account.id.inner().to_string(),
-                    serde_json::json!({"account": account.id.inner()}),
-                    "retire the account; an account carrying no facts is inert",
-                )
-                .await?;
-                ("created", account)
-            }
-            AccountCreated::Existing(account) => ("existing", account),
-        };
-        let is_retracted = retracted.contains(&account.id);
-        outcomes.push(AccountBatchResultDto::accepted(
-            row,
-            outcome,
-            account_dto(account, is_retracted),
-        ));
-    }
-    Ok(Json(outcomes))
+    let idempotency = idempotency_request(&headers, &request)?;
+    let inputs = request
+        .accounts
+        .into_iter()
+        .map(
+            |row| match account_detail_from_request(row, principal.token_id) {
+                Ok(account) => BatchAccountInput::Valid(account),
+                Err(error) => BatchAccountInput::Rejected(error.into_error()),
+            },
+        )
+        .collect();
+    let response = create_accounts_batch_scenario(
+        &state.services,
+        &principal,
+        inputs,
+        idempotency,
+        encode_account_batch,
+    )
+    .await?;
+    let (status, body) = match response {
+        IdempotentResponse::Executed(outcomes) => encode_account_batch(&outcomes)?,
+        IdempotentResponse::Replayed { status, body } => (status, body),
+    };
+    let status = StatusCode::from_u16(status).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::simple("store_unavailable", "stored receipt status is invalid"),
+        )
+    })?;
+    Ok(json_response(status, body))
+}
+
+fn account_detail_from_request(
+    request: CreateAccountRequest,
+    token_id: Uuid,
+) -> Result<AccountDetailView, ApiFailure> {
+    let (provider, provider_account_id) =
+        external_identity_pair(request.provider, request.provider_account_id)?;
+    let aliases = alias_views(request.aliases)?;
+    Ok(AccountDetailView {
+        id: AccountId::new_random(),
+        title: request.title,
+        institution: request.institution,
+        provider,
+        provider_account_id,
+        cash_class: request.cash_class.map(CashAssetClassDto::to_domain),
+        negative_balance_expectation: request
+            .negative_balance_expectation
+            .map(NegativeBalanceExpectationDto::to_domain),
+        aliases,
+        declared_by: Some(PrincipalId(token_id)),
+    })
 }
 
 /// Replace several accounts' alias sets, returning one outcome per row.
@@ -5460,6 +5520,7 @@ fn contour_version_dto(contour: &ContourView, created: bool) -> ContourVersionDt
         (status = 200, description = "Verdict for each operation", body = Vec<VerdictDto>),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
+        (status = 409, description = "The Idempotency-Key is already held by a different command (code `idempotency_key_reused`)", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError),
         (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError),
         (status = 422, description = "Request could not be read", body = ApiError)
@@ -5540,13 +5601,14 @@ pub async fn ingest_operations(
     }
 
     let domain: Vec<Intake> = accepted.iter().map(|(_, intake)| intake.clone()).collect();
+    let source_declared = declared.is_some();
     let outcomes = submit_intake(
         &state.services,
         &principal,
         declared.map(|(_, account)| account),
-        source,
-        import,
+        RowOrigin { source, import },
         &domain,
+        SubmissionRoute::new("POST /v1/ingest/operations", source_declared),
     )
     .await?;
     for ((row, _), outcome) in accepted.iter().zip(outcomes.iter()) {
@@ -6116,12 +6178,16 @@ pub async fn answer_import_questions(
     Ok(Json(outcomes))
 }
 
-/// Withdraw an answer whose standing rule has been retired.
+/// Withdraw an unruled answer, or an answer whose standing rule has been retired.
 ///
 /// This is the reversible pre-commit half of correcting a mistaken answer.
-/// It clears the question and every uncommitted row that answer settled, while
-/// leaving the retired rule and all committed journal facts unchanged. The
-/// caller then answers the reopened question through the ordinary answer route.
+/// When the answer minted no standing rule (`rule IS NULL`), it is withdrawn
+/// directly together with any sibling questions settled by the same receipt
+/// (`every_like_row_in_this_session`); address the question that owns that
+/// receipt. When the answer minted a standing rule, retire the rule first.
+/// The question(s), their receipt, and uncommitted observation answers are
+/// cleared while retired rules and committed journal facts stay unchanged, so
+/// the caller can answer the reopened question(s) again in the same session.
 #[utoipa::path(
     delete,
     path = "/v1/import-sessions/{session}/questions/{question}/answer",
@@ -6132,8 +6198,8 @@ pub async fn answer_import_questions(
     responses(
         (status = 200, description = "The reopened question", body = ImportQuestionDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
-        (status = 404, description = "No such question or minted classification rule", body = ApiError),
-        (status = 409, description = "The standing rule is still active", body = ApiError)
+        (status = 404, description = "No such open session, question, or minted classification rule", body = ApiError),
+        (status = 409, description = "The question is already open, was settled as a non-owner member of a grouped answer (withdraw the owning question instead), or its standing rule is still active", body = ApiError)
     ),
     security(("bearer" = []))
 )]
@@ -6271,6 +6337,18 @@ pub async fn assess_import_session(
 ///
 /// Refused, too, when the caller names a `revision` the session no longer
 /// answers to: what would be written is not what the caller read.
+///
+/// Refused before control reconciliation and before any write when an explicit
+/// `sent_to_own_account` or `received_from_own_account` answer would append a
+/// `CashTransfer` whose target account already holds a matching effective leg
+/// (`CashIn`/`CashOut`, or a matching-sign `OwnAccountMovement`) with the same
+/// currency and amount within 3 calendar days; the session stays open and the
+/// refusal names the conflicting `question_id` and
+/// `DELETE /v1/import-sessions/{session}/questions/{question}/answer` (or the
+/// owning question for a grouped answer, and retiring the standing rule first
+/// if one was minted) so the caller can withdraw and re-answer with
+/// `between_own_accounts` (`accept_control_mismatch` does not bypass this
+/// check).
 #[utoipa::path(
     post,
     path = "/v1/import-sessions/{session}/commit",
@@ -6280,7 +6358,7 @@ pub async fn assess_import_session(
         (status = 200, description = "The session, closed, and a verdict per row", body = ImportCommitDto),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 404, description = "No such open session", body = ApiError),
-        (status = 422, description = "Unanswered questions remain, or the revision no longer describes what would happen", body = ApiError)
+        (status = 422, description = "Unanswered questions remain, the revision no longer describes what would happen, control figures disagree without accept_control_mismatch, or an explicit sent_to_own_account/received_from_own_account answer duplicates a recorded cash leg on the target account (field: answers, pointer: /answers; names question_id and DELETE /v1/import-sessions/{session}/questions/{question}/answer to withdraw and re-answer with between_own_accounts)", body = ApiError)
     ),
     security(("bearer" = []))
 )]
@@ -6629,6 +6707,7 @@ fn session_contents_dto(
         (status = 200, description = "Verdict for each fact", body = Vec<VerdictDto>),
         (status = 403, description = "Insufficient permissions", body = ApiError),
         (status = 400, description = "Request body could not be read", body = ApiError),
+        (status = 409, description = "The Idempotency-Key is already held by a different command (code `idempotency_key_reused`)", body = ApiError),
         (status = 413, description = "Request body exceeds the limit", body = ApiError),
         (status = 415, description = "Body sent without Content-Type: application/json", body = ApiError),
         (status = 422, description = "Request could not be read, or a fact names an account the declaration does not", body = ApiError)
@@ -6696,8 +6775,16 @@ pub async fn ingest_journal_events(
 
     let domain: Vec<SubmittedJournalEvent> =
         accepted.iter().map(|(_, event)| event.clone()).collect();
-    let outcomes =
-        submit_journal_events(&state.services, &principal, source, import, &domain).await?;
+    let source_declared = declared.is_some();
+    let outcomes = submit_journal_events(
+        &state.services,
+        &principal,
+        source,
+        import,
+        &domain,
+        source_declared,
+    )
+    .await?;
     for ((row, _), verdict) in accepted.iter().zip(outcomes.iter()) {
         verdicts.push(VerdictDto::from_domain(*row, verdict));
     }
@@ -6811,6 +6898,7 @@ pub struct IngestCsvParams {
     responses(
         (status = 200, description = "Verdict for each row", body = Vec<VerdictDto>),
         (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 409, description = "The Idempotency-Key is already held by a different command (code `idempotency_key_reused`)", body = ApiError),
         (status = 422, description = "The label names an import it cannot mean", body = ApiError)
     ),
     security(("bearer" = []))
@@ -6868,6 +6956,7 @@ pub async fn ingest_csv(
         &principal,
         &ParserVersion(iaam_app::ingest::csv_source::PARSER_VERSION.to_owned()),
         &domain,
+        SubmissionRoute::new("POST /v1/ingest/csv", true),
     )
     .await?;
     for ((row, _, _), verdict) in accepted.iter().zip(outcomes.iter()) {
@@ -6946,6 +7035,72 @@ pub async fn flow_report(
     .collect();
     let dto = MoneyFlowReportDto::from_domain(&outcome, actions, &catalog)
         .map_err(iaam_app::error::AppError::from)?;
+    Ok(Json(dto))
+}
+
+/// Investment contribution report parameters.
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ContributionsParams {
+    /// Scope identifier.
+    pub contour: Uuid,
+    /// Scope composition version. By default — the latest.
+    #[serde(default)]
+    pub contour_version: Option<u32>,
+    /// Inclusive start, ISO-8601. By default the first day of the current year.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Inclusive end, ISO-8601. By default today.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Which held rows, beside the journal, these figures are folded over.
+    ///
+    /// Absent — the journal alone, which is the default and stays it. `all` —
+    /// the journal, plus every import session of the owner's that is still
+    /// open. Otherwise a comma-separated list of import session identifiers,
+    /// each taken from a response that handed it out.
+    #[serde(default)]
+    pub held: Option<String>,
+}
+
+/// Investment contributions and withdrawals per month and per broker.
+#[utoipa::path(
+    get,
+    path = "/v1/reports/contributions",
+    params(ContributionsParams),
+    responses(
+        (status = 200, description = "Contributions and withdrawals per month and per broker", body = ContributionsReportDto),
+        (status = 404, description = "Scope or import session not found", body = ApiError),
+        (status = 422, description = "Invalid interval, or an unreadable held-row scope", body = ApiError),
+        (status = 500, description = "Contribution report could not be built", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn contributions_report(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    Extension(catalog): Extension<Arc<ActionCatalog>>,
+    ApiQuery(params): ApiQuery<ContributionsParams>,
+) -> Result<Json<ContributionsReportDto>, ApiFailure> {
+    let query = ContributionQuery {
+        contour: ContourId(params.contour),
+        contour_version: params.contour_version.map(ContourVersion),
+        from: params
+            .from
+            .as_deref()
+            .map(|value| parse_query_date("from", value))
+            .transpose()?,
+        to: params
+            .to
+            .as_deref()
+            .map(|value| parse_query_date("to", value))
+            .transpose()?,
+        held: parse_held_scope(params.held.as_deref())?,
+    };
+    let outcome = contributions(&state.services, &principal, &query).await?;
+    let dto = ContributionsReportDto::from_domain(&outcome, &catalog)
+        .map_err(iaam_app::error::AppError::Contribution)?;
     Ok(Json(dto))
 }
 
@@ -7460,6 +7615,19 @@ macro_rules! journal_params {
             /// including legs in other currencies.
             #[serde(default)]
             pub currency: Option<String>,
+            /// Only events whose recorded source is exactly this identifier, the
+            /// same value published as `source` on a row. Distinct from
+            /// `source_account` + `source_channel`, which derive a declared
+            /// source; when both a direct `source` and a declaration are supplied,
+            /// both conditions apply and a mismatch selects nothing.
+            #[serde(default)]
+            pub source: Option<Uuid>,
+            /// Only events whose recorded reader (parser version) is exactly this
+            /// value, the same value published as `reader` on a row — for example
+            /// `tinkoff-xlsx/1`, `finam-xls/2`, `profile/<id>/<version>`,
+            /// `ingest/manual/1` or `correction/1`.
+            #[serde(default)]
+            pub reader: Option<String>,
             /// Account of the source the caller declared when it submitted. Supplied
             /// together with `source_channel`; the pair is how a caller asks what one
             /// import put in.
@@ -7565,7 +7733,8 @@ journal_params!(
     #[serde(deny_unknown_fields)]
     #[into_params(parameter_in = Query)]
     ; JournalAggregateParams {
-        /// Comma-separated closed vocabulary: account, currency, kind, month.
+        /// Comma-separated closed vocabulary: account, currency, kind, month,
+        /// source, reader.
         #[serde(default)]
         #[param(value_type = Option<String>, example = "account,currency")]
         pub group_by: Option<String>,
@@ -7684,6 +7853,8 @@ pub async fn list_journal_events(
             kinds: kinds.unwrap_or_default(),
             currencies,
             source,
+            source_id: params.source.map(SourceId),
+            reader: params.reader,
             import: params.import.map(ImportId).or(declared_import),
             import_session: params.import_session.map(ImportSessionId),
             settled_by_rule: params.settled_by_rule.map(ClassificationRuleId),
@@ -7712,7 +7883,8 @@ pub async fn list_journal_events(
 ///
 /// Filters select events first. The fold then runs over every cash-bearing leg
 /// of those events, and `group_by=account` or `currency` uses each leg's own
-/// account or currency, not the event's filing account. This is the same
+/// account or currency, not the event's filing account. `group_by=source` and
+/// `group_by=reader` use the event's provenance. This is the same
 /// event-then-leg basis used by the reports.
 ///
 /// The answer is movement over the filtered window, not a balance. It does not
@@ -7776,6 +7948,8 @@ pub async fn aggregate_journal_route(
             kinds: kinds.unwrap_or_default(),
             currencies,
             source,
+            source_id: params.source.map(SourceId),
+            reader: params.reader,
             import: params.import.map(ImportId).or(declared_import),
             import_session: params.import_session.map(ImportSessionId),
             settled_by_rule: params.settled_by_rule.map(ClassificationRuleId),
@@ -7801,7 +7975,7 @@ fn parse_aggregate_group_by(
     if value.is_empty() {
         return Err(invalid_field(
             "group_by",
-            "a comma-separated list of account, currency, kind, or month",
+            "a comma-separated list of account, currency, kind, month, source, or reader",
             value.to_owned(),
         ));
     }
@@ -7812,9 +7986,11 @@ fn parse_aggregate_group_by(
             "currency" => Ok(JournalAggregateGroupBy::Currency),
             "kind" => Ok(JournalAggregateGroupBy::Kind),
             "month" => Ok(JournalAggregateGroupBy::Month),
+            "source" => Ok(JournalAggregateGroupBy::Source),
+            "reader" => Ok(JournalAggregateGroupBy::Reader),
             _ => Err(invalid_field(
                 "group_by",
-                "a comma-separated list of account, currency, kind, or month",
+                "a comma-separated list of account, currency, kind, month, source, or reader",
                 value.to_owned(),
             )),
         })
@@ -7903,6 +8079,10 @@ impl crate::extract::QueryRequirements for IngestCsvParams {
 
 impl crate::extract::QueryRequirements for MoneyFlowParams {
     const REQUIRED: &'static [&'static str] = &["contour", "from", "to"];
+}
+
+impl crate::extract::QueryRequirements for ContributionsParams {
+    const REQUIRED: &'static [&'static str] = &["contour"];
 }
 
 impl crate::extract::QueryRequirements for ReportSeriesParams {

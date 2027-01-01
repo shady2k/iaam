@@ -1,5 +1,7 @@
 //! Reference data: accounts, instruments, and environment versions.
 
+use std::collections::BTreeMap;
+
 use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
 use iaam_core::custody::CustodyOrigin;
 use iaam_core::ids::{AccountId, CustodyId, InstrumentId, OwnerId, PrincipalId, SourceId};
@@ -501,12 +503,24 @@ impl SqliteStore {
         &mut self,
         account: &AccountDetailRecord,
     ) -> Result<AccountCreation, StoreError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_immediate_transaction(|error| error, |store| store.create_account_within(account))
+    }
+
+    /// Create an account inside the caller's transaction, upserting by external
+    /// identity.
+    ///
+    /// Runs only inside `with_immediate_transaction`, so the account, its
+    /// aliases, its `decision_history` entry and any request receipt commit or
+    /// roll back together (ADR 0042 point 1).
+    pub fn create_account_within(
+        &mut self,
+        account: &AccountDetailRecord,
+    ) -> Result<AccountCreation, StoreError> {
+        self.require_transaction("create_account_within")?;
 
         if let Some(identity) = &account.identity {
-            let existing: Option<String> = transaction
+            let existing: Option<String> = self
+                .conn
                 .query_row(
                     "SELECT id FROM accounts
                      WHERE owner = ?1 AND provider = ?2 AND provider_account_id = ?3",
@@ -520,13 +534,12 @@ impl SqliteStore {
                 .optional()?;
             if let Some(id) = existing {
                 let id = AccountId(parse_uuid(&id, "account")?);
-                let stored = read_account_detail(&transaction, account.owner, id)?;
-                transaction.commit()?;
+                let stored = read_account_detail(&self.conn, account.owner, id)?;
                 return Ok(AccountCreation::Existing(stored));
             }
         }
 
-        transaction.execute(
+        self.conn.execute(
             "INSERT INTO accounts
                  (id, owner, title, institution, created_at,
                   provider, provider_account_id, cash_class,
@@ -553,7 +566,7 @@ impl SqliteStore {
             ],
         )?;
         for alias in &account.aliases {
-            transaction.execute(
+            self.conn.execute(
                 "INSERT INTO account_aliases (owner, account, value, valid_from, valid_to)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
@@ -565,8 +578,9 @@ impl SqliteStore {
                 ],
             )?;
         }
-        let stored = read_account_detail(&transaction, account.owner, account.id)?;
-        transaction.commit()?;
+        let stored = read_account_detail(&self.conn, account.owner, account.id)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::write_completed();
         Ok(AccountCreation::Created(stored))
     }
 
@@ -905,6 +919,31 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Refresh the obligation currency of an existing instrument.
+    ///
+    /// The liability currency is the exchange's `FACEUNIT`, which can differ
+    /// from the settlement and quotation currencies the catalogue was
+    /// registered with: a substituted USD bond trades and settles in roubles
+    /// on TQCB while its face remains USD. Only the denomination column is
+    /// changed — settlement, quotation, title and aliases stay what they are.
+    ///
+    /// Requires the caller's transaction (ADR 0042 point 1): issue terms and
+    /// the denomination currency derived from them are committed together or
+    /// not at all. Called with no transaction open it refuses, naming itself
+    /// (`StoreError::NoTransaction`).
+    pub fn update_instrument_denomination_currency_within(
+        &self,
+        id: InstrumentId,
+        currency: CurrencyCode,
+    ) -> Result<(), StoreError> {
+        self.require_transaction("update_instrument_denomination_currency_within")?;
+        self.conn.execute(
+            "UPDATE instruments SET denomination_currency = ?2 WHERE id = ?1",
+            params![id.inner().to_string(), currency.code()],
+        )?;
+        Ok(())
+    }
+
     /// Broker-namespaced handles currently reporting a block, sorted by handle.
     pub fn blocked_instrument_handles(&self, id: InstrumentId) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(
@@ -949,6 +988,36 @@ impl SqliteStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Resolve a unique instrument recorded under a broker descriptor handle in
+    /// `instrument_broker_blocks` (for example `tinkoff:uid:<uuid>`).
+    ///
+    /// Returns `Ok(None)` when absent or ambiguous (more than one instrument).
+    pub fn find_instrument_by_broker_handle(
+        &self,
+        handle: &str,
+    ) -> Result<Option<InstrumentId>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT instrument FROM instrument_broker_blocks WHERE handle = ?1")
+            .map_err(StoreError::from)?;
+        let rows = stmt
+            .query_map([handle], |row| row.get::<_, String>(0))
+            .map_err(StoreError::from)?;
+        let mut found = None;
+        for row in rows {
+            let raw = row.map_err(StoreError::from)?;
+            if found.is_some() {
+                return Ok(None);
+            }
+            let id = uuid::Uuid::parse_str(&raw).map_err(|_| StoreError::NotFound {
+                what: "instrument",
+                id: raw,
+            })?;
+            found = Some(InstrumentId(id));
+        }
+        Ok(found)
     }
 
     /// Creating or updating a custody place.
@@ -1479,6 +1548,38 @@ impl SqliteStore {
         Ok(read)
     }
 
+    /// Every broker account binding the owner holds, keyed by account.
+    ///
+    /// One query for the whole owner: reports that attribute accounts to
+    /// brokers need the complete map and must not ask once per account and
+    /// broker. Where an account is bound at more than one broker, the first
+    /// broker in code order is kept; the report attributes an account to one
+    /// broker only.
+    pub fn broker_account_bindings(
+        &self,
+        owner: OwnerId,
+    ) -> Result<BTreeMap<AccountId, BrokerCode>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT account, broker FROM broker_account_bindings
+             WHERE owner = ?1
+             ORDER BY account, broker",
+        )?;
+        let rows = statement.query_map([owner.inner().to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut bindings = BTreeMap::new();
+        for row in rows {
+            let (account, broker) = row?;
+            let account = AccountId(parse_uuid(&account, "account")?);
+            let broker = BrokerCode::parse(&broker).ok_or_else(|| StoreError::NotFound {
+                what: "broker",
+                id: broker,
+            })?;
+            bindings.entry(account).or_insert(broker);
+        }
+        Ok(bindings)
+    }
+
     /// The broker's own account number one of the owner's accounts is bound
     /// to, or `None` while he has bound none (`iaam-xzz5.3.2`).
     ///
@@ -1794,12 +1895,30 @@ impl SqliteStore {
         owner: OwnerId,
     ) -> Result<AccountRetirementsRecord, StoreError> {
         let transaction = self.conn.transaction()?;
-        let head: u32 = transaction.query_row(
+        let record = list_account_retirements_on(&transaction, owner)?;
+        transaction.commit()?;
+        Ok(record)
+    }
+
+    /// Reads the owner's account retirements inside a caller-owned transaction.
+    pub fn list_account_retirements_in_transaction(
+        &self,
+        owner: OwnerId,
+    ) -> Result<AccountRetirementsRecord, StoreError> {
+        list_account_retirements_on(&self.conn, owner)
+    }
+}
+
+fn list_account_retirements_on(
+    conn: &rusqlite::Connection,
+    owner: OwnerId,
+) -> Result<AccountRetirementsRecord, StoreError> {
+        let head: u32 = conn.query_row(
             "SELECT COALESCE(MAX(revision), 0) FROM account_retirements WHERE owner = ?1",
             params![owner.inner().to_string()],
             |row| row.get(0),
         )?;
-        let mut statement = transaction.prepare(
+        let mut statement = conn.prepare(
             "SELECT current.account, current.effective_on
              FROM account_retirements AS current
              WHERE current.owner = ?1
@@ -1826,13 +1945,13 @@ impl SqliteStore {
                 })?,
             });
         }
-        drop(statement);
-        transaction.commit()?;
         Ok(AccountRetirementsRecord {
             revision: RetirementRevision(head),
             statements,
         })
-    }
+}
+
+impl SqliteStore {
 
     /// Record, or replace, the owner's statement about one account's transfer
     /// partners.
@@ -2124,7 +2243,7 @@ fn parse_principal(value: Option<&str>) -> Result<Option<PrincipalId>, StoreErro
 
 /// One account with its identity, class and aliases, read inside a transaction.
 fn read_account_detail(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &rusqlite::Connection,
     owner: OwnerId,
     id: AccountId,
 ) -> Result<AccountDetailRecord, StoreError> {
@@ -2319,4 +2438,73 @@ fn decode_instrument(
         metadata: metadata.as_deref().map(serde_json::from_str).transpose()?,
         blocked_tca_flag,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_instrument_by_broker_handle_handles_ambiguity_and_malformed_uuid() {
+        let store = SqliteStore::open_in_memory().expect("in-memory store");
+        let first = InstrumentId::new_random();
+        let second = InstrumentId::new_random();
+        for (id, symbol) in [(first, "SYM1"), (second, "SYM2")] {
+            store
+                .upsert_instrument(&InstrumentRecord {
+                    id,
+                    kind: Some(InstrumentKind::Bond),
+                    symbol: symbol.to_owned(),
+                    title: symbol.to_owned(),
+                    currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                    lineage: None,
+                    metadata: None,
+                    blocked_tca_flag: false,
+                })
+                .expect("upsert instrument");
+        }
+        assert_eq!(
+            store
+                .find_instrument_by_broker_handle("tinkoff:uid:missing")
+                .expect("lookup"),
+            None
+        );
+        store
+            .update_blocked_tca_flag(first, "tinkoff:uid:shared", false)
+            .expect("first handle");
+        assert_eq!(
+            store
+                .find_instrument_by_broker_handle("tinkoff:uid:shared")
+                .expect("lookup"),
+            Some(first)
+        );
+        store
+            .update_blocked_tca_flag(second, "tinkoff:uid:shared", false)
+            .expect("second handle");
+        assert_eq!(
+            store
+                .find_instrument_by_broker_handle("tinkoff:uid:shared")
+                .expect("lookup ambiguous"),
+            None
+        );
+
+        store
+            .conn
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO instrument_broker_blocks (instrument, handle, blocked_tca_flag)
+                 VALUES ('not-a-uuid', 'tinkoff:uid:corrupt', 0);",
+            )
+            .expect("insert corrupt handle");
+        let err = store
+            .find_instrument_by_broker_handle("tinkoff:uid:corrupt")
+            .expect_err("malformed uuid must fail");
+        assert!(matches!(
+            err,
+            StoreError::NotFound {
+                what: "instrument",
+                ..
+            }
+        ));
+    }
 }

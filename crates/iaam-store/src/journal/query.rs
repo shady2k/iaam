@@ -59,7 +59,13 @@ pub struct JournalQuery {
     /// Only facts with at least one leg whose money has one of these currencies.
     /// The whole event remains selected, including legs in other currencies.
     pub currencies: Vec<CurrencyCode>,
+    /// Only facts whose recorded source is exactly this identity.
     pub source: Option<SourceId>,
+    /// Only facts whose source was derived from a caller's declaration. Applied
+    /// beside [`Self::source`], so when both are supplied both must match.
+    pub declared_source: Option<SourceId>,
+    /// Only facts whose reader (`parser_version`) is exactly this string.
+    pub reader: Option<String>,
     /// Only facts committed out of this import session.
     pub import_session: Option<ImportSessionId>,
     /// Only facts carrying this declared import. Unlike `import_session`, the
@@ -353,6 +359,20 @@ pub fn journal_sql(
             &mut sql,
             " AND source = ?",
             Box::new(source.inner().to_string()),
+        );
+    }
+    if let Some(source) = query.declared_source {
+        bind(
+            &mut sql,
+            " AND source = ?",
+            Box::new(source.inner().to_string()),
+        );
+    }
+    if let Some(reader) = query.reader.as_ref() {
+        bind(
+            &mut sql,
+            " AND parser_version = ?",
+            Box::new(reader.clone()),
         );
     }
     if let Some(import) = query.import {

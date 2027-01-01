@@ -16,5 +16,6 @@ pub mod assets;
 pub mod balances;
 pub mod broker_snapshot;
 pub mod confidence;
+pub mod contributions;
 pub mod journal;
 pub mod population;

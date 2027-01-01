@@ -9,6 +9,7 @@ mod connect;
 mod finam_diagnostic;
 mod instance;
 mod provision;
+mod repair_redemptions;
 mod tinvest_diagnostic;
 mod token;
 
@@ -106,6 +107,9 @@ enum BrokerCommand {
     /// Answer the open T-Invest refusals and cash differences from a read-only
     /// database copy, printing only allowlisted codes and magnitudes.
     DiagnoseTinvest(tinvest_diagnostic::Args),
+    /// One-shot repair of historical redemption events missing `cash_posted`.
+    /// Runs in read-only dry-run mode unless `--apply` is passed.
+    RepairRedemptions(repair_redemptions::Args),
     /// Connect a broker with one command: key, hidden token, one checking
     /// call, stored credential, and the instance's broker requests on.
     Connect {
@@ -292,6 +296,13 @@ where
         } => {
             let report = tinvest_diagnostic::run(args, &get).await?;
             println!("{report}");
+            Ok(())
+        }
+        Command::Broker {
+            command: BrokerCommand::RepairRedemptions(args),
+        } => {
+            let report = repair_redemptions::run(args, &get).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Command::Serve => serve(Config::from_lookup(&get)?).await,

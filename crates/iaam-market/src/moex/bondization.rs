@@ -103,13 +103,32 @@ fn knowledge<T>(value: Option<T>) -> Knowledge<T> {
     value.map_or(Knowledge::Unknown, Knowledge::Known)
 }
 
-/// Parse one `/bondization` response page.
+/// Value of MOEX `FACEVALUE_TYPE` that confirms an inflation-indexed principal.
+pub const INDEXED_FACE_VALUE_TYPE: &str = "Индексированный";
+
+/// Parse one `/bondization` response page for a non-indexed issue.
 ///
 /// The caller assigns `observed_at`: trusting the source clock for the knowledge axis
 /// would make it forgeable by the response.
 pub fn parse_bondization_page(
     body: &[u8],
+    observed_at: ObservedAt,
+) -> Result<BondizationPage, MarketError> {
+    parse_bondization_page_with_indexing(body, observed_at, false)
+}
+
+/// Parse one `/bondization` response page, optionally normalising principal
+/// repayment shares for a confirmed inflation-indexed issue.
+///
+/// Normalisation runs only when the caller confirmed indexed principal from
+/// issue terms (`FACEVALUE_TYPE = 'Индексированный'`) AND the source row's
+/// amounts and `valueprc` are internally consistent (`value * 100 / initialfacevalue`
+/// matches `valueprc` within rounding). Contradictory or unconfirmed rows keep
+/// their raw `valueprc` so structural completeness catches them.
+pub fn parse_bondization_page_with_indexing(
+    body: &[u8],
     _observed_at: ObservedAt,
+    indexed_principal: bool,
 ) -> Result<BondizationPage, MarketError> {
     let root: Value =
         serde_json::from_slice(body).map_err(|error| MarketError::Malformed(error.to_string()))?;
@@ -149,11 +168,65 @@ pub fn parse_bondization_page(
     let (amort_rows, amort_columns) = block(&root, "amortizations")?;
     let mut principal_repayments = Vec::with_capacity(amort_rows.len());
     for row in amort_rows {
+        let raw_share = decimal_of(&amort_columns, row, "valueprc")?
+            .ok_or_else(|| MarketError::Malformed("principal return without a share".to_owned()))?;
+        let face_value = decimal_of(&amort_columns, row, "facevalue")?;
+        let initial_face_value = decimal_of(&amort_columns, row, "initialfacevalue")?;
+        let amount = decimal_of(&amort_columns, row, "value")?;
+        // For confirmed inflation-linked bonds (e.g. OFZ-IN with
+        // `FACEVALUE_TYPE = 'Индексированный'`), MOEX reports `valueprc` as a
+        // percentage of `initialfacevalue` while `facevalue` has grown above it
+        // (e.g. facevalue=1784.9, initialfacevalue=1000, valueprc=178.49).
+        // Normalise the return share against the current indexed face value only
+        // when indexing is confirmed AND `value` (when present) agrees with
+        // `valueprc` relative to `initialfacevalue`, so contradictory or
+        // ordinary rows cannot bypass the 100% completeness invariant.
+        let share_percent = if indexed_principal {
+            match (face_value, initial_face_value) {
+                (Some(current), Some(initial))
+                    if current.inner() > initial.inner() && initial.is_positive() =>
+                {
+                    if let Some(value) = amount {
+                        let expected_raw_share = value
+                            .checked_mul(Dec::new(Decimal::ONE_HUNDRED))
+                            .and_then(|num| num.checked_div(initial))
+                            .map_err(|error| {
+                                MarketError::Malformed(format!(
+                                    "indexed principal return share overflow: {error}"
+                                ))
+                            })?;
+                        let diff = (expected_raw_share.inner() - raw_share.inner()).abs();
+                        if diff <= Decimal::new(1, 2) {
+                            value
+                                .checked_mul(Dec::new(Decimal::ONE_HUNDRED))
+                                .and_then(|num| num.checked_div(current))
+                                .map_err(|error| {
+                                    MarketError::Malformed(format!(
+                                        "indexed principal return share overflow: {error}"
+                                    ))
+                                })?
+                        } else {
+                            raw_share
+                        }
+                    } else {
+                        raw_share
+                            .checked_mul(initial)
+                            .and_then(|num| num.checked_div(current))
+                            .map_err(|error| {
+                                MarketError::Malformed(format!(
+                                    "indexed principal return share overflow: {error}"
+                                ))
+                            })?
+                    }
+                }
+                _ => raw_share,
+            }
+        } else {
+            raw_share
+        };
         principal_repayments.push(PrincipalRepayment {
             repayment_date: required_date(&amort_columns, row, "amortdate")?,
-            share_percent: decimal_of(&amort_columns, row, "valueprc")?.ok_or_else(|| {
-                MarketError::Malformed("principal return without a share".to_owned())
-            })?,
+            share_percent,
             source_kind: text_of(&amort_columns, row, "data_source").ok_or_else(|| {
                 MarketError::Malformed("principal return without a kind".to_owned())
             })?,
@@ -377,5 +450,109 @@ mod tests {
         assert_eq!(page.principal_repayments.len(), 1);
         assert_eq!(page.offer_windows.len(), 8);
         assert_eq!(page.total_rows, 49);
+    }
+
+    #[test]
+    fn indexed_bond_maturity_share_is_normalised_against_indexed_face_value() {
+        const INDEXED_BONDIZATION: &str = r#"{
+          "amortizations": {
+            "columns": ["amortdate", "facevalue", "initialfacevalue", "valueprc", "value", "data_source"],
+            "data": [["2028-02-02", 1784.9, 1000, 178.49, 1784.9, "maturity"]]
+          },
+          "coupons": {
+            "columns": ["coupondate", "startdate", "value", "valueprc", "faceunit"],
+            "data": [
+              ["2027-02-03", "2026-08-05", 22.13, 2.5, "RUB"],
+              ["2028-02-02", "2027-02-03", 22.13, 2.5, "RUB"]
+            ]
+          },
+          "offers": {"columns": ["offerdate", "offertype"], "data": []}
+        }"#;
+        let page = parse_bondization_page_with_indexing(
+            INDEXED_BONDIZATION.as_bytes(),
+            ObservedAt(datetime!(2026-08-27 12:00:00 UTC)),
+            true,
+        )
+        .expect("indexed bondization must parse");
+        assert_eq!(
+            page.principal_repayments[0].share_percent,
+            Dec::new(Decimal::from(100))
+        );
+        assert_eq!(
+            crate::schedule::completeness::validate_moex_profile(
+                &page.coupon_periods,
+                &page.principal_repayments,
+            ),
+            crate::schedule::completeness::Completeness::Validated
+        );
+
+        // Without confirmed indexing from issue terms, raw share is preserved.
+        let unconfirmed = parsed(INDEXED_BONDIZATION.as_bytes());
+        assert_eq!(
+            unconfirmed.principal_repayments[0].share_percent,
+            Dec::new(Decimal::new(17849, 2))
+        );
+    }
+
+    #[test]
+    fn contradictory_indexed_amounts_and_share_are_not_normalised() {
+        const CONTRADICTORY: &str = r#"{
+          "amortizations": {
+            "columns": ["amortdate", "facevalue", "initialfacevalue", "valueprc", "value", "data_source"],
+            "data": [["2028-02-02", 1200, 1000, 75, 1200, "maturity"]]
+          },
+          "coupons": {
+            "columns": ["coupondate", "startdate", "value", "valueprc", "faceunit"],
+            "data": [["2028-02-02", "2027-08-02", 35, 7.0, "RUB"]]
+          },
+          "offers": {"columns": ["offerdate", "offertype"], "data": []}
+        }"#;
+        for indexed in [false, true] {
+            let page = parse_bondization_page_with_indexing(
+                CONTRADICTORY.as_bytes(),
+                ObservedAt(datetime!(2026-08-27 12:00:00 UTC)),
+                indexed,
+            )
+            .expect("contradictory bondization parses before completeness check");
+            assert_eq!(
+                page.principal_repayments[0].share_percent,
+                Dec::new(Decimal::from(75)),
+                "contradictory share must not be overwritten (indexed={indexed})"
+            );
+            assert!(matches!(
+                crate::schedule::completeness::validate_moex_profile(
+                    &page.coupon_periods,
+                    &page.principal_repayments,
+                ),
+                crate::schedule::completeness::Completeness::Incomplete { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn non_indexed_bond_with_incomplete_share_remains_incomplete() {
+        const BROKEN_ORDINARY: &str = r#"{
+          "amortizations": {
+            "columns": ["amortdate", "facevalue", "initialfacevalue", "valueprc", "value", "data_source"],
+            "data": [["2028-02-02", 1000, 1000, 75, 750, "maturity"]]
+          },
+          "coupons": {
+            "columns": ["coupondate", "startdate", "value", "valueprc", "faceunit"],
+            "data": [["2028-02-02", "2027-08-02", 35, 7.0, "RUB"]]
+          },
+          "offers": {"columns": ["offerdate", "offertype"], "data": []}
+        }"#;
+        let page = parsed(BROKEN_ORDINARY.as_bytes());
+        assert_eq!(
+            page.principal_repayments[0].share_percent,
+            Dec::new(Decimal::from(75))
+        );
+        assert!(matches!(
+            crate::schedule::completeness::validate_moex_profile(
+                &page.coupon_periods,
+                &page.principal_repayments,
+            ),
+            crate::schedule::completeness::Completeness::Incomplete { .. }
+        ));
     }
 }

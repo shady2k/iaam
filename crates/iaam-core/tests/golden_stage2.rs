@@ -205,6 +205,7 @@ fn report(
         contour,
         rules: &rules,
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &std::collections::BTreeMap::new(),
     };
     let projection = match project(events, &context) {
         Ok(projection) => projection,
@@ -272,6 +273,7 @@ fn golden_report_rows_keep_rejections_and_manual_totals() {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         },
     ) {
         Ok(projection) => projection,
@@ -635,6 +637,7 @@ fn golden_full_recompute_after_import_uses_corrected_history() {
                 contour: &contour,
                 rules: &rules,
                 lot_rule: LotRuleVersion(1),
+                instrument_kinds: &std::collections::BTreeMap::new(),
             },
         ) {
             Ok(projection) => projection,
@@ -726,6 +729,7 @@ fn golden_policy_change_recomputes_imported_history() {
                 contour: &contour,
                 rules: &rules,
                 lot_rule: LotRuleVersion(1),
+                instrument_kinds: &std::collections::BTreeMap::new(),
             },
         ) {
             Ok(projection) => projection,

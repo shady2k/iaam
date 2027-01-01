@@ -71,8 +71,8 @@ use iaam_app::scenarios::import_session::{PrintedRow, RowShape};
 use iaam_app::scenarios::import_session::{RowGroup, SharedMovement, SharedRow};
 use iaam_app::scenarios::reports::{
     AccountBalanceRow, AssetSnapshot, BalancesReport, CashFigure, Caveat, CaveatSubject,
-    HeldContribution, HeldRows, HeldSession, MoneyFlowOutcome, PopulationAccount, ReportConfidence,
-    ReportPopulation, ReturnsOutcome,
+    ContributionsOutcome, HeldContribution, HeldRows, HeldSession, MoneyFlowOutcome,
+    PopulationAccount, ReportConfidence, ReportPopulation, ReturnsOutcome,
 };
 use iaam_app::scenarios::source_profile::{DocumentImport, DocumentRow};
 use iaam_app::scenarios::transfer_pairing::{CashLeg, ConfirmedPairing, LegOrigin, Proposals};
@@ -86,7 +86,7 @@ use iaam_core::event::offer::{OfferExerciseAction, OfferSubmissionId, OfferWindo
 use iaam_core::event::source_row::{RefusedRow, RowName};
 use iaam_core::ids::{AccountId, CustodyId, EventId, InstrumentId};
 use iaam_core::instrument::AliasNamespace;
-use iaam_core::money::{CurrencyCode, Money, PerUnitAmount, PostedMinor, Quantity};
+use iaam_core::money::{CurrencyCode, Money, MoneyError, PerUnitAmount, PostedMinor, Quantity};
 use iaam_core::numeric::decimal::Dec;
 use iaam_core::projection::money_flow::MoneyFlowError;
 use iaam_core::reconciliation::check::{
@@ -94,13 +94,14 @@ use iaam_core::reconciliation::check::{
 };
 use iaam_core::reconciliation::claim::{BalancePoint, ControlClaim};
 use iaam_core::reconciliation::{ClaimCheck, Dimension, ReconciliationStatus, Taint};
+use iaam_core::report::contributions::{CONTRIBUTION_DEFINITION, ContributionFigures};
 use iaam_core::returns::zero_reinvestment::{
     BondScenarioResult, IrrLabel, LifetimeCohortMetric, ProspectiveMetric, ZeroReinvestmentMetrics,
 };
 use iaam_core::returns::{
     AmountQualification, BondPositionAttributes, Computed, DataQuality, EvaluatedPosition,
     ExecutabilityShares, LiquidationEstimate, MaterialIssue, NotComputable, PositionCoverage,
-    ReturnsReport, UncoveredPosition,
+    PrincipalUnknownReason, ReturnsReport, UncoveredPosition,
 };
 use iaam_core::rules::{ExpectedPosting, PostingKind};
 use iaam_core::valuation::{
@@ -1938,6 +1939,16 @@ fn describe(reason: &NotComputable) -> String {
             instrument.inner(),
             account.inner()
         ),
+        NotComputable::AccruedInterestUnknown {
+            account,
+            currency,
+            instrument,
+        } => format!(
+            "accrued interest for bond {} in account {} ({}) is unknown",
+            instrument.inner(),
+            account.inner(),
+            currency.code()
+        ),
         NotComputable::MissingPrice { instrument } => {
             format!("no price for instrument {}", instrument.inner())
         }
@@ -2002,9 +2013,15 @@ fn describe(reason: &NotComputable) -> String {
         NotComputable::ExitNotExecutable => {
             "no executable exit for realising accrued interest".to_owned()
         }
-        NotComputable::PrincipalUnknown => {
-            "face value for converting the quotation is unknown".into()
-        }
+        NotComputable::PrincipalUnknown { cause } => match cause {
+            PrincipalUnknownReason::InitialFaceValue => "initial face value is unknown".into(),
+            PrincipalUnknownReason::IndexedFaceValueToMaturity => {
+                "future indexed face value to maturity is unknown".into()
+            }
+            PrincipalUnknownReason::QuotationConversion => {
+                "face value for converting the quotation is unknown".into()
+            }
+        },
         NotComputable::NonPositiveDuration {
             coordinate,
             terminal_date,
@@ -2024,6 +2041,11 @@ fn describe(reason: &NotComputable) -> String {
                 "currencies do not match: {} and {}",
                 expected.code(),
                 actual.code()
+            )
+        }
+        NotComputable::CurrencyFormulaUnknown { instrument } => {
+            format!(
+                "bond {instrument:?} payment currencies do not share a single obligation currency"
             )
         }
         NotComputable::ExpenseUnknown => "expense is unknown".into(),
@@ -2910,6 +2932,15 @@ fn issue(value: &MaterialIssue) -> String {
             account: *account,
             instrument: *instrument,
         }),
+        MaterialIssue::CashNotProjected {
+            account,
+            currency,
+            instrument,
+        } => describe(&NotComputable::AccruedInterestUnknown {
+            account: *account,
+            currency: *currency,
+            instrument: *instrument,
+        }),
         MaterialIssue::RestoredWithoutBasis { account } => format!(
             "account {} was reconstructed without a documented value",
             account.inner()
@@ -3120,7 +3151,7 @@ impl UndecomposedOutflowShareDto {
 pub struct CaveatDto {
     /// What sort of gap this is — `account_in_no_scope`,
     /// `account_in_another_scope`, `account_ruled_outside`, `running_cash_sum`,
-    /// `period_reports_refused`, `undecomposed_movements`,
+    /// `cash_not_projected`, `period_reports_refused`, `undecomposed_movements`,
     /// `unexplained_cash_change`, `unpriced_position`, `holding_not_valued`,
     /// `position_facts_missing`, `securities_value_asserted`,
     /// `retired_account_not_empty`, `terminal_value_not_computed`,
@@ -3636,6 +3667,9 @@ pub struct MoneyFlowReportDto {
     pub currencies: Vec<MoneyFlowCurrencyDto>,
     /// Accounts whose own cash change the six quantities do not explain.
     pub unexplained: Vec<AccountResidualDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// What this report leaves outstanding. Always present: an empty array says
     /// the report was examined and found nothing, while an absent key would be
     /// indistinguishable from a bug to the agent reading it.
@@ -3918,6 +3952,11 @@ impl MoneyFlowReportDto {
             category_rule_versions: report.category_rule_versions.clone(),
             currencies,
             unexplained,
+            unprojected_cash: report
+                .flow
+                .unprojected_cash()
+                .map(UnprojectedCashDto::from_domain)
+                .collect(),
             actions,
             population: PopulationDto::from_domain(population),
             held_rows: HeldRowsDto::from_domain(&outcome.held_rows),
@@ -3930,6 +3969,292 @@ impl MoneyFlowReportDto {
                     retired: category.retired,
                 })
                 .collect(),
+        })
+    }
+}
+
+/// Gross, withdrawn and derived net contribution figures, per currency.
+///
+/// Currencies are never converted or summed together: one row per currency
+/// that appears in either column. Net is derived by the core, never stored.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ContributionCurrencyFiguresDto {
+    pub currency: CurrencyDto,
+    pub gross: String,
+    pub withdrawn: String,
+    pub net: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ContributionFiguresDto {
+    pub currencies: Vec<ContributionCurrencyFiguresDto>,
+}
+
+impl ContributionFiguresDto {
+    fn from_domain(figures: &ContributionFigures) -> Result<Self, MoneyError> {
+        let currencies = figures
+            .currency_figures()?
+            .into_iter()
+            .map(|row| ContributionCurrencyFiguresDto {
+                currency: CurrencyDto::from_domain(row.currency),
+                gross: row.gross.to_calc_dec().inner().to_string(),
+                withdrawn: row.withdrawn.to_calc_dec().inner().to_string(),
+                net: row.net.to_calc_dec().inner().to_string(),
+            })
+            .collect();
+        Ok(Self { currencies })
+    }
+}
+
+/// One broker's figures for one month or for the whole period.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ContributionBrokerFiguresDto {
+    pub broker: String,
+    pub figures: ContributionFiguresDto,
+}
+
+/// One month of the report, with figures per broker as well as in total.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ContributionMonthDto {
+    /// `YYYY-MM`.
+    pub month: String,
+    /// Whether the month was not complete when the report was folded: the
+    /// period starts after its first day, ends before its last day, or `as_of`
+    /// is earlier than its last day.
+    pub partial: bool,
+    pub totals: ContributionFiguresDto,
+    /// One row per broker known to the report, in broker code order, with
+    /// zero figures for a broker that moved nothing this month.
+    pub brokers: Vec<ContributionBrokerFiguresDto>,
+}
+
+/// An event counted in the figures.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ContributionIncludedDto {
+    pub event: Uuid,
+    pub account: Uuid,
+    /// Identity of the source this event arrived from.
+    pub source: Uuid,
+    /// The reader that produced this event, exactly the `reader` value from
+    /// the journal.
+    pub reader: String,
+    pub broker: String,
+    #[serde(with = "iso_date")]
+    #[schema(value_type = String, format = Date)]
+    pub date: Date,
+    pub kind: String,
+    /// `contributed` or `withdrawn`.
+    pub flow: String,
+    pub amount: AmountDto,
+    /// `broker` when the counted record is the broker's own cash record, or
+    /// `bank` when only the bank side of the transfer exists.
+    pub evidence: String,
+}
+
+/// An event deliberately left out of the figures, with its reason.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ContributionExcludedDto {
+    pub event: Uuid,
+    pub account: Uuid,
+    /// Identity of the source this event arrived from.
+    pub source: Uuid,
+    /// The reader that produced this event, exactly the `reader` value from
+    /// the journal.
+    pub reader: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker: Option<String>,
+    #[serde(with = "iso_date")]
+    #[schema(value_type = String, format = Date)]
+    pub date: Date,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<AmountDto>,
+    /// Machine-readable reason the event is not in the figures.
+    pub reason: String,
+    /// What that reason means, in one sentence.
+    pub reason_detail: String,
+    /// The other side of the transfer, when one is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired_with: Option<Uuid>,
+}
+
+/// An event on a covered broker account that could not be placed in either
+/// column, with its reason.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ContributionUnresolvedDto {
+    pub event: Uuid,
+    pub account: Uuid,
+    /// Identity of the source this event arrived from.
+    pub source: Uuid,
+    /// The reader that produced this event, exactly the `reader` value from
+    /// the journal.
+    pub reader: String,
+    pub broker: String,
+    #[serde(with = "iso_date")]
+    #[schema(value_type = String, format = Date)]
+    pub date: Date,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<AmountDto>,
+    /// Machine-readable reason the movement could not be counted.
+    pub reason: String,
+    /// What that reason means, in one sentence.
+    pub reason_detail: String,
+    /// The suspected counterpart's event, when two broker legs may be one
+    /// unconfirmed transfer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired_with: Option<Uuid>,
+}
+
+/// The contribution report: gross, withdrawn and net per month and per broker
+/// for the period, with year totals, every included and excluded event behind
+/// the figures, and unresolved movements that need attention.
+///
+/// `definition` is the one published definition every figure follows; a client
+/// never rebuilds the arithmetic, eliminates duplicates or decides which side
+/// of a transfer counts.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ContributionsReportDto {
+    /// What would have to be true for these figures to be complete, and which
+    /// of those things are not. First, for the reason it is first on every
+    /// report that carries it.
+    pub confidence: ConfidenceDto,
+    pub contour: Uuid,
+    pub contour_version: u32,
+    #[serde(with = "iso_date")]
+    #[schema(value_type = String, format = Date)]
+    pub from: Date,
+    #[serde(with = "iso_date")]
+    #[schema(value_type = String, format = Date)]
+    pub to: Date,
+    #[serde(with = "iso_date")]
+    #[schema(value_type = String, format = Date)]
+    pub as_of: Date,
+    /// The published definition of what counts as a contribution and what does
+    /// not.
+    pub definition: String,
+    /// One row per month in the period, in chronological order.
+    pub months: Vec<ContributionMonthDto>,
+    /// One row per broker known to the report, with the period's totals.
+    pub brokers: Vec<ContributionBrokerFiguresDto>,
+    /// The period's totals across brokers.
+    pub totals: ContributionFiguresDto,
+    /// Every event counted in the figures, with the side it came from.
+    pub included: Vec<ContributionIncludedDto>,
+    /// Every movement on the covered accounts left out, with its reason.
+    pub excluded: Vec<ContributionExcludedDto>,
+    /// Every movement that could not be counted, with its reason.
+    pub unresolved: Vec<ContributionUnresolvedDto>,
+    pub population: PopulationDto,
+    pub held_rows: HeldRowsDto,
+}
+
+impl ContributionsReportDto {
+    /// Build the published answer from the folded report and its population.
+    pub fn from_domain(
+        outcome: &ContributionsOutcome,
+        catalog: &ActionCatalog,
+    ) -> Result<Self, MoneyError> {
+        let confidence = ConfidenceDto::from_domain(&outcome.confidence(), catalog);
+        let report = &outcome.report;
+        let months = report
+            .months
+            .iter()
+            .map(|month| {
+                let brokers = month
+                    .brokers
+                    .iter()
+                    .map(|row| {
+                        Ok(ContributionBrokerFiguresDto {
+                            broker: row.broker.clone(),
+                            figures: ContributionFiguresDto::from_domain(&row.figures)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, MoneyError>>()?;
+                Ok(ContributionMonthDto {
+                    month: month.month.clone(),
+                    partial: month.partial,
+                    totals: ContributionFiguresDto::from_domain(&month.totals)?,
+                    brokers,
+                })
+            })
+            .collect::<Result<Vec<_>, MoneyError>>()?;
+        let brokers = report
+            .brokers
+            .iter()
+            .map(|row| {
+                Ok(ContributionBrokerFiguresDto {
+                    broker: row.broker.clone(),
+                    figures: ContributionFiguresDto::from_domain(&row.figures)?,
+                })
+            })
+            .collect::<Result<Vec<_>, MoneyError>>()?;
+        let included = report
+            .included
+            .iter()
+            .map(|row| ContributionIncludedDto {
+                event: row.event.inner(),
+                account: row.account.inner(),
+                source: row.source.inner(),
+                reader: row.reader.clone(),
+                broker: row.broker.clone(),
+                date: row.date,
+                kind: row.kind.to_owned(),
+                flow: row.flow.code().to_owned(),
+                amount: AmountDto::from_money(row.amount),
+                evidence: row.evidence.code().to_owned(),
+            })
+            .collect();
+        let excluded = report
+            .excluded
+            .iter()
+            .map(|row| ContributionExcludedDto {
+                event: row.event.inner(),
+                account: row.account.inner(),
+                source: row.source.inner(),
+                reader: row.reader.clone(),
+                broker: row.broker.clone(),
+                date: row.date,
+                kind: row.kind.to_owned(),
+                amount: row.amount.map(AmountDto::from_money),
+                reason: row.reason.code().to_owned(),
+                reason_detail: row.reason.detail().to_owned(),
+                paired_with: row.paired_with.map(|id| id.inner()),
+            })
+            .collect();
+        let unresolved = report
+            .unresolved
+            .iter()
+            .map(|row| ContributionUnresolvedDto {
+                event: row.event.inner(),
+                account: row.account.inner(),
+                source: row.source.inner(),
+                reader: row.reader.clone(),
+                broker: row.broker.clone(),
+                date: row.date,
+                kind: row.kind.to_owned(),
+                amount: row.amount.map(AmountDto::from_money),
+                reason: row.reason.code().to_owned(),
+                reason_detail: row.reason.detail().to_owned(),
+                paired_with: row.paired_with.map(|id| id.inner()),
+            })
+            .collect();
+        Ok(Self {
+            confidence,
+            contour: outcome.contour.0,
+            contour_version: outcome.contour_version.0,
+            from: report.period.from,
+            to: report.period.to,
+            as_of: report.period.as_of,
+            definition: CONTRIBUTION_DEFINITION.to_owned(),
+            months,
+            brokers,
+            totals: ContributionFiguresDto::from_domain(&report.totals)?,
+            included,
+            excluded,
+            unresolved,
+            population: PopulationDto::from_domain(&outcome.population),
+            held_rows: HeldRowsDto::from_domain(&outcome.held_rows),
         })
     }
 }
@@ -3975,6 +4300,9 @@ pub struct BalancesReportDto {
     /// `accounts[].cash[].kind` says `movement_since_unknown_start` for it, and
     /// that is the first thing to read.
     pub negative_cash: Vec<NegativeCashDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// The accounts this report covered, and the known accounts it did not.
     ///
     /// On the answer, beside `negative_cash`, for the same reason: it is a fact
@@ -4252,6 +4580,11 @@ impl BalancesReportDto {
                 .collect(),
             population: PopulationDto::from_domain(&report.population),
             held_rows: HeldRowsDto::from_domain(held_rows),
+            unprojected_cash: report
+                .unprojected_cash
+                .iter()
+                .map(UnprojectedCashDto::from_domain)
+                .collect(),
         }
     }
 }
@@ -4342,6 +4675,9 @@ pub struct AssetSnapshotDto {
     /// `cash.totals` and `positions.totals` state both halves for every
     /// currency, and `confidence` names the accounts that would anchor them.
     pub total: Vec<CalcMoneyDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// The rows every total above was folded from — the balances answer's own
     /// rows. They are here so a total can be checked against them inside one
     /// response rather than against a second request that may have read a
@@ -4735,6 +5071,11 @@ impl AssetSnapshotDto {
                 .iter()
                 .map(CalcMoneyDto::from_domain)
                 .collect(),
+            unprojected_cash: snapshot
+                .unprojected_cash
+                .iter()
+                .map(UnprojectedCashDto::from_domain)
+                .collect(),
             accounts: snapshot
                 .accounts
                 .iter()
@@ -4895,6 +5236,36 @@ impl UnprojectedPositionDto {
     }
 }
 
+/// An account-and-currency cash balance omitted because a bond trade lacked accrued interest.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UnprojectedCashDto {
+    pub account: Uuid,
+    pub currency: CurrencyDto,
+    pub instrument: Uuid,
+    pub event: Uuid,
+    /// Machine-readable refusal reason (`accrued_interest_unknown`).
+    pub code: NotComputableCodeDto,
+    pub detail: String,
+}
+
+impl UnprojectedCashDto {
+    fn from_domain(failure: &iaam_core::projection::balances::UnprojectedCash) -> Self {
+        let reason = NotComputable::AccruedInterestUnknown {
+            account: failure.account,
+            currency: failure.currency,
+            instrument: failure.instrument,
+        };
+        Self {
+            account: failure.account.inner(),
+            currency: CurrencyDto::from_domain(failure.currency),
+            instrument: failure.instrument.inner(),
+            event: failure.event.inner(),
+            code: NotComputableCodeDto::from_domain(&reason),
+            detail: describe(&reason),
+        }
+    }
+}
+
 /// Return report.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReturnsReportDto {
@@ -4922,11 +5293,14 @@ pub struct ReturnsReportDto {
     pub contributed: ComputedDto,
     pub withdrawn: ComputedDto,
     pub terminal_value: ComputedDto,
-    /// Subtotal excluding unresolved split-unit positions, never used for IRR.
+    /// Subtotal excluding unvalued/uncovered positions and unresolved split-unit positions; never used for IRR.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_terminal_value: Option<ComputedDto>,
     #[serde(default)]
     pub unprojected_positions: Vec<UnprojectedPositionDto>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprojected_cash: Vec<UnprojectedCashDto>,
     /// Recorded income grouped by kind and native currency over the history
     /// through `as_of`. These sums are not converted to `report_currency`.
     pub income_by_kind: ComputedIncomeByKindDto,
@@ -5036,6 +5410,11 @@ impl ReturnsReportDto {
                 .unprojected_positions
                 .iter()
                 .map(UnprojectedPositionDto::from_domain)
+                .collect(),
+            unprojected_cash: report
+                .unprojected_cash
+                .iter()
+                .map(UnprojectedCashDto::from_domain)
                 .collect(),
             income_by_kind: ComputedIncomeByKindDto::from_domain(&report.income_by_kind),
             liquidation_value_before_exit_costs_and_tax: LiquidationEstimateDto::from_domain(
@@ -6804,7 +7183,7 @@ impl AccountBatchResultDto {
 }
 
 /// Several account creation requests, answered one row at a time.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateAccountsBatchRequest {
     pub accounts: Vec<CreateAccountRequest>,
 }
@@ -7787,6 +8166,7 @@ mod tests {
                 UncoveredReason::IncompatibleUnits => "incompatible_units",
                 UncoveredReason::NotComputable { reason } => match reason {
                     NotComputable::PositionNotProjected { .. } => "position_not_projected",
+                    NotComputable::AccruedInterestUnknown { .. } => "accrued_interest_unknown",
                     NotComputable::MissingPrice { .. } => "missing_price",
                     NotComputable::MissingFxRate { .. } => "missing_fx_rate",
                     NotComputable::QuotationBasisUnknown { .. } => "quotation_basis_unknown",
@@ -7808,7 +8188,7 @@ mod tests {
                     NotComputable::OverlappingScheduleCoverage { .. } => {
                         "overlapping_schedule_coverage"
                     }
-                    NotComputable::PrincipalUnknown => "principal_unknown",
+                    NotComputable::PrincipalUnknown { .. } => "principal_unknown",
                     NotComputable::ExitNotExecutable => "exit_not_executable",
                     NotComputable::NonPositiveDuration { .. } => "non_positive_duration",
                     NotComputable::NonPositiveInitialCapital => "non_positive_initial_capital",
@@ -7820,6 +8200,7 @@ mod tests {
                     NotComputable::HistoricalReceiptsUnknown => "historical_receipts_unknown",
                     NotComputable::CohortGap { .. } => "cohort_gap",
                     NotComputable::CurrencyMismatch { .. } => "currency_mismatch",
+                    NotComputable::CurrencyFormulaUnknown { .. } => "currency_formula_unknown",
                     NotComputable::ExpenseUnknown => "expense_unknown",
                 },
             }
@@ -7859,6 +8240,11 @@ mod tests {
                 reason: NotComputable::RemainingFaceUnknown { instrument },
             },
             UncoveredReason::NotComputable {
+                reason: NotComputable::PrincipalUnknown {
+                    cause: PrincipalUnknownReason::IndexedFaceValueToMaturity,
+                },
+            },
+            UncoveredReason::NotComputable {
                 reason: NotComputable::SolverRefused {
                     refusal: SolverRefusal::TooFewFlows,
                 },
@@ -7895,6 +8281,9 @@ mod tests {
             },
             UncoveredReason::NotComputable {
                 reason: NotComputable::ExitNotExecutable,
+            },
+            UncoveredReason::NotComputable {
+                reason: NotComputable::CurrencyFormulaUnknown { instrument },
             },
         ];
         for value in &values {
@@ -8202,6 +8591,33 @@ mod tests {
                 .as_deref()
                 .is_some_and(|detail| detail.contains("accrued interest observation"))
         );
+    }
+    #[test]
+    fn principal_unknown_names_the_face_value_that_is_missing() {
+        let cases = [
+            (
+                PrincipalUnknownReason::InitialFaceValue,
+                "initial face value is unknown",
+            ),
+            (
+                PrincipalUnknownReason::IndexedFaceValueToMaturity,
+                "future indexed face value to maturity is unknown",
+            ),
+            (
+                PrincipalUnknownReason::QuotationConversion,
+                "face value for converting the quotation is unknown",
+            ),
+        ];
+        for (cause, expected_detail) in cases {
+            let dto = ComputedDto::from_dec(&Computed::NotComputable {
+                reason: NotComputable::PrincipalUnknown { cause },
+            });
+            assert_eq!(
+                dto.not_computable.map(NotComputableCodeDto::code),
+                Some("principal_unknown")
+            );
+            assert_eq!(dto.detail.as_deref(), Some(expected_detail));
+        }
     }
     #[test]
     fn overlapping_accrual_serialises_with_a_distinct_reason() {
@@ -11064,6 +11480,7 @@ impl JournalEventDto {
         Ok(SubmittedJournalEvent {
             account: AccountId(self.account),
             fact,
+            cash_posted: None,
             idempotency_key: self.idempotency_key.clone(),
             source_operation_id: self.source_operation_id.clone(),
         })
@@ -11158,6 +11575,14 @@ pub struct JournalAggregateGroupDto {
     pub kind: Option<String>,
     /// Calendar month in `YYYY-MM` form when `group_by=month`.
     pub month: Option<String>,
+    /// The source identity of the events in this group when
+    /// `group_by=source`; absent otherwise. It is the same value rows publish
+    /// as `source`, never copied from an account.
+    pub source: Option<Uuid>,
+    /// The reader that produced the events in this group when
+    /// `group_by=reader`; absent otherwise. It is the recorded parser version
+    /// the same rows publish as `reader`.
+    pub reader: Option<String>,
     pub events: u64,
     /// Cash-bearing legs, one sum per currency. Currencies are never converted.
     pub cash: Vec<AmountDto>,
@@ -11181,6 +11606,8 @@ impl JournalAggregateDto {
                     currency: group.currency.map(CurrencyDto::from_domain),
                     kind: group.kind.clone(),
                     month: group.month.clone(),
+                    source: group.source.map(|source| source.inner()),
+                    reader: group.reader.clone(),
                     events: group.events,
                     cash: group
                         .cash
@@ -11293,6 +11720,11 @@ pub struct JournalEventReadDto {
     /// the account and the channel when the caller declared a source, and
     /// minted per request when it did not.
     pub source: Uuid,
+    /// The reader that produced this row: the parser version recorded on its
+    /// provenance, exactly the value `?reader=` matches. A broker's reading,
+    /// a manual or legacy entry, and a particular reading of the same account
+    /// are told apart by this field rather than by the source alone.
+    pub reader: String,
     /// The import this row arrived in, when the submission that carried it
     /// named one.
     ///
@@ -11646,6 +12078,7 @@ impl JournalEventReadDto {
             idempotency_key: view.idempotency_key.clone(),
             row_key: view.row_key.clone(),
             source: view.source.inner(),
+            reader: view.reader.clone(),
             import: view.import.map(|import| import.inner()),
             source_operation_id: view.source_operation_id.clone(),
             source_category: view.source_category.clone(),
@@ -11738,9 +12171,10 @@ pub struct OperationHistoryStepDto {
     /// reader.
     ///
     /// «Both states» is as much of each fact as this route publishes, which is
-    /// not the whole of it: the raw-row hash, the parser version and the row
-    /// locator are left out, because they answer «which line of which document
-    /// produced this» and nothing here names them. One aspect is named without
+    /// not the whole of it: the raw-row hash and the row locator are left out,
+    /// because they answer «which line of which document produced this» and
+    /// nothing here names them; the parser version is published on each state
+    /// as `reader`. One aspect is named without
     /// being published on its own, and it is stated rather than hidden — see
     /// `kind` on the vocabulary below.
     pub changed: Vec<HistoryChangedAspectDto>,
@@ -13215,11 +13649,12 @@ pub struct ControlCheckDto {
     /// rows do. Absent for `not_checked`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta: Option<String>,
-    /// Why nothing was compared, for `not_checked`. Currently only
-    /// `opening_balance_not_stated`: a closing balance is checked as the opening
-    /// balance plus what the rows move, and the journal's own balance is
-    /// deliberately not substituted — the batch would then be checked against
-    /// facts that are not in it.
+    /// Why nothing was compared, for `not_checked`: `opening_balance_not_stated`
+    /// (a closing balance is checked as the opening balance plus what the rows
+    /// move, and the journal's own balance is deliberately not substituted) or
+    /// `accrued_interest_unknown` (a bond trade in this account and currency
+    /// omitted accrued coupon interest, so cash movements cannot be compared
+    /// reliably).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -14159,6 +14594,13 @@ impl RowReconciliationDto {
                     Some(ReconciliationReasonDto::Unanswered),
                     Some("the row is waiting for the owner's answer".to_owned()),
                 ),
+                RetentionReason::Quarantined { code, actual, .. } => (
+                    ReconciliationOutcomeDto::Retained,
+                    None,
+                    None,
+                    Some(ReconciliationReasonDto::Quarantined),
+                    Some(format!("{code}: {actual}")),
+                ),
             },
             ReconciliationOutcome::SettledWithoutFact { reason } => {
                 let (reason, explanation) = match reason {
@@ -14406,8 +14848,10 @@ pub struct SettledRowDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RetainedRowDto {
     pub row: u32,
-    /// `unreadable` or `unanswered`.
+    /// `unreadable`, `unanswered`, or `quarantined`.
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14959,6 +15403,7 @@ impl RetainedRowDto {
             } => Self {
                 row: retained.row,
                 reason: "unreadable".to_owned(),
+                code: None,
                 question: None,
                 field: Some(field.clone()),
                 expected: Some(expected.clone()),
@@ -14967,10 +15412,24 @@ impl RetainedRowDto {
             RetentionReason::Unanswered { question } => Self {
                 row: retained.row,
                 reason: "unanswered".to_owned(),
+                code: None,
                 question: Some(question.inner()),
                 field: None,
                 expected: None,
                 actual: None,
+            },
+            RetentionReason::Quarantined {
+                field,
+                code,
+                actual,
+            } => Self {
+                row: retained.row,
+                reason: "quarantined".to_owned(),
+                code: Some((*code).to_owned()),
+                question: None,
+                field: Some(field.clone()),
+                expected: None,
+                actual: Some(actual.clone()),
             },
         }
     }

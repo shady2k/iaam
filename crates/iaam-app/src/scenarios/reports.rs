@@ -9,7 +9,7 @@ use iaam_core::event::correction::resolve;
 use iaam_core::event::kind::EventKind;
 use iaam_core::event::quantity::{self, QuantityCut};
 use iaam_core::ids::{AccountId, CategoryId, ImportSessionId, InstrumentId};
-use iaam_core::instrument::CurrencyRoles;
+use iaam_core::instrument::{CurrencyRoles, InstrumentKind};
 use iaam_core::money::{CurrencyCode, PerUnitAmount};
 use iaam_core::numeric::approx::SolverPolicy;
 use iaam_core::numeric::decimal::Dec;
@@ -28,16 +28,19 @@ use iaam_core::projection::{
 use iaam_core::reconciliation::claim::AssertionPeriod;
 use iaam_core::reconciliation::{OpeningAnchors, ReconciliationLedger};
 use iaam_core::report::assets;
+use iaam_core::report::contributions::{
+    ContributionAccount, ContributionPeriod, Contributions, contributions_confidence,
+};
 use iaam_core::returns::{
     KnowledgeCoordinate, ReturnsReport, ReturnsRequest, returns_report_with_bond_inputs,
 };
 use iaam_core::rules::{LotRuleVersion, RuleRegistry};
 use iaam_core::valuation::{FxSource, FxTable, PriceCandidate, QuotationBasis, Venue as CoreVenue};
 use iaam_market::{Executability, ObservedAt, PriceKind, PriceObservation, TradeDate, Venue};
-use iaam_store::market::{MarketWindow, PriceRow, PriceVenue};
+use iaam_store::market::{MarketWindow, PriceRow};
 use rust_decimal::Decimal;
 use time::format_description::well_known::{Iso8601, Rfc3339};
-use time::{Date, OffsetDateTime};
+use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
 use super::categories::{LoadedCategoryIndex, load_index};
@@ -823,9 +826,10 @@ pub async fn money_flow(
     // one `projection::project` folds — so there is no second answer here to
     // what the journal currently says (§4.8).
     let effective = resolve(&events).map_err(AppError::Correction)?;
+    let instrument_kinds = load_instrument_kinds(services).await?;
     let mut flow = MoneyFlow::new();
     for event in effective {
-        flow.apply(event, &definition, window, &categories)?;
+        flow.apply_with_kinds(event, &definition, window, &categories, &instrument_kinds)?;
     }
     // Paired here, from the same read that produced the rules the fold decided
     // with, and from what the fold actually referenced. The transport copies
@@ -977,6 +981,28 @@ pub async fn asset_snapshot(
         .collect();
     let market_inputs =
         market_price_candidates(services, instruments, as_of, knowledge_as_of).await?;
+    // Percentage-of-face quotes need the official FX table for a bond's
+    // settlement currency only when a conversion can actually happen: the
+    // denomination currency, the schedule principal base, or an observed
+    // accrued coupon differs from settlement. A uniform rouble portfolio asks
+    // the FX store nothing at all.
+    let target_currencies = asset_fx_target_currencies(
+        &market_inputs.schedules,
+        &market_inputs.accrued_observations,
+    );
+    let fx_dates = BTreeSet::from([as_of]);
+    let fx = if target_currencies.is_empty() {
+        FxTable::new(FxSource::CbrOfficial)
+    } else {
+        official_fx_tables(
+            services,
+            &target_currencies,
+            &fx_dates,
+            as_of,
+            knowledge_as_of,
+        )
+        .await?
+    };
     let snapshot = assets::asset_snapshot_with_positions(
         as_of,
         &report,
@@ -985,6 +1011,8 @@ pub async fn asset_snapshot(
             board: state.prices(),
             market: &market_inputs.candidates,
             schedules: &market_inputs.schedules,
+            accrued_observations: &market_inputs.accrued_observations,
+            fx: &fx,
             // The same coordinate the returns report states, so the two answers
             // are answers to the same question. `1` is the version both paths
             // carry today; when it becomes a stored decision, both read it.
@@ -1001,6 +1029,23 @@ pub async fn asset_snapshot(
         snapshot,
         held_rows,
     })
+}
+
+pub(super) async fn load_instrument_kinds(
+    services: &AppServices,
+) -> Result<BTreeMap<InstrumentId, InstrumentKind>, AppError> {
+    Ok(services
+        .directory
+        .list_instruments()
+        .await?
+        .into_iter()
+        .filter_map(|view| {
+            view.kind
+                .as_deref()
+                .and_then(InstrumentKind::from_code)
+                .map(|kind| (view.id, kind))
+        })
+        .collect())
 }
 
 /// The balances answer and its projection, from one set of facts.
@@ -1022,10 +1067,12 @@ async fn balances_with_prices(
         .load_events_through(principal.owner, Date::MAX)
         .await?;
     events.extend(held.through(Date::MAX));
+    let instrument_kinds = load_instrument_kinds(services).await?;
     let context = ProjectionContext {
         contour: &definition,
         rules: &RuleRegistry::with_defaults(),
         lot_rule: LotRuleVersion(1),
+        instrument_kinds: &instrument_kinds,
     };
     let state =
         project_for_returns_through(&events, &context, as_of).map_err(AppError::from_projection)?;
@@ -1048,7 +1095,11 @@ async fn balances_with_prices(
     // explains becomes `Excepted` rather than something the owner is sent to
     // fix. Plain `build` here would have told him to reconcile financing the
     // system deliberately does not reconstruct.
-    let ledger = ReconciliationLedger::build_with(&events, &perimeter.exceptions())?;
+    let ledger = ReconciliationLedger::build_with_kinds(
+        &events,
+        &perimeter.exceptions(),
+        &instrument_kinds,
+    )?;
     let period = AssertionPeriod::between(as_of, as_of).ok_or_else(|| AppError::Invalid {
         field: "period".into(),
         expected: "from no later than to".into(),
@@ -1140,10 +1191,16 @@ async fn balances_with_prices(
             expectation: expectations.get(&account).copied(),
         })
         .collect();
+    let unprojected_cash = balances
+        .unprojected_cash()
+        .filter(|failure| definition.contains(failure.account))
+        .copied()
+        .collect();
     Ok((
         BalancesReport {
             accounts: rows,
             negative_cash,
+            unprojected_cash,
             population,
         },
         state,
@@ -1180,6 +1237,7 @@ struct ReportInputs<'a> {
     schedules: &'a BTreeMap<InstrumentId, BondSchedule>,
     /// Observed accrued coupon interest per security, tied to the venue and trade date.
     accrued_observations: &'a BTreeMap<(InstrumentId, CoreVenue, Date), PerUnitAmount>,
+    instrument_kinds: &'a BTreeMap<InstrumentId, InstrumentKind>,
     knowledge_as_of: OffsetDateTime,
 }
 
@@ -1232,10 +1290,12 @@ pub async fn returns(
     projection_events.extend(held.through(Date::MAX));
 
     let rules = RuleRegistry::with_defaults();
+    let instrument_kinds = load_instrument_kinds(services).await?;
     let context = ProjectionContext {
         contour: &definition,
         rules: &rules,
         lot_rule: query.lot_rule,
+        instrument_kinds: &instrument_kinds,
     };
 
     let complete;
@@ -1342,6 +1402,7 @@ pub async fn returns(
             market_prices: &market_inputs.candidates,
             schedules: &market_inputs.schedules,
             accrued_observations: &market_inputs.accrued_observations,
+            instrument_kinds: &instrument_kinds,
             knowledge_as_of,
         },
         &definition,
@@ -1449,22 +1510,17 @@ async fn market_price_candidates(
                 },
             )
             .map_err(|error| AppError::Store(error.to_string()))?;
-        let mut venues = Vec::new();
         for row in rows {
-            let venue = PriceVenue {
-                board: row.board.clone(),
-                session: row.session,
-            };
-            if !venues.contains(&venue) {
-                venues.push(venue);
-            }
             candidates.push(market_candidate_from_row(row)?);
         }
 
         if let Some((schedule, _snapshot_id)) = crate::market_candidate::schedule_from_store(
             &store,
             instrument,
-            &knowledge_as_of,
+            crate::market_candidate::ScheduleCoordinate {
+                knowledge_as_of: &knowledge_as_of,
+                as_of: Some(as_of),
+            },
             &offer_kinds,
             &currencies,
             currency_roles.get(&instrument).copied().flatten(),
@@ -1472,18 +1528,17 @@ async fn market_price_candidates(
             schedules.insert(instrument, schedule);
         }
 
-        for venue in venues {
-            let Some(row) = store
-                .accrued_interest_at_or_before(
-                    &instrument.inner().to_string(),
-                    &venue,
-                    &to_date,
-                    &knowledge_as_of,
-                )
-                .map_err(|error| AppError::Store(error.to_string()))?
-            else {
-                continue;
-            };
+        let accrued_rows = store
+            .accrued_interest_for_instrument_between(
+                &instrument.inner().to_string(),
+                MarketWindow {
+                    from: &from_date,
+                    to: &to_date,
+                    knowledge_as_of: &knowledge_as_of,
+                },
+            )
+            .map_err(|error| AppError::Store(error.to_string()))?;
+        for row in accrued_rows {
             let value = row
                 .per_unit
                 .parse::<Decimal>()
@@ -1500,8 +1555,8 @@ async fn market_price_candidates(
                 (
                     instrument,
                     CoreVenue {
-                        board: venue.board.clone(),
-                        session: venue.session,
+                        board: row.board,
+                        session: row.session,
                     },
                     trade_date,
                 ),
@@ -1575,9 +1630,50 @@ fn market_candidate_from_row(row: PriceRow) -> Result<PriceCandidate, AppError> 
     ))
 }
 
+fn asset_fx_target_currencies(
+    schedules: &BTreeMap<InstrumentId, BondSchedule>,
+    accrued_observations: &BTreeMap<(InstrumentId, CoreVenue, Date), PerUnitAmount>,
+) -> BTreeSet<CurrencyCode> {
+    schedules
+        .iter()
+        .filter_map(|(&instrument, schedule)| {
+            let roles = schedule.currency_roles?;
+            let principal_differs = schedule
+                .principal_base()
+                .is_some_and(|principal| principal.currency() != roles.settlement);
+            let accrued_differs =
+                accrued_observations
+                    .iter()
+                    .any(|((obs_instrument, _, _), amount)| {
+                        *obs_instrument == instrument && amount.currency() != roles.settlement
+                    });
+            (roles.denomination != roles.settlement || principal_differs || accrued_differs)
+                .then_some(roles.settlement)
+        })
+        .collect()
+}
+
 async fn official_fx_table(
     services: &AppServices,
     report_currency: CurrencyCode,
+    dates: &BTreeSet<Date>,
+    as_of: Date,
+    knowledge_as_of: OffsetDateTime,
+) -> Result<FxTable, AppError> {
+    let targets = BTreeSet::from([report_currency]);
+    official_fx_tables(services, &targets, dates, as_of, knowledge_as_of).await
+}
+
+/// Official CBR rates from every supported currency into each target on the
+/// requested dates, in one table.
+///
+/// The returns report asks for its report currency; the asset snapshot asks
+/// for the settlement currencies of the bond schedules it values, so its
+/// percentage-of-face quotes convert the face component once. Pairs differ by
+/// target, so several targets share the table without collisions.
+async fn official_fx_tables(
+    services: &AppServices,
+    target_currencies: &BTreeSet<CurrencyCode>,
     dates: &BTreeSet<Date>,
     as_of: Date,
     knowledge_as_of: OffsetDateTime,
@@ -1591,98 +1687,100 @@ async fn official_fx_table(
     let mut table = FxTable::new(FxSource::CbrOfficial);
     let store = services.market_store.lock().await;
 
-    for from in [
-        CurrencyCode::Rub,
-        CurrencyCode::Usd,
-        CurrencyCode::Eur,
-        CurrencyCode::Cny,
-        CurrencyCode::Xau,
-    ] {
-        if from == report_currency {
-            continue;
-        }
-        let from_code = from.code();
-        let to_code = report_currency.code();
-        let rows = store
-            .fx_between(
-                "cbr",
-                "fx",
-                from_code,
-                to_code,
-                MarketWindow {
-                    from: &from_date,
-                    to: &to_date,
-                    knowledge_as_of: &knowledge_as_of,
-                },
-            )
-            .map_err(|error| AppError::Store(error.to_string()))?;
-        let mut rates = BTreeMap::new();
-        for row in rows {
-            let date = Date::parse(
-                &row.trade_date,
-                time::macros::format_description!("[year]-[month]-[day]"),
-            )
-            .map_err(|error| AppError::Store(error.to_string()))?;
-            let rate = row
-                .unit_rate
-                .parse::<Decimal>()
+    for &report_currency in target_currencies {
+        for from in [
+            CurrencyCode::Rub,
+            CurrencyCode::Usd,
+            CurrencyCode::Eur,
+            CurrencyCode::Cny,
+            CurrencyCode::Xau,
+        ] {
+            if from == report_currency {
+                continue;
+            }
+            let from_code = from.code();
+            let to_code = report_currency.code();
+            let rows = store
+                .fx_between(
+                    "cbr",
+                    "fx",
+                    from_code,
+                    to_code,
+                    MarketWindow {
+                        from: &from_date,
+                        to: &to_date,
+                        knowledge_as_of: &knowledge_as_of,
+                    },
+                )
                 .map_err(|error| AppError::Store(error.to_string()))?;
-            rates.insert(date, rate);
-        }
-        for &date in dates {
-            // An exact rate is always the answer, and a rate dated after the
-            // day is never one: the search below stops at the day itself.
-            // A day without a rate of its own borrows the last earlier one of
-            // the same pair only when the store holds the source's evidence
-            // that nothing was published for that pair in between — the merged
-            // coverage of successful runs that published it, not one run's and
-            // not the weekday's (ALX-2970, ALX-2993). Each pair is decided on
-            // its own evidence, so a currency's runs say nothing about gold and
-            // the metals series says nothing about a currency.
-            // The series this pair is read from. The daily sheet publishes the
-            // currencies it lists and speaks for none of the others; gold has
-            // the metals series alone. A pair that the daily sheet does not
-            // cover older than the queue's window is read dynamically
-            // (`XML_dynamic`), which writes the pair's own series — so both are
-            // asked, or history older than the window would lose its carried
-            // weekend rates.
-            let own_series = iaam_market::cbr::fx::fx_series_key(from, report_currency);
-            let series = match (from, report_currency) {
-                (CurrencyCode::Xau, CurrencyCode::Rub) => {
-                    (iaam_market::cbr::fx::XAU_RUB_SERIES, None)
-                }
-                (_, CurrencyCode::Rub) => (
-                    iaam_market::cbr::fx::CBR_DAILY_SERIES,
-                    Some(own_series.as_str()),
-                ),
-                _ => (own_series.as_str(), None),
-            };
-            let selected = match rates.get(&date) {
-                Some(rate) => Some(*rate),
-                None => match rates.range(..date).next_back() {
-                    Some((&previous, &rate))
-                        if store
-                            .cbr_carry_evidenced(
-                                (from_code, to_code),
-                                series,
-                                previous,
-                                date,
-                                &knowledge_as_of,
-                            )
-                            .map_err(|error| AppError::Store(error.to_string()))? =>
-                    {
-                        Some(rate)
+            let mut rates = BTreeMap::new();
+            for row in rows {
+                let date = Date::parse(
+                    &row.trade_date,
+                    time::macros::format_description!("[year]-[month]-[day]"),
+                )
+                .map_err(|error| AppError::Store(error.to_string()))?;
+                let rate = row
+                    .unit_rate
+                    .parse::<Decimal>()
+                    .map_err(|error| AppError::Store(error.to_string()))?;
+                rates.insert(date, rate);
+            }
+            for &date in dates {
+                // An exact rate is always the answer, and a rate dated after the
+                // day is never one: the search below stops at the day itself.
+                // A day without a rate of its own borrows the last earlier one of
+                // the same pair only when the store holds the source's evidence
+                // that nothing was published for that pair in between — the merged
+                // coverage of successful runs that published it, not one run's and
+                // not the weekday's (ALX-2970, ALX-2993). Each pair is decided on
+                // its own evidence, so a currency's runs say nothing about gold and
+                // the metals series says nothing about a currency.
+                // The series this pair is read from. The daily sheet publishes the
+                // currencies it lists and speaks for none of the others; gold has
+                // the metals series alone. A pair that the daily sheet does not
+                // cover older than the queue's window is read dynamically
+                // (`XML_dynamic`), which writes the pair's own series — so both are
+                // asked, or history older than the window would lose its carried
+                // weekend rates.
+                let own_series = iaam_market::cbr::fx::fx_series_key(from, report_currency);
+                let series = match (from, report_currency) {
+                    (CurrencyCode::Xau, CurrencyCode::Rub) => {
+                        (iaam_market::cbr::fx::XAU_RUB_SERIES, None)
                     }
-                    _ => None,
-                },
-            };
-            if let Some(rate) = selected {
-                table = table.with_rate(
-                    from,
-                    report_currency,
-                    date,
-                    iaam_core::numeric::decimal::Dec::new(rate),
-                );
+                    (_, CurrencyCode::Rub) => (
+                        iaam_market::cbr::fx::CBR_DAILY_SERIES,
+                        Some(own_series.as_str()),
+                    ),
+                    _ => (own_series.as_str(), None),
+                };
+                let selected = match rates.get(&date) {
+                    Some(rate) => Some(*rate),
+                    None => match rates.range(..date).next_back() {
+                        Some((&previous, &rate))
+                            if store
+                                .cbr_carry_evidenced(
+                                    (from_code, to_code),
+                                    series,
+                                    previous,
+                                    date,
+                                    &knowledge_as_of,
+                                )
+                                .map_err(|error| AppError::Store(error.to_string()))? =>
+                        {
+                            Some(rate)
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some(rate) = selected {
+                    table = table.with_rate(
+                        from,
+                        report_currency,
+                        date,
+                        iaam_core::numeric::decimal::Dec::new(rate),
+                    );
+                }
             }
         }
     }
@@ -1733,7 +1831,11 @@ fn report_from_state(
     reconciliation_events: &[iaam_core::event::Event],
 ) -> Result<ReturnsReport, AppError> {
     let perimeter = assess(reconciliation_events, PerimeterPolicy::default())?;
-    let ledger = ReconciliationLedger::build_with(reconciliation_events, &perimeter.exceptions())?;
+    let ledger = ReconciliationLedger::build_with_kinds(
+        reconciliation_events,
+        &perimeter.exceptions(),
+        inputs.instrument_kinds,
+    )?;
     let offer_book = offer_book_through(reconciliation_events, as_of)?;
 
     Ok(returns_report_with_bond_inputs(
@@ -1838,6 +1940,134 @@ async fn build_projection(
     }
 
     project(events, context).map_err(AppError::from_projection)
+}
+
+/// Investment contribution report request.
+///
+/// `from` and `to` default to the first day of the current year and today, so
+/// one call without a period answers exactly what the owner asked for: the
+/// current year's monthly contributions, with the current month marked
+/// partial.
+#[derive(Debug, Clone)]
+pub struct ContributionQuery {
+    pub contour: ContourId,
+    pub contour_version: Option<ContourVersion>,
+    pub from: Option<Date>,
+    pub to: Option<Date>,
+    /// Which held rows, beside the journal, these figures are folded over.
+    pub held: HeldScope,
+}
+
+/// The contribution report and the population and held rows it was folded
+/// over.
+#[derive(Debug, Clone)]
+pub struct ContributionsOutcome {
+    pub report: Contributions,
+    pub population: ReportPopulation,
+    pub held_rows: HeldRows,
+    pub contour: ContourId,
+    pub contour_version: ContourVersion,
+}
+
+impl ContributionsOutcome {
+    /// The register over the report's unresolved lines and the population
+    /// manifest's outside accounts, in one statement.
+    #[must_use]
+    pub fn confidence(&self) -> ReportConfidence {
+        contributions_confidence(&self.population, &self.report)
+    }
+}
+
+/// Contributions to and withdrawals from the owner's broker accounts over a
+/// period, per month and per broker, with every figure drilling down to the
+/// events it includes and excludes.
+pub async fn contributions(
+    services: &AppServices,
+    principal: &Principal,
+    query: &ContributionQuery,
+) -> Result<ContributionsOutcome, AppError> {
+    let today = services.clock.today();
+    let from = match query.from {
+        Some(from) => from,
+        None => Date::from_calendar_date(today.year(), Month::January, 1)
+            .expect("the first of January is a valid date"),
+    };
+    let to = query.to.unwrap_or(today);
+    if to < from {
+        return Err(AppError::Invalid {
+            field: "period".into(),
+            expected: "from no later than to".into(),
+            actual: format!("{from}..{to}"),
+        });
+    }
+    let (version, definition) =
+        resolve_contour(services, principal, query.contour, query.contour_version).await?;
+    let population = report_population(services, principal, &definition).await?;
+    // A transfer can pair across `to` within the matching window, so load the
+    // journal past the report's own boundary while keeping the period at `to`.
+    let matching_through = to.saturating_add(time::Duration::days(
+        crate::scenarios::transfer_pairing::MATCH_WINDOW_DAYS,
+    ));
+    let held = held_facts(services, principal, &query.held, matching_through, false).await?;
+    let mut events = services
+        .store
+        .load_events_through(principal.owner, matching_through)
+        .await?;
+    events.extend(held.through(matching_through));
+    let effective = resolve(&events).map_err(AppError::Correction)?;
+
+    let bindings = services
+        .store
+        .broker_account_bindings(principal.owner)
+        .await?;
+    let supported: Vec<&str> = crate::storage::supported_brokers().collect();
+    let mut accounts = Vec::with_capacity(population.accounts.len());
+    for entry in &population.accounts {
+        let broker = bindings
+            .get(&entry.account)
+            .filter(|code| supported.contains(&code.as_str()))
+            .map(|code| code.as_str().to_owned());
+        accounts.push(ContributionAccount {
+            account: entry.account,
+            broker,
+            covered: entry.standing == AccountStanding::Covered,
+        });
+    }
+
+    let legs: Vec<crate::scenarios::transfer_pairing::CashLeg> = effective
+        .iter()
+        .filter_map(|event| crate::scenarios::transfer_pairing::leg_of_event(event))
+        .collect();
+    let proposals = crate::scenarios::transfer_pairing::propose(&legs);
+    let mut candidates = Vec::new();
+    for candidate in &proposals.candidates {
+        if let (
+            crate::scenarios::transfer_pairing::LegOrigin::Recorded { event: left },
+            crate::scenarios::transfer_pairing::LegOrigin::Recorded { event: right },
+        ) = (candidate.outgoing.origin, candidate.incoming.origin)
+        {
+            candidates.push((left, right));
+        }
+    }
+    let report = Contributions::fold(
+        ContributionPeriod {
+            from,
+            to,
+            as_of: today,
+        },
+        &accounts,
+        &effective,
+        &candidates,
+    )
+    .map_err(AppError::Contribution)?;
+
+    Ok(ContributionsOutcome {
+        report,
+        population,
+        held_rows: held.statement,
+        contour: query.contour,
+        contour_version: version,
+    })
 }
 
 #[cfg(test)]
@@ -1949,6 +2179,7 @@ mod tests {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         };
         let projection = project(&projection_events, &context)
             .unwrap_or_else(|error| panic!("projection: {error}"));
@@ -1961,6 +2192,7 @@ mod tests {
             lot_rule: LotRuleVersion(1),
             held: HeldScope::None,
         };
+        let empty_kinds = BTreeMap::new();
         let report = report_from_state(
             projection.state(),
             &query,
@@ -1969,6 +2201,7 @@ mod tests {
                 market_prices: &[],
                 schedules: &BTreeMap::new(),
                 accrued_observations: &BTreeMap::new(),
+                instrument_kinds: &empty_kinds,
                 knowledge_as_of: OffsetDateTime::UNIX_EPOCH,
             },
             &contour,
@@ -2356,5 +2589,93 @@ mod tests {
         assert!(recompute_is_worth_it(&ProjectionError::Lot(
             LotError::Money(MoneyError::Overflow)
         )));
+    }
+
+    #[test]
+    fn asset_fx_target_currencies_skips_uniform_ruble_bonds_and_catches_each_mismatch() {
+        use iaam_core::instrument::CurrencyRoles;
+        use iaam_core::numeric::decimal::Dec;
+        use rust_decimal::Decimal;
+
+        let dec = |s: &str| Dec::new(Decimal::from_str_exact(s).unwrap());
+        let rub_bond = InstrumentId::new_random();
+        let other_bond = InstrumentId::new_random();
+        let venue = CoreVenue {
+            board: "TQCB".to_owned(),
+            session: 3,
+        };
+        let uniform_rub = BondSchedule {
+            initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Rub)),
+            currency_roles: Some(CurrencyRoles::uniform(CurrencyCode::Rub)),
+            ..BondSchedule::default()
+        };
+        let rub_accrued = BTreeMap::from([(
+            (rub_bond, venue.clone(), date!(2026 - 12 - 18)),
+            PerUnitAmount::new(dec("15.17"), CurrencyCode::Rub),
+        )]);
+        assert!(
+            asset_fx_target_currencies(
+                &BTreeMap::from([(rub_bond, uniform_rub.clone())]),
+                &rub_accrued,
+            )
+            .is_empty(),
+            "uniform rouble bond must not trigger any FX scan"
+        );
+
+        // An observation in USD for a different instrument must not trigger FX for rub_bond.
+        let other_usd_accrued = BTreeMap::from([(
+            (other_bond, venue.clone(), date!(2026 - 12 - 18)),
+            PerUnitAmount::new(dec("63.04"), CurrencyCode::Usd),
+        )]);
+        assert!(
+            asset_fx_target_currencies(
+                &BTreeMap::from([(rub_bond, uniform_rub.clone())]),
+                &other_usd_accrued,
+            )
+            .is_empty()
+        );
+
+        // 1) denomination != settlement
+        let denom_mismatch = BondSchedule {
+            currency_roles: Some(CurrencyRoles {
+                denomination: CurrencyCode::Usd,
+                settlement: CurrencyCode::Rub,
+                quote: CurrencyCode::Rub,
+            }),
+            ..uniform_rub.clone()
+        };
+        assert_eq!(
+            asset_fx_target_currencies(
+                &BTreeMap::from([(rub_bond, denom_mismatch)]),
+                &BTreeMap::new(),
+            ),
+            BTreeSet::from([CurrencyCode::Rub])
+        );
+
+        // 2) principal_base currency != settlement (even if roles look uniform)
+        let principal_mismatch = BondSchedule {
+            initial_principal: Some(PerUnitAmount::new(dec("1000"), CurrencyCode::Usd)),
+            ..uniform_rub.clone()
+        };
+        assert_eq!(
+            asset_fx_target_currencies(
+                &BTreeMap::from([(rub_bond, principal_mismatch)]),
+                &BTreeMap::new(),
+            ),
+            BTreeSet::from([CurrencyCode::Rub])
+        );
+
+        // 3) observed accrued currency for that instrument != settlement
+        let same_bond_usd_accrued = BTreeMap::from([(
+            (rub_bond, venue, date!(2026 - 12 - 18)),
+            PerUnitAmount::new(dec("63.04"), CurrencyCode::Usd),
+        )]);
+        assert_eq!(
+            asset_fx_target_currencies(
+                &BTreeMap::from([(rub_bond, uniform_rub)]),
+                &same_bond_usd_accrued,
+            ),
+            BTreeSet::from([CurrencyCode::Rub])
+        );
     }
 }

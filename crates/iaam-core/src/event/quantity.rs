@@ -151,6 +151,13 @@ fn compare(left: &Event, right: &Event, is_pending: &impl Fn(&Event) -> bool) ->
         .then_with(|| left.id.cmp(&right.id))
 }
 
+/// Compare two already-stamped events using the quantity comparator directly,
+/// without switching to [`super::compare_for_replay`].
+#[must_use]
+pub fn compare_for_quantity(left: &Event, right: &Event) -> Ordering {
+    compare(left, right, &|_| false)
+}
+
 /// Use the same order for an effective journal and prospective split/transfer work.
 pub fn sort(events: &mut [&Event]) {
     if events.iter().any(|event| uses_exchange_clock(event)) {

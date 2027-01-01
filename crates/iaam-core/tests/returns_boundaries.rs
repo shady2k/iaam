@@ -77,6 +77,7 @@ fn project_days(days: &[(Date, i64)]) -> Fixture {
             contour: &contour,
             rules: &rules,
             lot_rule: LotRuleVersion(1),
+            instrument_kinds: &std::collections::BTreeMap::new(),
         },
     )
     .expect("projection succeeds");

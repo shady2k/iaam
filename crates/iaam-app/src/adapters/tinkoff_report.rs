@@ -467,21 +467,6 @@ mod tests {
     use super::*;
     use iaam_broker::credentials::{Key, open, seal};
     use iaam_broker::environment::Environment;
-    use tracing::instrument::WithSubscriber;
-
-    #[derive(Clone, Default)]
-    struct ReportLog(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for ReportLog {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("report log").extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
     fn report_channel(gateway: Arc<dyn iaam_http::Outbound>) -> TinkoffChannel {
         let key = Key::from_bytes([5; 32]);
@@ -505,17 +490,11 @@ mod tests {
             None,
         );
         let channel = report_channel(gateway);
-        let writer = ReportLog::default();
-        let capture = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .without_time()
-            .with_writer(move || capture.clone())
-            .finish();
+        let log = crate::test_log::Log::capture(tracing::Level::DEBUG);
+        log.stop();
         let allowance = iaam_http::RequestAllowance::new(8);
-        let result = channel
-            .read_settlement_report(
+        let result = log
+            .scope(channel.read_settlement_report(
                 "invented-report-account",
                 time::macros::date!(2025 - 12 - 30),
                 time::macros::date!(2026 - 01 - 02),
@@ -524,12 +503,11 @@ mod tests {
                     allowance: &allowance,
                     known: &[],
                 },
-            )
-            .with_subscriber(subscriber)
+            ))
             .await;
         assert!(matches!(result, Err(BrokerError::Refused { .. })));
         assert_eq!(requests.lock().expect("requests").len(), 1);
-        let logs = String::from_utf8(writer.0.lock().expect("report log").clone()).expect("UTF-8");
+        let logs = log.text();
         for field in ["generate", "2025-12-30", "2026-01-02", "400", "30064"] {
             assert!(logs.contains(field), "missing {field}: {logs}");
         }

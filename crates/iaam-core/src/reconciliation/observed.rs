@@ -24,9 +24,12 @@ use crate::event::kind::EventKind;
 use crate::event::leg::LegKind;
 use crate::event::quantity::{self, QuantityCut};
 use crate::ids::{AccountId, EventId, InstrumentId};
+use crate::instrument::InstrumentKind;
 use crate::money::{CurrencyCode, PostedMinor, Quantity};
 use crate::numeric::NumericError;
-use crate::projection::balances::{BalanceError, Balances, PositionKey};
+use crate::projection::balances::{
+    BalanceError, Balances, CashFailure, PositionKey, unprojected_bond_accrued_interest,
+};
 use crate::projection::lots::PositionFailure;
 use crate::projection::{ProjectionError, QuantityFold};
 use crate::rules::{LotRuleVersion, RuleRegistry};
@@ -226,6 +229,8 @@ pub struct ObservedTotals {
     positions_opening: BTreeMap<InstrumentId, Quantity>,
     positions_closing: BTreeMap<InstrumentId, Quantity>,
     position_refusals: BTreeMap<(BalancePoint, InstrumentId), PositionFailure>,
+    cash_refusals: BTreeMap<(BalancePoint, CurrencyCode), CashFailure>,
+    turnover_refusals: BTreeMap<CurrencyCode, CashFailure>,
     split_remainders: BTreeMap<(BalancePoint, InstrumentId), Quantity>,
     turnover: BTreeMap<CurrencyCode, Turnover>,
     fees: BTreeMap<CurrencyCode, PostedMinor>,
@@ -283,6 +288,16 @@ impl ObservedTotals {
         instrument: InstrumentId,
     ) -> Option<PositionFailure> {
         self.position_refusals.get(&(at, instrument)).copied()
+    }
+
+    #[must_use]
+    pub fn cash_refusal(&self, at: BalancePoint, currency: CurrencyCode) -> Option<CashFailure> {
+        self.cash_refusals.get(&(at, currency)).copied()
+    }
+
+    #[must_use]
+    pub fn turnover_refusal(&self, currency: CurrencyCode) -> Option<CashFailure> {
+        self.turnover_refusals.get(&currency).copied()
     }
 
     #[must_use]
@@ -400,14 +415,42 @@ pub fn observe(
     account: AccountId,
     period: AssertionPeriod,
 ) -> Result<ObservedTotals, ObserveError> {
-    observe_with_quantity_candidates(events, events, account, period)
+    observe_with_kinds(events, account, period, &BTreeMap::new())
 }
 
+/// Calculation of observed quantities with known instrument kinds so confirmed
+/// bond trades without accrued interest refuse cash comparisons for that pair.
+pub fn observe_with_kinds(
+    events: &[&Event],
+    account: AccountId,
+    period: AssertionPeriod,
+    instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
+) -> Result<ObservedTotals, ObserveError> {
+    observe_with_quantity_candidates_and_kinds(events, events, account, period, instrument_kinds)
+}
+
+#[cfg(test)]
 pub(super) fn observe_with_quantity_candidates(
     accounting: &[&Event],
     quantity_candidates: &[&Event],
     account: AccountId,
     period: AssertionPeriod,
+) -> Result<ObservedTotals, ObserveError> {
+    observe_with_quantity_candidates_and_kinds(
+        accounting,
+        quantity_candidates,
+        account,
+        period,
+        &BTreeMap::new(),
+    )
+}
+
+pub(super) fn observe_with_quantity_candidates_and_kinds(
+    accounting: &[&Event],
+    quantity_candidates: &[&Event],
+    account: AccountId,
+    period: AssertionPeriod,
+    instrument_kinds: &BTreeMap<InstrumentId, InstrumentKind>,
 ) -> Result<ObservedTotals, ObserveError> {
     let exchange = quantity_candidates.iter().any(|event| {
         event.account == account
@@ -437,15 +480,15 @@ pub(super) fn observe_with_quantity_candidates(
 
         for (moment, fold) in &mut baseline_folds {
             if moment.covers(date) {
-                fold.apply_cash(event)?;
+                fold.apply_cash_with_kinds(event, instrument_kinds)?;
             }
         }
 
         let apply = |fold: &mut Balances| {
             if exchange || event.account != account {
-                fold.apply_cash(event)
+                fold.apply_cash_with_kinds(event, instrument_kinds)
             } else {
-                fold.apply(event)
+                fold.apply_with_kinds(event, instrument_kinds)
             }
         };
         let touches_us = event.legs.iter().any(|leg| leg.account == account);
@@ -462,7 +505,9 @@ pub(super) fn observe_with_quantity_candidates(
             }
             if touches_us {
                 totals.within.include(date);
-                accumulate(&mut totals, event, account)?;
+                let missing_bond_accrued =
+                    unprojected_bond_accrued_interest(event, instrument_kinds).is_some();
+                accumulate(&mut totals, event, account, missing_bond_accrued)?;
             }
         }
         // Events after the end of the interval do not apply to anything:
@@ -472,6 +517,20 @@ pub(super) fn observe_with_quantity_candidates(
     snapshot_cash(&opening, account, &mut totals.cash_opening);
     snapshot_cash(&closing, account, &mut totals.cash_closing);
     snapshot_cash(&boundary, account, &mut totals.cash_excluded_from_opening);
+    for failure in opening.unprojected_cash() {
+        if failure.account == account {
+            totals
+                .cash_refusals
+                .insert((BalancePoint::Opening, failure.currency), failure.reason);
+        }
+    }
+    for failure in closing.unprojected_cash() {
+        if failure.account == account {
+            totals
+                .cash_refusals
+                .insert((BalancePoint::Closing, failure.currency), failure.reason);
+        }
+    }
     if exchange {
         observe_exchange_positions(quantity_candidates, account, period, &mut totals)?;
     } else {
@@ -774,6 +833,7 @@ fn accumulate(
     totals: &mut ObservedTotals,
     event: &Event,
     account: AccountId,
+    missing_bond_accrued: bool,
 ) -> Result<(), ObserveError> {
     let is_income = matches!(event.kind, EventKind::Income { .. });
     for leg in &event.legs {
@@ -786,20 +846,30 @@ fn accumulate(
         let currency = money.currency();
         let raw = money.amount().raw();
 
-        let turnover = totals.turnover.entry(currency).or_default();
-        if raw >= 0 {
-            turnover.debit = turnover
-                .debit
-                .checked_add(PostedMinor::new(raw))
-                .ok_or(ObserveError::Overflow { field: "debit" })?;
-        } else {
-            let magnitude = raw
-                .checked_neg()
-                .ok_or(ObserveError::Overflow { field: "credit" })?;
-            turnover.credit = turnover
-                .credit
-                .checked_add(PostedMinor::new(magnitude))
-                .ok_or(ObserveError::Overflow { field: "credit" })?;
+        if leg.kind == LegKind::Cash && missing_bond_accrued {
+            totals.turnover.remove(&currency);
+            totals
+                .turnover_refusals
+                .entry(currency)
+                .or_insert(CashFailure::AccruedInterestUnknown);
+            continue;
+        }
+        if !totals.turnover_refusals.contains_key(&currency) {
+            let turnover = totals.turnover.entry(currency).or_default();
+            if raw >= 0 {
+                turnover.debit = turnover
+                    .debit
+                    .checked_add(PostedMinor::new(raw))
+                    .ok_or(ObserveError::Overflow { field: "debit" })?;
+            } else {
+                let magnitude = raw
+                    .checked_neg()
+                    .ok_or(ObserveError::Overflow { field: "credit" })?;
+                turnover.credit = turnover
+                    .credit
+                    .checked_add(PostedMinor::new(magnitude))
+                    .ok_or(ObserveError::Overflow { field: "credit" })?;
+            }
         }
 
         match leg.kind {

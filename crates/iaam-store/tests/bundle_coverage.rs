@@ -44,6 +44,7 @@ fn every_table_name() -> BTreeSet<String> {
         for line in sql.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("CREATE TABLE ") {
+                let rest = rest.strip_prefix("IF NOT EXISTS ").unwrap_or(rest);
                 let name = rest
                     .split_once('(')
                     .map_or(rest, |(name, _)| name)

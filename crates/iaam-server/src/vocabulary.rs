@@ -63,6 +63,9 @@ pub enum ReconciliationReasonDto {
     /// The row is waiting for the owner's answer.
     #[serde(rename = "unanswered")]
     Unanswered,
+    /// The row will be quarantined at commit instead of recorded as a fact.
+    #[serde(rename = "quarantined")]
+    Quarantined,
     /// The source named two payment instruments over one account.
     #[serde(rename = "one_account_two_instruments")]
     OneAccountTwoInstruments,
@@ -107,6 +110,10 @@ impl PartialSchema for ReconciliationReasonDto {
                 ),
                 ("unanswered", "the row is waiting for the owner's answer"),
                 (
+                    "quarantined",
+                    "the row will be quarantined at commit instead of recorded as a fact",
+                ),
+                (
                     "one_account_two_instruments",
                     "the source named two payment instruments over one account",
                 ),
@@ -141,6 +148,7 @@ impl ReconciliationReasonDto {
         match reason {
             RetentionReason::Unreadable { .. } => Self::Unreadable,
             RetentionReason::Unanswered { .. } => Self::Unanswered,
+            RetentionReason::Quarantined { .. } => Self::Quarantined,
         }
     }
 

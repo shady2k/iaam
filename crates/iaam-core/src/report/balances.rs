@@ -8,7 +8,7 @@
 use crate::ids::AccountId;
 use crate::money::{CurrencyCode, Money, Quantity};
 use crate::perimeter::NegativeCashSpan;
-use crate::projection::balances::PositionKey;
+use crate::projection::balances::{PositionKey, UnprojectedCash};
 use crate::projection::stated_securities::StatedSecuritiesValue;
 use crate::reconciliation::{OpeningIncorporation, ReconciliationStatus};
 
@@ -200,6 +200,8 @@ pub struct AccountBalanceRow {
 pub struct BalancesReport {
     pub accounts: Vec<AccountBalanceRow>,
     pub negative_cash: Vec<NegativeCash>,
+    /// Account-and-currency cash pairs omitted because a bond trade lacked accrued interest.
+    pub unprojected_cash: Vec<UnprojectedCash>,
     /// The accounts this answer covered, and the known accounts it did not.
     ///
     /// On the answer rather than on a row for the reason `negative_cash` is: it
@@ -358,6 +360,15 @@ impl BalancesReport {
                 ));
             }
         }
+        for failure in &self.unprojected_cash {
+            caveats.push(Caveat::new(
+                CaveatKind::CashNotProjected,
+                CaveatSubject::AccountCurrency {
+                    account: failure.account,
+                    currency: failure.currency,
+                },
+            ));
+        }
         ReportConfidence::new(ReportGoal::AssetSnapshot, caveats)
     }
 }
@@ -411,6 +422,7 @@ mod tests {
         BalancesReport {
             accounts: vec![row(opening)],
             negative_cash: Vec::new(),
+            unprojected_cash: Vec::new(),
             population: population(standings),
         }
     }

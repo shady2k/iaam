@@ -715,4 +715,326 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn covers_instrument_fallbacks_filters_and_run_error_paths() {
+        use iaam_core::ids::SourceId;
+        use iaam_core::instrument::{AliasInterval, CurrencyRoles, InstrumentKind};
+        use iaam_core::money::CurrencyCode;
+        use iaam_store::reference::{AliasRecord, InstrumentRecord};
+
+        let (dir, db_path) = temp_db("fallbacks");
+        let source = SourceId::new_random();
+        let owner = OwnerId::new_random();
+        let account = AccountId::new_random();
+        let on = date!(2026 - 08 - 10);
+
+        let i_figi_handle = InstrumentId::new_random();
+        let i_pos_handle = InstrumentId::new_random();
+        let i_broker_alias = InstrumentId::new_random();
+        let i_figi_alias = InstrumentId::new_random();
+
+        let store = SqliteStore::open(&db_path).expect("open db");
+        for (id, sym) in [
+            (i_figi_handle, "F1"),
+            (i_pos_handle, "P1"),
+            (i_broker_alias, "B1"),
+            (i_figi_alias, "A1"),
+        ] {
+            store
+                .upsert_instrument(&InstrumentRecord {
+                    id,
+                    kind: Some(InstrumentKind::Bond),
+                    symbol: sym.to_owned(),
+                    title: sym.to_owned(),
+                    currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                    lineage: None,
+                    metadata: None,
+                    blocked_tca_flag: false,
+                })
+                .expect("upsert");
+        }
+        store
+            .update_blocked_tca_flag(i_figi_handle, "tinkoff:figi:FIGI_HANDLE", false)
+            .expect("figi handle");
+        store
+            .update_blocked_tca_flag(i_pos_handle, "tinkoff:position_uid:pos-1", false)
+            .expect("pos handle");
+        store
+            .record_alias(&AliasRecord {
+                namespace: AliasNamespace::BrokerCode,
+                value: "uid-alias".to_owned(),
+                instrument: i_broker_alias,
+                interval: AliasInterval {
+                    valid_from: date!(2020 - 01 - 01),
+                    valid_to: None,
+                },
+                source,
+            })
+            .expect("broker alias");
+        store
+            .record_alias(&AliasRecord {
+                namespace: AliasNamespace::Figi,
+                value: "FIGI_ALIAS".to_owned(),
+                instrument: i_figi_alias,
+                interval: AliasInterval {
+                    valid_from: date!(2020 - 01 - 01),
+                    valid_to: None,
+                },
+                source,
+            })
+            .expect("figi alias");
+
+        let mk_op = |uid: &str, figi: &str, pos: &str| {
+            let body = serde_json::json!({
+                "hasNext": false,
+                "nextCursor": "",
+                "items": [{
+                    "cursor": "c-1",
+                    "brokerAccountId": "acc-1",
+                    "id": "op-1",
+                    "parentOperationId": "",
+                    "currency": "rub",
+                    "payment": { "currency": "rub", "units": "100", "nano": 0 },
+                    "price": { "currency": "rub", "units": "100", "nano": 0 },
+                    "state": "OPERATION_STATE_EXECUTED",
+                    "quantity": "1",
+                    "quantityRest": "0",
+                    "figi": figi,
+                    "instrumentUid": uid,
+                    "positionUid": pos,
+                    "date": "2026-08-10T09:00:00Z",
+                    "type": "OPERATION_TYPE_BOND_REPAYMENT",
+                    "tradesInfo": { "trades": [] }
+                }]
+            })
+            .to_string();
+            parse_operations(&body).expect("parse").operations.remove(0)
+        };
+
+        assert_eq!(
+            resolve_operation_instrument(&store, &mk_op("", "FIGI_HANDLE", ""), on),
+            Some(i_figi_handle)
+        );
+        assert_eq!(
+            resolve_operation_instrument(&store, &mk_op("", "", "pos-1"), on),
+            Some(i_pos_handle)
+        );
+        assert_eq!(
+            resolve_operation_instrument(&store, &mk_op("uid-alias", "", ""), on),
+            Some(i_broker_alias)
+        );
+        assert_eq!(
+            resolve_operation_instrument(&store, &mk_op("", "FIGI_ALIAS", ""), on),
+            Some(i_figi_alias)
+        );
+        assert_eq!(
+            resolve_operation_instrument(&store, &mk_op("missing", "missing", "missing"), on),
+            None
+        );
+
+        let dictionary = tinkoff_dictionary().expect("dictionary");
+        assert_eq!(
+            confirmed_kind(&dictionary, "OPERATION_TYPE_BOND_REPAYMENT"),
+            Some(ConfirmedKind::PartialRedemption)
+        );
+        assert_eq!(confirmed_kind(&dictionary, "OPERATION_TYPE_COUPON"), None);
+
+        // Filter out foreign brokerAccountId and non-executed state; reject duplicate cursor.
+        let filtered_json = serde_json::json!({
+            "hasNext": false,
+            "nextCursor": "",
+            "items": [
+                {
+                    "cursor": "c-1",
+                    "brokerAccountId": "other-account",
+                    "id": "op-foreign",
+                    "currency": "rub",
+                    "payment": { "currency": "rub", "units": "10", "nano": 0 },
+                    "state": "OPERATION_STATE_EXECUTED",
+                    "date": "2026-08-10T09:00:00Z",
+                    "type": "OPERATION_TYPE_BOND_REPAYMENT"
+                },
+                {
+                    "cursor": "c-2",
+                    "brokerAccountId": "acc-1",
+                    "id": "op-canceled",
+                    "currency": "rub",
+                    "payment": { "currency": "rub", "units": "10", "nano": 0 },
+                    "state": "OPERATION_STATE_CANCELED",
+                    "date": "2026-08-10T09:00:00Z",
+                    "type": "OPERATION_TYPE_BOND_REPAYMENT"
+                }
+            ]
+        })
+        .to_string();
+        let rows = fetch_confirmed_with(
+            FetchWindow {
+                account,
+                broker_account: "acc-1",
+                from: on,
+                to: on,
+                max_pages: 5,
+            },
+            &dictionary,
+            |_, _| None,
+            |_| {
+                let body = filtered_json.clone();
+                async move { Ok(body) }
+            },
+        )
+        .await
+        .expect("filtered");
+        assert!(rows.is_empty());
+
+        let dup_cursor_err = fetch_confirmed_with(
+            FetchWindow {
+                account,
+                broker_account: "acc-1",
+                from: on,
+                to: on,
+                max_pages: 5,
+            },
+            &dictionary,
+            |_, _| None,
+            |_| async move {
+                Ok(serde_json::json!({
+                    "hasNext": true,
+                    "nextCursor": "same-cursor",
+                    "items": []
+                })
+                .to_string())
+            },
+        )
+        .await;
+        assert_eq!(dup_cursor_err, Err(RepairError::Fetch));
+
+        // run() range / no-owner / unbound-candidate error and empty paths
+        let env = |name: &str| match name {
+            "IAAM_DATABASE" => Some(db_path.as_os_str().to_owned()),
+            _ => None,
+        };
+        let bad_range = Wrapper::parse_from([
+            "repair-redemptions",
+            "--database",
+            db_path.to_str().expect("utf8"),
+            "--from",
+            "2026-09-02",
+            "--to",
+            "2026-09-01",
+        ]);
+        assert_eq!(run(bad_range.args, &env).await, Err(RepairError::Range));
+
+        let no_owner = Wrapper::parse_from([
+            "repair-redemptions",
+            "--database",
+            db_path.to_str().expect("utf8"),
+        ]);
+        assert_eq!(run(no_owner.args, &env).await, Err(RepairError::Access));
+
+        // Seed owner + undated redemption without T-Invest binding -> dry-run succeeds with 1 unmatched candidate.
+        store
+            .insert_token(
+                &TokenRecord {
+                    id: Uuid::new_v4(),
+                    owner,
+                    label: "owner".to_owned(),
+                    scope: TokenScope::Owner,
+                    revoked: false,
+                },
+                "hash",
+            )
+            .expect("seed owner");
+        let custody = iaam_core::ids::CustodyId::new_random();
+        store
+            .upsert_account(&iaam_store::reference::AccountRecord {
+                id: account,
+                owner,
+                title: "Main".to_owned(),
+                institution: None,
+            })
+            .expect("account");
+        store
+            .upsert_custody_place(&iaam_store::reference::CustodyRecord {
+                id: custody,
+                owner,
+                title: "Main".to_owned(),
+                institution: None,
+                origin: iaam_core::custody::CustodyOrigin::Declared,
+            })
+            .expect("custody");
+        let comp = Money::new(
+            iaam_core::money::PostedMinor::new(100_000),
+            CurrencyCode::Rub,
+        );
+        let candidate_event = iaam_core::event::Event {
+            id: iaam_core::ids::EventId::new_random(),
+            owner,
+            account,
+            kind: EventKind::CorporateAction {
+                action: CorporateAction::PartialRedemption {
+                    instrument: i_figi_handle,
+                    custody: Some(custody),
+                    quantity: iaam_core::money::Quantity(iaam_core::numeric::decimal::Dec::new(
+                        10.into(),
+                    )),
+                    principal_returned_per_unit: iaam_core::money::PerUnitAmount::new(
+                        iaam_core::numeric::decimal::Dec::new(100.into()),
+                        CurrencyCode::Rub,
+                    ),
+                    compensation: comp,
+                    effective_date: on,
+                    record_date: None,
+                    grounds: None,
+                    basis_allocation: iaam_core::event::allocation::BasisAllocation::default(),
+                },
+            },
+            dates: iaam_core::dates::EventDates {
+                settled: Some(iaam_core::dates::SettledDate(on)),
+                ..iaam_core::dates::EventDates::empty()
+            },
+            order: iaam_core::dates::EffectiveOrder::new(on, 1),
+            legs: vec![iaam_core::event::leg::Leg::principal(
+                account,
+                i_figi_handle,
+                comp,
+            )],
+            provenance: iaam_core::event::provenance::Provenance::new(
+                source,
+                iaam_core::event::provenance::RawHash::parse(&"b".repeat(64)).expect("hash"),
+                iaam_core::event::provenance::ParserVersion("tinkoff-api/7".to_owned()),
+            )
+            .with_source_operation_id("op-unbound"),
+            relation: iaam_core::event::Relation::None,
+            confidence: iaam_core::event::Confidence::Known,
+            idempotency_key: Some("tinkoff/op-unbound".to_owned()),
+        };
+        let mut rw_store = SqliteStore::open(&db_path).expect("rw");
+        rw_store
+            .append_event(
+                &candidate_event,
+                iaam_core::reconciliation::evidence::IdentityScope::Account,
+            )
+            .expect("seed event");
+        drop(rw_store);
+        drop(store);
+
+        let unbound_dry = Wrapper::parse_from([
+            "repair-redemptions",
+            "--database",
+            db_path.to_str().expect("utf8"),
+        ]);
+        let report = run(unbound_dry.args, &env).await.expect("unbound dry-run");
+        assert_eq!(report.candidates, 1);
+        assert_eq!(report.skipped.unmatched, 1);
+
+        let key = iaam_broker::credentials::Key::from_bytes([7u8; 32]);
+        let cred_store = SqliteStore::open_read_only(&db_path).expect("ro");
+        assert!(matches!(
+            credentials(&cred_store, owner, &key),
+            Err(RepairError::Access)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

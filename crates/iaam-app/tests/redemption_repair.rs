@@ -1025,3 +1025,144 @@ async fn bond_redemption_matches_unit_redemption_and_partial_mismatch_stays_skip
     assert_eq!(report.written, 1);
     assert_eq!(report.skipped.payload_mismatch, 1);
 }
+
+#[tokio::test]
+async fn covers_full_redemption_timed_order_already_repaired_and_max_sequence() {
+    let db = TempDb::new("extra-coverage");
+    let mut store = SqliteStore::open(&db.path).expect("open store");
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let source = SourceId::new_random();
+    let instrument = InstrumentId::new_random();
+    let custody = CustodyId::new_random();
+    seed_fixture(&store, owner, account, instrument, custody);
+    let f = Fixture {
+        owner,
+        account,
+        source,
+        instrument,
+        custody,
+    };
+
+    let compensation = Money::new(PostedMinor::new(100_000), CurrencyCode::Rub);
+
+    // 1. Full Redemption with explicit source_time (covers Redemption arm + source_time replacement)
+    let full_day = date!(2026 - 09 - 01);
+    let full_redemption = Event {
+        id: EventId::new_random(),
+        owner,
+        account,
+        kind: EventKind::CorporateAction {
+            action: CorporateAction::Redemption {
+                instrument,
+                custody: Some(custody),
+                quantity: Quantity(Dec::new(Decimal::from(10))),
+                principal_returned_per_unit: iaam_core::money::ReturnedPrincipal::PerUnit(
+                    PerUnitAmount::new(Dec::new(Decimal::from(100)), CurrencyCode::Rub),
+                ),
+                compensation,
+                effective_date: full_day,
+                record_date: None,
+                grounds: None,
+            },
+        },
+        dates: EventDates {
+            settled: Some(SettledDate(full_day)),
+            ..EventDates::empty()
+        },
+        order: EffectiveOrder::with_source_time(full_day, time!(11:30:00), 1),
+        legs: vec![
+            Leg::security(
+                account,
+                custody,
+                instrument,
+                Quantity(Dec::new(Decimal::from(-10))),
+            ),
+            Leg::principal(account, instrument, compensation),
+        ],
+        provenance: Provenance::new(source, hash('f'), ParserVersion("tinkoff-api/7".to_owned()))
+            .with_source_operation_id("op-full-timed"),
+        relation: Relation::None,
+        confidence: Confidence::Known,
+        idempotency_key: Some("tinkoff/op-full-timed".to_owned()),
+    };
+
+    // 2. Candidate whose repair idempotency_key already exists on another row (skipped.already_repaired)
+    let prerepaired = make_redemption(
+        f,
+        date!(2026 - 09 - 02),
+        1,
+        Some("op-prerepaired"),
+        None,
+        None,
+    );
+    let mut dummy_holder = make_coupon(f, date!(2026 - 09 - 03), 1, None, "op-dummy-key");
+    dummy_holder.idempotency_key = Some(format!(
+        "{REPAIR_IDEMPOTENCY_PREFIX}{}",
+        prerepaired.id.inner()
+    ));
+
+    for event in [&full_redemption, &prerepaired, &dummy_holder] {
+        store
+            .append_event(event, IdentityScope::Account)
+            .expect("seed event");
+    }
+
+    // Duplicate identical ConfirmedRedemption entries must stay Confirmed (not Ambiguous).
+    let confirmed = vec![
+        ConfirmedRedemption {
+            account,
+            source_operation_id: "op-full-timed".to_owned(),
+            cash_posted: date!(2026 - 09 - 02),
+            kind: Some(ConfirmedKind::Redemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
+        },
+        ConfirmedRedemption {
+            account,
+            source_operation_id: "op-full-timed".to_owned(),
+            cash_posted: date!(2026 - 09 - 02),
+            kind: Some(ConfirmedKind::Redemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
+        },
+        ConfirmedRedemption {
+            account,
+            source_operation_id: "op-prerepaired".to_owned(),
+            cash_posted: date!(2026 - 09 - 03),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
+        },
+    ];
+
+    let adapter = SqliteAdapter::new(store);
+    let report = run_redemption_repair(&adapter, owner, confirmed, true)
+        .await
+        .expect("repair");
+    assert_eq!(report.written, 1);
+    assert_eq!(report.skipped.already_repaired, 1);
+
+    // 3. u32::MAX sequence refusal
+    let max_seq_event = make_redemption(
+        f,
+        date!(2026 - 09 - 10),
+        u32::MAX,
+        Some("op-max-seq"),
+        None,
+        None,
+    );
+    let err = iaam_app::scenarios::redemption_repair::preview_redemption_repair(
+        &[max_seq_event],
+        &[ConfirmedRedemption {
+            account,
+            source_operation_id: "op-max-seq".to_owned(),
+            cash_posted: date!(2026 - 09 - 11),
+            kind: Some(ConfirmedKind::PartialRedemption),
+            instrument: Some(instrument),
+            amount: Some(compensation),
+        }],
+    )
+    .expect_err("u32::MAX sequence must fail");
+    assert!(matches!(err, AppError::Invalid { .. }));
+}

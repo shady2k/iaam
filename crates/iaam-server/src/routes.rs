@@ -1568,7 +1568,7 @@ pub async fn put_event_category_split_route(
     ApiPath(event_id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<EventCategorySplitRequestDto>,
 ) -> Result<Json<EventCategorySplitResponseDto>, ApiFailure> {
-    require_admin(&principal)?;
+    require_submit(&principal)?;
     let input = match (body.lines, body.shares) {
         (Some(lines), None) => iaam_core::category::CategorySplitInput::Amounts(
             lines
@@ -1632,7 +1632,7 @@ pub async fn delete_event_category_split_route(
     Extension(principal): Extension<Principal>,
     ApiPath(event_id): ApiPath<Uuid>,
 ) -> Result<StatusCode, ApiFailure> {
-    require_admin(&principal)?;
+    require_submit(&principal)?;
     delete_event_category_split(
         &state.services,
         &principal,
@@ -8970,11 +8970,11 @@ pub const WRITE_ROUTES_WITHOUT_AN_OPERATION_KEY: [(&str, &str); 39] = [
     ),
     (
         "put_event_category_split_route",
-        "Owner-only administration: analytical category split of a single event for /v1/reports/flow without modifying the journal (ALX-5815, iaam-seeu9).",
+        "Reversible analytical classification: splits a single event for /v1/reports/flow without modifying the journal event, so require_submit admits agents and refuses read-only tokens (ALX-5815, ALX-5824).",
     ),
     (
         "delete_event_category_split_route",
-        "Owner-only administration: removes an event's analytical category split so rule assignment applies again (ALX-5815, iaam-seeu9).",
+        "Reversible analytical classification: removes an event's analytical category split so rule assignment applies again without touching the journal event, so require_submit admits agents and refuses read-only tokens (ALX-5815, ALX-5824).",
     ),
     (
         "replace_account_aliases",

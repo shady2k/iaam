@@ -21,7 +21,7 @@ use crate::StoreError;
 /// altogether; the column would then exist in every database created after the
 /// change and in none created before it, and the failure would arrive at run
 /// time, on a statement naming a column that is not there.
-pub const SCHEMA_VERSION: u32 = 29;
+pub const SCHEMA_VERSION: u32 = 30;
 
 /// Which numbering [`SCHEMA_VERSION`] belongs to.
 ///
@@ -165,6 +165,7 @@ pub const MIGRATIONS: [(u32, &str); SCHEMA_VERSION as usize] = [
         29,
         include_str!("../migrations/0029_broker_securities_lending_income.sql"),
     ),
+    (30, include_str!("../migrations/0030_period_close.sql")),
 ];
 
 /// Apply missing migrations.

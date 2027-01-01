@@ -159,6 +159,11 @@ use crate::dto::{ActionsResponseDto, ReportStandingDto};
 // The reporting default (iaam-14is), in a block of its own for the same
 // reason.
 use crate::dto::{ContourListDto, DeclareReportDefaultContourRequest};
+// Month-end period close (ALX-5813).
+use crate::dto::{
+    ClosePeriodRequest, ClosedPeriodDto, NoActivityConfirmationDto, PeriodCloseStatusDto,
+    RecordNoActivityRequest,
+};
 use crate::error::{ApiError, ApiFailure};
 use crate::extract::{ApiBytes, ApiJson, ApiJsonOrDefault, ApiPath, ApiQuery};
 use crate::vocabulary::ProvidedByDto;
@@ -5138,6 +5143,244 @@ pub async fn withdraw_report_default_contour(
     Ok(Json(contour_list_dto(None, &contours)))
 }
 
+fn parse_period_param(raw: &str) -> Result<iaam_core::period_close::Period, ApiFailure> {
+    iaam_core::period_close::Period::parse(raw).map_err(|err| {
+        iaam_app::error::AppError::Invalid {
+            field: "period".into(),
+            expected: "YYYY-MM".into(),
+            actual: err.to_string(),
+        }
+        .into()
+    })
+}
+
+/// Lists closed calendar months for a contour, newest first (ALX-5813).
+#[utoipa::path(
+    get,
+    path = "/v1/contours/{contour}/periods",
+    operation_id = "list_closed_periods",
+    params(("contour" = Uuid, Path, description = "Contour identifier")),
+    responses(
+        (status = 200, description = "Closed periods for this contour", body = Vec<ClosedPeriodDto>),
+        (status = 404, description = "Contour does not exist or belongs to someone else", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn list_closed_periods(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath(contour): ApiPath<Uuid>,
+) -> Result<Json<Vec<ClosedPeriodDto>>, ApiFailure> {
+    let closed = iaam_app::scenarios::period_close::list_closed_periods(
+        &state.services,
+        &principal,
+        ContourId(contour),
+    )
+    .await?;
+    Ok(Json(
+        closed
+            .iter()
+            .map(crate::dto::ClosedPeriodDto::from_domain)
+            .collect(),
+    ))
+}
+
+/// Checks period-close readiness and returns blockers for all three gates (ALX-5813).
+#[utoipa::path(
+    get,
+    path = "/v1/contours/{contour}/periods/{period}/close",
+    operation_id = "get_period_close_status",
+    params(
+        ("contour" = Uuid, Path, description = "Contour identifier"),
+        ("period" = String, Path, description = "Calendar month as YYYY-MM")
+    ),
+    responses(
+        (status = 200, description = "Period-close readiness and structured blockers", body = PeriodCloseStatusDto),
+        (status = 404, description = "Contour does not exist or belongs to someone else", body = ApiError),
+        (status = 422, description = "Invalid period format", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn get_period_close_status(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath((contour, period_raw)): ApiPath<(Uuid, String)>,
+) -> Result<Json<PeriodCloseStatusDto>, ApiFailure> {
+    let period = parse_period_param(&period_raw)?;
+    let status = iaam_app::scenarios::period_close::period_close_status(
+        &state.services,
+        &principal,
+        ContourId(contour),
+        period,
+    )
+    .await?;
+    Ok(Json(crate::dto::PeriodCloseStatusDto::from_domain(&status)))
+}
+
+/// Closes a contour's calendar month if all three hard gates pass (ALX-5813).
+#[utoipa::path(
+    post,
+    path = "/v1/contours/{contour}/periods/{period}/close",
+    operation_id = "close_period",
+    params(
+        ("contour" = Uuid, Path, description = "Contour identifier"),
+        ("period" = String, Path, description = "Calendar month as YYYY-MM")
+    ),
+    request_body = ClosePeriodRequest,
+    responses(
+        (status = 200, description = "Period closed", body = PeriodCloseStatusDto),
+        (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 404, description = "Contour does not exist or belongs to someone else", body = ApiError),
+        (status = 409, description = "Period is blocked by open gates or already closed", body = PeriodCloseStatusDto),
+        (status = 422, description = "Invalid period format or request body", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn close_period(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath((contour, period_raw)): ApiPath<(Uuid, String)>,
+    ApiJson(body): ApiJson<crate::dto::ClosePeriodRequest>,
+) -> Result<(StatusCode, Json<PeriodCloseStatusDto>), ApiFailure> {
+    require_submit(&principal)?;
+    let period = parse_period_param(&period_raw)?;
+    let outcome = iaam_app::scenarios::period_close::close_period(
+        &state.services,
+        &principal,
+        ContourId(contour),
+        period,
+        body.note,
+    )
+    .await?;
+    match outcome {
+        iaam_app::scenarios::period_close::ClosePeriodOutcome::Closed(status) => Ok((
+            StatusCode::OK,
+            Json(crate::dto::PeriodCloseStatusDto::from_domain(&status)),
+        )),
+        iaam_app::scenarios::period_close::ClosePeriodOutcome::Blocked(status)
+        | iaam_app::scenarios::period_close::ClosePeriodOutcome::AlreadyClosed(status) => Ok((
+            StatusCode::CONFLICT,
+            Json(crate::dto::PeriodCloseStatusDto::from_domain(&status)),
+        )),
+    }
+}
+
+/// Lists no-activity confirmations for a contour and calendar month (ALX-5813).
+#[utoipa::path(
+    get,
+    path = "/v1/contours/{contour}/periods/{period}/no-activity",
+    operation_id = "list_no_activity_confirmations",
+    params(
+        ("contour" = Uuid, Path, description = "Contour identifier"),
+        ("period" = String, Path, description = "Calendar month as YYYY-MM")
+    ),
+    responses(
+        (status = 200, description = "Recorded no-activity confirmations", body = Vec<NoActivityConfirmationDto>),
+        (status = 404, description = "Contour does not exist or belongs to someone else", body = ApiError),
+        (status = 422, description = "Invalid period format", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn list_no_activity_confirmations(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath((contour, period_raw)): ApiPath<(Uuid, String)>,
+) -> Result<Json<Vec<NoActivityConfirmationDto>>, ApiFailure> {
+    let period = parse_period_param(&period_raw)?;
+    let items = iaam_app::scenarios::period_close::list_no_activity_confirmations(
+        &state.services,
+        &principal,
+        ContourId(contour),
+        period,
+    )
+    .await?;
+    Ok(Json(
+        items
+            .iter()
+            .map(crate::dto::NoActivityConfirmationDto::from_domain)
+            .collect(),
+    ))
+}
+
+/// Confirms an account had no operations for the remainder of the month (ALX-5813).
+#[utoipa::path(
+    put,
+    path = "/v1/contours/{contour}/periods/{period}/no-activity/{account}",
+    operation_id = "record_no_activity_confirmation",
+    params(
+        ("contour" = Uuid, Path, description = "Contour identifier"),
+        ("period" = String, Path, description = "Calendar month as YYYY-MM"),
+        ("account" = Uuid, Path, description = "Account identifier")
+    ),
+    request_body = RecordNoActivityRequest,
+    responses(
+        (status = 200, description = "Confirmation recorded", body = NoActivityConfirmationDto),
+        (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 404, description = "Contour does not exist or belongs to someone else", body = ApiError),
+        (status = 409, description = "Period is already closed", body = ApiError),
+        (status = 422, description = "Invalid period or account not in contour", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn record_no_activity_confirmation(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath((contour, period_raw, account)): ApiPath<(Uuid, String, Uuid)>,
+    ApiJson(body): ApiJson<crate::dto::RecordNoActivityRequest>,
+) -> Result<Json<NoActivityConfirmationDto>, ApiFailure> {
+    require_submit(&principal)?;
+    let period = parse_period_param(&period_raw)?;
+    let confirmation = iaam_app::scenarios::period_close::record_no_activity_confirmation(
+        &state.services,
+        &principal,
+        ContourId(contour),
+        AccountId(account),
+        period,
+        body.note,
+    )
+    .await?;
+    Ok(Json(crate::dto::NoActivityConfirmationDto::from_domain(
+        &confirmation,
+    )))
+}
+
+/// Revokes a no-activity confirmation for an account and calendar month (ALX-5813).
+#[utoipa::path(
+    delete,
+    path = "/v1/contours/{contour}/periods/{period}/no-activity/{account}",
+    operation_id = "revoke_no_activity_confirmation",
+    params(
+        ("contour" = Uuid, Path, description = "Contour identifier"),
+        ("period" = String, Path, description = "Calendar month as YYYY-MM"),
+        ("account" = Uuid, Path, description = "Account identifier")
+    ),
+    responses(
+        (status = 204, description = "Confirmation revoked or absent"),
+        (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 404, description = "Contour does not exist or belongs to someone else", body = ApiError),
+        (status = 409, description = "Period is already closed", body = ApiError),
+        (status = 422, description = "Invalid period format", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn revoke_no_activity_confirmation(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath((contour, period_raw, account)): ApiPath<(Uuid, String, Uuid)>,
+) -> Result<StatusCode, ApiFailure> {
+    require_submit(&principal)?;
+    let period = parse_period_param(&period_raw)?;
+    iaam_app::scenarios::period_close::revoke_no_activity_confirmation(
+        &state.services,
+        &principal,
+        ContourId(contour),
+        AccountId(account),
+        period,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// One contour, with the composition its current version names.
 #[utoipa::path(
     get,
@@ -8514,7 +8757,7 @@ fn require_admin(principal: &Principal) -> Result<(), ApiFailure> {
 /// [`require_admin`] states: the queue and the caveat register are about the
 /// owner's money and these are about the shape of the instance, so there is no
 /// second reader of their authority for a floor to disagree with.
-pub const WRITE_ROUTES_WITHOUT_AN_OPERATION_KEY: [(&str, &str); 34] = [
+pub const WRITE_ROUTES_WITHOUT_AN_OPERATION_KEY: [(&str, &str); 37] = [
     (
         "rename_account",
         "Nothing computes that a name is wrong, so nothing can offer this. A title is the owner's own word for an account, and only he knows that the one he chose says card where the account holds an institution. A key states the floor of a call some item or caveat points at; there is no state from which a rename follows, and inventing one would mean this system deciding what he should call his own money.",
@@ -8622,6 +8865,18 @@ pub const WRITE_ROUTES_WITHOUT_AN_OPERATION_KEY: [(&str, &str); 34] = [
     (
         "withdraw_report_default_contour",
         "It withdraws the declaration declare_report_default_contour makes, so it uses that route's floor, by the same predicate rather than a second one: the two routes are two halves of one reversible act and cannot differ about who may perform it.",
+    ),
+    (
+        "close_period",
+        "Records month-end period close after checking three hard gates. Uses the agent-floor submit predicate consistent with reversible workflow decisions rather than introducing a new OperationKey before the owner queue references it (ALX-5813).",
+    ),
+    (
+        "record_no_activity_confirmation",
+        "Records an explicit confirmation that no operations occurred for the remainder of the month on one contour account. Reversible via revoke_no_activity_confirmation and guarded by the same submit predicate (ALX-5813).",
+    ),
+    (
+        "revoke_no_activity_confirmation",
+        "Revokes the confirmation recorded by record_no_activity_confirmation under the same submit predicate (ALX-5813).",
     ),
     (
         "revoke_broker_access",

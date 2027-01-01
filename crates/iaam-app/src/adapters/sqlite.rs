@@ -1394,6 +1394,9 @@ fn store_error(error: iaam_store::StoreError) -> AppError {
         iaam_store::StoreError::SplitConflict { detail } => AppError::Conflict {
             what: format!("split conflict: {detail}"),
         },
+        iaam_store::StoreError::AlreadyExists { what } => AppError::Conflict {
+            what: format!("{what} already exists"),
+        },
         other => AppError::Store(other.to_string()),
     }
 }
@@ -2234,6 +2237,186 @@ impl Store for SqliteAdapter {
             store
                 .clear_account_transfer_statement(owner, account)
                 .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn get_period_close(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        period: iaam_core::period_close::Period,
+    ) -> Result<Option<iaam_core::period_close::ClosedPeriod>, AppError> {
+        self.blocking(move |store| {
+            store
+                .get_period_close(owner, contour, period)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn list_period_closes(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+    ) -> Result<Vec<iaam_core::period_close::ClosedPeriod>, AppError> {
+        self.blocking(move |store| {
+            store
+                .list_period_closes(owner, contour)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn record_period_close(
+        &self,
+        owner: OwnerId,
+        close: iaam_core::period_close::ClosedPeriod,
+    ) -> Result<(), AppError> {
+        self.blocking(move |store| {
+            store
+                .record_period_close(owner, &close)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn list_no_activity_confirmations(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        period: iaam_core::period_close::Period,
+    ) -> Result<Vec<iaam_core::period_close::NoActivityConfirmation>, AppError> {
+        self.blocking(move |store| {
+            store
+                .list_no_activity_confirmations(owner, contour, period)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn record_no_activity_confirmation(
+        &self,
+        owner: OwnerId,
+        confirmation: iaam_core::period_close::NoActivityConfirmation,
+    ) -> Result<(), AppError> {
+        self.blocking(move |store| {
+            store
+                .record_no_activity_confirmation_if_open(owner, &confirmation)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn delete_no_activity_confirmation(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        account: AccountId,
+        period: iaam_core::period_close::Period,
+    ) -> Result<bool, AppError> {
+        self.blocking(move |store| {
+            store
+                .delete_no_activity_confirmation_if_open(owner, contour, account, period)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn close_period_atomically(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        period: iaam_core::period_close::Period,
+        note: Option<String>,
+    ) -> Result<crate::scenarios::period_close::ClosePeriodOutcome, AppError> {
+        use crate::scenarios::categories::index_from_stored;
+        use crate::scenarios::period_close::{
+            ClosePeriodOutcome, PeriodCloseSnapshot, compute_period_close_status,
+        };
+        use iaam_core::period_close::ClosedPeriod;
+        use time::OffsetDateTime;
+
+        self.blocking(move |store| {
+            store.with_immediate_transaction(store_error, |tx| {
+                let contour_version = tx
+                    .latest_contour_version(owner, contour)
+                    .map_err(store_error)?
+                    .ok_or_else(|| AppError::NotFound {
+                        what: "contour",
+                        id: contour.0.to_string(),
+                    })?;
+                let definition = tx
+                    .load_contour(owner, contour, contour_version)
+                    .map_err(store_error)?
+                    .ok_or_else(|| AppError::NotFound {
+                        what: "contour",
+                        id: contour.0.to_string(),
+                    })?;
+                let categories = tx
+                    .list_categories(owner)
+                    .map_err(store_error)?
+                    .into_iter()
+                    .map(category_view)
+                    .collect();
+                let rules = tx
+                    .list_category_rules(owner)
+                    .map_err(store_error)?
+                    .into_iter()
+                    .map(category_rule_view)
+                    .collect();
+                let categories = index_from_stored(categories, rules)?;
+                use time::Date;
+                let events = tx
+                    .load_events_through(owner, Date::MAX)
+                    .map_err(store_error)?;
+                let retractions = tx.list_account_retractions(owner).map_err(store_error)?;
+                let held_retirements = tx
+                    .list_account_retirements_in_transaction(owner)
+                    .map_err(store_error)?;
+                let retirements = AccountRetirementsView {
+                    revision: held_retirements.revision,
+                    statements: held_retirements.statements,
+                };
+                let no_activity_confirmations = tx
+                    .list_no_activity_confirmations(owner, contour, period)
+                    .map_err(store_error)?;
+                let closed = tx
+                    .get_period_close(owner, contour, period)
+                    .map_err(store_error)?;
+
+                let mut status = compute_period_close_status(PeriodCloseSnapshot {
+                    contour,
+                    contour_version,
+                    definition,
+                    period,
+                    categories,
+                    events,
+                    retractions,
+                    retirements,
+                    no_activity_confirmations,
+                    closed,
+                })?;
+
+                if status.closed.is_some() {
+                    return Ok(ClosePeriodOutcome::AlreadyClosed(status));
+                }
+                if !status.blockers.is_empty() {
+                    return Ok(ClosePeriodOutcome::Blocked(status));
+                }
+                let record = ClosedPeriod {
+                    contour,
+                    contour_version: status.contour_version,
+                    period,
+                    closed_at: OffsetDateTime::now_utc(),
+                    note,
+                };
+                tx.record_period_close(owner, &record)
+                    .map_err(store_error)?;
+                status.closed = Some(record);
+                status.can_close = false;
+                Ok(ClosePeriodOutcome::Closed(status))
+            })
         })
         .await
     }

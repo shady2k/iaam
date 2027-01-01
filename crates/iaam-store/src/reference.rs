@@ -1895,13 +1895,31 @@ impl SqliteStore {
         owner: OwnerId,
     ) -> Result<AccountRetirementsRecord, StoreError> {
         let transaction = self.conn.transaction()?;
-        let head: u32 = transaction.query_row(
-            "SELECT COALESCE(MAX(revision), 0) FROM account_retirements WHERE owner = ?1",
-            params![owner.inner().to_string()],
-            |row| row.get(0),
-        )?;
-        let mut statement = transaction.prepare(
-            "SELECT current.account, current.effective_on
+        let record = list_account_retirements_on(&transaction, owner)?;
+        transaction.commit()?;
+        Ok(record)
+    }
+
+    /// Reads the owner's account retirements inside a caller-owned transaction.
+    pub fn list_account_retirements_in_transaction(
+        &self,
+        owner: OwnerId,
+    ) -> Result<AccountRetirementsRecord, StoreError> {
+        list_account_retirements_on(&self.conn, owner)
+    }
+}
+
+fn list_account_retirements_on(
+    conn: &rusqlite::Connection,
+    owner: OwnerId,
+) -> Result<AccountRetirementsRecord, StoreError> {
+    let head: u32 = conn.query_row(
+        "SELECT COALESCE(MAX(revision), 0) FROM account_retirements WHERE owner = ?1",
+        params![owner.inner().to_string()],
+        |row| row.get(0),
+    )?;
+    let mut statement = conn.prepare(
+        "SELECT current.account, current.effective_on
              FROM account_retirements AS current
              WHERE current.owner = ?1
                AND current.revision = (
@@ -1910,31 +1928,30 @@ impl SqliteStore {
                )
                AND current.effective_on IS NOT NULL
              ORDER BY current.account",
-        )?;
-        let rows = statement.query_map([owner.inner().to_string()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut statements = Vec::new();
-        for row in rows {
-            let (account, effective_on) = row?;
-            statements.push(AccountRetirement {
-                account: AccountId(parse_uuid(&account, "account")?),
-                effective_on: Date::parse(&effective_on, &Iso8601::DATE).map_err(|_| {
-                    StoreError::NotFound {
-                        what: "retirement date",
-                        id: effective_on.clone(),
-                    }
-                })?,
-            });
-        }
-        drop(statement);
-        transaction.commit()?;
-        Ok(AccountRetirementsRecord {
-            revision: RetirementRevision(head),
-            statements,
-        })
+    )?;
+    let rows = statement.query_map([owner.inner().to_string()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut statements = Vec::new();
+    for row in rows {
+        let (account, effective_on) = row?;
+        statements.push(AccountRetirement {
+            account: AccountId(parse_uuid(&account, "account")?),
+            effective_on: Date::parse(&effective_on, &Iso8601::DATE).map_err(|_| {
+                StoreError::NotFound {
+                    what: "retirement date",
+                    id: effective_on.clone(),
+                }
+            })?,
+        });
     }
+    Ok(AccountRetirementsRecord {
+        revision: RetirementRevision(head),
+        statements,
+    })
+}
 
+impl SqliteStore {
     /// Record, or replace, the owner's statement about one account's transfer
     /// partners.
     ///

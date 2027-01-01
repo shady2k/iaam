@@ -16315,3 +16315,228 @@ pub struct BrokerAccountDto {
     pub closed: Option<String>,
     pub bound_account: Option<uuid::Uuid>,
 }
+
+/// Request body to close a contour's calendar month (ALX-5813).
+#[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
+pub struct ClosePeriodRequest {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Request body to confirm no operations occurred for the remainder of a month (ALX-5813).
+#[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
+pub struct RecordNoActivityRequest {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Recorded closure of a contour's calendar month (ALX-5813).
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct ClosedPeriodDto {
+    pub contour: uuid::Uuid,
+    pub contour_version: u32,
+    pub period: String,
+    pub closed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl ClosedPeriodDto {
+    pub fn from_domain(closed: &iaam_core::period_close::ClosedPeriod) -> Self {
+        Self {
+            contour: closed.contour.0,
+            contour_version: closed.contour_version.0,
+            period: closed.period.to_string(),
+            closed_at: closed
+                .closed_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_else(|_| closed.closed_at.to_string()),
+            note: closed.note.clone(),
+        }
+    }
+}
+
+/// Explicit confirmation that an account had no operations for the remainder of a month (ALX-5813).
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct NoActivityConfirmationDto {
+    pub contour: uuid::Uuid,
+    pub account: uuid::Uuid,
+    pub period: String,
+    pub recorded_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl NoActivityConfirmationDto {
+    pub fn from_domain(c: &iaam_core::period_close::NoActivityConfirmation) -> Self {
+        Self {
+            contour: c.contour.0,
+            account: c.account.inner(),
+            period: c.period.to_string(),
+            recorded_at: c
+                .recorded_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_else(|_| c.recorded_at.to_string()),
+            note: c.note.clone(),
+        }
+    }
+}
+
+/// Gate 1 blocker: undecomposed outflow rows in the contour for the period (ALX-5813).
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct UndecomposedOutflowBlockerDto {
+    pub account: uuid::Uuid,
+    pub currency: CurrencyDto,
+    pub cause: String,
+    pub count: u64,
+    pub amount: String,
+}
+
+/// Gate 2 blocker: active contour account with last effective date before period end (ALX-5813).
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct StaleAccountBlockerDto {
+    pub account: uuid::Uuid,
+    pub last_effective_date: Option<String>,
+    pub expected_through: String,
+}
+
+/// Gate 3 blocker: unpaired internal transfer inside the contour (ALX-5813).
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UnpairedTransferBlockerDto {
+    UnpairedLeg {
+        event: uuid::Uuid,
+        account: uuid::Uuid,
+        date: String,
+        leg_kind: String,
+        currency: CurrencyDto,
+        amount: String,
+    },
+    CandidatePair {
+        outgoing_event: uuid::Uuid,
+        incoming_event: uuid::Uuid,
+        from_account: uuid::Uuid,
+        to_account: uuid::Uuid,
+        outgoing_date: String,
+        incoming_date: String,
+        currency: CurrencyDto,
+        amount: String,
+    },
+}
+
+/// Structured blockers across all three period-close gates (ALX-5813).
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct PeriodCloseBlockersDto {
+    pub undecomposed_outflows: Vec<UndecomposedOutflowBlockerDto>,
+    pub stale_accounts: Vec<StaleAccountBlockerDto>,
+    pub unpaired_transfers: Vec<UnpairedTransferBlockerDto>,
+}
+
+/// Full readiness status for closing a contour's calendar month (ALX-5813).
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct PeriodCloseStatusDto {
+    pub contour: uuid::Uuid,
+    pub contour_version: u32,
+    pub period: String,
+    pub can_close: bool,
+    pub closed: Option<ClosedPeriodDto>,
+    pub blockers: PeriodCloseBlockersDto,
+    pub no_activity_confirmations: Vec<NoActivityConfirmationDto>,
+}
+
+impl PeriodCloseStatusDto {
+    pub fn from_domain(status: &iaam_core::period_close::PeriodCloseStatus) -> Self {
+        use iaam_core::period_close::{UnpairedLegKind, UnpairedTransferBlocker};
+        use iaam_core::projection::money_flow::UndecomposedCause;
+
+        let undecomposed_outflows = status
+            .blockers
+            .undecomposed_outflows
+            .iter()
+            .map(|b| UndecomposedOutflowBlockerDto {
+                account: b.account.inner(),
+                currency: CurrencyDto::from_domain(b.currency),
+                cause: match b.cause {
+                    UndecomposedCause::NoRuleMatched => "no_rule_matched".to_owned(),
+                    UndecomposedCause::ExternalTransfer => "external_transfer".to_owned(),
+                },
+                count: b.count,
+                amount: decimal_amount(b.amount),
+            })
+            .collect();
+
+        let stale_accounts = status
+            .blockers
+            .stale_accounts
+            .iter()
+            .map(|b| StaleAccountBlockerDto {
+                account: b.account.inner(),
+                last_effective_date: b.last_effective_date.map(|d| d.to_string()),
+                expected_through: b.expected_through.to_string(),
+            })
+            .collect();
+
+        let unpaired_transfers = status
+            .blockers
+            .unpaired_transfers
+            .iter()
+            .map(|b| match b {
+                UnpairedTransferBlocker::UnpairedLeg {
+                    event,
+                    account,
+                    date,
+                    kind,
+                    amount,
+                } => UnpairedTransferBlockerDto::UnpairedLeg {
+                    event: event.0,
+                    account: account.inner(),
+                    date: date.to_string(),
+                    leg_kind: match kind {
+                        UnpairedLegKind::OwnAccountMovement => "own_account_movement".to_owned(),
+                        UnpairedLegKind::UnresolvedOwnAccountMovement => {
+                            "unresolved_own_account_movement".to_owned()
+                        }
+                    },
+                    currency: CurrencyDto::from_domain(amount.currency()),
+                    amount: decimal_amount(*amount),
+                },
+                UnpairedTransferBlocker::CandidatePair {
+                    outgoing_event,
+                    incoming_event,
+                    from_account,
+                    to_account,
+                    outgoing_date,
+                    incoming_date,
+                    amount,
+                } => UnpairedTransferBlockerDto::CandidatePair {
+                    outgoing_event: outgoing_event.0,
+                    incoming_event: incoming_event.0,
+                    from_account: from_account.inner(),
+                    to_account: to_account.inner(),
+                    outgoing_date: outgoing_date.to_string(),
+                    incoming_date: incoming_date.to_string(),
+                    currency: CurrencyDto::from_domain(amount.currency()),
+                    amount: decimal_amount(*amount),
+                },
+            })
+            .collect();
+
+        Self {
+            contour: status.contour.0,
+            contour_version: status.contour_version.0,
+            period: status.period.to_string(),
+            can_close: status.can_close,
+            closed: status.closed.as_ref().map(ClosedPeriodDto::from_domain),
+            blockers: PeriodCloseBlockersDto {
+                undecomposed_outflows,
+                stale_accounts,
+                unpaired_transfers,
+            },
+            no_activity_confirmations: status
+                .no_activity_confirmations
+                .iter()
+                .map(NoActivityConfirmationDto::from_domain)
+                .collect(),
+        }
+    }
+}

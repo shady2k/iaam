@@ -393,14 +393,21 @@ pub(crate) async fn load_index(
     principal: &Principal,
 ) -> Result<LoadedCategoryIndex, AppError> {
     let categories = services.categories.list_categories(principal.owner).await?;
-    let category_count = categories
-        .iter()
-        .filter(|category| category.retired_at.is_none())
-        .count();
     let stored = services
         .categories
         .list_category_rules(principal.owner)
         .await?;
+    index_from_stored(categories, stored)
+}
+
+pub(crate) fn index_from_stored(
+    categories: Vec<CategoryView>,
+    stored: Vec<CategoryRuleView>,
+) -> Result<LoadedCategoryIndex, AppError> {
+    let category_count = categories
+        .iter()
+        .filter(|category| category.retired_at.is_none())
+        .count();
     let active = stored
         .into_iter()
         .filter(|rule| rule.retired_at.is_none())

@@ -123,6 +123,16 @@ pub fn build(state: ServerState) -> Result<(Router, utoipa::openapi::OpenApi), B
             routes::withdraw_report_default_contour
         ))
         .routes(routes!(routes::add_contour_version))
+        .routes(routes!(routes::list_closed_periods))
+        .routes(routes!(
+            routes::get_period_close_status,
+            routes::close_period
+        ))
+        .routes(routes!(routes::list_no_activity_confirmations))
+        .routes(routes!(
+            routes::record_no_activity_confirmation,
+            routes::revoke_no_activity_confirmation
+        ))
         .routes(routes!(routes::ingest_operations))
         .routes(routes!(
             routes::open_import_session,

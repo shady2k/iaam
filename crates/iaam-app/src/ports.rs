@@ -2031,6 +2031,62 @@ pub trait Store: Send + Sync {
         account: AccountId,
     ) -> Result<(), AppError>;
 
+    /// Recorded closure for `(owner, contour, period)`, if any (ALX-5813).
+    async fn get_period_close(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        period: iaam_core::period_close::Period,
+    ) -> Result<Option<iaam_core::period_close::ClosedPeriod>, AppError>;
+
+    /// Closed periods for `(owner, contour)`, newest period first (ALX-5813).
+    async fn list_period_closes(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+    ) -> Result<Vec<iaam_core::period_close::ClosedPeriod>, AppError>;
+
+    /// Records the closure of `(owner, contour, period)` (ALX-5813).
+    async fn record_period_close(
+        &self,
+        owner: OwnerId,
+        close: iaam_core::period_close::ClosedPeriod,
+    ) -> Result<(), AppError>;
+
+    /// No-activity confirmations for `(owner, contour, period)` (ALX-5813).
+    async fn list_no_activity_confirmations(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        period: iaam_core::period_close::Period,
+    ) -> Result<Vec<iaam_core::period_close::NoActivityConfirmation>, AppError>;
+
+    /// Records or updates a no-activity confirmation for an account and month (ALX-5813).
+    async fn record_no_activity_confirmation(
+        &self,
+        owner: OwnerId,
+        confirmation: iaam_core::period_close::NoActivityConfirmation,
+    ) -> Result<(), AppError>;
+
+    /// Revokes a no-activity confirmation, returning whether one existed (ALX-5813).
+    async fn delete_no_activity_confirmation(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        account: AccountId,
+        period: iaam_core::period_close::Period,
+    ) -> Result<bool, AppError>;
+
+    /// Atomically evaluates all three period-close gates and records the
+    /// closure inside one serialized transaction (ALX-5813).
+    async fn close_period_atomically(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        period: iaam_core::period_close::Period,
+        note: Option<String>,
+    ) -> Result<crate::scenarios::period_close::ClosePeriodOutcome, AppError>;
+
     async fn save_snapshot(&self, owner: OwnerId, snapshot: Snapshot) -> Result<(), AppError>;
     async fn load_snapshot(
         &self,

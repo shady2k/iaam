@@ -154,7 +154,7 @@ use crate::{SqliteStore, StoreError};
 /// not in the row a restore writes: an older archive restores to no binding
 /// and so does one that states he has none, but only `bundle_version` tells
 /// a reader which of the two the archive meant.
-pub const BUNDLE_VERSION: u32 = 8;
+pub const BUNDLE_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContourSection {
@@ -356,6 +356,29 @@ pub struct AccountRetractionSection {
 pub struct ContourReportDefaultSection {
     pub contour: uuid::Uuid,
     pub recorded_at: String,
+}
+
+/// Recorded month-end closure for a contour (ALX-5813, `iaam-1rr51.16`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeriodCloseSection {
+    pub contour: uuid::Uuid,
+    pub contour_version: u32,
+    pub period: String,
+    pub closed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Explicit confirmation that an account had no operations for the remainder
+/// of a month (ALX-5813, `iaam-1rr51.16`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeriodNoActivityConfirmationSection {
+    pub contour: uuid::Uuid,
+    pub account: uuid::Uuid,
+    pub period: String,
+    pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// The broker's own account number one of the owner's accounts is bound to,
@@ -954,6 +977,12 @@ pub struct Bundle {
     /// as the owner's answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contour_report_defaults: Vec<ContourReportDefaultSection>,
+    /// Month-end period closes per contour (ALX-5813).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub period_closes: Vec<PeriodCloseSection>,
+    /// Per-account no-activity confirmations for period close (ALX-5813).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub period_no_activity_confirmations: Vec<PeriodNoActivityConfirmationSection>,
     /// Every account alias.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_aliases: Vec<AccountAliasSection>,
@@ -1057,6 +1086,10 @@ struct BundleContent<'a> {
     account_retractions: &'a [AccountRetractionSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     contour_report_defaults: &'a [ContourReportDefaultSection],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    period_closes: &'a [PeriodCloseSection],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    period_no_activity_confirmations: &'a [PeriodNoActivityConfirmationSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     account_aliases: &'a [AccountAliasSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -1182,6 +1215,8 @@ impl Bundle {
             account_retirements: &self.account_retirements,
             account_retractions: &self.account_retractions,
             contour_report_defaults: &self.contour_report_defaults,
+            period_closes: &self.period_closes,
+            period_no_activity_confirmations: &self.period_no_activity_confirmations,
             account_aliases: &self.account_aliases,
             declined_account_names: &self.declined_account_names,
             decision_history: &self.decision_history,
@@ -1394,6 +1429,12 @@ pub const TABLE_DISPOSITIONS: &[(&str, TableDisposition)] = &[
     // and the guess it would make is a statement about the owner's money that
     // no response records (`iaam-14is`).
     ("contour_report_defaults", TableDisposition::Carried),
+    // Month-end close state and per-account confirmations (ALX-5813).
+    ("period_closes", TableDisposition::Carried),
+    (
+        "period_no_activity_confirmations",
+        TableDisposition::Carried,
+    ),
     // The owner's word about which of the broker's accounts is an account of
     // his. A restore that dropped it would send the next sync back to the
     // broker with no number to name — the exact defect the binding exists to
@@ -1916,6 +1957,60 @@ impl SqliteStore {
             contour_report_defaults.push(ContourReportDefaultSection {
                 contour: parse(&contour, "contour")?,
                 recorded_at,
+            });
+        }
+
+        let mut statement = self.conn.prepare(
+            "SELECT contour, contour_version, period, closed_at, note
+             FROM period_closes
+             WHERE owner = ?1
+             ORDER BY contour, period",
+        )?;
+        let rows = statement.query_map([owner.inner().to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut period_closes = Vec::new();
+        for row in rows {
+            let (contour, contour_version, period, closed_at, note) = row?;
+            period_closes.push(PeriodCloseSection {
+                contour: parse(&contour, "contour")?,
+                contour_version,
+                period,
+                closed_at,
+                note,
+            });
+        }
+
+        let mut statement = self.conn.prepare(
+            "SELECT contour, account, period, recorded_at, note
+             FROM period_no_activity_confirmations
+             WHERE owner = ?1
+             ORDER BY contour, account, period",
+        )?;
+        let rows = statement.query_map([owner.inner().to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut period_no_activity_confirmations = Vec::new();
+        for row in rows {
+            let (contour, account, period, recorded_at, note) = row?;
+            period_no_activity_confirmations.push(PeriodNoActivityConfirmationSection {
+                contour: parse(&contour, "contour")?,
+                account: parse(&account, "account")?,
+                period,
+                recorded_at,
+                note,
             });
         }
 
@@ -2844,6 +2939,8 @@ impl SqliteStore {
             account_retirements,
             account_retractions,
             contour_report_defaults,
+            period_closes,
+            period_no_activity_confirmations,
             broker_account_bindings,
             account_aliases,
             declined_account_names,
@@ -3483,6 +3580,40 @@ impl SqliteStore {
                     owner.inner().to_string(),
                     declaration.contour.to_string(),
                     declaration.recorded_at,
+                ],
+            )?;
+        }
+
+        for close in &bundle.period_closes {
+            transaction.execute(
+                "INSERT INTO period_closes
+                    (owner, contour, contour_version, period, closed_at, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (owner, contour, period) DO NOTHING",
+                params![
+                    owner.inner().to_string(),
+                    close.contour.to_string(),
+                    close.contour_version,
+                    close.period,
+                    close.closed_at,
+                    close.note,
+                ],
+            )?;
+        }
+
+        for confirmation in &bundle.period_no_activity_confirmations {
+            transaction.execute(
+                "INSERT INTO period_no_activity_confirmations
+                    (owner, contour, account, period, recorded_at, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (owner, contour, account, period) DO NOTHING",
+                params![
+                    owner.inner().to_string(),
+                    confirmation.contour.to_string(),
+                    confirmation.account.to_string(),
+                    confirmation.period,
+                    confirmation.recorded_at,
+                    confirmation.note,
                 ],
             )?;
         }

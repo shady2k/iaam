@@ -11,6 +11,7 @@ pub mod ingest;
 pub mod journal;
 pub mod market_batch;
 pub mod market_reference;
+pub mod period_close;
 pub mod reports;
 pub mod retirement;
 pub mod retraction;

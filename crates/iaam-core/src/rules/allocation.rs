@@ -39,7 +39,7 @@ pub fn resolve_basis_allocation(
     if !matches!(schedule.completeness, ScheduleCompleteness::Validated) {
         return BasisAllocation::Unknown(AllocationGap::ScheduleNotValidated);
     }
-    let Some(initial) = schedule.initial_principal else {
+    let Some(initial) = schedule.principal_base() else {
         return BasisAllocation::Unknown(AllocationGap::ScheduleMissing);
     };
     if initial.currency() != returned_per_unit.currency() {

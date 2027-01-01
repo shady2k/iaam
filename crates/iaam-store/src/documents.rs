@@ -179,10 +179,23 @@ impl SqliteStore {
         &mut self,
         document: &NewDocument,
     ) -> Result<DocumentStored, StoreError> {
-        let transaction = self
+        self.with_immediate_transaction(
+            |error| error,
+            |store| store.insert_document_within(document),
+        )
+    }
+
+    /// Saving the entire document inside the caller's transaction (ADR 0042 point 1).
+    ///
+    /// Refuses to run outside `with_immediate_transaction`, so the document row
+    /// cannot commit separately from the facts parsed out of it.
+    pub fn insert_document_within(
+        &mut self,
+        document: &NewDocument,
+    ) -> Result<DocumentStored, StoreError> {
+        self.require_transaction("insert_document_within")?;
+        let existing: Option<String> = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<String> = transaction
             .query_row(
                 "SELECT id FROM source_documents WHERE owner = ?1 AND document_hash = ?2",
                 params![
@@ -197,7 +210,7 @@ impl SqliteStore {
                 existing: SourceId(parse_uuid(&existing, "document")?),
             });
         }
-        transaction.execute(
+        self.conn.execute(
             "INSERT INTO source_documents (
                  id, owner, broker, format, parser_version, document_hash, uploaded_at, body
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -212,7 +225,8 @@ impl SqliteStore {
                 document.body,
             ],
         )?;
-        transaction.commit()?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::write_completed();
         Ok(DocumentStored::Inserted { id: document.id })
     }
 

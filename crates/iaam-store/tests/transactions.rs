@@ -215,6 +215,8 @@ fn a_market_write_outside_a_transaction_is_refused_by_name() {
                 effective_from: None,
                 maturity_date: None,
                 initial_face_value: None,
+                current_face_value: None,
+                face_value_type: None,
                 face_currency_code: None,
                 coupon_periods_per_year: None,
                 day_count: None,
@@ -222,6 +224,10 @@ fn a_market_write_outside_a_transaction_is_refused_by_name() {
                 default_declared: false,
                 default_technical: false,
             }),
+        ),
+        (
+            "update_instrument_denomination_currency_within",
+            store.update_instrument_denomination_currency_within(instrument, CurrencyCode::Usd),
         ),
     ];
     for (method, outcome) in refusals {
@@ -255,9 +261,9 @@ fn an_abandoned_transaction_is_rolled_back_before_the_next_one_begins() {
     };
 
     // The abandon is logged at error level: work was lost, and the log must
-    // account for it. The subscriber is global so the callsite's interest —
-    // cached once per process — is decided with a subscriber present; under a
-    // thread-local default the message is never formatted.
+    // account for it. The subscriber is global so every thread uses it, and
+    // the interest cache is rebuilt once it is installed: creating the dispatch
+    // evaluated the callsites before the global default existed.
     let writer = LogWriter::default();
     let captured = writer.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -268,6 +274,7 @@ fn an_abandoned_transaction_is_rolled_back_before_the_next_one_begins() {
         .finish();
     tracing::subscriber::set_global_default(subscriber)
         .expect("this test binary sets the subscriber once");
+    tracing::callsite::rebuild_interest_cache();
 
     store
         .connection()

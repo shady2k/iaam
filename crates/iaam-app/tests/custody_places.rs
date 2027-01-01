@@ -113,6 +113,7 @@ async fn journal_events_still_refuse_an_event_naming_a_custody_the_owner_does_no
             },
             day: date!(2026 - 04 - 20),
         },
+        cash_posted: None,
         idempotency_key: None,
         source_operation_id: None,
     };
@@ -123,6 +124,7 @@ async fn journal_events_still_refuse_an_event_naming_a_custody_the_owner_does_no
         SourceId::new_random(),
         None,
         &[event],
+        false,
     )
     .await
     .expect_err("an event naming an unregistered custody place must be refused");

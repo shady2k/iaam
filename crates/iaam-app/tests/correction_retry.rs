@@ -441,3 +441,368 @@ async fn a_key_held_by_an_ordinary_fact_is_refused_rather_than_answered_as_a_ret
         "the refusal writes nothing"
     );
 }
+
+/// Seed two deposits filed by one standing rule and return both event ids so
+/// tests can mutate the sibling between a first call and its retry.
+async fn seed_pair(
+    services: &AppServices,
+    owner: OwnerId,
+) -> (AccountId, AccountId, EventId, EventId) {
+    let account = AccountId::new_random();
+    let other = AccountId::new_random();
+    for (id, title) in [(account, "Main"), (other, "Savings")] {
+        services
+            .store
+            .upsert_account(
+                owner,
+                AccountView {
+                    id,
+                    title: title.to_owned(),
+                    institution: Some("Invented Bank".to_owned()),
+                },
+            )
+            .await
+            .expect("seed account");
+    }
+    let rule = ClassificationRuleId::new_random();
+    let corrected = deposit(owner, account, "correction-retry-target", rule, 3);
+    let sibling = deposit(owner, other, "correction-retry-sibling", rule, 3);
+    services
+        .store
+        .append_events(
+            vec![corrected.clone(), sibling.clone()],
+            IdentityScope::Source,
+        )
+        .await
+        .expect("seed the journal");
+    (account, other, corrected.id, sibling.id)
+}
+
+fn agent_principal(owner: OwnerId, token_id: Uuid) -> Principal {
+    Principal {
+        token_id,
+        owner,
+        scope: Scope::Agent,
+    }
+}
+
+fn replace_unkeyed(target: EventId, account: AccountId, at: time::Time) -> CorrectionRequest {
+    CorrectionRequest::Replacement {
+        target,
+        operation: Box::new(SubmittedOperation {
+            account,
+            kind: OperationKind::Deposit {
+                amount_minor: 10_000,
+                currency: CurrencyCode::Rub,
+            },
+            dates: OperationDates {
+                trade: None,
+                settled: None,
+                cash_posted: Some(date!(2026 - 08 - 01)),
+                paid: None,
+            },
+            source_time: Some(at),
+            idempotency_key: None,
+            source_operation_id: None,
+            source_position_id: None,
+            source_category: None,
+            owner_category: None,
+            source_code: None,
+            source_kind: None,
+            description: None,
+            counterparty: None,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_retried_batch_naming_an_already_held_correction_twice_returns_the_first_calls_answers() {
+    let directory = TempDirectory::new("held-duplicate-batch");
+    let services = services(&directory.database());
+    let owner = OwnerId::new_random();
+    let (_, _, target, sibling) = seed_pair(&services, owner).await;
+    let owner_principal = principal(owner, Uuid::new_v4());
+
+    // Occupy the reversal key before the batch call arrives.
+    let prior = correct_events(
+        &services,
+        &owner_principal,
+        true,
+        &[CorrectionRequest::Reversal { target }],
+    )
+    .await
+    .expect("prior reversal commits");
+    let prior_id = match prior[0].verdict {
+        Verdict::Provisional { event } => event,
+        ref other => panic!("expected provisional verdict, got {other:?}"),
+    };
+
+    // First call of a batch naming the same already-held correction twice:
+    // on 3f9ea793 `recorded_corrections` already tracks `claimed` and writes no
+    // new facts, so both calls produce `[Provisional, Duplicate]` on their own.
+    // The stored receipt is still required so this zero-write batch replays the
+    // exact first `CorrectionOutcome` (verdicts, ids, and standing-rule notice)
+    // rather than recomputing a drifted answer from the later journal.
+    let batch = [
+        CorrectionRequest::Reversal { target },
+        CorrectionRequest::Reversal { target },
+    ];
+    let first = correct_events(&services, &owner_principal, true, &batch)
+        .await
+        .expect("zero-write duplicate batch succeeds");
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].verdict, Verdict::Provisional { event: prior_id });
+    assert_eq!(first[1].verdict, Verdict::Duplicate { existing: prior_id });
+    assert_eq!(
+        first[0].standing_rule.map(|rule| rule.still_filed),
+        Some(1),
+        "sibling is still effective at the time of the first batch call"
+    );
+
+    // Mutate the sibling row so a journal-reconstructed retry would compute a
+    // different standing-rule count than the first call returned.
+    correct_events(
+        &services,
+        &owner_principal,
+        true,
+        &[CorrectionRequest::Reversal { target: sibling }],
+    )
+    .await
+    .expect("sibling reversal commits");
+    let written = journal(&services, owner).await.len();
+
+    let retried = correct_events(&services, &owner_principal, true, &batch)
+        .await
+        .expect("retry replays stored receipt");
+    assert_eq!(
+        retried, first,
+        "retry must return the exact verdicts and standing notices of the first call"
+    );
+    assert_eq!(
+        journal(&services, owner).await.len(),
+        written,
+        "retry writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_retried_unkeyed_replacement_batch_returns_the_first_calls_answer() {
+    let directory = TempDirectory::new("unkeyed-replacement");
+    let services = services(&directory.database());
+    let owner = OwnerId::new_random();
+    let (account, _, target) = seed(&services, owner).await;
+    let owner_principal = principal(owner, Uuid::new_v4());
+
+    // On 3f9ea793 an unkeyed replacement cannot be reconstructed from the
+    // journal: the first call returns `Provisional { event: first_id }`, while
+    // the retry fails in `resolve` instead of returning that verdict and id.
+    let batch = [replace_unkeyed(target, account, time!(10:00))];
+    let first = correct_events(&services, &owner_principal, true, &batch)
+        .await
+        .expect("unkeyed replacement commits");
+    let first_id = match first[0].verdict {
+        Verdict::Provisional { event } => event,
+        ref other => panic!("expected provisional verdict, got {other:?}"),
+    };
+    let written = journal(&services, owner).await.len();
+
+    let retried = correct_events(&services, &owner_principal, true, &batch)
+        .await
+        .expect("identical retry of unkeyed replacement replays its stored receipt");
+    assert_eq!(retried[0].verdict, Verdict::Provisional { event: first_id });
+    assert_eq!(retried, first);
+    assert_eq!(
+        journal(&services, owner).await.len(),
+        written,
+        "retry writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_retried_unkeyed_replacement_whose_fact_was_reversed_does_not_replay_a_stale_receipt() {
+    let directory = TempDirectory::new("unkeyed-replacement-reversed");
+    let services = services(&directory.database());
+    let owner = OwnerId::new_random();
+    let (account, _, target) = seed(&services, owner).await;
+    let owner_principal = principal(owner, Uuid::new_v4());
+
+    let batch = [replace_unkeyed(target, account, time!(10:00))];
+    let first = correct_events(&services, &owner_principal, true, &batch)
+        .await
+        .expect("unkeyed replacement commits");
+    let replacement = match first[0].verdict {
+        Verdict::Provisional { event } => event,
+        ref other => panic!("expected provisional verdict, got {other:?}"),
+    };
+
+    correct_events(
+        &services,
+        &owner_principal,
+        true,
+        &[CorrectionRequest::Reversal {
+            target: replacement,
+        }],
+    )
+    .await
+    .expect("replacement reversal commits");
+    let written = journal(&services, owner).await.len();
+
+    let refused = correct_events(&services, &owner_principal, true, &batch)
+        .await
+        .expect_err("a receipt naming a withdrawn fact must not be replayed as provisional");
+    assert!(
+        matches!(refused, AppError::Invalid { .. }),
+        "expected resolve refusal after withdrawing the recorded replacement, got {refused:?}"
+    );
+    assert_eq!(
+        journal(&services, owner).await.len(),
+        written,
+        "the refusal writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_correction_receipt_is_scoped_by_batch_owner_and_agent() {
+    let directory = TempDirectory::new("receipt-scoping");
+    let services = services(&directory.database());
+    let owner = OwnerId::new_random();
+    let account = AccountId::new_random();
+    let other = AccountId::new_random();
+    for (id, title) in [(account, "Main"), (other, "Savings")] {
+        services
+            .store
+            .upsert_account(
+                owner,
+                AccountView {
+                    id,
+                    title: title.to_owned(),
+                    institution: Some("Invented Bank".to_owned()),
+                },
+            )
+            .await
+            .expect("seed account");
+    }
+    let rule = ClassificationRuleId::new_random();
+    let target_event = deposit(owner, account, "scoping-target", rule, 3);
+    let sibling_1 = deposit(owner, other, "scoping-sibling-1", rule, 3);
+    let sibling_2 = deposit(owner, other, "scoping-sibling-2", rule, 3);
+    let target = target_event.id;
+    let sibling_1_id = sibling_1.id;
+    let sibling_2_id = sibling_2.id;
+    services
+        .store
+        .append_events(
+            vec![target_event, sibling_1, sibling_2],
+            IdentityScope::Source,
+        )
+        .await
+        .expect("seed three ruled deposits");
+
+    let owner_a = principal(owner, Uuid::new_v4());
+    let owner_b = principal(owner, Uuid::new_v4());
+    let agent_a = agent_principal(owner, Uuid::new_v4());
+    let agent_b = agent_principal(owner, Uuid::new_v4());
+
+    let batch = [
+        CorrectionRequest::Reversal { target },
+        CorrectionRequest::Reversal { target },
+    ];
+    let owner_first = correct_events(&services, &owner_a, true, &batch)
+        .await
+        .expect("owner batch commits");
+    assert_eq!(
+        owner_first[0].standing_rule.map(|rule| rule.still_filed),
+        Some(2)
+    );
+
+    // Reverse sibling_1 so any fresh evaluation observes still_filed = 1.
+    correct_events(
+        &services,
+        &owner_a,
+        true,
+        &[CorrectionRequest::Reversal {
+            target: sibling_1_id,
+        }],
+    )
+    .await
+    .expect("first sibling reversal commits");
+
+    // Another owner token shares the owner receipt scope (still_filed = 2).
+    let owner_retry = correct_events(&services, &owner_b, true, &batch)
+        .await
+        .expect("second owner token replays owner receipt");
+    assert_eq!(owner_retry, owner_first);
+
+    // A different batch (single reversal instead of duplicate pair) does not
+    // hit the two-element batch receipt and computes live still_filed = 1.
+    let different_batch = correct_events(
+        &services,
+        &owner_a,
+        true,
+        &[CorrectionRequest::Reversal { target }],
+    )
+    .await
+    .expect("different batch computes its own answer");
+    assert_eq!(different_batch.len(), 1);
+    assert_eq!(
+        different_batch[0]
+            .standing_rule
+            .map(|rule| rule.still_filed),
+        Some(1),
+        "different batch must not replay the two-element batch receipt"
+    );
+
+    // Agent A must not read the owner's receipt (still_filed = 2); it computes
+    // live still_filed = 1 and records its own agent-scoped receipt.
+    let agent_a_first = correct_events(&services, &agent_a, true, &batch)
+        .await
+        .expect("agent A runs under its own receipt scope");
+    assert_eq!(
+        agent_a_first[0].standing_rule.map(|rule| rule.still_filed),
+        Some(1),
+        "agent A must not read owner's stored receipt"
+    );
+
+    // Reverse sibling_2 so live still_filed drops to 0.
+    correct_events(
+        &services,
+        &owner_a,
+        true,
+        &[CorrectionRequest::Reversal {
+            target: sibling_2_id,
+        }],
+    )
+    .await
+    .expect("second sibling reversal commits");
+
+    // Agent A retrying replays its own stored receipt (still_filed = 1).
+    let agent_a_retry = correct_events(&services, &agent_a, true, &batch)
+        .await
+        .expect("agent A replays its own receipt");
+    assert_eq!(agent_a_retry, agent_a_first);
+
+    // Agent B must not read either Owner's (2) or Agent A's (1) receipt.
+    let agent_b_first = correct_events(&services, &agent_b, true, &batch)
+        .await
+        .expect("agent B runs under its own receipt scope");
+    assert_eq!(
+        agent_b_first[0].standing_rule.map(|rule| rule.still_filed),
+        Some(0),
+        "agent B must not read owner's or agent A's stored receipt"
+    );
+
+    // A different owner cannot read owner 1's receipt and gets an unknown-target error.
+    let other_owner = OwnerId::new_random();
+    let foreign_err = correct_events(
+        &services,
+        &principal(other_owner, Uuid::new_v4()),
+        true,
+        &batch,
+    )
+    .await
+    .expect_err("another owner must not read owner 1's receipt");
+    assert!(
+        matches!(foreign_err, AppError::Invalid { .. }),
+        "expected invalid target for foreign owner, got {foreign_err:?}"
+    );
+}

@@ -82,6 +82,13 @@ pub struct JournalReadQuery {
     /// currencies.
     pub currencies: Vec<CurrencyCode>,
     pub source: Option<DeclaredSource>,
+    /// Only events whose recorded source is exactly this identity, the value
+    /// published as `source` on a row. Distinct from [`Self::source`], which
+    /// names a declaration whose source is derived; both apply together when
+    /// both are supplied.
+    pub source_id: Option<SourceId>,
+    /// Only events whose reader (`parser_version`) is exactly this string.
+    pub reader: Option<String>,
     /// The declared import that carried these rows. Unlike `import_session`,
     /// this survives across multiple sessions for the same statement and is the
     /// identity `POST /v1/corrections/imports` retracts.
@@ -155,6 +162,11 @@ pub struct JournalAggregateQuery {
     pub account: Option<AccountId>,
     pub touching: Option<AccountId>,
     pub source: Option<DeclaredSource>,
+    /// Only events whose recorded source is exactly this identity. Applied
+    /// beside [`Self::source`], so naming both requires both to match.
+    pub source_id: Option<SourceId>,
+    /// Only events whose reader (`parser_version`) is exactly this string.
+    pub reader: Option<String>,
     pub import: Option<ImportId>,
     pub import_session: Option<ImportSessionId>,
     pub settled_by_rule: Option<ClassificationRuleId>,
@@ -184,10 +196,12 @@ pub struct JournalAggregateQuery {
 
 /// One recorded event, as much of it as answers who, when, what and where from.
 ///
-/// Deliberately absent: the raw-row hash, the parser version and the row
-/// locator. They answer "which line of which document produced this", which is
-/// a different question from the one this route exists for, and they are the
-/// part of provenance a caller cannot act on.
+/// Deliberately absent: the raw-row hash and the row locator. They answer
+/// "which line of which document produced this", which is a different question
+/// from the one this route exists for, and they are the part of provenance a
+/// caller cannot act on. The parser version *is* published as `reader`: it names
+/// the reading that produced the fact, and `GET /v1/journal/events?reader=`
+/// selects the rows one reader wrote (decision 0020).
 #[derive(Debug, Clone, PartialEq)]
 pub struct JournalEventView {
     pub event: EventId,
@@ -244,6 +258,11 @@ pub struct JournalEventView {
     /// matching category assignment and category-rule preview.
     pub row_key: Option<String>,
     pub source: SourceId,
+    /// The reading that produced this fact: its recorded parser version, the
+    /// value `GET /v1/journal/events?reader=` and `GET /v1/journal/aggregate?reader=`
+    /// match exactly. Rows one reader wrote are separable from broker flows,
+    /// manual/legacy entries and a particular reading of the same account.
+    pub reader: String,
     /// The import this fact arrived in, when the submission named one.
     ///
     /// Published beside the source because it is the narrower of the two and
@@ -276,10 +295,10 @@ pub struct JournalEventView {
     pub description: Option<String>,
     /// The import session this fact was committed out of, when one is recorded.
     ///
-    /// Published where the raw hash and the parser version are not, and the
-    /// difference is what a caller can do with it: those name a line of a
-    /// document nobody here can open, while this is an identifier that
-    /// addresses `GET /v1/import-sessions/{session}` and its assessment — the
+    /// Published where the raw hash is not, and the difference is what a
+    /// caller can do with it: that names a line of a document nobody here can
+    /// open, while this is an identifier that addresses
+    /// `GET /v1/import-sessions/{session}` and its assessment — the
     /// rows that were held, the questions that were answered, the control
     /// figures the source printed. It is the step from «this is the fact» to
     /// «this is the act that admitted it».
@@ -323,7 +342,7 @@ pub async fn read_journal<S: JournalStore + ?Sized>(
     let range = date_range(query.from, query.to)?;
     let after = query.after.as_deref().map(parse_cursor).transpose()?;
     category_filter(query.category, query.uncategorised)?;
-    let source = query
+    let declared_source = query
         .source
         .as_ref()
         .map(|declared| declared_source(owner, declared))
@@ -338,7 +357,9 @@ pub async fn read_journal<S: JournalStore + ?Sized>(
                 touching: query.touching,
                 kinds: query.kinds.clone(),
                 currencies: query.currencies.clone(),
-                source,
+                source: query.source_id,
+                declared_source,
+                reader: query.reader.clone(),
                 import: query.import,
                 import_session: query.import_session,
                 settled_by_rule: query.settled_by_rule,
@@ -412,7 +433,7 @@ pub async fn aggregate_journal<S: JournalStore + ?Sized>(
 ) -> Result<JournalAggregate, AppError> {
     let range = date_range(query.from, query.to)?;
     category_filter(query.category, query.uncategorised)?;
-    let source = query
+    let declared_source = query
         .source
         .as_ref()
         .map(|declared| declared_source(owner, declared))
@@ -425,7 +446,9 @@ pub async fn aggregate_journal<S: JournalStore + ?Sized>(
                 idempotency_key: None,
                 account: query.account,
                 touching: query.touching,
-                source,
+                source: query.source_id,
+                declared_source,
+                reader: query.reader.clone(),
                 import: query.import,
                 import_session: query.import_session,
                 kinds: query.kinds.clone(),
@@ -455,9 +478,9 @@ pub async fn aggregate_journal<S: JournalStore + ?Sized>(
                 field: "group_by".to_owned(),
                 expected: format!(
                     "at most {ceiling} groups; request would produce {actual}; \
-                 narrow filters: account, touching, source_account, source_channel, \
-                 source_label, import, import_session, settled_by_rule, kind, currency, \
-                 from, to, stands"
+                 narrow filters: account, touching, source, reader, source_account, \
+                 source_channel, source_label, import, import_session, \
+                 settled_by_rule, kind, currency, from, to, stands"
                 ),
                 actual: query
                     .group_by
@@ -509,6 +532,7 @@ fn journal_event_view(
         idempotency_key: event.idempotency_key.clone(),
         row_key: row_key(event).map(str::to_owned),
         source: event.provenance.source(),
+        reader: event.provenance.parser_version().0.clone(),
         import: event.provenance.import(),
         source_operation_id: event.provenance.source_operation_id().map(str::to_owned),
         source_category: event.provenance.source_category().map(str::to_owned),
@@ -576,9 +600,10 @@ pub enum HistoryAct {
 ///
 /// «Both states» is as much of each fact as this route publishes, which is
 /// deliberately not the whole of it: [`JournalEventView`] leaves out the raw-row
-/// hash, the parser version and the row locator, because they answer a different
-/// question. None of those is an aspect below, so the argument holds — with one
-/// exception, stated here rather than hidden. The scalars that tell two facts of
+/// hash and the row locator, because they answer a different question, while
+/// the parser version is published as `reader`. None of those is an aspect
+/// below, so the argument holds — with one exception, stated here rather than
+/// hidden. The scalars that tell two facts of
 /// one family apart are compared under [`Self::Kind`] and are published on their
 /// own nowhere: he is told the sort of the fact changed and must read the two
 /// states to see how. Naming it is still the better failure, because the
@@ -1330,7 +1355,8 @@ mod tests {
     use crate::adapters::sqlite::SqliteAdapter;
     use crate::ports::{AccountView, Clock, JournalStore, Principal, Scope};
     use crate::scenarios::correction::{
-        CorrectionRequest, ImportTarget, correct_events, correct_import,
+        CorrectionRequest, ImportCorrectionRequest, ImportCorrectionTarget, ImportTarget,
+        correct_events, correct_import,
     };
     use iaam_core::event::correction::resolve_with_supersession;
 
@@ -2028,12 +2054,16 @@ mod tests {
         correct_import(
             &ctx.services,
             &ctx.principal,
-            true,
-            false,
-            ImportTarget::Named {
-                source: ctx.source,
-                import: batch,
+            ImportCorrectionRequest {
+                acknowledge_retraction: true,
+                dry_run: false,
+                target: ImportCorrectionTarget::Resolved(ImportTarget::Named {
+                    source: ctx.source,
+                    import: batch,
+                }),
             },
+            None,
+            |_| Ok((200, String::new())),
         )
         .await
         .expect("the whole import taken back");

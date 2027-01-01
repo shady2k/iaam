@@ -89,7 +89,10 @@ pub struct DisposalResult {
     pub rule: RuleId,
     pub disposed: Vec<DisposedPart>,
     pub remaining: Vec<Lot>,
-    /// Total disposed basis. Component of identity §6.5.
+    /// Total disposed basis in the first lot's currency. Component of
+    /// identity §6.5. When the disposed lots span currencies this is only
+    /// that currency's share; every disposed part carries its own amount and
+    /// currency in `disposed`.
     pub basis_released: Money,
 }
 
@@ -100,8 +103,6 @@ pub enum DisposalError {
         requested: String,
         available: String,
     },
-    #[error("lots in different currencies are not supported in one disposal")]
-    MixedCurrencies,
     #[error("lot list is empty")]
     NoLots,
     #[error(transparent)]
@@ -136,13 +137,6 @@ impl LotDisposalRule for FifoV1 {
             return Err(DisposalError::NoLots);
         };
         let currency = first.cost_basis.currency();
-        if input
-            .lots
-            .iter()
-            .any(|l| l.cost_basis.currency() != currency)
-        {
-            return Err(DisposalError::MixedCurrencies);
-        }
 
         let available: Decimal = input.lots.iter().map(|l| l.quantity.0.inner()).sum();
         let requested = input.quantity.0.inner();
@@ -203,7 +197,14 @@ impl LotDisposalRule for FifoV1 {
             }
         }
 
-        let released: Vec<Money> = disposed.iter().map(|d| d.basis_released).collect();
+        // `basis_released` is the single-currency total in the first lot's
+        // currency. When lots span currencies, each disposed part keeps its
+        // own currency and the caller sums per currency from `disposed`.
+        let released: Vec<Money> = disposed
+            .iter()
+            .filter(|part| part.basis_released.currency() == currency)
+            .map(|part| part.basis_released)
+            .collect();
         let basis_released = Money::sum(&released, currency)?;
 
         Ok(DisposalResult {
@@ -472,14 +473,26 @@ mod tests {
     }
 
     #[test]
-    fn lots_in_different_currencies_are_rejected() {
+    fn lots_in_different_currencies_dispose_each_in_its_own_currency() {
+        // A position may hold one instrument bought in two currencies. FIFO
+        // does not reject it: every disposed part keeps its own currency, and
+        // the caller decides what a realised result can be computed from.
         let mut lots = two_lots();
         lots[1].cost_basis = Money::new(PostedMinor::new(90_000), CurrencyCode::Usd);
-        let out = FifoV1.apply(&DisposalInput {
-            lots,
-            quantity: qty(15),
-        });
-        assert!(matches!(out, Err(DisposalError::MixedCurrencies)));
+        let out = FifoV1
+            .apply(&DisposalInput {
+                lots,
+                quantity: qty(15),
+            })
+            .expect("mixed-currency lots are facts, not an error");
+        assert_eq!(out.disposed.len(), 2);
+        assert_eq!(out.disposed[0].basis_released, rub(100_000));
+        assert_eq!(
+            out.disposed[1].basis_released,
+            Money::new(PostedMinor::new(45_000), CurrencyCode::Usd)
+        );
+        assert_eq!(out.basis_released, rub(100_000));
+        assert_eq!(out.remaining.len(), 1);
     }
 
     #[test]

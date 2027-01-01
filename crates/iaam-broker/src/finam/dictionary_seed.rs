@@ -28,6 +28,16 @@ pub const FINAM_OPERATION_KINDS: &[(&str, &str)] = &[
     ("INTEREST", "coupon"),
     ("COMMISSION", "commission"),
     ("FEE", "commission"),
+    // Finam's INCOME category covers several economic facts; only the exact
+    // transaction name says which one. The entries use
+    // `<SOURCE_KIND>:<transaction_name>` so the dictionary stays the single
+    // mapping table and an unknown name is still refused.
+    ("INCOME:Купонный доход", "coupon"),
+    ("INCOME:Дивиденды", "dividend"),
+    (
+        "INCOME:Доход по предоставлениям займа",
+        "securities_lending_income",
+    ),
 ];
 
 /// Name for the source of these rows in the provenance record.
@@ -47,11 +57,33 @@ mod tests {
     #[test]
     fn the_codes_are_upper_case_as_the_channel_leaves_them() {
         for (code, _) in FINAM_OPERATION_KINDS {
+            let source = code.split_once(':').map_or(*code, |(source, _)| source);
             assert_eq!(
-                *code,
-                code.to_ascii_uppercase(),
+                source,
+                source.to_ascii_uppercase(),
                 "channel parsing returns an upper-case code; the dictionary must agree"
             );
         }
+    }
+
+    #[test]
+    fn named_income_transactions_map_to_their_income_kinds() {
+        let (dictionary, unreadable) =
+            OperationKindDictionary::build(FINAM_OPERATION_KINDS.iter().copied());
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        use crate::operation_kind::ChannelOperationKind;
+        assert_eq!(
+            dictionary.kind_of_named("INCOME", "Купонный доход"),
+            Some(ChannelOperationKind::Coupon)
+        );
+        assert_eq!(
+            dictionary.kind_of_named("INCOME", "Дивиденды"),
+            Some(ChannelOperationKind::Dividend)
+        );
+        assert_eq!(
+            dictionary.kind_of_named("INCOME", "Доход по предоставлениям займа"),
+            Some(ChannelOperationKind::SecuritiesLendingIncome)
+        );
+        assert_eq!(dictionary.kind_of_named("INCOME", "Invented income"), None);
     }
 }

@@ -18,6 +18,7 @@ pub mod money;
 pub mod numeric;
 pub mod operation;
 pub mod perimeter;
+pub mod period_close;
 pub mod projection;
 pub mod reconciliation;
 pub mod report;

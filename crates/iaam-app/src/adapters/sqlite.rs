@@ -1974,6 +1974,84 @@ impl Store for SqliteAdapter {
         .await
     }
 
+    async fn get_period_close(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        period: iaam_core::period_close::Period,
+    ) -> Result<Option<iaam_core::period_close::ClosedPeriod>, AppError> {
+        self.blocking(move |store| {
+            store
+                .get_period_close(owner, contour, period)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn list_period_closes(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+    ) -> Result<Vec<iaam_core::period_close::ClosedPeriod>, AppError> {
+        self.blocking(move |store| store.list_period_closes(owner, contour).map_err(store_error))
+            .await
+    }
+
+    async fn record_period_close(
+        &self,
+        owner: OwnerId,
+        close: iaam_core::period_close::ClosedPeriod,
+    ) -> Result<(), AppError> {
+        self.blocking(move |store| {
+            store
+                .record_period_close(owner, &close)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn list_no_activity_confirmations(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        period: iaam_core::period_close::Period,
+    ) -> Result<Vec<iaam_core::period_close::NoActivityConfirmation>, AppError> {
+        self.blocking(move |store| {
+            store
+                .list_no_activity_confirmations(owner, contour, period)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn record_no_activity_confirmation(
+        &self,
+        owner: OwnerId,
+        confirmation: iaam_core::period_close::NoActivityConfirmation,
+    ) -> Result<(), AppError> {
+        self.blocking(move |store| {
+            store
+                .record_no_activity_confirmation(owner, &confirmation)
+                .map_err(store_error)
+        })
+        .await
+    }
+
+    async fn delete_no_activity_confirmation(
+        &self,
+        owner: OwnerId,
+        contour: ContourId,
+        account: AccountId,
+        period: iaam_core::period_close::Period,
+    ) -> Result<bool, AppError> {
+        self.blocking(move |store| {
+            store
+                .delete_no_activity_confirmation(owner, contour, account, period)
+                .map_err(store_error)
+        })
+        .await
+    }
+
     async fn save_snapshot(&self, owner: OwnerId, snapshot: Snapshot) -> Result<(), AppError> {
         self.blocking(move |store| store.save_snapshot(owner, &snapshot).map_err(store_error))
             .await

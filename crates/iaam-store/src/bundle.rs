@@ -1387,6 +1387,12 @@ pub const TABLE_DISPOSITIONS: &[(&str, TableDisposition)] = &[
     // and the guess it would make is a statement about the owner's money that
     // no response records (`iaam-14is`).
     ("contour_report_defaults", TableDisposition::Carried),
+    // Month-end close state and per-account confirmations (ALX-5813).
+    ("period_closes", TableDisposition::Pending("ALX-5813")),
+    (
+        "period_no_activity_confirmations",
+        TableDisposition::Pending("ALX-5813"),
+    ),
     // The owner's word about which of the broker's accounts is an account of
     // his. A restore that dropped it would send the next sync back to the
     // broker with no number to name — the exact defect the binding exists to

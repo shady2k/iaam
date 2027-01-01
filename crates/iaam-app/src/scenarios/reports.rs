@@ -749,7 +749,7 @@ async fn report_population(
     ))
 }
 
-async fn resolve_contour(
+pub(crate) async fn resolve_contour(
     services: &AppServices,
     principal: &Principal,
     contour: ContourId,

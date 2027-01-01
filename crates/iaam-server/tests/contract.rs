@@ -16511,38 +16511,289 @@ async fn the_journal_filters_by_contour_and_undecomposed() {
         .collect();
     assert_eq!(categorised_keys, vec!["categorised-in-contour"]);
 
-    // Pagination over undecomposed rows yields exactly one row per page with `next`.
-    let (status, page1) = call(
+    // Pagination over undecomposed rows uses one bounded store page per request:
+    // a page may be empty while `next` is present, and following `next` yields
+    // every matching row in order.
+    let mut cursor: Option<String> = None;
+    let mut paged_keys = Vec::new();
+    let mut saw_empty_with_next = false;
+    loop {
+        let path = match cursor.as_deref() {
+            Some(after) => format!(
+                "/v1/journal/events?contour={contour_id}&from=2026-05-01&to=2026-05-31&undecomposed=true&limit=1&after={after}"
+            ),
+            None => format!(
+                "/v1/journal/events?contour={contour_id}&from=2026-05-01&to=2026-05-31&undecomposed=true&limit=1"
+            ),
+        };
+        let (status, page) = call(&harness.router, get(&path, Some(&harness.agent_token))).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rows = page["rows"].as_array().expect("page rows");
+        let next = page["next"].as_str().map(str::to_owned);
+        if rows.is_empty() && next.is_some() {
+            saw_empty_with_next = true;
+        }
+        for row in rows {
+            paged_keys.push(row["idempotency_key"].as_str().expect("key").to_owned());
+        }
+        match next {
+            Some(after) => cursor = Some(after),
+            None => break,
+        }
+    }
+    assert!(
+        saw_empty_with_next,
+        "expected an empty filtered page with `next` when leading rows do not match"
+    );
+    assert_eq!(
+        paged_keys,
+        vec!["undecomposed-withdrawal", "external-transfer"]
+    );
+}
+
+/// When an uncategorised December expense is replaced by a January event,
+/// December `/v1/reports/flow` still counts the original in `not_decomposed`
+/// because it resolves events through `to`. `GET /v1/journal/events` with
+/// `undecomposed=true` and the same `to` resolves supersession through `to` so
+/// the journal and report agree.
+#[tokio::test]
+async fn undecomposed_journal_matches_report_when_replacement_is_after_to() {
+    let harness = harness().await;
+
+    let (status, contour) = call(
+        &harness.router,
+        post(
+            "/v1/contours",
+            &harness.owner_token,
+            &json!({
+                "title": "Household",
+                "accounts": [harness.account.inner()],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{contour}");
+    let contour_id = contour["contour"].as_str().expect("contour id");
+
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source_label": "cross-year-replacement",
+                "operations": [{
+                    "account": harness.account.inner(),
+                    "type": "withdrawal",
+                    "amount": "50.00",
+                    "currency": "RUB",
+                    "dates": { "cash_posted": "2026-12-30" },
+                    "description": "Uncategorised Dec expense",
+                    "idempotency_key": "dec-30-undecomposed",
+                }],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+    let original = verdicts[0]["event_id"]
+        .as_str()
+        .expect("original event id")
+        .to_owned();
+
+    let (status, corrected) = call(
+        &harness.router,
+        post(
+            "/v1/corrections",
+            &harness.owner_token,
+            &json!({
+                "acknowledge_retraction": true,
+                "corrections": [{
+                    "relation": "replacement",
+                    "target": original,
+                    "operation": {
+                        "account": harness.account.inner(),
+                        "type": "withdrawal",
+                        "amount": "50.00",
+                        "currency": "RUB",
+                        "dates": { "cash_posted": "2027-01-02" },
+                        "description": "Moved to January",
+                        "idempotency_key": "jan-02-replacement",
+                    }
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{corrected}");
+
+    let (status, dec_flow) = call(
+        &harness.router,
+        get(
+            &format!("/v1/reports/flow?contour={contour_id}&from=2026-12-01&to=2026-12-31"),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dec_flow}");
+    let rub = dec_flow["currencies"]
+        .as_array()
+        .expect("currencies")
+        .iter()
+        .find(|entry| entry["currency"] == "RUB")
+        .expect("RUB flow");
+    assert_eq!(rub["not_decomposed"]["count"], 1, "{dec_flow}");
+
+    let (status, dec_journal) = call(
         &harness.router,
         get(
             &format!(
-                "/v1/journal/events?contour={contour_id}&from=2026-05-01&to=2026-05-31&undecomposed=true&limit=1"
+                "/v1/journal/events?contour={contour_id}&from=2026-12-01&to=2026-12-31&undecomposed=true"
             ),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dec_journal}");
+    let dec_keys: Vec<&str> = dec_journal["rows"]
+        .as_array()
+        .expect("dec rows")
+        .iter()
+        .map(|row| row["idempotency_key"].as_str().expect("key"))
+        .collect();
+    assert_eq!(dec_keys, vec!["dec-30-undecomposed"], "{dec_journal}");
+
+    // Once `to` includes the January replacement, the December event is
+    // superseded and only the January event remains undecomposed.
+    let (status, both_journal) = call(
+        &harness.router,
+        get(
+            &format!(
+                "/v1/journal/events?contour={contour_id}&from=2026-12-01&to=2027-01-31&undecomposed=true"
+            ),
+            Some(&harness.agent_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{both_journal}");
+    let both_keys: Vec<&str> = both_journal["rows"]
+        .as_array()
+        .expect("both rows")
+        .iter()
+        .map(|row| row["idempotency_key"].as_str().expect("key"))
+        .collect();
+    assert_eq!(both_keys, vec!["jan-02-replacement"], "{both_journal}");
+}
+
+/// Filtering by `contour` reads only one bounded store page (`limit` rows),
+/// returning an empty page with `next` when leading rows sit outside the
+/// contour instead of scanning the rest of the journal.
+#[tokio::test]
+async fn sparse_contour_page_reads_only_one_bounded_slice() {
+    let harness = harness().await;
+
+    let (status, outside) = call(
+        &harness.router,
+        post(
+            "/v1/accounts",
+            &harness.owner_token,
+            &json!({ "title": "Outside account" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{outside}");
+    let outside_id = outside["id"].as_str().expect("outside id");
+
+    let (status, contour) = call(
+        &harness.router,
+        post(
+            "/v1/contours",
+            &harness.owner_token,
+            &json!({
+                "title": "Narrow",
+                "accounts": [harness.account.inner()],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{contour}");
+    let contour_id = contour["contour"].as_str().expect("contour id");
+
+    let (status, verdicts) = call(
+        &harness.router,
+        post(
+            "/v1/ingest/operations",
+            &harness.owner_token,
+            &json!({
+                "source_label": "sparse-contour",
+                "operations": [
+                    {
+                        "account": outside_id,
+                        "type": "withdrawal",
+                        "amount": "10.00",
+                        "currency": "RUB",
+                        "dates": { "cash_posted": "2026-07-01" },
+                        "idempotency_key": "outside-1",
+                    },
+                    {
+                        "account": outside_id,
+                        "type": "withdrawal",
+                        "amount": "10.00",
+                        "currency": "RUB",
+                        "dates": { "cash_posted": "2026-07-02" },
+                        "idempotency_key": "outside-2",
+                    },
+                    {
+                        "account": outside_id,
+                        "type": "withdrawal",
+                        "amount": "10.00",
+                        "currency": "RUB",
+                        "dates": { "cash_posted": "2026-07-03" },
+                        "idempotency_key": "outside-3",
+                    },
+                    {
+                        "account": harness.account.inner(),
+                        "type": "withdrawal",
+                        "amount": "20.00",
+                        "currency": "RUB",
+                        "dates": { "cash_posted": "2026-07-04" },
+                        "idempotency_key": "inside-4",
+                    },
+                ],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdicts}");
+
+    let (status, page1) = call(
+        &harness.router,
+        get(
+            &format!("/v1/journal/events?contour={contour_id}&limit=2"),
             Some(&harness.agent_token),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{page1}");
-    assert_eq!(page1["rows"].as_array().expect("page1").len(), 1);
-    assert_eq!(
-        page1["rows"][0]["idempotency_key"],
-        "undecomposed-withdrawal"
-    );
-    let cursor = page1["next"].as_str().expect("page1 next");
+    assert!(page1["rows"].as_array().expect("page1 rows").is_empty());
+    let next = page1["next"].as_str().expect("page1 next");
 
     let (status, page2) = call(
         &harness.router,
         get(
-            &format!(
-                "/v1/journal/events?contour={contour_id}&from=2026-05-01&to=2026-05-31&undecomposed=true&limit=1&after={cursor}"
-            ),
+            &format!("/v1/journal/events?contour={contour_id}&limit=2&after={next}"),
             Some(&harness.agent_token),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{page2}");
-    assert_eq!(page2["rows"].as_array().expect("page2").len(), 1);
-    assert_eq!(page2["rows"][0]["idempotency_key"], "external-transfer");
+    let keys: Vec<&str> = page2["rows"]
+        .as_array()
+        .expect("page2 rows")
+        .iter()
+        .map(|row| row["idempotency_key"].as_str().expect("key"))
+        .collect();
+    assert_eq!(keys, vec!["inside-4"], "{page2}");
     assert!(page2["next"].is_null(), "{page2}");
 }
 

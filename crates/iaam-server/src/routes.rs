@@ -7463,7 +7463,10 @@ journal_params!(
     ; JournalParams {
         /// Only events relevant to this contour (where contour classification is
         /// not `Irrelevant`). Defaults to the contour's latest version when
-        /// `contour_version` is omitted.
+        /// `contour_version` is omitted. Filtering happens after reading one
+        /// bounded store page (`limit` rows), so a filtered page may be short
+        /// or empty while `next` is present; callers must follow `next` until
+        /// it is absent.
         #[serde(default)]
         pub contour: Option<Uuid>,
         /// Version of `contour` to classify against. Refused without `contour`.
@@ -7476,7 +7479,11 @@ journal_params!(
         ///
         /// Distinct from `uncategorised=true`, which checks only the absence of
         /// a row in `event_category_assignments` regardless of contour,
-        /// direction, event kind, or supersession. Requires `contour`; mutually
+        /// direction, event kind, or supersession. When `to` is supplied,
+        /// supersession is resolved through `to` to match `/v1/reports/flow`.
+        /// Filtering happens after reading one bounded store page (`limit`
+        /// rows), so a filtered page may be short or empty while `next` is
+        /// present; follow `next` until absent. Requires `contour`; mutually
         /// exclusive with `category`, `uncategorised`, and `stands=false`.
         #[serde(default)]
         pub undecomposed: Option<bool>,

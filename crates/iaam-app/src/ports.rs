@@ -1636,6 +1636,18 @@ pub trait Store: Send + Sync {
         &self,
         owner: OwnerId,
     ) -> Result<Vec<(iaam_core::ids::EventId, Relation)>, AppError>;
+
+    /// The owner's event identifiers and correction relations through and
+    /// including `through`, without payloads.
+    ///
+    /// Matches [`Store::load_events_through`]'s temporal slice so
+    /// `undecomposed=true` with `to` resolves supersession identically to
+    /// `/v1/reports/flow`.
+    async fn list_journal_event_relations_through(
+        &self,
+        owner: OwnerId,
+        through: Date,
+    ) -> Result<Vec<(iaam_core::ids::EventId, Relation)>, AppError>;
     /// Distinct source-category values recorded for the owner's journal scope.
     ///
     /// The store performs the distinct projection so this does not become a

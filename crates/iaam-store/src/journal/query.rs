@@ -157,15 +157,51 @@ impl SqliteStore {
         &self,
         owner: OwnerId,
     ) -> Result<Vec<(EventId, iaam_core::event::Relation)>, StoreError> {
+        self.query_event_relations(owner, None)
+    }
+
+    /// Read the owner's correction graph through and including `through`,
+    /// without decoding event payloads.
+    ///
+    /// Matches [`SqliteStore::load_events_through`]'s temporal slice so
+    /// journal reads with `undecomposed=true` and `to` resolve supersession
+    /// identically to `/v1/reports/flow`.
+    pub fn list_journal_event_relations_through(
+        &self,
+        owner: OwnerId,
+        through: Date,
+    ) -> Result<Vec<(EventId, iaam_core::event::Relation)>, StoreError> {
+        self.query_event_relations(owner, Some(through))
+    }
+
+    fn query_event_relations(
+        &self,
+        owner: OwnerId,
+        through: Option<Date>,
+    ) -> Result<Vec<(EventId, iaam_core::event::Relation)>, StoreError> {
         use iaam_core::event::Relation;
 
-        let mut statement = self.conn.prepare(
-            "SELECT id, relation_kind, relation_target
-             FROM events
-             WHERE owner = ?1
-             ORDER BY effective_date, sequence",
-        )?;
-        let rows = statement.query_map(rusqlite::params![owner.inner().to_string()], |row| {
+        let (sql, parameters): (&str, Vec<Box<dyn rusqlite::ToSql>>) = match through {
+            None => (
+                "SELECT id, relation_kind, relation_target
+                 FROM events
+                 WHERE owner = ?1
+                 ORDER BY effective_date, sequence",
+                vec![Box::new(owner.inner().to_string())],
+            ),
+            Some(date) => (
+                "SELECT id, relation_kind, relation_target
+                 FROM events
+                 WHERE owner = ?1 AND effective_date <= ?2
+                 ORDER BY effective_date, sequence",
+                vec![
+                    Box::new(owner.inner().to_string()),
+                    Box::new(date.to_string()),
+                ],
+            ),
+        };
+        let mut statement = self.conn.prepare(sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(parameters.iter()), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,

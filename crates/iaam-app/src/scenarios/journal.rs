@@ -131,6 +131,9 @@ pub struct JournalReadQuery {
     pub uncategorised: bool,
     /// Only events relevant to this contour (where
     /// `iaam_core::contour::classify` is not `FlowClass::Irrelevant`).
+    /// Filtering happens after reading one bounded store page (`limit` rows),
+    /// so a filtered page may be short or empty while `next` is present;
+    /// callers must follow `next` until it is absent.
     pub contour: Option<ContourId>,
     /// Version of [`Self::contour`]. When omitted, the latest version is
     /// resolved. Refused without [`Self::contour`].
@@ -142,9 +145,10 @@ pub struct JournalReadQuery {
     ///
     /// Distinct from [`Self::uncategorised`], which checks only the absence of
     /// a row in `event_category_assignments` regardless of contour, direction,
-    /// event kind, or supersession. Requires [`Self::contour`]; mutually
-    /// exclusive with [`Self::category`], [`Self::uncategorised`], and
-    /// `stands = Some(false)`.
+    /// event kind, or supersession. When `to` is supplied, supersession is
+    /// resolved through `to` (matching `/v1/reports/flow`). Requires
+    /// [`Self::contour`]; mutually exclusive with [`Self::category`],
+    /// [`Self::uncategorised`], and `stands = Some(false)`.
     pub undecomposed: bool,
     /// Only events that are a movement whose **far** endpoint is this
     /// account: a transfer read from one of its own two ends, naming the
@@ -447,11 +451,16 @@ pub async fn read_journal<S: JournalStore + ?Sized>(
 /// index.
 ///
 /// Delegates to [`read_journal`] when neither `contour` nor `undecomposed` is
-/// requested. When either is requested, rows are filtered through
+/// requested. When either is requested, reads **one** bounded store page
+/// (`limit + 1` rows max) and filters it in memory through
 /// `iaam_core::contour::classify` and
-/// `iaam_core::projection::money_flow::undecomposed_cause`, advancing the store
-/// cursor across batches until `limit` matching rows are collected or the
-/// journal ends.
+/// `iaam_core::projection::money_flow::undecomposed_cause` — the same bounded
+/// page contract as `stands`, so a filtered page may be short or empty while
+/// `next` is present and callers follow `next` until absent.
+///
+/// When `undecomposed` is true and `to` is supplied, supersession is resolved
+/// over relations with `effective_date <= to`, matching
+/// `reports::money_flow`'s `load_events_through(owner, to)` temporal slice.
 pub async fn read_journal_with_services(
     services: &AppServices,
     principal: &Principal,
@@ -471,7 +480,7 @@ pub async fn read_journal_with_services(
 
     let limit = page_size(query.limit)?;
     let range = date_range(query.from, query.to)?;
-    let mut cursor = query.after.as_deref().map(parse_cursor).transpose()?;
+    let after = query.after.as_deref().map(parse_cursor).transpose()?;
     category_filter(query.category, query.uncategorised)?;
     let declared_source = query
         .source
@@ -486,76 +495,51 @@ pub async fn read_journal_with_services(
     } else {
         None
     };
-    let relations = services
-        .store
-        .list_journal_event_relations(principal.owner)
-        .await?;
+    let relations = match (query.undecomposed, range.1) {
+        (true, Some(to)) => {
+            services
+                .store
+                .list_journal_event_relations_through(principal.owner, to)
+                .await?
+        }
+        _ => {
+            services
+                .store
+                .list_journal_event_relations(principal.owner)
+                .await?
+        }
+    };
     let supersession = resolve_supersession(&relations).map_err(AppError::Correction)?;
 
-    let batch_size = limit.saturating_add(1).max(256);
-    let mut matched = Vec::with_capacity(limit.saturating_add(1) as usize);
-    let mut saw_any = false;
+    let events = services
+        .store
+        .list_journal_events(
+            principal.owner,
+            JournalQuery {
+                event: None,
+                idempotency_key: query.idempotency_key.clone(),
+                account: query.account,
+                touching: query.touching,
+                kinds: query.kinds.clone(),
+                currencies: query.currencies.clone(),
+                source: query.source_id,
+                declared_source,
+                reader: query.reader.clone(),
+                import: query.import,
+                import_session: query.import_session,
+                settled_by_rule: query.settled_by_rule,
+                category: query.category,
+                uncategorised: query.uncategorised,
+                counterparty: query.counterparty,
+                from: range.0,
+                to: range.1,
+                after,
+                limit: limit.saturating_add(1),
+            },
+        )
+        .await?;
 
-    loop {
-        let batch = services
-            .store
-            .list_journal_events(
-                principal.owner,
-                JournalQuery {
-                    event: None,
-                    idempotency_key: query.idempotency_key.clone(),
-                    account: query.account,
-                    touching: query.touching,
-                    kinds: query.kinds.clone(),
-                    currencies: query.currencies.clone(),
-                    source: query.source_id,
-                    declared_source,
-                    reader: query.reader.clone(),
-                    import: query.import,
-                    import_session: query.import_session,
-                    settled_by_rule: query.settled_by_rule,
-                    category: query.category,
-                    uncategorised: query.uncategorised,
-                    counterparty: query.counterparty,
-                    from: range.0,
-                    to: range.1,
-                    after: cursor,
-                    limit: batch_size,
-                },
-            )
-            .await?;
-        if batch.is_empty() {
-            break;
-        }
-        saw_any = true;
-        let fetched = batch.len();
-        let last_order = batch.last().map(|event| event.order);
-        for event in batch {
-            if !event_matches_contour_filters(
-                &event,
-                &contour_def,
-                categories.as_ref().map(|index| index as &dyn CategoryIndex),
-                &supersession,
-                query.stands,
-                query.undecomposed,
-            ) {
-                continue;
-            }
-            matched.push(event);
-            if matched.len() > limit as usize {
-                break;
-            }
-        }
-        if matched.len() > limit as usize || fetched < batch_size as usize {
-            break;
-        }
-        cursor = last_order.map(|order| JournalCursor {
-            effective_date: order.date(),
-            sequence: order.sequence(),
-        });
-    }
-
-    if !saw_any || matched.is_empty() {
+    if events.is_empty() {
         if let Some(key) = query.idempotency_key {
             return Err(AppError::NotFound {
                 what: "journal event by idempotency key",
@@ -564,15 +548,25 @@ pub async fn read_journal_with_services(
         }
     }
 
-    let has_more = matched.len() > limit as usize;
-    let next = matched
+    let has_more = events.len() > limit as usize;
+    let next = events
         .iter()
         .take(limit as usize)
         .next_back()
         .map(|event| format_cursor(event.order.date(), event.order.sequence()));
-    let rows = matched
+    let rows = events
         .iter()
         .take(limit as usize)
+        .filter(|event| {
+            event_matches_contour_filters(
+                event,
+                &contour_def,
+                categories.as_ref().map(|index| index as &dyn CategoryIndex),
+                &supersession,
+                query.stands,
+                query.undecomposed,
+            )
+        })
         .map(|event| journal_event_view(event, &supersession))
         .collect();
     let next = has_more.then_some(next).flatten();

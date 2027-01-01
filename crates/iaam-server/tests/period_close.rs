@@ -531,3 +531,155 @@ async fn gate_two_ignores_reversed_event_on_period_end() {
     );
     assert_eq!(stale[0]["last_effective_date"], json!("2026-12-20"));
 }
+
+#[tokio::test]
+async fn gate_two_ignores_import_coverage_gap_on_period_end() {
+    use iaam_app::ingest::dedup::IdentityScope;
+    use iaam_app::storage::AccountRecord;
+    use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
+    use iaam_core::dates::{CashPostedDate, EffectiveOrder, EventDates};
+    use iaam_core::event::kind::EventKind;
+    use iaam_core::event::provenance::{ParserVersion, Provenance, RawHash};
+    use iaam_core::event::source_row::{RefusedRow, RowName, SourceRowKey};
+    use iaam_core::event::{Confidence, Event, Relation};
+    use iaam_core::ids::{AccountId, EventId, SourceId};
+    use iaam_core::reconciliation::Dimension;
+    use iaam_core::reconciliation::claim::AssertionPeriod;
+
+    let mut store = SqliteStore::open_in_memory().expect("in-memory database");
+    let owner = OwnerId::new_random();
+    let owner_token = "period-close-gap-token";
+    store
+        .insert_token(
+            &TokenRecord {
+                id: Uuid::new_v4(),
+                owner,
+                label: "owner".into(),
+                scope: TokenScope::Owner,
+                revoked: false,
+            },
+            &hash_token(owner_token),
+        )
+        .expect("owner token");
+
+    let card = AccountId::new_random();
+    let contour = ContourId::new_random();
+    store
+        .upsert_account(&AccountRecord {
+            id: card,
+            owner,
+            title: "Gap Card".into(),
+            institution: Some("Test Bank".into()),
+        })
+        .expect("insert account");
+    let definition = ContourDefinition::new(contour, ContourVersion(1), [card]);
+    store
+        .insert_contour_version(owner, &definition, "Solo", &[card])
+        .expect("insert contour");
+
+    let dec31 = date!(2026 - 12 - 31);
+    let source = SourceId::new_random();
+    let gap_event = Event {
+        id: EventId::new_random(),
+        owner,
+        account: card,
+        kind: EventKind::ImportCoverageGap {
+            period: AssertionPeriod::between(dec31, dec31).expect("valid period"),
+            dimensions: [Dimension::Cash].into(),
+            refused: 1,
+            rows: vec![RefusedRow {
+                key: SourceRowKey {
+                    source,
+                    row: RowName::Given("gap-row-1".to_owned()),
+                },
+                dimensions: [Dimension::Cash].into(),
+                split: None,
+            }],
+        },
+        dates: EventDates::for_cash(CashPostedDate(dec31)),
+        order: EffectiveOrder::new(dec31, 0),
+        legs: Vec::new(),
+        provenance: Provenance::new(
+            source,
+            RawHash::parse(&"0".repeat(64)).expect("valid hash"),
+            ParserVersion("test-1".to_owned()),
+        ),
+        relation: Relation::None,
+        confidence: Confidence::Known,
+        idempotency_key: Some("gap-dec31".to_owned()),
+    };
+    gap_event.validate_structure().expect("valid gap event");
+    store
+        .append_event_in_order(&gap_event, IdentityScope::Source)
+        .expect("append gap event");
+
+    let adapter = Arc::new(SqliteAdapter::new(store));
+    let services = Arc::new(AppServices {
+        store: adapter.clone(),
+        directory: adapter.clone(),
+        broker: adapter.clone(),
+        tokens: adapter.clone(),
+        clock: Arc::new(FixedClock(date!(2027 - 01 - 02))),
+        channels: adapter.clone(),
+        rules: adapter.clone(),
+        categories: adapter.clone(),
+        http: Arc::new(UnavailableOutboundHttp),
+        broker_dictionary: adapter.clone(),
+        market_store: Arc::new(tokio::sync::Mutex::new(
+            SqliteStore::open_in_memory().expect("market store"),
+        )),
+        profiles: Arc::new(iaam_app::ingest::profile::ProfileCatalogue::bundled()),
+        running_syncs: iaam_app::sync::RunningSyncs::default(),
+    });
+    let (router, _api) = build(ServerState::new(
+        services,
+        Arc::new(RateLimiter::new(1_000, Duration::from_secs(60))),
+    ))
+    .expect("build");
+    let h = Harness {
+        router,
+        owner_token: owner_token.to_owned(),
+    };
+
+    // Last effective operation on the account is 2026-12-20.
+    let (status, ingest) = send(
+        &h,
+        Method::POST,
+        "/v1/ingest/operations",
+        Some(json!({
+            "source_label": "synthetic-dec20",
+            "operations": [
+                {
+                    "account": card.inner(),
+                    "type": "deposit",
+                    "amount": "100.00",
+                    "currency": "RUB",
+                    "dates": { "cash_posted": "2026-12-20" },
+                    "idempotency_key": "keep-dec20-gap"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ingest: {ingest}");
+
+    // ImportCoverageGap on 2026-12-31 must NOT satisfy Gate 2.
+    let (status, blocked) = send(
+        &h,
+        Method::POST,
+        &format!("/v1/contours/{}/periods/2026-12/close", contour.0),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "expected 409: {blocked}");
+    let stale = blocked["blockers"]["stale_accounts"]
+        .as_array()
+        .expect("stale_accounts array");
+    assert_eq!(
+        stale.len(),
+        1,
+        "ImportCoverageGap on Dec 31 must not satisfy Gate 2: {blocked}"
+    );
+    assert_eq!(stale[0]["account"], json!(card.inner()));
+    assert_eq!(stale[0]["last_effective_date"], json!("2026-12-20"));
+}

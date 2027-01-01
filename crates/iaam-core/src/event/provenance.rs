@@ -497,6 +497,17 @@ impl Provenance {
         self
     }
 
+    /// The same provenance without a source operation identifier.
+    ///
+    /// A repair `Replacement` retains the original event's source, raw hash,
+    /// and parser metadata while clearing `source_operation_id` so the
+    /// replaced row continues to deduplicate repeated broker syncs.
+    #[must_use]
+    pub fn without_source_operation_id(mut self) -> Self {
+        self.source_operation_id = None;
+        self
+    }
+
     /// The same provenance attributed to another source.
     ///
     /// Deduplication by an idempotency key is owner-wide, so a request that

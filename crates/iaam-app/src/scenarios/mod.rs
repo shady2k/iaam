@@ -24,3 +24,4 @@ pub mod classification;
 pub mod correction;
 pub mod documents;
 pub mod reconciliation;
+pub mod redemption_repair;

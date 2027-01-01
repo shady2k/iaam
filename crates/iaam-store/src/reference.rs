@@ -990,6 +990,36 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Resolve a unique instrument recorded under a broker descriptor handle in
+    /// `instrument_broker_blocks` (for example `tinkoff:uid:<uuid>`).
+    ///
+    /// Returns `Ok(None)` when absent or ambiguous (more than one instrument).
+    pub fn find_instrument_by_broker_handle(
+        &self,
+        handle: &str,
+    ) -> Result<Option<InstrumentId>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT instrument FROM instrument_broker_blocks WHERE handle = ?1")
+            .map_err(StoreError::from)?;
+        let rows = stmt
+            .query_map([handle], |row| row.get::<_, String>(0))
+            .map_err(StoreError::from)?;
+        let mut found = None;
+        for row in rows {
+            let raw = row.map_err(StoreError::from)?;
+            if found.is_some() {
+                return Ok(None);
+            }
+            let id = uuid::Uuid::parse_str(&raw).map_err(|_| StoreError::NotFound {
+                what: "instrument",
+                id: raw,
+            })?;
+            found = Some(InstrumentId(id));
+        }
+        Ok(found)
+    }
+
     /// Creating or updating a custody place.
     ///
     /// The `WHERE custody_places.owner = excluded.owner` condition
@@ -2390,4 +2420,73 @@ fn decode_instrument(
         metadata: metadata.as_deref().map(serde_json::from_str).transpose()?,
         blocked_tca_flag,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_instrument_by_broker_handle_handles_ambiguity_and_malformed_uuid() {
+        let store = SqliteStore::open_in_memory().expect("in-memory store");
+        let first = InstrumentId::new_random();
+        let second = InstrumentId::new_random();
+        for (id, symbol) in [(first, "SYM1"), (second, "SYM2")] {
+            store
+                .upsert_instrument(&InstrumentRecord {
+                    id,
+                    kind: Some(InstrumentKind::Bond),
+                    symbol: symbol.to_owned(),
+                    title: symbol.to_owned(),
+                    currencies: CurrencyRoles::uniform(CurrencyCode::Rub),
+                    lineage: None,
+                    metadata: None,
+                    blocked_tca_flag: false,
+                })
+                .expect("upsert instrument");
+        }
+        assert_eq!(
+            store
+                .find_instrument_by_broker_handle("tinkoff:uid:missing")
+                .expect("lookup"),
+            None
+        );
+        store
+            .update_blocked_tca_flag(first, "tinkoff:uid:shared", false)
+            .expect("first handle");
+        assert_eq!(
+            store
+                .find_instrument_by_broker_handle("tinkoff:uid:shared")
+                .expect("lookup"),
+            Some(first)
+        );
+        store
+            .update_blocked_tca_flag(second, "tinkoff:uid:shared", false)
+            .expect("second handle");
+        assert_eq!(
+            store
+                .find_instrument_by_broker_handle("tinkoff:uid:shared")
+                .expect("lookup ambiguous"),
+            None
+        );
+
+        store
+            .conn
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO instrument_broker_blocks (instrument, handle, blocked_tca_flag)
+                 VALUES ('not-a-uuid', 'tinkoff:uid:corrupt', 0);",
+            )
+            .expect("insert corrupt handle");
+        let err = store
+            .find_instrument_by_broker_handle("tinkoff:uid:corrupt")
+            .expect_err("malformed uuid must fail");
+        assert!(matches!(
+            err,
+            StoreError::NotFound {
+                what: "instrument",
+                ..
+            }
+        ));
+    }
 }

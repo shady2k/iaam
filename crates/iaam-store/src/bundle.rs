@@ -314,6 +314,18 @@ pub struct EventCategoryAssignmentSection {
     pub rules_revision: i64,
 }
 
+/// One line of an event's analytical category split, carried the way
+/// `event_category_splits` stores it (`iaam-seeu9`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventCategorySplitSection {
+    pub event: uuid::Uuid,
+    pub category: uuid::Uuid,
+    pub amount: i64,
+    pub currency: String,
+    pub position: i64,
+    pub created_at: String,
+}
+
 /// The owner's statement that an account sits outside every contour, carried
 /// the way `account_scope_exclusions` stores it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -946,6 +958,9 @@ pub struct Bundle {
     /// The category-assignment projection over the exported events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub event_category_assignments: Vec<EventCategoryAssignmentSection>,
+    /// Manually defined analytical category splits over exported events (`iaam-seeu9`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_category_splits: Vec<EventCategorySplitSection>,
     /// The owner's declarations that an account sits outside every contour.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_scope_exclusions: Vec<AccountScopeExclusionSection>,
@@ -1076,6 +1091,8 @@ struct BundleContent<'a> {
     broker_account_bindings: &'a [BrokerAccountBindingSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     event_category_assignments: &'a [EventCategoryAssignmentSection],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    event_category_splits: &'a [EventCategorySplitSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     account_scope_exclusions: &'a [AccountScopeExclusionSection],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -1210,6 +1227,7 @@ impl Bundle {
             categories: &self.categories,
             category_rules: &self.category_rules,
             event_category_assignments: &self.event_category_assignments,
+            event_category_splits: &self.event_category_splits,
             account_scope_exclusions: &self.account_scope_exclusions,
             account_transfers: &self.account_transfers,
             account_retirements: &self.account_retirements,
@@ -1477,6 +1495,7 @@ pub const TABLE_DISPOSITIONS: &[(&str, TableDisposition)] = &[
     // range re-records them from the broker's answer — and named for the work
     // that changes that.
     ("sync_refusals", TableDisposition::Pending("iaam-s7ue2")),
+    ("event_category_splits", TableDisposition::Carried),
     // The broker's own portfolio answer and the outcomes of the blocked-asset
     // arrivals it produced (iaam-xzz5.8, iaam-xzz5.11). Derived, not carried:
     // the answer is the broker's, and the next sync fetches it again; the
@@ -1829,6 +1848,35 @@ impl SqliteStore {
                 rule: parse(&rule, "category_rule")?,
                 basis,
                 rules_revision,
+            });
+        }
+
+        let mut statement = self.conn.prepare(
+            "SELECT event, category, amount, currency, position, created_at
+             FROM event_category_splits
+             WHERE owner = ?1
+             ORDER BY event, position",
+        )?;
+        let rows = statement.query_map([owner.inner().to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut event_category_splits = Vec::new();
+        for row in rows {
+            let (event, category, amount, currency, position, created_at) = row?;
+            event_category_splits.push(EventCategorySplitSection {
+                event: parse(&event, "event")?,
+                category: parse(&category, "category")?,
+                amount,
+                currency,
+                position,
+                created_at,
             });
         }
 
@@ -2934,6 +2982,7 @@ impl SqliteStore {
             categories,
             category_rules,
             event_category_assignments,
+            event_category_splits,
             account_scope_exclusions,
             account_transfers,
             account_retirements,
@@ -3840,6 +3889,45 @@ impl SqliteStore {
                     assignment.rules_revision,
                 ],
             )?;
+        }
+
+        // After the events and categories loops: references both `events (id)` and `categories (id)`.
+        // Apply conflict policy per event (whole split), never per category line:
+        // if the destination already holds any split for an event, skip the entire
+        // incoming split so two valid splits can never merge into an invalid total.
+        let mut splits_by_event: std::collections::BTreeMap<
+            uuid::Uuid,
+            Vec<&EventCategorySplitSection>,
+        > = std::collections::BTreeMap::new();
+        for split in &bundle.event_category_splits {
+            splits_by_event.entry(split.event).or_default().push(split);
+        }
+        let owner_text = owner.inner().to_string();
+        for (event_id, lines) in splits_by_event {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM event_category_splits WHERE owner = ?1 AND event = ?2)",
+                params![owner_text, event_id.to_string()],
+                |row| row.get(0),
+            )?;
+            if exists {
+                continue;
+            }
+            for split in lines {
+                transaction.execute(
+                    "INSERT INTO event_category_splits
+                         (owner, event, category, amount, currency, position, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        owner_text,
+                        split.event.to_string(),
+                        split.category.to_string(),
+                        split.amount,
+                        split.currency,
+                        split.position,
+                        split.created_at,
+                    ],
+                )?;
+            }
         }
 
         // --- Evidence the owner acquired and cannot re-fetch (iaam-k3gh.9.3) ---

@@ -169,6 +169,107 @@ fn securities_lending_income_and_its_classification_rule_survive_a_bundle() {
 }
 
 #[test]
+fn event_category_splits_survive_a_bundle() {
+    let (mut source, owner, account, _) = populated();
+    let amount = Money::new(PostedMinor::new(-10_000), CurrencyCode::Rub);
+    let day = date!(2026 - 05 - 06);
+    let expense = Event {
+        id: EventId::new_random(),
+        owner,
+        account,
+        kind: EventKind::CashOut { amount },
+        dates: EventDates::for_cash(CashPostedDate(day)),
+        order: EffectiveOrder::new(day, 1),
+        legs: vec![Leg::cash(account, amount)],
+        provenance: Provenance::new(
+            SourceId::new_random(),
+            RawHash::parse(&"8".repeat(64)).unwrap(),
+            ParserVersion("manual/1".into()),
+        ),
+        relation: Relation::None,
+        confidence: Confidence::Known,
+        idempotency_key: None,
+    };
+    source
+        .append_event(&expense, IdentityScope::Source)
+        .unwrap();
+    let group = source.insert_category_group(owner, "Expenses").unwrap();
+    let groceries = source.insert_category(owner, group, "Groceries").unwrap();
+    let electronics = source.insert_category(owner, group, "Electronics").unwrap();
+    let lines = vec![
+        iaam_core::category::CategorySplitLine {
+            category: iaam_core::ids::CategoryId(groceries),
+            amount: PostedMinor::new(6_000),
+        },
+        iaam_core::category::CategorySplitLine {
+            category: iaam_core::ids::CategoryId(electronics),
+            amount: PostedMinor::new(4_000),
+        },
+    ];
+    source
+        .put_event_category_split(owner, expense.id, CurrencyCode::Rub, &lines)
+        .unwrap();
+
+    let bundle = source.export_bundle(owner).unwrap();
+    assert_eq!(bundle.event_category_splits.len(), 2);
+
+    let mut restored = SqliteStore::open_in_memory().unwrap();
+    restored.import_bundle(&bundle).unwrap();
+    let restored_rows = restored
+        .get_event_category_split(owner, expense.id)
+        .unwrap();
+    assert_eq!(restored_rows.len(), 2);
+    assert_eq!(restored_rows[0].category.inner(), groceries);
+    assert_eq!(restored_rows[0].amount, PostedMinor::new(6_000));
+    assert_eq!(restored_rows[0].currency, CurrencyCode::Rub);
+    assert_eq!(restored_rows[0].position, 0);
+    assert_eq!(restored_rows[1].category.inner(), electronics);
+    assert_eq!(restored_rows[1].amount, PostedMinor::new(4_000));
+    assert_eq!(restored_rows[1].position, 1);
+
+    // Re-importing the same bundle is idempotent.
+    restored.import_bundle(&bundle).unwrap();
+    assert_eq!(
+        restored
+            .get_event_category_split(owner, expense.id)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Merging a bundle with a different valid split for the same event keeps
+    // the destination's existing split intact as a whole (never merges lines into 140).
+    let home = source.insert_category(owner, group, "Home").unwrap();
+    source
+        .put_event_category_split(
+            owner,
+            expense.id,
+            CurrencyCode::Rub,
+            &[
+                iaam_core::category::CategorySplitLine {
+                    category: iaam_core::ids::CategoryId(groceries),
+                    amount: PostedMinor::new(6_000),
+                },
+                iaam_core::category::CategorySplitLine {
+                    category: iaam_core::ids::CategoryId(home),
+                    amount: PostedMinor::new(4_000),
+                },
+            ],
+        )
+        .unwrap();
+    let other_bundle = source.export_bundle(owner).unwrap();
+    restored.import_bundle(&other_bundle).unwrap();
+    let after_merge = restored
+        .get_event_category_split(owner, expense.id)
+        .unwrap();
+    assert_eq!(after_merge.len(), 2);
+    assert_eq!(after_merge[0].category.inner(), groceries);
+    assert_eq!(after_merge[0].amount, PostedMinor::new(6_000));
+    assert_eq!(after_merge[1].category.inner(), electronics);
+    assert_eq!(after_merge[1].amount, PostedMinor::new(4_000));
+}
+
+#[test]
 fn importing_the_same_bundle_twice_changes_nothing() {
     let (source, owner, _, _) = populated();
     let bundle = source.export_bundle(owner).unwrap();

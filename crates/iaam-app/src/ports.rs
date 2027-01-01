@@ -3,13 +3,14 @@
 use async_trait::async_trait;
 pub use iaam_broker::BrokerAccountDescription;
 use iaam_core::batch::ControlSection;
-use iaam_core::category::CategoryMatcher;
+use iaam_core::category::{CategoryMatcher, CategorySplitLine};
 use iaam_core::contour::{ContourDefinition, ContourId, ContourVersion};
 use iaam_core::event::provenance::{ParserVersion, RawHash};
 use iaam_core::event::{Event, Relation};
 use iaam_core::ids::{
     AccountId, CategoryGroupId, CategoryId, CategoryRuleId, ClassificationRuleId, CustodyId,
-    ImportId, ImportQuestionId, ImportSessionId, InstrumentId, OwnerId, PrincipalId, SourceId,
+    EventId, ImportId, ImportQuestionId, ImportSessionId, InstrumentId, OwnerId, PrincipalId,
+    SourceId,
 };
 use iaam_core::instrument::InstrumentKind;
 use iaam_core::money::CurrencyCode;
@@ -1606,6 +1607,9 @@ pub trait Store: Send + Sync {
         through: Date,
     ) -> Result<Vec<Event>, AppError>;
 
+    /// Loads a single event belonging to `owner`, if it exists.
+    async fn load_event(&self, owner: OwnerId, event: EventId) -> Result<Option<Event>, AppError>;
+
     /// The same targeted read as [`StoreTx::removal_of`], outside a
     /// transaction: one request writing a single duplicate asks the same
     /// question and gets the same answer.
@@ -2868,6 +2872,39 @@ pub trait CategoryStore: Send + Sync {
     /// layer owns: an appended event gets its own row without a rebuild,
     /// through the store's write path.
     async fn rebuild_category_index(&self, owner: OwnerId) -> Result<u32, AppError>;
+
+    async fn put_event_category_split(
+        &self,
+        owner: OwnerId,
+        event: EventId,
+        currency: CurrencyCode,
+        lines: Vec<CategorySplitLine>,
+    ) -> Result<(), AppError>;
+
+    async fn get_event_category_split(
+        &self,
+        owner: OwnerId,
+        event: EventId,
+    ) -> Result<Option<EventCategorySplitView>, AppError>;
+
+    async fn delete_event_category_split(
+        &self,
+        owner: OwnerId,
+        event: EventId,
+    ) -> Result<bool, AppError>;
+
+    async fn list_event_category_splits(
+        &self,
+        owner: OwnerId,
+    ) -> Result<std::collections::BTreeMap<EventId, Vec<CategorySplitLine>>, AppError>;
+}
+
+/// Persisted analytical category split for one event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventCategorySplitView {
+    pub event: EventId,
+    pub currency: CurrencyCode,
+    pub lines: Vec<CategorySplitLine>,
 }
 
 /// A stored rule in a form the transport can return.
@@ -3555,6 +3592,47 @@ impl CategoryStore for UnavailableCategoryStore {
     async fn rebuild_category_index(&self, _owner: OwnerId) -> Result<u32, AppError> {
         Err(AppError::NotConfigured {
             what: "category rules",
+        })
+    }
+
+    async fn put_event_category_split(
+        &self,
+        _owner: OwnerId,
+        _event: EventId,
+        _currency: CurrencyCode,
+        _lines: Vec<CategorySplitLine>,
+    ) -> Result<(), AppError> {
+        Err(AppError::NotConfigured {
+            what: "category splits",
+        })
+    }
+
+    async fn get_event_category_split(
+        &self,
+        _owner: OwnerId,
+        _event: EventId,
+    ) -> Result<Option<EventCategorySplitView>, AppError> {
+        Err(AppError::NotConfigured {
+            what: "category splits",
+        })
+    }
+
+    async fn delete_event_category_split(
+        &self,
+        _owner: OwnerId,
+        _event: EventId,
+    ) -> Result<bool, AppError> {
+        Err(AppError::NotConfigured {
+            what: "category splits",
+        })
+    }
+
+    async fn list_event_category_splits(
+        &self,
+        _owner: OwnerId,
+    ) -> Result<std::collections::BTreeMap<EventId, Vec<CategorySplitLine>>, AppError> {
+        Err(AppError::NotConfigured {
+            what: "category splits",
         })
     }
 }

@@ -204,6 +204,7 @@ things. Read it as the lookup table for §1.
 | `GET /v1/categories` | `[CategoryDto]` | bare array | whole history; each item carries its own retirement |
 | `GET /v1/category-groups` | `[CategoryGroupDto]` | bare array | whole list |
 | `GET /v1/category-rules` | `[CategoryRuleDto]` | bare array | whole history; the version is per rule, not per list |
+| `GET /v1/events/{event_id}/category-split` | `EventCategorySplitResponseDto` | object, `lines` | `event` and `currency` apply to every line of the split; `PUT /v1/events/{event_id}/category-split` answers the same shape with the resolved minor-unit lines |
 | `GET /v1/classification-rules` | `[ClassificationRuleDto]` | bare array | whole history; the version is per rule, not per list |
 | `GET /v1/journal/source-categories` | `[string]` | bare array | exact source vocabulary for the optional account and effective-date scope |
 | `GET /v1/tokens` | `[TokenDto]` | bare array | whole list, revoked included |

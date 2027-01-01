@@ -34,8 +34,9 @@ use iaam_app::scenarios::accounts::{
     create_accounts_batch as create_accounts_batch_scenario,
 };
 use iaam_app::scenarios::categories::{
-    CategoryRuleInput, create_category, create_category_rule, create_group, list_categories,
-    list_category_rules, list_groups, preview_category_rule, preview_category_rules,
+    CategoryRuleInput, create_category, create_category_rule, create_group,
+    delete_event_category_split, get_event_category_split, list_categories, list_category_rules,
+    list_groups, preview_category_rule, preview_category_rules, put_event_category_split,
     retire_category,
 };
 use iaam_app::scenarios::classification::{
@@ -145,6 +146,8 @@ use crate::dto::{AnswerRuleForecastDto, PreviewAnswerRequest};
 // states: this file is edited by several changes at once, and merging one name
 // into a wrapped list reflows lines nothing else touched.
 use crate::dto::OwnerBalanceOutcomeDto;
+// Analytical category splits (ALX-5815), in a block of their own.
+use crate::dto::{EventCategorySplitRequestDto, EventCategorySplitResponseDto};
 // Types added by wave O, in a block of their own for the same reason.
 use crate::dto::{AccountRetirementDto, AccountRetirementStateDto, RecordAccountRetirementRequest};
 // The third axis (iaam-o0oj), in a block of its own for the same reason.
@@ -1513,6 +1516,129 @@ pub async fn delete_category(
 ) -> Result<StatusCode, ApiFailure> {
     require_admin(&principal)?;
     retire_category(&state.services, &principal, CategoryId(id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Read an event's analytical category split.
+#[utoipa::path(
+    get,
+    path = "/v1/events/{event_id}/category-split",
+    params(("event_id" = Uuid, Path, description = "Journal event identifier")),
+    responses(
+        (status = 200, description = "Analytical category split", body = EventCategorySplitResponseDto),
+        (status = 404, description = "Split not found", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn get_event_category_split_route(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath(event_id): ApiPath<Uuid>,
+) -> Result<Json<EventCategorySplitResponseDto>, ApiFailure> {
+    let view = get_event_category_split(
+        &state.services,
+        &principal,
+        iaam_core::ids::EventId(event_id),
+    )
+    .await?;
+    Ok(Json(EventCategorySplitResponseDto::from_port(view)))
+}
+
+/// Define or replace an event's analytical category split.
+///
+/// The underlying journal event is never modified; the split applies in
+/// `/v1/reports/flow` for `CashOut`, `Refund`, and `Income` events and
+/// overrides single-category rule assignment when covering 100% of the cash leg.
+#[utoipa::path(
+    put,
+    path = "/v1/events/{event_id}/category-split",
+    params(("event_id" = Uuid, Path, description = "Journal event identifier")),
+    request_body = EventCategorySplitRequestDto,
+    responses(
+        (status = 200, description = "Analytical category split saved", body = EventCategorySplitResponseDto),
+        (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 404, description = "Event or category not found", body = ApiError),
+        (status = 422, description = "Invalid split or unsupported event kind", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn put_event_category_split_route(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath(event_id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<EventCategorySplitRequestDto>,
+) -> Result<Json<EventCategorySplitResponseDto>, ApiFailure> {
+    require_admin(&principal)?;
+    let input = match (body.lines, body.shares) {
+        (Some(lines), None) => iaam_core::category::CategorySplitInput::Amounts(
+            lines
+                .into_iter()
+                .map(|line| iaam_core::category::CategorySplitLine {
+                    category: CategoryId(line.category),
+                    amount: iaam_core::money::PostedMinor::new(line.amount_minor),
+                })
+                .collect(),
+        ),
+        (None, Some(shares)) => iaam_core::category::CategorySplitInput::Shares(
+            shares
+                .into_iter()
+                .map(|share| iaam_core::category::CategorySplitShare {
+                    category: CategoryId(share.category),
+                    share_bps: share.share_bps,
+                })
+                .collect(),
+        ),
+        (Some(_), Some(_)) => {
+            return Err(iaam_app::error::AppError::Invalid {
+                field: "split".to_owned(),
+                expected: "either lines or shares, not both".to_owned(),
+                actual: "both lines and shares provided".to_owned(),
+            }
+            .into());
+        }
+        (None, None) => {
+            return Err(iaam_app::error::AppError::Invalid {
+                field: "split".to_owned(),
+                expected: "either lines or shares".to_owned(),
+                actual: "neither provided".to_owned(),
+            }
+            .into());
+        }
+    };
+    let view = put_event_category_split(
+        &state.services,
+        &principal,
+        iaam_core::ids::EventId(event_id),
+        input,
+    )
+    .await?;
+    Ok(Json(EventCategorySplitResponseDto::from_port(view)))
+}
+
+/// Remove an event's analytical category split.
+#[utoipa::path(
+    delete,
+    path = "/v1/events/{event_id}/category-split",
+    params(("event_id" = Uuid, Path, description = "Journal event identifier")),
+    responses(
+        (status = 204, description = "Analytical category split removed"),
+        (status = 403, description = "Insufficient permissions", body = ApiError),
+        (status = 404, description = "Split not found", body = ApiError)
+    ),
+    security(("bearer" = []))
+)]
+pub async fn delete_event_category_split_route(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath(event_id): ApiPath<Uuid>,
+) -> Result<StatusCode, ApiFailure> {
+    require_admin(&principal)?;
+    delete_event_category_split(
+        &state.services,
+        &principal,
+        iaam_core::ids::EventId(event_id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -8757,7 +8883,7 @@ fn require_admin(principal: &Principal) -> Result<(), ApiFailure> {
 /// [`require_admin`] states: the queue and the caveat register are about the
 /// owner's money and these are about the shape of the instance, so there is no
 /// second reader of their authority for a floor to disagree with.
-pub const WRITE_ROUTES_WITHOUT_AN_OPERATION_KEY: [(&str, &str); 37] = [
+pub const WRITE_ROUTES_WITHOUT_AN_OPERATION_KEY: [(&str, &str); 39] = [
     (
         "rename_account",
         "Nothing computes that a name is wrong, so nothing can offer this. A title is the owner's own word for an account, and only he knows that the one he chose says card where the account holds an institution. A key states the floor of a call some item or caveat points at; there is no state from which a rename follows, and inventing one would mean this system deciding what he should call his own money.",
@@ -8841,6 +8967,14 @@ pub const WRITE_ROUTES_WITHOUT_AN_OPERATION_KEY: [(&str, &str); 37] = [
     (
         "delete_category",
         "Owner-only administration: the shape of his own vocabulary.",
+    ),
+    (
+        "put_event_category_split_route",
+        "Owner-only administration: analytical category split of a single event for /v1/reports/flow without modifying the journal (ALX-5815, iaam-seeu9).",
+    ),
+    (
+        "delete_event_category_split_route",
+        "Owner-only administration: removes an event's analytical category split so rule assignment applies again (ALX-5815, iaam-seeu9).",
     ),
     (
         "replace_account_aliases",

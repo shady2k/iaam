@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::Date;
 
-use crate::category::CategoryAssignment;
+use crate::category::{CategoryAssignment, CategorySplitLine};
 use crate::contour::{ContourDefinition, FlowClass, classify};
 use crate::event::Event;
 use crate::event::kind::{EventKind, IncomeKind};
@@ -156,7 +156,24 @@ pub fn undecomposed_cause(
     } else {
         None
     };
-    undecomposed_cause_for(event, flow_class, category_assignment)
+    let category_split = if matches!(
+        &event.kind,
+        EventKind::CashOut { .. } | EventKind::Refund { .. } | EventKind::Income { .. }
+    ) {
+        categories.split(event)
+    } else {
+        None
+    };
+    let has_valid_split = matches!(
+        &event.kind,
+        EventKind::CashOut { .. } | EventKind::Refund { .. }
+    ) && event
+        .legs
+        .iter()
+        .filter(|leg| contour.contains(leg.account) && leg.kind == LegKind::Cash)
+        .filter_map(|leg| leg.cash_effect())
+        .all(|money| valid_split_lines(category_split, money).is_some());
+    undecomposed_cause_for(event, flow_class, category_assignment, has_valid_split)
 }
 
 /// Shared classification for both `MoneyFlow::apply_with_kinds` and
@@ -165,12 +182,14 @@ fn undecomposed_cause_for(
     event: &Event,
     flow_class: FlowClass,
     category_assignment: Option<CategoryAssignment>,
+    has_valid_split: bool,
 ) -> Option<UndecomposedCause> {
     match &event.kind {
-        EventKind::CashOut { .. } | EventKind::Refund { .. } => matches!(
-            category_assignment,
-            Some(CategoryAssignment::NotDecomposed) | None
-        )
+        EventKind::CashOut { .. } | EventKind::Refund { .. } => (!has_valid_split
+            && matches!(
+                category_assignment,
+                Some(CategoryAssignment::NotDecomposed) | None
+            ))
         .then_some(UndecomposedCause::NoRuleMatched),
         EventKind::CashTransfer { .. } => matches!(flow_class, FlowClass::ExternalOut { .. })
             .then_some(UndecomposedCause::ExternalTransfer),
@@ -222,6 +241,13 @@ type CategoryLedger = BTreeMap<(CategoryId, CurrencyCode), PostedMinor>;
 /// projection to the category store.
 pub trait CategoryIndex {
     fn assignment(&self, event: &Event) -> CategoryAssignment;
+
+    /// Returns an analytical category split for `event` when the owner has
+    /// defined one. When present and covering 100% of the event's cash leg,
+    /// it overrides [`Self::assignment`] without mutating the underlying event.
+    fn split(&self, _event: &Event) -> Option<&[CategorySplitLine]> {
+        None
+    }
 }
 
 /// An index that assigns nothing.
@@ -284,6 +310,14 @@ impl MoneyFlow {
         // — cashback, interest on a balance — exactly as an outflow is reported
         // under his spending one. Asking only for CashOut left both silently
         // uncategorised while the rules that covered them existed and matched.
+        let category_split = if matches!(
+            &event.kind,
+            EventKind::CashOut { .. } | EventKind::Refund { .. } | EventKind::Income { .. }
+        ) {
+            categories.split(event)
+        } else {
+            None
+        };
         let category_assignment = if matches!(
             &event.kind,
             EventKind::CashOut { .. } | EventKind::Refund { .. } | EventKind::Income { .. }
@@ -368,27 +402,48 @@ impl MoneyFlow {
                         // produced it. Without this the report can say how much
                         // the capital earned and not which part of it earned
                         // anything, which is the question a household asks next.
-                        let source = EarningSource {
-                            account: leg.account,
-                            instrument: *instrument,
-                            income_kind: *kind,
-                            category: match category_assignment {
-                                Some(CategoryAssignment::Assigned { category, .. }) => {
-                                    Some(category)
-                                }
-                                Some(CategoryAssignment::NotDecomposed) | None => None,
-                            },
-                        };
-                        let slot = self
-                            .earned_by_capital_by_source
-                            .entry((source, money.currency()))
-                            .or_insert_with(|| PostedMinor::new(0));
-                        *slot =
-                            slot.checked_add(money.amount())
-                                .ok_or(MoneyFlowError::Overflow {
+                        if let Some(lines) = valid_split_lines(category_split, money) {
+                            for line in lines {
+                                let source = EarningSource {
+                                    account: leg.account,
+                                    instrument: *instrument,
+                                    income_kind: *kind,
+                                    category: Some(line.category),
+                                };
+                                let slot = self
+                                    .earned_by_capital_by_source
+                                    .entry((source, money.currency()))
+                                    .or_insert_with(|| PostedMinor::new(0));
+                                *slot = slot.checked_add(line.amount).ok_or(
+                                    MoneyFlowError::Overflow {
+                                        quantity: "earned_by_capital_by_source",
+                                        event: event.id,
+                                    },
+                                )?;
+                            }
+                        } else {
+                            let source = EarningSource {
+                                account: leg.account,
+                                instrument: *instrument,
+                                income_kind: *kind,
+                                category: match category_assignment {
+                                    Some(CategoryAssignment::Assigned { category, .. }) => {
+                                        Some(category)
+                                    }
+                                    Some(CategoryAssignment::NotDecomposed) | None => None,
+                                },
+                            };
+                            let slot = self
+                                .earned_by_capital_by_source
+                                .entry((source, money.currency()))
+                                .or_insert_with(|| PostedMinor::new(0));
+                            *slot = slot.checked_add(money.amount()).ok_or(
+                                MoneyFlowError::Overflow {
                                     quantity: "earned_by_capital_by_source",
                                     event: event.id,
-                                })?;
+                                },
+                            )?;
+                        }
                     }
                     EventKind::CashIn { .. } => {
                         add(&mut self.came_in, leg.account, money, "came_in", event.id)?;
@@ -408,27 +463,46 @@ impl MoneyFlow {
                             "went_out",
                             event.id,
                         )?;
-                        match category_assignment {
-                            Some(CategoryAssignment::Assigned { category, .. }) => {
+                        if let Some(lines) = valid_split_lines(category_split, money) {
+                            for line in lines {
+                                let part = negated(
+                                    Money::new(line.amount, money.currency()),
+                                    "went_out_by_category",
+                                    event.id,
+                                )?;
                                 add_category(
                                     &mut self.went_out_by_category,
-                                    category,
-                                    amount,
+                                    line.category,
+                                    part,
                                     event.id,
                                 )?;
                             }
-                            Some(CategoryAssignment::NotDecomposed) | None => {
-                                if let Some(cause) =
-                                    undecomposed_cause_for(event, flow_class, category_assignment)
-                                {
-                                    add_not_decomposed(
-                                        &mut self.not_decomposed,
-                                        &mut not_decomposed_keys,
-                                        leg.account,
+                        } else {
+                            match category_assignment {
+                                Some(CategoryAssignment::Assigned { category, .. }) => {
+                                    add_category(
+                                        &mut self.went_out_by_category,
+                                        category,
                                         amount,
-                                        cause,
                                         event.id,
                                     )?;
+                                }
+                                Some(CategoryAssignment::NotDecomposed) | None => {
+                                    if let Some(cause) = undecomposed_cause_for(
+                                        event,
+                                        flow_class,
+                                        category_assignment,
+                                        false,
+                                    ) {
+                                        add_not_decomposed(
+                                            &mut self.not_decomposed,
+                                            &mut not_decomposed_keys,
+                                            leg.account,
+                                            amount,
+                                            cause,
+                                            event.id,
+                                        )?;
+                                    }
                                 }
                             }
                         }
@@ -442,27 +516,41 @@ impl MoneyFlow {
                             "went_out",
                             event.id,
                         )?;
-                        match category_assignment {
-                            Some(CategoryAssignment::Assigned { category, .. }) => {
+                        if let Some(lines) = valid_split_lines(category_split, money) {
+                            for line in lines {
                                 add_category(
                                     &mut self.went_out_by_category,
-                                    category,
-                                    amount,
+                                    line.category,
+                                    Money::new(line.amount, money.currency()),
                                     event.id,
                                 )?;
                             }
-                            Some(CategoryAssignment::NotDecomposed) | None => {
-                                if let Some(cause) =
-                                    undecomposed_cause_for(event, flow_class, category_assignment)
-                                {
-                                    add_not_decomposed(
-                                        &mut self.not_decomposed,
-                                        &mut not_decomposed_keys,
-                                        leg.account,
+                        } else {
+                            match category_assignment {
+                                Some(CategoryAssignment::Assigned { category, .. }) => {
+                                    add_category(
+                                        &mut self.went_out_by_category,
+                                        category,
                                         amount,
-                                        cause,
                                         event.id,
                                     )?;
+                                }
+                                Some(CategoryAssignment::NotDecomposed) | None => {
+                                    if let Some(cause) = undecomposed_cause_for(
+                                        event,
+                                        flow_class,
+                                        category_assignment,
+                                        false,
+                                    ) {
+                                        add_not_decomposed(
+                                            &mut self.not_decomposed,
+                                            &mut not_decomposed_keys,
+                                            leg.account,
+                                            amount,
+                                            cause,
+                                            event.id,
+                                        )?;
+                                    }
                                 }
                             }
                         }
@@ -510,9 +598,12 @@ impl MoneyFlow {
                                 "went_out",
                                 event.id,
                             )?;
-                            if let Some(cause) =
-                                undecomposed_cause_for(event, flow_class, category_assignment)
-                            {
+                            if let Some(cause) = undecomposed_cause_for(
+                                event,
+                                flow_class,
+                                category_assignment,
+                                false,
+                            ) {
                                 add_not_decomposed(
                                     &mut self.not_decomposed,
                                     &mut not_decomposed_keys,
@@ -994,6 +1085,27 @@ fn add_category(
             event,
         })?;
     Ok(())
+}
+
+/// Returns the split lines only when they are non-empty, strictly positive, and
+/// sum to exactly 100% of `money`'s absolute minor-unit magnitude.
+fn valid_split_lines(
+    split: Option<&[CategorySplitLine]>,
+    money: Money,
+) -> Option<&[CategorySplitLine]> {
+    let lines = split?;
+    if lines.is_empty() {
+        return None;
+    }
+    let expected = i128::from(money.amount().raw()).checked_abs()?;
+    let mut sum = 0_i128;
+    for line in lines {
+        if line.amount.raw() <= 0 {
+            return None;
+        }
+        sum = sum.checked_add(i128::from(line.amount.raw()))?;
+    }
+    (sum == expected).then_some(lines)
 }
 
 fn add_not_decomposed(
@@ -2370,5 +2482,225 @@ mod tests {
             rub(20_000)
         );
         assert!(flow.residuals_by_account().expect("residuals").is_empty());
+    }
+
+    struct SplitIndex {
+        fallback: CategoryAssignment,
+        splits: BTreeMap<EventId, Vec<CategorySplitLine>>,
+    }
+
+    impl CategoryIndex for SplitIndex {
+        fn assignment(&self, _event: &Event) -> CategoryAssignment {
+            self.fallback
+        }
+
+        fn split(&self, event: &Event) -> Option<&[CategorySplitLine]> {
+            self.splits.get(&event.id).map(Vec::as_slice)
+        }
+    }
+
+    #[test]
+    fn cash_out_split_overrides_assignment_and_closes_not_decomposed() {
+        let card = AccountId::new_random();
+        let contour =
+            ContourDefinition::new(ContourId::new_random(), ContourVersion(1), vec![card]);
+        let groceries = CategoryId(uuid::Uuid::from_u128(10));
+        let electronics = CategoryId(uuid::Uuid::from_u128(20));
+        let fallback_cat = CategoryId(uuid::Uuid::from_u128(30));
+
+        let ozon = event(
+            EventKind::CashOut {
+                amount: rub(10_000),
+            },
+            vec![Leg::cash(card, rub(-10_000))],
+            date!(2026 - 08 - 10),
+        );
+        let mut splits = BTreeMap::new();
+        splits.insert(
+            ozon.id,
+            vec![
+                CategorySplitLine {
+                    category: groceries,
+                    amount: PostedMinor::new(6_000),
+                },
+                CategorySplitLine {
+                    category: electronics,
+                    amount: PostedMinor::new(4_000),
+                },
+            ],
+        );
+        let index = SplitIndex {
+            fallback: CategoryAssignment::Assigned {
+                category: fallback_cat,
+                basis: CategoryBasis::Description {
+                    rule: CategoryRuleId(uuid::Uuid::from_u128(1)),
+                },
+            },
+            splits,
+        };
+
+        let mut flow = MoneyFlow::new();
+        flow.apply(&ozon, &contour, august(), &index)
+            .expect("applies");
+
+        assert_eq!(value(flow.went_out(CurrencyCode::Rub)), rub(10_000));
+        assert_eq!(value(flow.residual(CurrencyCode::Rub)), rub(0));
+        assert_eq!(
+            flow.went_out_by_category(CurrencyCode::Rub).expect("cats"),
+            vec![(groceries, rub(6_000)), (electronics, rub(4_000))]
+        );
+        let (count, amount) = flow.not_decomposed(CurrencyCode::Rub).expect("not decomp");
+        assert_eq!(count, 0);
+        assert_eq!(amount, rub(0));
+    }
+
+    #[test]
+    fn refund_and_income_splits_distribute_with_exact_signs() {
+        let card = AccountId::new_random();
+        let contour =
+            ContourDefinition::new(ContourId::new_random(), ContourVersion(1), vec![card]);
+        let groceries = CategoryId(uuid::Uuid::from_u128(10));
+        let electronics = CategoryId(uuid::Uuid::from_u128(20));
+
+        let refund = event(
+            EventKind::Refund { amount: rub(5_000) },
+            vec![Leg::cash(card, rub(5_000))],
+            date!(2026 - 08 - 11),
+        );
+        let income = event(
+            EventKind::Income {
+                gross: rub(1_000),
+                instrument: None,
+                kind: None,
+            },
+            vec![Leg::cash(card, rub(1_000))],
+            date!(2026 - 08 - 12),
+        );
+        let mut splits = BTreeMap::new();
+        splits.insert(
+            refund.id,
+            vec![
+                CategorySplitLine {
+                    category: groceries,
+                    amount: PostedMinor::new(3_000),
+                },
+                CategorySplitLine {
+                    category: electronics,
+                    amount: PostedMinor::new(2_000),
+                },
+            ],
+        );
+        splits.insert(
+            income.id,
+            vec![
+                CategorySplitLine {
+                    category: groceries,
+                    amount: PostedMinor::new(600),
+                },
+                CategorySplitLine {
+                    category: electronics,
+                    amount: PostedMinor::new(400),
+                },
+            ],
+        );
+        let index = SplitIndex {
+            fallback: CategoryAssignment::NotDecomposed,
+            splits,
+        };
+
+        let mut flow = MoneyFlow::new();
+        flow.apply(&refund, &contour, august(), &index)
+            .expect("applies refund");
+        flow.apply(&income, &contour, august(), &index)
+            .expect("applies income");
+
+        assert_eq!(value(flow.went_out(CurrencyCode::Rub)), rub(-5_000));
+        assert_eq!(
+            flow.went_out_by_category(CurrencyCode::Rub).expect("cats"),
+            vec![(groceries, rub(-3_000)), (electronics, rub(-2_000))]
+        );
+        assert_eq!(value(flow.earned_by_capital(CurrencyCode::Rub)), rub(1_000));
+        assert_eq!(
+            flow.earned_by_capital_by_source(CurrencyCode::Rub)
+                .expect("sources"),
+            vec![
+                (
+                    EarningSource {
+                        account: card,
+                        instrument: None,
+                        income_kind: None,
+                        category: Some(groceries),
+                    },
+                    rub(600),
+                ),
+                (
+                    EarningSource {
+                        account: card,
+                        instrument: None,
+                        income_kind: None,
+                        category: Some(electronics),
+                    },
+                    rub(400),
+                ),
+            ]
+        );
+        let (count, amount) = flow.not_decomposed(CurrencyCode::Rub).expect("not decomp");
+        assert_eq!(count, 0);
+        assert_eq!(amount, rub(0));
+        assert_eq!(value(flow.residual(CurrencyCode::Rub)), rub(0));
+    }
+
+    #[test]
+    fn undecomposed_cause_respects_valid_split_and_rejects_mismatched_split() {
+        let card = AccountId::new_random();
+        let contour =
+            ContourDefinition::new(ContourId::new_random(), ContourVersion(1), vec![card]);
+        let groceries = CategoryId(uuid::Uuid::from_u128(10));
+        let electronics = CategoryId(uuid::Uuid::from_u128(20));
+
+        let cash_out = event(
+            EventKind::CashOut {
+                amount: rub(10_000),
+            },
+            vec![Leg::cash(card, rub(-10_000))],
+            date!(2026 - 08 - 10),
+        );
+        let refund = event(
+            EventKind::Refund { amount: rub(2_000) },
+            vec![Leg::cash(card, rub(2_000))],
+            date!(2026 - 08 - 11),
+        );
+        let mut splits = BTreeMap::new();
+        splits.insert(
+            cash_out.id,
+            vec![
+                CategorySplitLine {
+                    category: groceries,
+                    amount: PostedMinor::new(6_000),
+                },
+                CategorySplitLine {
+                    category: electronics,
+                    amount: PostedMinor::new(4_000),
+                },
+            ],
+        );
+        // Mismatched split (sums to 1_999 instead of 2_000) must stay undecomposed.
+        splits.insert(
+            refund.id,
+            vec![CategorySplitLine {
+                category: groceries,
+                amount: PostedMinor::new(1_999),
+            }],
+        );
+        let index = SplitIndex {
+            fallback: CategoryAssignment::NotDecomposed,
+            splits,
+        };
+
+        assert_eq!(undecomposed_cause(&cash_out, &contour, &index), None);
+        assert_eq!(
+            undecomposed_cause(&refund, &contour, &index),
+            Some(UndecomposedCause::NoRuleMatched)
+        );
     }
 }

@@ -3770,6 +3770,68 @@ pub struct CategoryAmountDto {
     pub amount: String,
 }
 
+/// One exact minor-unit line in an analytical category split request.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CategorySplitAmountInputDto {
+    pub category: Uuid,
+    pub amount_minor: i64,
+}
+
+/// One basis-point share line in an analytical category split request.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CategorySplitShareInputDto {
+    pub category: Uuid,
+    pub share_bps: u32,
+}
+
+/// Request body for defining or replacing an event's analytical category split.
+///
+/// Provide either `lines` (exact positive minor units summing to 100% of the
+/// operation's cash leg) or `shares` (basis points summing to 10,000 bps, with
+/// any rounding remainder placed on the largest share line).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventCategorySplitRequestDto {
+    #[serde(default)]
+    pub lines: Option<Vec<CategorySplitAmountInputDto>>,
+    #[serde(default)]
+    pub shares: Option<Vec<CategorySplitShareInputDto>>,
+}
+
+/// One resolved analytical category split line.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CategorySplitLineDto {
+    pub category: Uuid,
+    pub amount_minor: i64,
+}
+
+/// Response describing an event's analytical category split.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct EventCategorySplitResponseDto {
+    pub event: Uuid,
+    pub currency: CurrencyDto,
+    pub lines: Vec<CategorySplitLineDto>,
+}
+
+impl EventCategorySplitResponseDto {
+    pub fn from_port(view: iaam_app::ports::EventCategorySplitView) -> Self {
+        Self {
+            event: view.event.inner(),
+            currency: CurrencyDto::from_domain(view.currency),
+            lines: view
+                .lines
+                .into_iter()
+                .map(|line| CategorySplitLineDto {
+                    category: line.category.inner(),
+                    amount_minor: line.amount.raw(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// The owner's own word for one category a report references.
 ///
 /// The counterpart of `PopulationAccountDto`, for the other thing a breakdown

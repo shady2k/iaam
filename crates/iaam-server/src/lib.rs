@@ -185,6 +185,11 @@ pub fn build(state: ServerState) -> Result<(Router, utoipa::openapi::OpenApi), B
             routes::create_category_route
         ))
         .routes(routes!(routes::delete_category))
+        .routes(routes!(
+            routes::get_event_category_split_route,
+            routes::put_event_category_split_route,
+            routes::delete_event_category_split_route
+        ))
         .routes(routes!(routes::list_category_rules_route))
         .routes(routes!(routes::create_category_rule_route))
         .routes(routes!(routes::preview_category_rule_route))

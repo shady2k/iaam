@@ -17,14 +17,16 @@
 //! hold forever misclassifies half of history. Instrument aliases already solve
 //! exactly this, with the reasoning at `crates/iaam-ingest/src/csv_source.rs:47`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 use time::Date;
 
 use crate::event::Event;
+use crate::event::kind::EventKind;
+use crate::event::leg::LegKind;
 use crate::ids::{CategoryId, CategoryRuleId};
-use crate::money::{CurrencyCode, Money, MoneyError};
+use crate::money::{CurrencyCode, Money, MoneyError, PostedMinor};
 
 /// The stable row key used by category row matchers.
 ///
@@ -414,6 +416,213 @@ pub fn group_category_impacts(
     })
 }
 
+/// Basis-point denominator for share-based category splits (100% = 10,000 bps).
+pub const CATEGORY_SPLIT_BPS_TOTAL: u32 = 10_000;
+
+/// One resolved line of an analytical category split for a single event.
+///
+/// The amount is always a strictly positive minor-unit magnitude in the
+/// event's cash currency; the projection applies the event's own sign
+/// (`CashOut` positive outflow, `Refund` negative outflow, `Income` positive
+/// earning). The underlying journal `Event` is never mutated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CategorySplitLine {
+    pub category: CategoryId,
+    pub amount: PostedMinor,
+}
+
+/// One share-based line expressed in basis points (1% = 100 bps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CategorySplitShare {
+    pub category: CategoryId,
+    pub share_bps: u32,
+}
+
+/// Caller input for defining or replacing an event's analytical category split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CategorySplitInput {
+    /// Exact minor-unit amounts summing to 100% of the operation's cash leg.
+    Amounts(Vec<CategorySplitLine>),
+    /// Basis-point shares summing to 10,000 bps; rounding remainder goes to the
+    /// largest line (tie-broken by smallest `CategoryId`).
+    Shares(Vec<CategorySplitShare>),
+}
+
+/// Validation errors when defining or applying an analytical category split.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CategorySplitError {
+    #[error("category split must contain at least one line")]
+    Empty,
+    #[error("duplicate category {category:?} in split")]
+    DuplicateCategory { category: CategoryId },
+    #[error("split amount must be strictly positive, got {amount}")]
+    NonPositiveAmount { amount: i64 },
+    #[error("split share_bps must be strictly positive, got {share_bps}")]
+    NonPositiveShare { share_bps: u32 },
+    #[error("split shares must sum to {CATEGORY_SPLIT_BPS_TOTAL} bps, got {total_bps}")]
+    InvalidShareTotal { total_bps: u64 },
+    #[error("split amounts sum to {actual}, expected {expected}")]
+    AmountMismatch { expected: i64, actual: i128 },
+    #[error("analytical category split is only supported for CashOut, Refund, and Income events")]
+    UnsupportedEventKind,
+    #[error("event must have exactly one cash leg to define a category split, found {count}")]
+    AmbiguousCashLeg { count: usize },
+    #[error("target event cash leg amount must be non-zero")]
+    ZeroTargetAmount,
+    #[error("overflow while resolving category split")]
+    Overflow,
+}
+
+/// Extracts the positive cash-leg magnitude and currency for an event that can
+/// carry an analytical category split (`CashOut`, `Refund`, or `Income`).
+pub fn event_split_target_amount(event: &Event) -> Result<Money, CategorySplitError> {
+    if !matches!(
+        &event.kind,
+        EventKind::CashOut { .. } | EventKind::Refund { .. } | EventKind::Income { .. }
+    ) {
+        return Err(CategorySplitError::UnsupportedEventKind);
+    }
+    let mut cash_legs = event
+        .legs
+        .iter()
+        .filter(|leg| matches!(leg.kind, LegKind::Cash))
+        .filter_map(|leg| leg.cash_effect());
+    let first = cash_legs
+        .next()
+        .ok_or(CategorySplitError::AmbiguousCashLeg { count: 0 })?;
+    let extra = cash_legs.count();
+    if extra > 0 {
+        return Err(CategorySplitError::AmbiguousCashLeg { count: 1 + extra });
+    }
+    let magnitude = first
+        .amount()
+        .raw()
+        .checked_abs()
+        .ok_or(CategorySplitError::Overflow)?;
+    if magnitude == 0 {
+        return Err(CategorySplitError::ZeroTargetAmount);
+    }
+    Ok(Money::new(PostedMinor::new(magnitude), first.currency()))
+}
+
+/// Validates and resolves a category split input into exact positive minor-unit
+/// lines summing to `target_amount`.
+///
+/// For `CategorySplitInput::Shares`, floor division computes each line's base
+/// amount and the rounding remainder is assigned to the line with the largest
+/// `share_bps` (ties broken deterministically by smallest `CategoryId`).
+pub fn resolve_category_split(
+    target_amount: i64,
+    input: CategorySplitInput,
+) -> Result<Vec<CategorySplitLine>, CategorySplitError> {
+    if target_amount <= 0 {
+        return Err(CategorySplitError::ZeroTargetAmount);
+    }
+    match input {
+        CategorySplitInput::Amounts(lines) => {
+            if lines.is_empty() {
+                return Err(CategorySplitError::Empty);
+            }
+            let mut seen = BTreeSet::new();
+            let mut total = 0_i128;
+            for line in &lines {
+                if !seen.insert(line.category) {
+                    return Err(CategorySplitError::DuplicateCategory {
+                        category: line.category,
+                    });
+                }
+                let raw = line.amount.raw();
+                if raw <= 0 {
+                    return Err(CategorySplitError::NonPositiveAmount { amount: raw });
+                }
+                total = total
+                    .checked_add(i128::from(raw))
+                    .ok_or(CategorySplitError::Overflow)?;
+            }
+            if total != i128::from(target_amount) {
+                return Err(CategorySplitError::AmountMismatch {
+                    expected: target_amount,
+                    actual: total,
+                });
+            }
+            Ok(lines)
+        }
+        CategorySplitInput::Shares(shares) => {
+            if shares.is_empty() {
+                return Err(CategorySplitError::Empty);
+            }
+            let mut seen = BTreeSet::new();
+            let mut total_bps = 0_u64;
+            for share in &shares {
+                if !seen.insert(share.category) {
+                    return Err(CategorySplitError::DuplicateCategory {
+                        category: share.category,
+                    });
+                }
+                if share.share_bps == 0 {
+                    return Err(CategorySplitError::NonPositiveShare {
+                        share_bps: share.share_bps,
+                    });
+                }
+                total_bps = total_bps
+                    .checked_add(u64::from(share.share_bps))
+                    .ok_or(CategorySplitError::Overflow)?;
+            }
+            if total_bps != u64::from(CATEGORY_SPLIT_BPS_TOTAL) {
+                return Err(CategorySplitError::InvalidShareTotal { total_bps });
+            }
+            let target = i128::from(target_amount);
+            let denom = i128::from(CATEGORY_SPLIT_BPS_TOTAL);
+            let mut resolved = Vec::with_capacity(shares.len());
+            let mut allocated = 0_i128;
+            for share in &shares {
+                let numerator = target
+                    .checked_mul(i128::from(share.share_bps))
+                    .ok_or(CategorySplitError::Overflow)?;
+                let base = numerator / denom;
+                let base_i64 = i64::try_from(base).map_err(|_| CategorySplitError::Overflow)?;
+                resolved.push(CategorySplitLine {
+                    category: share.category,
+                    amount: PostedMinor::new(base_i64),
+                });
+                allocated = allocated
+                    .checked_add(base)
+                    .ok_or(CategorySplitError::Overflow)?;
+            }
+            let remainder = target
+                .checked_sub(allocated)
+                .ok_or(CategorySplitError::Overflow)?;
+            if remainder != 0 {
+                // Assign remainder to the largest share line; break ties by smallest CategoryId.
+                let (winner_idx, _) = shares
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| {
+                        a.share_bps
+                            .cmp(&b.share_bps)
+                            .then_with(|| b.category.cmp(&a.category))
+                    })
+                    .ok_or(CategorySplitError::Empty)?;
+                let updated = i128::from(resolved[winner_idx].amount.raw())
+                    .checked_add(remainder)
+                    .ok_or(CategorySplitError::Overflow)?;
+                let updated_i64 =
+                    i64::try_from(updated).map_err(|_| CategorySplitError::Overflow)?;
+                resolved[winner_idx].amount = PostedMinor::new(updated_i64);
+            }
+            // Reject degenerate zero-amount lines that can happen if target_amount is tiny.
+            for line in &resolved {
+                if line.amount.raw() <= 0 {
+                    return Err(CategorySplitError::NonPositiveAmount {
+                        amount: line.amount.raw(),
+                    });
+                }
+            }
+            Ok(resolved)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use time::{Date, macros::date};
@@ -423,8 +632,9 @@ mod tests {
 
     use super::{
         CategoryAssignment, CategoryBasis, CategoryImpactRow, CategoryInterval, CategoryMatcher,
-        CategoryRule, CategoryRuleProposal, CategorySubject, DescriptionMatchMode, assign,
-        assign_with_proposed, group_category_impacts,
+        CategoryRule, CategoryRuleProposal, CategorySplitError, CategorySplitInput,
+        CategorySplitLine, CategorySplitShare, CategorySubject, DescriptionMatchMode, assign,
+        assign_with_proposed, group_category_impacts, resolve_category_split,
     };
 
     fn rule(
@@ -963,5 +1173,143 @@ mod tests {
             grouped.months[1].moved[0].amount,
             Money::new(PostedMinor::new(3_000), CurrencyCode::Rub)
         );
+    }
+
+    #[test]
+    fn resolve_split_exact_amounts_accepts_matching_sum() {
+        let groceries = CategoryId(uuid::Uuid::from_u128(1));
+        let electronics = CategoryId(uuid::Uuid::from_u128(2));
+        let lines = resolve_category_split(
+            10_000,
+            CategorySplitInput::Amounts(vec![
+                CategorySplitLine {
+                    category: groceries,
+                    amount: PostedMinor::new(6_000),
+                },
+                CategorySplitLine {
+                    category: electronics,
+                    amount: PostedMinor::new(4_000),
+                },
+            ]),
+        )
+        .expect("matching exact split");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].amount, PostedMinor::new(6_000));
+        assert_eq!(lines[1].amount, PostedMinor::new(4_000));
+    }
+
+    #[test]
+    fn resolve_split_rejects_mismatch_duplicates_and_non_positive() {
+        let a = CategoryId(uuid::Uuid::from_u128(1));
+        let b = CategoryId(uuid::Uuid::from_u128(2));
+        assert!(matches!(
+            resolve_category_split(100, CategorySplitInput::Amounts(vec![])),
+            Err(CategorySplitError::Empty)
+        ));
+        assert!(matches!(
+            resolve_category_split(
+                100,
+                CategorySplitInput::Amounts(vec![
+                    CategorySplitLine {
+                        category: a,
+                        amount: PostedMinor::new(60),
+                    },
+                    CategorySplitLine {
+                        category: b,
+                        amount: PostedMinor::new(39),
+                    },
+                ]),
+            ),
+            Err(CategorySplitError::AmountMismatch {
+                expected: 100,
+                actual: 99,
+            })
+        ));
+        assert!(matches!(
+            resolve_category_split(
+                100,
+                CategorySplitInput::Amounts(vec![
+                    CategorySplitLine {
+                        category: a,
+                        amount: PostedMinor::new(50),
+                    },
+                    CategorySplitLine {
+                        category: a,
+                        amount: PostedMinor::new(50),
+                    },
+                ]),
+            ),
+            Err(CategorySplitError::DuplicateCategory { .. })
+        ));
+        assert!(matches!(
+            resolve_category_split(
+                100,
+                CategorySplitInput::Amounts(vec![
+                    CategorySplitLine {
+                        category: a,
+                        amount: PostedMinor::new(100),
+                    },
+                    CategorySplitLine {
+                        category: b,
+                        amount: PostedMinor::new(0),
+                    },
+                ]),
+            ),
+            Err(CategorySplitError::NonPositiveAmount { amount: 0 })
+        ));
+    }
+
+    #[test]
+    fn resolve_split_shares_puts_remainder_on_largest_line_with_deterministic_tie_break() {
+        let small_id = CategoryId(uuid::Uuid::from_u128(1));
+        let large_id = CategoryId(uuid::Uuid::from_u128(2));
+        // 101 minor units split 60% / 40%: floor gives 60 and 40, remainder 1 -> 60% line gets 61.
+        let lines = resolve_category_split(
+            101,
+            CategorySplitInput::Shares(vec![
+                CategorySplitShare {
+                    category: small_id,
+                    share_bps: 4_000,
+                },
+                CategorySplitShare {
+                    category: large_id,
+                    share_bps: 6_000,
+                },
+            ]),
+        )
+        .expect("60/40 share split");
+        assert_eq!(lines[0].amount, PostedMinor::new(40));
+        assert_eq!(lines[1].amount, PostedMinor::new(61));
+
+        // Tie-break: equal 50/50 split of 101 minor units -> smallest CategoryId gets remainder 1.
+        let tied = resolve_category_split(
+            101,
+            CategorySplitInput::Shares(vec![
+                CategorySplitShare {
+                    category: large_id,
+                    share_bps: 5_000,
+                },
+                CategorySplitShare {
+                    category: small_id,
+                    share_bps: 5_000,
+                },
+            ]),
+        )
+        .expect("50/50 tied split");
+        assert_eq!(tied[0].category, large_id);
+        assert_eq!(tied[0].amount, PostedMinor::new(50));
+        assert_eq!(tied[1].category, small_id);
+        assert_eq!(tied[1].amount, PostedMinor::new(51));
+
+        assert!(matches!(
+            resolve_category_split(
+                100,
+                CategorySplitInput::Shares(vec![CategorySplitShare {
+                    category: small_id,
+                    share_bps: 9_999,
+                }]),
+            ),
+            Err(CategorySplitError::InvalidShareTotal { total_bps: 9_999 })
+        ));
     }
 }
